@@ -238,6 +238,16 @@ and outlines. Confined operations validate the original operand with Directory g
 Directory provider path even on a Host mount. Explicit document tools use `ReadScope::Mount`;
 both modes retain the same mount-incarnation and current-grant checks.
 
+A Host calls `protect_local_files` before opening database files and keeps the returned guard
+until its native handles close. Each guard independently registers exact paths across all Direct
+Local mounts in the process, including existing mounts and sidecars created later. Checks match
+resolved names and, on Unix, current device and inode pairs to cover hard links.
+
+Explicit content reads, including streams, single-file search, patches and copy sources, return
+`EnvironmentError::Denied` before opening a protected file. Recursive search skips it. Metadata
+inspection, writes that need no source read, shell commands and concurrent filesystem substitutions
+remain outside the guard.
+
 Mutations reject bare `.` and `..`, filesystem roots, ancestors of the configured root, and
 final symbolic-link targets. In Host scope, mutations resolve the parent directory before
 inspecting the final name. File writes and patches reject directory operands.

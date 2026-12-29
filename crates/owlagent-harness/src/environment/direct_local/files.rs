@@ -351,6 +351,16 @@ fn entry(path: &Path, meta: &Metadata) -> Result<FileEntry> {
 }
 
 fn read(path: &Path, meta: Option<&Metadata>, offset: u64, limit: usize) -> Result<FileResponse> {
+    read_candidate(path, meta, offset, limit)?.ok_or(EnvironmentError::Denied)
+}
+
+// Only an active registration may skip a search candidate. Propagate ordinary I/O errors.
+fn read_candidate(
+    path: &Path,
+    meta: Option<&Metadata>,
+    offset: u64,
+    limit: usize,
+) -> Result<Option<FileResponse>> {
     let Some(meta) = meta.filter(|meta| meta.is_file()) else {
         return Err(EnvironmentError::InvalidPath);
     };
@@ -360,6 +370,9 @@ fn read(path: &Path, meta: Option<&Metadata>, offset: u64, limit: usize) -> Resu
     if offset > meta.len() {
         return Err(EnvironmentError::InvalidOffset);
     }
+    let Some(_permit) = super::protected_files::read_permit(path, meta) else {
+        return Ok(None);
+    };
     let mut file = File::open(path).map_err(|error| io_error(&error))?;
     file.seek(SeekFrom::Start(offset))
         .map_err(|error| io_error(&error))?;
@@ -369,11 +382,11 @@ fn read(path: &Path, meta: Option<&Metadata>, offset: u64, limit: usize) -> Resu
         .map_err(|error| io_error(&error))?;
     let has_more = data.len() > limit;
     data.truncate(limit);
-    Ok(FileResponse::Bytes {
+    Ok(Some(FileResponse::Bytes {
         next_offset: offset + data.len() as u64,
         data: data.into(),
         has_more,
-    })
+    }))
 }
 
 fn write(
@@ -705,15 +718,24 @@ fn search(
     let mut skipped = 0;
     let mut has_more = false;
     let mut matches = Vec::new();
+    let root_meta = checked_metadata(path)?;
+    let recursive = root_meta.is_dir();
     let mut check = |path: PathBuf, meta: Metadata| -> Result<bool> {
         if is_link(&meta) || !meta.is_file() {
             return Ok(true);
         }
+        let Some(response) = read_candidate(&path, Some(&meta), 0, remaining)? else {
+            return if recursive {
+                Ok(true)
+            } else {
+                Err(EnvironmentError::Denied)
+            };
+        };
         let FileResponse::Bytes {
             data,
             has_more: false,
             ..
-        } = read(&path, Some(&meta), 0, remaining)?
+        } = response
         else {
             return Err(EnvironmentError::Limit);
         };
@@ -750,11 +772,10 @@ fn search(
         }
         Ok(true)
     };
-    let meta = checked_metadata(path)?;
-    if meta.is_dir() {
+    if recursive {
         descendants(path, true, cancel, check)?;
     } else {
-        check(path.to_path_buf(), meta)?;
+        check(path.to_path_buf(), root_meta)?;
     }
     Ok(FileResponse::Matches { matches, has_more })
 }

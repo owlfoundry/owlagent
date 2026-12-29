@@ -2,6 +2,9 @@
 
 mod files;
 mod process;
+mod protected_files;
+
+pub use protected_files::{ProtectedFilesGuard, protect_local_files};
 
 use std::{
     path::{Path, PathBuf},
