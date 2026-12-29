@@ -857,6 +857,16 @@
       "get": {
         "tags": [],
         "operationId": "runs",
+        "parameters": [
+          {
+            "name": "active",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "",
@@ -883,7 +893,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Selectors"
+                }
               }
             }
           }
@@ -2821,6 +2833,99 @@
           },
           "thread_id": {
             "type": "string"
+          }
+        }
+      },
+      "Selectors": {
+        "type": "object",
+        "required": [
+          "projects",
+          "agents",
+          "models",
+          "mcp",
+          "devices",
+          "subscription_groups",
+          "environment_profiles",
+          "browsers"
+        ],
+        "properties": {
+          "agent_models": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "browsers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "default_environment_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_model_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "environment_profiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "model_names": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Project"
+            }
+          },
+          "subscription_groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

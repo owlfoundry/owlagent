@@ -1,0 +1,572 @@
+use super::*;
+use crossterm::event::{KeyCode as Key, KeyEvent, KeyModifiers as Mod};
+use owlagent_protocol::{Decision, DisplayHead, DisplayWindow, Project, Run, Thread};
+use ratatui::{backend::TestBackend, style::Color};
+use serde_json::{Value, json};
+use std::fmt::Write as _;
+use unicode_width::UnicodeWidthStr;
+
+fn thread(id: &str, title: &str, project: &str) -> Thread {
+    serde_json::from_value(json!({"thread_id":id,"title":title,"project_id":project,"metadata_version":1,"config_version":1,"created_at":"now","config":{"agent_id":"default","default_model_id":"gpt-5.4","environment_profile_id":"local","browser_bindings":[]}})).unwrap()
+}
+fn run(id: &str, status: &str) -> Run {
+    Run {
+        thread_id: id.into(),
+        run_id: format!("run-{id}"),
+        status: status.into(),
+        approval_revision: 7,
+        latest_cut_id: Some("cut".into()),
+    }
+}
+fn sample() -> AppState {
+    let mut app = AppState::default();
+    app.index.selectors.projects = ["OwlAgent", "OwlSpace"]
+        .map(|name| Project {
+            project_id: name.into(),
+            roots: vec![],
+        })
+        .into();
+    app.index.threads = vec![
+        thread("one", "Stream display patches", "OwlAgent"),
+        thread("two", "Model adapters", "OwlAgent"),
+        thread("three", "Gateway health check", "OwlSpace"),
+        thread("four", "Release notes", "OwlSpace"),
+    ];
+    app.index
+        .runs
+        .insert("three".into(), run("three", "running"));
+    app.switch(Some(app.index.threads[0].clone()), &mut vec![]);
+    app
+}
+fn item(index: u64, kind: &str, text: &str) -> Value {
+    let tool = kind == "tool_call";
+    let data = if tool {
+        json!({"args":{"kind":"inline","value":"{\"command\":\"cargo test -p owlagent-client\"}"},"result":{"kind":"inline","value":"running 4 tests\ntest result: ok. 4 passed; 0 failed"}})
+    } else {
+        json!({"content":{"kind":"inline","value":text}})
+    };
+    json!({"id":{"kind":kind,"id":index.to_string()},"ordinal":index,"created_position":index,"position":index,"created_at":0,"updated_at":1200,"status":if index==4{"in_progress"}else{"completed"},"shape":{"role":"assistant","name":"shell"},"data":data})
+}
+fn streaming(app: &mut AppState) {
+    let run = run("one", "running");
+    app.index.runs.insert("one".into(), run.clone());
+    app.view.run = Some(run);
+    display(
+        app,
+        "Check the client and show me how to attach a second terminal.",
+    );
+}
+fn display(app: &mut AppState, prompt: &str) {
+    let mut user = item(1, "text_message", prompt);
+    user["shape"]["role"] = json!("user");
+    let items = vec![
+        user,
+        item(
+            2,
+            "reasoning_message",
+            "Check the existing daemon before opening a new session.",
+        ),
+        item(3, "tool_call", ""),
+        item(
+            4,
+            "text_message",
+            "## Client ready\nAll **four tests** passed. Use `--thread` to follow the *same* run.\n\n```sh\nowlagent --thread thread_42\n```\n- Both terminals see live updates.\n- Each keeps its own draft.",
+        ),
+    ];
+    app.view
+        .log
+        .install(
+            DisplayWindow {
+                context_percent: Some(18),
+                before: None,
+                runs: vec![DisplayHead {
+                    run_id: "run-one".into(),
+                    run_ordinal: 1,
+                    watermark: 4,
+                    active_tail: vec![],
+                    sealed_page_digests: vec![],
+                    items,
+                }],
+            },
+            false,
+        )
+        .unwrap();
+}
+fn approval(app: &mut AppState) {
+    app.index
+        .runs
+        .insert("two".into(), run("two", "waiting_approval"));
+    app.reduce(Action::Frame(Frame::ApprovalState{channel:"focus".into(),run_id:"run-one".into(),status:"waiting_approval".into(),latest_cut_id:Some("cut".into()),approval_revision:7,pending_approvals:vec![json!({"target":"shell","kind":{"approval":{"requested":{"command":"cargo test --workspace"}}}})],pending_interactions:vec![]})).unwrap();
+}
+fn screen(app: &mut AppState, w: u16, h: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal
+        .draw(|f| app.viewport = render::render(f, app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let mut grid = String::new();
+    for y in 0..h {
+        let mut x = 0;
+        while x < w {
+            let cell = &buffer[(x, y)];
+            assert_eq!(cell.bg, Color::Reset);
+            grid.push_str(cell.symbol());
+            x += u16::try_from(cell.symbol().width().max(1)).unwrap();
+        }
+        grid.push('\n');
+    }
+    assert!(grid.lines().all(|line| line.width() == usize::from(w)));
+    grid
+}
+fn key(c: char) -> Action {
+    Action::Key(Key::Char(c).into())
+}
+fn ctrl(c: char) -> Action {
+    Action::Key(KeyEvent::new(Key::Char(c), Mod::CONTROL))
+}
+
+#[test]
+fn rendered_viewports() {
+    let mut capture = String::new();
+    for (w, h) in [(140, 40), (80, 24)] {
+        let mut app = sample();
+        let mut draw = |state: &mut AppState, name: &str| {
+            let text = screen(state, w, h);
+            writeln!(capture, "=== {w}x{h} · {name} ===\n{text}").unwrap();
+            text
+        };
+        let welcome = draw(&mut app, "Welcome");
+        assert!(
+            welcome.contains("OwlAgent")
+                && welcome.contains("Ctrl+T")
+                && welcome.contains("Ask anything")
+        );
+        assert_eq!(welcome.contains("Gateway health"), w >= 120);
+        assert!(!welcome.contains("ctx —") && !welcome.contains(" · daemon"));
+        streaming(&mut app);
+        let live = draw(&mut app, "Streaming · collapsed");
+        assert!(
+            live.contains("▸ shell")
+                && live.contains("1.2s")
+                && live.contains("▸ thinking")
+                && live.contains("Steer this run")
+        );
+        assert!(!live.contains("4 passed"));
+        app.reduce(ctrl('o')).unwrap();
+        let expanded = draw(&mut app, "Streaming · expanded");
+        assert!(
+            expanded.contains("▾ shell")
+                && expanded.contains("4 passed")
+                && expanded.contains("▾ thinking")
+        );
+        assert!(!expanded.contains("{\"command\""));
+        assert!(
+            expanded.contains("│ sh")
+                && expanded.contains("• Both")
+                && expanded.contains("four tests")
+        );
+        approval(&mut app);
+        let dock = draw(&mut app, "Approval · another thread waiting");
+        assert!(
+            dock.contains("cargo test --workspace")
+                && dock.contains("y Approve")
+                && dock.contains("! 1")
+        );
+        app.reduce(ctrl('k')).unwrap();
+        assert!(draw(&mut app, "Command palette").contains("/model"));
+        app.reduce(Action::Key(Key::Esc.into())).unwrap();
+        app.reduce(ctrl('t')).unwrap();
+        assert!(draw(&mut app, "Thread switcher").contains("Switch thread"));
+    }
+    if let Some(path) = std::env::var_os("OWLAGENT_TUI_CAPTURE") {
+        std::fs::write(path, capture).unwrap();
+    }
+}
+#[test]
+fn approval_decisions_use_the_observed_revision_and_clear_on_successor() {
+    let mut app = sample();
+    approval(&mut app);
+    app.reduce(key('d')).unwrap();
+    assert!(app.view.details);
+    for c in ['y', 'n'] {
+        let actions = app.reduce(key(c)).unwrap();
+        let [Effect::Decide(r, d)] = actions.as_slice() else {
+            panic!()
+        };
+        assert_eq!(r.approval_revision, 7);
+        assert_eq!(matches!(d, Decision::Approve), c == 'y');
+    }
+    app.reduce(Action::Frame(Frame::ApprovalState {
+        channel: "f".into(),
+        run_id: "next".into(),
+        latest_cut_id: None,
+        approval_revision: 0,
+        status: "running".into(),
+        pending_approvals: vec![],
+        pending_interactions: vec![],
+    }))
+    .unwrap();
+    assert_eq!(app.view.approvals, [] as [serde_json::Value; 0]);
+    assert!(app.view.running());
+    app.reduce(Action::Paste("one\ntwo\nthree\nfour\nfive".into()))
+        .unwrap();
+    let send = app.reduce(Action::Key(Key::Enter.into())).unwrap();
+    assert!(
+        matches!(&send[..],[Effect::Send(_,Some(run),text)] if run.run_id=="next" && text.lines().count()==5)
+    );
+}
+#[test]
+fn scrolling_anchors_the_content_and_thread_switch_preserves_input() {
+    let mut app = sample();
+    streaming(&mut app);
+    display(&mut app, &"a line\n".repeat(30));
+    screen(&mut app, 80, 24);
+    app.reduce(Action::Scroll(-3)).unwrap();
+    let top = app.view.log.scroll.unwrap();
+    display(&mut app, &"a line\n".repeat(31));
+    assert!(screen(&mut app, 80, 24).contains("↓ New output"));
+    assert_eq!(app.viewport.top, top);
+    app.view.run = None;
+    assert!(screen(&mut app, 80, 24).contains("↓ Latest"));
+    app.view.log.apply(transcript::Delta {
+        id:"run-one".into(),position:5,patch:Some(serde_json::from_value(json!({"changes":[{"operation":"update","id":{"kind":"text_message","id":"4"},"fields":{"position":5},"append":{"content":"!"}}]})).unwrap())
+    }).unwrap();
+    assert!(screen(&mut app, 80, 24).contains("↓ New output"));
+    app.reduce(Action::Key(Key::End.into())).unwrap();
+    assert!(app.view.log.scroll.is_none());
+    app.reduce(Action::Paste("my terminal draft".into()))
+        .unwrap();
+    app.reduce(Action::Click(state::Hit::Thread("two".into())))
+        .unwrap();
+    assert_eq!(app.view.composer.text(), "");
+    app.reduce(Action::Click(state::Hit::Thread("one".into())))
+        .unwrap();
+    assert_eq!(app.view.composer.text(), "my terminal draft");
+}
+
+#[test]
+fn display_cutover_ignores_overlap_and_applies_the_suffix_once() {
+    let mut app = sample();
+    app.view.log.loading = Some(vec![]);
+    let delta = |position| {
+        Action::Frame(Frame::Event {
+            channel: "focus".into(),
+            run_id: "run-one".into(),
+            position: owlagent_protocol::Position::Durable(position),
+            event: Value::Null,
+            patch: Some(
+                json!({"changes":[{"operation":"update", "id":{"kind":"text_message","id":"1"},"fields":{"position":position},"append":{"content":"!"}}]}),
+            ),
+            resume_cursor: position.to_string(),
+        })
+    };
+    app.reduce(delta(2)).unwrap();
+    app.reduce(delta(3)).unwrap();
+    app.reduce(Action::Loaded(
+        app.generation,
+        DisplayWindow {
+            context_percent: None,
+            before: None,
+            runs: vec![DisplayHead {
+                run_id: "run-one".into(),
+                run_ordinal: 1,
+                watermark: 2,
+                active_tail: vec![],
+                sealed_page_digests: vec![],
+                items: vec![item(1, "text_message", "Hi!")],
+            }],
+        },
+        false,
+    ))
+    .unwrap();
+    assert_eq!(app.view.log.copy().as_deref(), Some("Hi!!"));
+    assert!(matches!(&app.reduce(ctrl('y')).unwrap()[..],[Effect::Copy(text,_)] if text=="Hi!!"));
+}
+
+#[test]
+fn picker_and_keybindings_keep_regular_text_and_pending_input_separate() {
+    let mut app = sample();
+    for c in "/threads".chars() {
+        app.reduce(key(c)).unwrap();
+    }
+    app.reduce(Action::Key(Key::Enter.into())).unwrap();
+    assert!(matches!(
+        app.picker.as_ref().map(|p| p.kind),
+        Some(Kind::Threads)
+    ));
+    app.reduce(Action::Key(Key::Esc.into())).unwrap();
+    app.reduce(key('a')).unwrap();
+    app.reduce(ctrl('j')).unwrap();
+    app.reduce(key('b')).unwrap();
+    assert_eq!(app.view.composer.text(), "a\nb");
+    app.reduce(ctrl('c')).unwrap();
+    assert_eq!(app.view.composer.text(), "");
+    assert!(app.reduce(ctrl('c')).unwrap().is_empty());
+    assert!(matches!(
+        &app.reduce(ctrl('c')).unwrap()[..],
+        [Effect::Quit]
+    ));
+}
+
+#[test]
+fn printable_keys_caret_and_modal_navigation_do_not_interfere() {
+    let mut app = sample();
+    streaming(&mut app);
+    assert!(
+        matches!(&app.reduce(ctrl('y')).unwrap()[..], [Effect::Copy(text,_)] if text.starts_with("## Client ready"))
+    );
+    for c in "yes".chars() {
+        assert!(app.reduce(key(c)).unwrap().is_empty());
+    }
+    assert_eq!(app.view.composer.take(), "yes");
+    app.view.log.scroll = Some(3);
+    for c in "Check Gateway".chars() {
+        app.reduce(key(c)).unwrap();
+    }
+    app.reduce(Action::Key(Key::Home.into())).unwrap();
+    app.reduce(Action::Key(Key::End.into())).unwrap();
+    assert_eq!(app.view.composer.before_cursor(), "Check Gateway");
+    app.reduce(Action::Key(Key::Left.into())).unwrap();
+    app.reduce(ctrl('k')).unwrap();
+    for action in [
+        key('e'),
+        ctrl('w'),
+        key('x'),
+        ctrl('u'),
+        Action::Key(Key::PageDown.into()),
+        Action::Key(Key::BackTab.into()),
+        ctrl('n'),
+        ctrl('p'),
+        Action::Key(Key::Left.into()),
+    ] {
+        assert!(app.reduce(action).unwrap().is_empty());
+    }
+    let picker = app.picker.as_ref().unwrap();
+    assert_eq!(picker.query, "");
+    assert_eq!(picker.selected, 7);
+    assert_eq!(app.view.composer.before_cursor(), "Check Gatewa");
+    assert_eq!(app.view.composer.text(), "Check Gateway");
+    assert!(app.reduce(ctrl('c')).unwrap().is_empty());
+    assert!(app.picker.is_none());
+    app.reduce(ctrl('d')).unwrap();
+    assert_eq!(app.view.composer.text(), "Check Gatewa");
+    assert_eq!(app.view.log.scroll, Some(3));
+}
+#[test]
+fn inline_file_completion_only_starts_on_a_local_token_boundary() {
+    let mut app = sample();
+    app.reduce(key('@')).unwrap();
+    assert!(app.toast.is_none() && app.picker.is_none());
+    app.index.selectors.projects[0].roots = vec!["root".into()];
+    app.remote = true;
+    app.view.composer.take();
+    app.reduce(key('@')).unwrap();
+    assert!(app.toast.is_none() && app.picker.is_none());
+    app.remote = false;
+    app.view.composer.insert("user");
+    app.reduce(key('@')).unwrap();
+    assert!(app.picker.is_none());
+    app.view.composer.insert("host ");
+    assert!(matches!(&app.reduce(key('@')).unwrap()[..],[Effect::Files(root)] if root=="root"));
+}
+#[test]
+fn short_viewports_keep_modal_hitboxes_out_of_the_approval_dock() {
+    let mut app = sample();
+    streaming(&mut app);
+    approval(&mut app);
+    app.view.pending = Some("pending".into());
+    app.view.details = true;
+    app.view.approvals[0]["kind"]["approval"]["requested"]["command"] =
+        json!("long command ".repeat(20));
+    for h in 7..=10 {
+        for w in [16, 22, 29, 80, 140] {
+            app.picker = None;
+            let text = screen(&mut app, w, h);
+            assert!(text.contains("──"));
+            app.picker = Some(picker::Picker::new(
+                Kind::Threads,
+                vec![Entry {
+                    id: "1".into(),
+                    label: "中文标题".repeat(10),
+                    detail: "中文项目".repeat(10),
+                }],
+                false,
+            ));
+            screen(&mut app, w, h);
+            assert!(
+                app.viewport
+                    .hits
+                    .iter()
+                    .all(|(_, hit)| matches!(hit, state::Hit::Pick(_)))
+            );
+        }
+    }
+    app.picker = None;
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Esc Cancel") && text.contains("Resolve approval above"));
+    assert!(text.lines().filter(|s| s.contains("long command")).count() >= 3);
+}
+#[test]
+fn focus_survives_stale_summary_and_resets_on_gap_or_deletion() {
+    let mut app = sample();
+    approval(&mut app);
+    let mut stale = sample().index;
+    stale.runs.insert("one".into(), run("one", "running"));
+    app.reduce(Action::Index(stale)).unwrap();
+    assert!(app.view.waiting() && !app.view.approvals.is_empty());
+    app.view.composer.insert("wait until approved");
+    assert!(
+        app.reduce(Action::Key(Key::Enter.into()))
+            .unwrap()
+            .is_empty()
+    );
+    let gap = Action::Frame(Frame::Event {
+        channel: "focus".into(),
+        run_id: "run-one".into(),
+        position: owlagent_protocol::Position::Durable(9),
+        event: Value::Null,
+        patch: None,
+        resume_cursor: "gap".into(),
+    });
+    assert!(matches!(&app.reduce(gap).unwrap()[..],[Effect::Focus(Some(id))] if id=="one"));
+    assert!(app.view.approvals.is_empty() && app.view.run.is_none());
+    assert_eq!(app.view.composer.text(), "wait until approved");
+    app.reduce(Action::Frame(Frame::Reset {
+        channel: "focus".into(),
+        reason: "cursor_unavailable".into(),
+    }))
+    .unwrap();
+    assert!(app.toast.is_none());
+    app.reduce(Action::Index(Index::default())).unwrap();
+    assert!(app.current.is_none());
+}
+#[test]
+fn immediate_http_results_and_late_context_responses_respect_focus() {
+    let mut app = sample();
+    let mut t = app.current.clone().unwrap();
+    t.config.default_model_id = None;
+    app.index.selectors.default_model_id = Some("configured".into());
+    t.config_version += 1;
+    app.reduce(Action::Updated(t.clone(), false)).unwrap();
+    assert_eq!(app.model(), "configured");
+    app.index
+        .selectors
+        .model_names
+        .insert("configured".into(), "actual-model".into());
+    assert_eq!(app.model(), "actual-model");
+    app.reduce(Action::Sent("one".into(), Some(run("one", "running"))))
+        .unwrap();
+    assert!(matches!(
+        &app.reduce(Action::Key(Key::Esc.into())).unwrap()[..],
+        [Effect::Cancel(_)]
+    ));
+    let effects = app
+        .reduce(Action::Frame(Frame::ApprovalState {
+            channel: "focus".into(),
+            run_id: "run-one".into(),
+            status: "completed".into(),
+            latest_cut_id: None,
+            approval_revision: 0,
+            pending_approvals: vec![],
+            pending_interactions: vec![],
+        }))
+        .unwrap();
+    let [Effect::Context(_, rev)] = effects[..] else {
+        panic!()
+    };
+    app.reduce(Action::Context(app.generation, rev, Some(17)))
+        .unwrap();
+    assert_eq!(app.view.log.context, Some(17));
+    app.reduce(Action::Updated(t, true)).unwrap();
+    app.reduce(Action::Context(app.generation, rev, Some(17)))
+        .unwrap();
+    assert_eq!(app.view.log.context, None);
+    app.reduce(Action::Sent("one".into(), Some(run("one", "running"))))
+        .unwrap();
+    assert!(!app.view.running());
+}
+#[test]
+fn code_click_markdown_sidebar_and_short_scroll() {
+    let mut app = sample();
+    streaming(&mut app);
+    screen(&mut app, 140, 40);
+    app.reduce(Action::Scroll(-3)).unwrap();
+    assert_eq!(app.view.log.scroll, None);
+    let hit = app
+        .viewport
+        .hits
+        .iter()
+        .find(|(_, h)| matches!(h, state::Hit::Code(_)))
+        .unwrap()
+        .1
+        .clone();
+    assert!(
+        matches!(&app.reduce(Action::Click(hit)).unwrap()[..],[Effect::Copy(text,"Copied code")] if text.starts_with("owlagent --thread"))
+    );
+    app.reduce(Action::Click(state::Hit::Project("OwlSpace".into())))
+        .unwrap();
+    assert!(!screen(&mut app, 140, 40).contains("Gateway health"));
+    app.reduce(Action::Click(state::Hit::Project("OwlSpace".into())))
+        .unwrap();
+    screen(&mut app, 140, 8);
+    app.reduce(Action::SidebarScroll(3)).unwrap();
+    screen(&mut app, 140, 8);
+    assert!(app.viewport.sidebar_top > 0);
+}
+
+#[test]
+fn expanded_tool_output_is_bounded_and_footer_prioritizes_connection_state() {
+    let mut app = sample();
+    let mut tool = item(1, "tool_call", "");
+    tool["data"]["result"]["value"] = json!("work\n".repeat(1000));
+    app.view
+        .log
+        .install(
+            DisplayWindow {
+                context_percent: None,
+                before: None,
+                runs: vec![DisplayHead {
+                    run_id: "run-one".into(),
+                    run_ordinal: 1,
+                    watermark: 1,
+                    active_tail: vec![],
+                    sealed_page_digests: vec![],
+                    items: vec![tool],
+                }],
+            },
+            false,
+        )
+        .unwrap();
+    app.reduce(ctrl('o')).unwrap();
+    let rows = app.view.log.rows(76);
+    assert_eq!(rows.len(), 26);
+    assert_eq!(rows[25].line.to_string(), "│ … 976 more lines");
+    app.remote = true;
+    assert!(screen(&mut app, 80, 24).contains(" · remote"));
+    app.reconnecting = true;
+    let grid = screen(&mut app, 80, 24);
+    assert!(grid.contains("reconnecting…") && !grid.contains(" ·  · "));
+}
+
+#[test]
+fn inline_completion_releases_global_shortcuts() {
+    let mut app = sample();
+    streaming(&mut app);
+    app.index.selectors.projects[0].roots.push("root".into());
+    for prefix in ['/', '@'] {
+        app.reduce(key(prefix)).unwrap();
+        assert!(app.picker.as_ref().unwrap().inline);
+        assert!(matches!(
+            &app.reduce(ctrl('y')).unwrap()[..],
+            [Effect::Copy(..)]
+        ));
+        assert!(app.picker.is_none());
+        assert_eq!(app.view.composer.take(), prefix.to_string());
+    }
+    app.reduce(key('/')).unwrap();
+    app.reduce(ctrl('t')).unwrap();
+    assert!(matches!(
+        app.picker.as_ref().map(|p| p.kind),
+        Some(Kind::Threads)
+    ));
+}

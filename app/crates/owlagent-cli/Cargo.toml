@@ -9,11 +9,21 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+owlagent = { workspace = true, features = ["stream-protocol"] }
 anyhow.workspace = true
 owlagent-protocol.workspace = true
 monty-alloc.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+base64 = "0.23"
+uuid = { version = "1", features = ["v4"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+unicode-width = "0.2"
+unicode-segmentation = "1"
+rpassword = "7"
 clap = { version = "4", features = ["derive", "env"] }
 owlagent-server = { path = "../owlagent-server" }
 owlagent-codeact-worker = { path = "../owlagent-codeact-worker" }

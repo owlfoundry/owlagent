@@ -1,5 +1,10 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use std::io::IsTerminal;
+
+mod auth;
+mod tui;
+mod turn;
 use owlagent_client::{Client, Local};
 use owlagent_protocol::CreateThread;
 use owlagent_server::{Options, codeact::WorkerCommand};
@@ -25,12 +30,31 @@ struct Cli {
     api_key_file: Option<PathBuf>,
     #[arg(long, global = true)]
     remote: Option<String>,
+    #[arg(long, global = true)]
+    thread: Option<String>,
+    #[arg(long, global = true)]
+    project: Option<String>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Stream one turn, leaving the shared daemon running.
+    #[command(visible_alias = "exec")]
+    Run {
+        prompt: String,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(subcommand)]
+    Auth(auth::Auth),
+    #[command(subcommand)]
+    Envd(Envd),
+    #[command(subcommand)]
+    Projects(Projects),
+    /// Print the local browser sign-in URL, including its private fragment.
+    Webui,
     Server {
         #[arg(long, default_value = "127.0.0.1")]
         host: IpAddr,
@@ -55,7 +79,24 @@ enum Daemon {
 }
 
 #[derive(Subcommand)]
+enum Projects {
+    List,
+}
+#[derive(Subcommand)]
+enum Envd {
+    Status,
+    Start,
+    Stop,
+    Check,
+}
+#[derive(Subcommand)]
 enum Threads {
+    Delete {
+        id: String,
+    },
+    Fork {
+        id: String,
+    },
     List,
     Create {
         #[arg(long)]
@@ -80,13 +121,19 @@ fn main() -> ExitCode {
 
 fn execute() -> Result<()> {
     let args = Cli::parse();
+    if args.command.is_none()
+        && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+    {
+        Cli::command().print_help()?;
+        return Ok(());
+    }
     #[cfg(unix)]
     if matches!(
         args.command,
-        Command::Server {
+        Some(Command::Server {
             daemon_child: true,
             ..
-        }
+        })
     ) {
         nix::unistd::setsid()?;
     }
@@ -116,12 +163,12 @@ async fn run(args: Cli) -> Result<()> {
         env::var("OWLAGENT_API_KEY").ok()
     };
     let executable = env::current_exe()?;
-    if let Command::Server {
+    if let Some(Command::Server {
         host,
         port,
         daemon_child,
         dangerously_skip_permissions,
-    } = args.command
+    }) = args.command
     {
         if args.remote.is_some() {
             bail!("server cannot be remote")
@@ -149,17 +196,18 @@ async fn run(args: Cli) -> Result<()> {
         executable,
         key_file: args.api_key_file,
     };
+    let remote = args.remote.is_some();
     let client = if let Some(url) = args.remote {
         if matches!(
             args.command,
-            Command::Daemon(Daemon::Stop | Daemon::Restart)
+            Some(Command::Daemon(Daemon::Stop | Daemon::Restart) | Command::Webui)
         ) {
-            bail!("remote lifecycle is operator-owned")
+            bail!("this command requires a local daemon")
         }
         Client::remote(&url, key.context("remote access requires an API key")?).await?
     } else {
         local
-            .attach(!matches!(args.command, Command::Daemon(Daemon::Stop)))
+            .attach(!matches!(args.command, Some(Command::Daemon(Daemon::Stop))))
             .await?
     };
     if client.status.binary_version != env!("CARGO_PKG_VERSION") {
@@ -169,7 +217,60 @@ async fn run(args: Cli) -> Result<()> {
             env!("CARGO_PKG_VERSION")
         );
     }
-    match args.command {
+    dispatch(
+        args.command,
+        local,
+        client,
+        args.thread,
+        args.project,
+        remote,
+    )
+    .await
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string(value)?);
+    Ok(())
+}
+
+async fn dispatch(
+    command: Option<Command>,
+    local: Local,
+    client: Client,
+    thread: Option<String>,
+    mut project: Option<String>,
+    remote: bool,
+) -> Result<()> {
+    if !remote
+        && project.is_none()
+        && thread.is_none()
+        && matches!(command, None | Some(Command::Run { .. }))
+    {
+        project = client
+            .resolve_cwd(&env::current_dir()?.to_string_lossy())
+            .await?
+            .map(|p| p.project_id);
+    }
+    let Some(command) = command else {
+        return tui::launch(client, thread, project, remote).await;
+    };
+    match command {
+        Command::Run { prompt, json } => turn::run(&client, thread, project, prompt, json).await?,
+        Command::Auth(auth) => auth::execute(&client, auth, remote).await?,
+        Command::Envd(op) => match op {
+            Envd::Status => print_json(&client.envd_status().await?)?,
+            Envd::Start => print_json(&client.envd_start().await?)?,
+            Envd::Stop => client.envd_stop().await?,
+            Envd::Check => print_json(&client.envd_check().await?)?,
+        },
+        Command::Webui => println!("{}", client.webui_url()?),
+        Command::Projects(Projects::List) => print_json(&client.projects().await?)?,
+        Command::Threads(Threads::Delete { id }) => {
+            client.delete(&client.thread(&id).await?).await?;
+        }
+        Command::Threads(Threads::Fork { id }) => {
+            print_json(&client.fork(&client.thread(&id).await?).await?)?;
+        }
         Command::Daemon(Daemon::Status) => println!("{}", serde_json::to_string(&client.status)?),
         Command::Daemon(Daemon::Stop) => local.stop(&client).await?,
         Command::Daemon(Daemon::Restart) => {
@@ -187,7 +288,14 @@ async fn run(args: Cli) -> Result<()> {
         }
         Command::Threads(Threads::Create { title, project_id }) => println!(
             "{}",
-            serde_json::to_string(&client.create(&CreateThread { title, project_id }).await?)?
+            serde_json::to_string(
+                &client
+                    .create(&CreateThread {
+                        title,
+                        project_id: project_id.or(project)
+                    })
+                    .await?
+            )?
         ),
         Command::Server { .. } => unreachable!(),
     }

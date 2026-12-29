@@ -2,6 +2,30 @@
 
 All surfaces attach through the [application protocol](04-http-ws-and-multi-surface-sync.md). Multiple clients can observe the same Thread, submit steering and compete for a revision-fenced approval. The TUI never subscribes to shared draft state. The embedded WebUI removes the login fragment immediately and exchanges its key for an HTTP-only session. Cache hashed assets immutably; revalidate the HTML shell.
 
+## Terminal attachment
+
+`owlagent` opens an alternate screen when both stdin and stdout are terminals. `--project` selects a Project, `--thread` attaches to a Thread and `--remote` selects a server origin. Local startup resolves the current directory when neither selector is supplied. Without a terminal, the bare command prints help.
+
+`owlagent run <prompt>` (alias `exec`) attaches before admission, streams only root assistant text to stdout and tool names to stderr, and exits on the observed Run outcome. `Ctrl+C` requests cancellation once; a second interrupt exits immediately. `--json` writes newline-delimited admission and observation records. A waiting approval exits with the Thread ID for interactive attachment. `auth key set <ref>` reads one secret from stdin or a hidden prompt. `auth login` supports device codes, browser loopback and pasted redirects according to the [provider contract](03-oauth-and-credential-stores.md). `webui` prints a private local fragment URL.
+
+The terminal subscribes to summary before reading the index. A focus switch fences queued frames from the previous subscription. While a conversation window loads, the terminal queues durable patches and applies only positions beyond the returned watermark. On a position gap the terminal reattaches and reads a new window. On a local reconnect it verifies the current runtime file before switching the socket and HTTP endpoint together. Each Thread retains its own local composer. Leaving the terminal preserves the daemon and its Runs.
+
+| Input                                     | Action                                                                                            |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `Ctrl+T`, `Ctrl+P`, `Ctrl+B`              | Switch Thread, switch Project, toggle sidebar (open the Thread picker below 120 columns)          |
+| `Ctrl+K`, `/`, `@`                        | Open commands, complete a slash command, complete a local workspace path                          |
+| `Enter`, `Alt+Enter`, `Ctrl+J`            | Send or steer, insert a newline, insert a newline. Enhanced keyboards also support `Shift+Enter`. |
+| `Ctrl+O`, `Ctrl+Y`                        | Toggle all tool and reasoning blocks in the latest turn, copy the latest reply via OSC 52         |
+| `PgUp`, `PgDn`, `Ctrl+U`, `Ctrl+D`, `End` | Scroll by page; with empty input scroll by half-page or return to live output with `End`          |
+| `y`, `n`, `d`                             | With an empty composer and a pending approval: approve, deny or inspect the observed batch        |
+| `Esc`, `Ctrl+C`                           | Close the picker or request cancellation; clear input or press twice to exit                      |
+
+With nonempty input, `Ctrl+U` deletes to the line start, `Ctrl+D` deletes forward and `End` moves to the line end. `Ctrl+K` opens commands anywhere in the composer. `@` starts local file completion at the beginning of a word. Bracketed paste never triggers a send. A waiting approval blocks submission and preserves the draft.
+
+Modal pickers capture keyboard input. `Ctrl+U` or `Ctrl+W` clears the query. Navigate with arrows, `Ctrl+N`, `Ctrl+P`, `BackTab`, `PgUp` or `PgDn`. Click a code block to copy it, a project heading to collapse or expand it, or a tool or reasoning row to toggle that block.
+
+Set `OWLAGENT_TUI_CAPTURE` to an output file when running `cargo test --manifest-path app/Cargo.toml -p owlagent-cli --bin owlagent rendered_viewports` to inspect the wide and compact UTF-8 grids.
+
 ## Reserved Desktop contracts
 
 - **Browser:** `/api/v1/browsers/attach` accepts `browser.hello` with `browser_key`, `tab_access`, `supports_resize` and `protocol` (`cdp.v1`). The Desktop binding uses `browser_key: desktop` and `tab_access: owned`. Follow with ordered CDP messages. `owlagent.control` and the `/api/v1/browsers/desktop/takeover` and `/handback` actions transfer control. Disconnect retires the SDK runtime and removes the binding.

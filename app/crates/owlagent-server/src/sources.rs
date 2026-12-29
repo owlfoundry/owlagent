@@ -33,7 +33,24 @@ async fn selectors(State(app): State<Shared>) -> Json<Value> {
             .filter_map(|s| s.strip_prefix(prefix))
             .collect::<Vec<_>>()
     };
+    let agent_models: std::collections::BTreeMap<_, _> = ids("agents/")
+        .into_iter()
+        .map(|id| (id, c.default_model(id)))
+        .collect();
+    let model_names: std::collections::BTreeMap<_, _> = ids("models/")
+        .into_iter()
+        .filter_map(|id| {
+            let model = &c.tree[&format!("models/{id}")];
+            let name = model["model"]
+                .as_str()
+                .or_else(|| model["model_id"].as_str())?;
+            Some((id, name))
+        })
+        .collect();
     Json(json!({
+        "model_names":model_names,
+        "default_model_id": c.default_model("default"), "agent_models": agent_models,
+        "default_environment_profile_id": "default",
         "projects": c.projects, "agents": ids("agents/"), "models": ids("models/"),
         "mcp": ids("mcp/"), "devices": ids("devices/"),
         "subscription_groups": ids("subscription_groups/"),
