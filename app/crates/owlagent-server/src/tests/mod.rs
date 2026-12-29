@@ -726,3 +726,69 @@ async fn selectors_resolve_default_and_per_agent_models() {
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn daemon_shutdown_closes_an_open_focus_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let mut focus = server.focus(thread["thread_id"].as_str().unwrap()).await;
+    // Do not close or drain the client until the daemon has stopped.
+    server.stop().await;
+    let message = timeout(LIMIT, focus.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(message, Message::Close(Some(frame)) if u16::from(frame.code) == 1012));
+}
+
+#[tokio::test]
+async fn async_question_can_only_be_answered_by_its_thread_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let ask = turn(
+        PartKind::FunctionCall {
+            name: "ask_user_question_async".into(),
+            provider_call_id: None,
+        },
+        PartValue::Arguments(
+            json!({"question":"Choose a color", "options":["Blue", "Green"]}).to_string(),
+        ),
+        FinishReason::ToolRequest,
+    );
+    let provider = Arc::new(ScriptedModel::from_steps([ask, done()]));
+    let server = Server::start(dir.path(), move |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(provider);
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let owner = thread["thread_id"].as_str().unwrap();
+    let other = data(server.post("threads", &json!({}))).await;
+    let other = other["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(owner).await;
+    data(server.post(
+        &format!("threads/{owner}/runs"),
+        &json!({"parts":["Ask about the color"]}),
+    ))
+    .await;
+    segment(&mut focus, "completed").await;
+    let listed = data(server.get(&format!("threads/{owner}/executions"))).await;
+    let execution = listed[0]["execution"].as_str().unwrap().to_owned();
+    drop(focus);
+    server.stop().await;
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let path = |thread: &str| format!("threads/{thread}/executions/{execution}/respond");
+    for (thread, choice) in [(other, "Blue"), (owner, "Red")] {
+        let response = server
+            .post(&path(thread), &json!({"choices":[choice]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    }
+    let response = data(server.post(&path(owner), &json!({"choices":[" Blue "]}))).await;
+    assert_eq!(response["status"], "succeeded");
+    server.stop().await;
+}

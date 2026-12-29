@@ -497,21 +497,11 @@ async fn released_mcp_task_keeps_exact_owner_after_run_completes() {
         StatusCode::NOT_FOUND | StatusCode::CONFLICT
     ));
     loop {
-        let frame = super::recv(&mut focus).await;
-        if frame["status"] == "completed"
-            && frame["pending_interactions"] == json!([])
-            && wire
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|req| req["method"] == "tasks/get")
-                .count()
-                >= 2
-        {
+        let frame = super::until(&mut focus, "summary.invalidation").await;
+        if frame["kind"] == "execution" && frame["id"] == id {
             break;
         }
     }
-    server.stop().await;
     let status: String = db
         .query_row(
             "SELECT status FROM retained_executions WHERE execution_id=?",
@@ -520,6 +510,9 @@ async fn released_mcp_task_keeps_exact_owner_after_run_completes() {
         )
         .unwrap();
     assert_eq!(status, "observed");
+    drop(db);
+    drop(focus);
+    server.stop().await;
     let counts = |method: &str| {
         wire.lock()
             .unwrap()
@@ -529,5 +522,6 @@ async fn released_mcp_task_keeps_exact_owner_after_run_completes() {
     };
     assert_eq!(counts("tools/call"), 1);
     assert_eq!(counts("tasks/update"), 1);
+    assert!(counts("tasks/get") >= 2);
     peer_task.abort();
 }

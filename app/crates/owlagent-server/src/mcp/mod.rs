@@ -178,16 +178,16 @@ fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()>
     Ok(())
 }
 
-fn expand(template: &str) -> Result<String> {
+pub(crate) fn expand(template: &str) -> Result<String> {
     let mut out = String::new();
     let mut rest = template;
     while let Some((before, variable)) = rest.split_once("${") {
         let (name, after) = variable
             .split_once('}')
-            .context("Unclosed MCP environment reference")?;
-        ensure!(valid_env_name(name), "Invalid MCP environment reference");
+            .context("Unclosed environment reference")?;
+        ensure!(valid_env_name(name), "Invalid environment reference");
         out.push_str(before);
-        out.push_str(&std::env::var(name).context("MCP environment reference is unset")?);
+        out.push_str(&std::env::var(name).context("environment reference is unset")?);
         rest = after;
     }
     out.push_str(rest);

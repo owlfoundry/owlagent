@@ -184,6 +184,15 @@ pub(super) fn enrich(
         metadata: image_mime, document_mime, context_limit, output_limit, max_cache_breakpoints, native_tool_kinds);
     if let Some(preset) = preset {
         caps.context_limit = preset.context_window.or(caps.context_limit);
+        if let Some(retained) = preset
+            .prompt_cache
+            .as_ref()
+            .and_then(|cache| cache.retained.as_ref())
+        {
+            caps.prompt_cache_retentions
+                .get_or_insert_default()
+                .insert(retained.clone());
+        }
         profile = profile.narrowed(&preset.capabilities_override);
     }
     profile

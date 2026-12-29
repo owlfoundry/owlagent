@@ -1,10 +1,6 @@
 //! The local runtime owns activation, ordering, cancellation and ready results.
 //! This journal only persists observations of an already admitted MCP task.
-use crate::{
-    db::Db,
-    http::{fail, require},
-    now,
-};
+use crate::{db::Db, http::require, now};
 use axum::http::StatusCode as Code;
 use owlagent::{
     BoxFuture, LocalToolExecutionRuntime, RunIdentity, SafeFailure, ToolExecutionRuntime,
@@ -31,6 +27,7 @@ impl Runtime {
         local: LocalToolExecutionRuntime,
         db: Db,
         instance: String,
+        hub: Arc<crate::realtime::LiveThreadHub>,
     ) -> anyhow::Result<Self> {
         db.write(|tx| {
             // LocalToolExecutionRuntime reopens live invocations as Lost. It never lends a
@@ -40,7 +37,7 @@ impl Runtime {
         }).await?;
         Ok(Self {
             local,
-            journal: Arc::new(Journal { db, instance }),
+            journal: Arc::new(Journal { db, instance, hub }),
         })
     }
 }
@@ -173,6 +170,7 @@ impl ToolExecutionRuntime for Runtime {
 struct Journal {
     db: Db,
     instance: String,
+    hub: Arc<crate::realtime::LiveThreadHub>,
 }
 
 struct Fence {
@@ -259,13 +257,15 @@ impl McpSupervision for Journal {
                 "observed"
             };
             let evidence: Value = json!(settlement.evidence().disposition);
-            self.db.write(move |tx| {
+            let thread = association.admission.scope.thread_id.clone();
+            let hub = self.hub.clone();
+            self.db.publish(move |tx| {
                 let changed = tx.execute("UPDATE retained_executions SET status=?1,updated_at=?2,target_json=json_set(target_json,'$.terminal_disposition',json(?3))
                     WHERE execution_id=?4 AND kind='mcp_task' AND status='running' AND json_extract(target_json,'$.instance')=?5
                     AND json_extract(target_json,'$.association')=?6", params![status,now()?,evidence.to_string(),fence.execution,fence.instance,fence.association])?;
-                if changed != 1 { return Err(fail(Code::CONFLICT)); }
-                Ok(())
-            }).await.map_err(super::interactions::refused)?;
+                require(changed == 1, Code::CONFLICT)?;
+                Ok(thread)
+            }, move |thread| hub.invalidate("execution", thread.as_str())).await.map_err(super::interactions::refused)?;
             if !lease.is_current() {
                 return Err(super::binding_denied());
             }

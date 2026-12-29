@@ -588,15 +588,54 @@ impl Default for PricingConfig {
     }
 }
 impl PricingConfig {
-    pub fn overlay(&self) -> anyhow::Result<owlagent::prices::PriceOverlay> {
-        use anyhow::Context as _;
+    pub fn overlay(
+        &self,
+        providers: &BTreeMap<String, ProviderConfig>,
+    ) -> anyhow::Result<owlagent::prices::PriceOverlay> {
+        use anyhow::{Context as _, ensure};
         use owlagent::prices::{PriceKey, PriceOverlay};
-        let mut overlay = PriceOverlay::default();
+        let mut cards: BTreeMap<_, Vec<PricingRuleFamily>> = BTreeMap::new();
         for (route, rules) in &self.overrides {
-            let (provider, model) = route
+            let (id, model) = route
                 .split_once('/')
                 .context("expected pricing provider/model key")?;
-            overlay.set(PriceKey::new(provider, model), rules.clone())?;
+            let provider = providers
+                .get(id)
+                .with_context(|| format!("unknown pricing provider {id}"))?;
+            let (adapter, origins) = crate::credentials::pricing_route(id, model, provider);
+            let model = if matches!(provider, ProviderConfig::GoogleAiPlan(_))
+                && model == "gemini-flash-lite-latest"
+            {
+                "gemini-3.5-flash-lite"
+            } else {
+                model
+            };
+            let card = cards.entry((adapter, model)).or_default();
+            for mut rule in rules.iter().cloned() {
+                ensure!(
+                    rule.matcher
+                        .provider
+                        .as_deref()
+                        .is_none_or(|p| p == id || p == adapter)
+                        && rule.matcher.model.as_deref().is_none_or(|m| m == model),
+                    "pricing rule does not match {route}"
+                );
+                rule.matcher.provider = Some(adapter.into());
+                rule.matcher.model = Some(model.into());
+                if rule.matcher.route.is_some() || origins.is_empty() {
+                    card.push(rule);
+                } else {
+                    for origin in &origins {
+                        let mut scoped = rule.clone();
+                        scoped.matcher.route = Some(origin.clone());
+                        card.push(scoped);
+                    }
+                }
+            }
+        }
+        let mut overlay = PriceOverlay::default();
+        for ((adapter, model), rules) in cards {
+            overlay.set(PriceKey::new(adapter, model), rules)?;
         }
         Ok(overlay)
     }

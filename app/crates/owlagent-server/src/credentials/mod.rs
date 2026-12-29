@@ -545,65 +545,41 @@ impl CredentialRegistry {
         }
         let (provider, config) = api_provider(config).ok_or_else(invalid)?;
         self.static_model(
+            id,
             provider,
             config,
             preset,
             name,
             &self.api_key(id, provider, config)?,
-            limits,
         )
         .map(|binding| vec![binding])
     }
     fn static_model(
         &self,
+        id: &str,
         provider: ApiProvider,
         config: &ApiProviderConfig,
         preset: Option<&ModelPreset>,
         name: &str,
         key: &str,
-        limits: TransportLimits,
     ) -> Result<ModelBinding<'static>> {
         let policy = policy(config);
+        let limits = TransportLimits::default();
         let base = config.base_url.as_deref();
-        let (family, dialect, url) = match provider {
-            ApiProvider::Anthropic => (
-                "anthropic",
-                "anthropic-messages",
-                base.unwrap_or("https://api.anthropic.com").to_owned(),
-            ),
-            ApiProvider::Google => (
-                "google",
-                "google-gla",
-                base.unwrap_or("https://generativelanguage.googleapis.com")
-                    .to_owned(),
-            ),
-            _ => {
-                let root = base
-                    .unwrap_or(if provider == ApiProvider::OpenRouter {
-                        "https://openrouter.ai/api/v1"
-                    } else {
-                        "https://api.openai.com/v1"
-                    })
-                    .trim_end_matches('/');
-                if config.api == Some(OpenAiApiDialect::Responses) {
-                    ("openai", "responses", format!("{root}/responses"))
-                } else {
-                    ("openai", "chat", format!("{root}/chat/completions"))
-                }
-            }
-        };
+        let origin = static_origin(id, name, provider, config);
+        let dialect = origin.api_family.clone();
+        let url = origin.endpoint_or_deployment.clone();
+
         let metadata_family = match provider {
             ApiProvider::OpenRouter => "openrouter",
             ApiProvider::OpenAiCompatible => "openai_compatible",
-            _ => family,
+            ApiProvider::Anthropic => "anthropic",
+            ApiProvider::Google => "google",
+            ApiProvider::OpenAi => "openai",
         };
-        let mut profile = metadata::enrich(
-            static_profile(name, family, dialect, &url),
-            metadata_family,
-            preset,
-        );
+        let mut profile = metadata::enrich(static_profile(origin), metadata_family, preset);
         profile.route.scope = metadata_family.into();
-        let auth = Arc::new(self.model_headers(provider, config, key)?);
+        let auth = Arc::new(self.model_headers(id, provider, config, key)?);
         match provider {
             ApiProvider::Anthropic => AnthropicMessages::bind(
                 profile,
@@ -651,6 +627,7 @@ impl CredentialRegistry {
 
     fn model_headers(
         &self,
+        id: &str,
         provider: ApiProvider,
         config: &ApiProviderConfig,
         key: &str,
@@ -680,11 +657,17 @@ impl CredentialRegistry {
             };
             headers.insert(name, value);
         }
-        Ok(StaticHeaders(headers))
+        Ok(StaticHeaders {
+            account: id.to_owned(),
+            headers,
+        })
     }
 }
 
-struct StaticHeaders(BTreeMap<String, String>);
+struct StaticHeaders {
+    account: String,
+    headers: BTreeMap<String, String>,
+}
 impl AuthSource for StaticHeaders {
     fn is_network_free(&self) -> bool {
         true
@@ -696,32 +679,140 @@ impl AuthSource for StaticHeaders {
         _: owlagent::model::CancellationToken,
     ) -> owlagent::model::ModelFuture<'a, Result<ScopedHeaders, owlagent::core::SafeFailure>> {
         Box::pin(async move {
-            ScopedHeaders::for_target(target, &self.0, "static".into(), "bound".into())
+            ScopedHeaders::for_target(target, &self.headers, self.account.clone(), "bound".into())
         })
     }
 }
 
-fn static_profile(name: &str, family: &str, dialect: &str, url: &str) -> ModelProfile {
+fn static_origin(
+    id: &str,
+    name: &str,
+    provider: ApiProvider,
+    config: &ApiProviderConfig,
+) -> ProviderOrigin {
+    let base = config.base_url.as_deref();
+    let (family, dialect, url) = match provider {
+        ApiProvider::Anthropic => (
+            "anthropic",
+            "anthropic-messages",
+            base.unwrap_or("https://api.anthropic.com").to_owned(),
+        ),
+        ApiProvider::Google => (
+            "google",
+            "google-gla",
+            base.unwrap_or("https://generativelanguage.googleapis.com")
+                .to_owned(),
+        ),
+        _ => {
+            let root = base
+                .unwrap_or(if provider == ApiProvider::OpenRouter {
+                    "https://openrouter.ai/api/v1"
+                } else {
+                    "https://api.openai.com/v1"
+                })
+                .trim_end_matches('/');
+            if config.api == Some(OpenAiApiDialect::Responses) {
+                ("openai", "responses", format!("{root}/responses"))
+            } else {
+                ("openai", "chat", format!("{root}/chat/completions"))
+            }
+        }
+    };
+    ProviderOrigin {
+        adapter: family.into(),
+        api_family: dialect.into(),
+        endpoint_or_deployment: url,
+        account: Some(id.into()),
+        model: Some(name.into()),
+        session: None,
+    }
+}
+
+pub(crate) fn pricing_route(
+    id: &str,
+    name: &str,
+    config: &ProviderConfig,
+) -> (&'static str, Vec<ProviderOrigin>) {
+    if let Some((kind, api)) = api_provider(config) {
+        let origin = static_origin(id, name, kind, api);
+        let adapter = match kind {
+            ApiProvider::Anthropic => "anthropic",
+            ApiProvider::Google => "google",
+            _ => "openai",
+        };
+        return (adapter, vec![origin]);
+    }
+    let (adapter, family, endpoint, model, accounts) = match config {
+        ProviderConfig::Codex(pool) => (
+            "openai",
+            "codex",
+            "https://chatgpt.com/backend-api/codex/responses",
+            name,
+            &pool.accounts,
+        ),
+        ProviderConfig::Chatgpt(pool) => (
+            "openai",
+            "chatgpt",
+            "https://api.openai.com/v1/responses",
+            name,
+            &pool.accounts,
+        ),
+        ProviderConfig::Copilot(pool) => (
+            "openai",
+            "copilot",
+            "https://api.githubcopilot.com/chat/completions",
+            name,
+            &pool.accounts,
+        ),
+        ProviderConfig::Grok(pool) => (
+            "openai",
+            "grok",
+            "https://api.x.ai/v1/chat/completions",
+            name,
+            &pool.accounts,
+        ),
+        ProviderConfig::GoogleAiPlan(pool) => (
+            "google",
+            "google-ai-plan",
+            "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
+            if name == "gemini-flash-lite-latest" {
+                "gemini-3.5-flash-lite"
+            } else {
+                name
+            },
+            &pool.accounts,
+        ),
+        _ => unreachable!("only subscription providers remain"),
+    };
+    let origins = accounts
+        .iter()
+        .map(|account| ProviderOrigin {
+            adapter: adapter.into(),
+            api_family: family.into(),
+            endpoint_or_deployment: endpoint.into(),
+            account: Some(account.clone()),
+            model: Some(model.into()),
+            session: None,
+        })
+        .collect();
+    (adapter, origins)
+}
+
+fn static_profile(origin: ProviderOrigin) -> ModelProfile {
+    let openai = origin.adapter == "openai";
     ModelProfile {
         route: ModelRoute {
-            scope: family.into(),
-            dialect: dialect.into(),
-            model_id: name.into(),
-            origin: ProviderOrigin {
-                adapter: family.into(),
-                api_family: dialect.into(),
-                endpoint_or_deployment: url.into(),
-                account: Some("static".into()),
-                model: Some(name.into()),
-                session: None,
-            },
+            scope: origin.adapter.clone(),
+            dialect: origin.api_family.clone(),
+            model_id: origin.model.clone().expect("static origin has a model"),
+            origin,
         },
         capabilities: ModelCapabilities {
             http: Support::Yes,
             function_tools: Support::Yes,
             native_json_schema: Support::Yes,
             instruction_roles: Some(
-                [if family == "openai" {
+                [if openai {
                     "developer".into()
                 } else {
                     "system".into()
@@ -920,6 +1011,76 @@ mod tests {
         assert_eq!(
             registry.scheduler.health(&replacement, now).0,
             AccountHealth::ReauthRequired
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_gateway_providers_keep_distinct_account_origins_and_price_cards() {
+    use owlagent::core::{CostCatalog, ModelCostInput, ModelCostQuote, PriceContext, Usage};
+    let provider = json!({"kind":"openai_compatible", "api":"responses", "base_url":"https://example.invalid/v1"});
+    let rule = |id, rate| {
+        json!({"matcher":{"provider":id,"model":"gpt-5"},
+        "effective_from":"2025-01-01T00:00:00Z", "tiers":[{"bands":[{
+            "rule_id":id,"max_input_tokens":null,"unit_divisor":1_000_000,
+            "tariffs":{"input":{"rate":rate},"output":"included","cache_read":"included","cache_write":"included",
+            "input_audio":"included","input_other":"included","reasoning":"included","output_audio":"included","output_other":"included"}
+        }]}]})
+    };
+    let root: RootConfig = serde_json::from_value(json!({"providers":{
+        "gateway-a": provider, "gateway-b": provider, "grok":{"kind":"grok","accounts":["grok-test-account"]}
+    },"pricing":{"overrides":{
+        "gateway-a/gpt-5":[rule("gateway-a","1")],"gateway-b/gpt-5":[rule("gateway-b","2")],
+        "grok/gpt-5":[rule("grok","3")]
+    }}})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let registry = CredentialRegistry::open(dir.path()).unwrap();
+    let origin = |id: &str| {
+        registry
+            .save_key(id.into(), Some(format!("fixture-{id}")))
+            .unwrap();
+        registry
+            .model(
+                &root,
+                &format!("{id}/gpt-5"),
+                &ThreadId::new("owner-thread"),
+            )
+            .unwrap()[0]
+            .adapter()
+            .profile()
+            .route
+            .origin
+            .clone()
+    };
+    let a = origin("gateway-a");
+    let b = origin("gateway-b");
+    assert_eq!(a.endpoint_or_deployment, b.endpoint_or_deployment);
+    assert_eq!(a.account.as_deref(), Some("gateway-a"));
+    assert_eq!(b.account.as_deref(), Some("gateway-b"));
+    assert!(!a.is_compatible_with(&b));
+    let catalog =
+        owlagent::prices::bundled().with_overlay(root.pricing.overlay(&root.providers).unwrap());
+    let (_, grok) = pricing_route("grok", "gpt-5", &root.providers["grok"]);
+    let time = time::OffsetDateTime::now_utc();
+    for (origin, expected) in [(a, "1"), (b, "2"), (grok[0].clone(), "3")] {
+        let quote = catalog.evaluate(&ModelCostInput {
+            selected_model_id: None,
+            provider: origin.adapter.clone(),
+            model: "gpt-5".into(),
+            origin,
+            request_start: time,
+            response_at: time,
+            usage: Usage {
+                input_tokens: Some(1_000_000),
+                output_tokens: Some(0),
+                ..Usage::default()
+            },
+            price_context: PriceContext::default(),
+        });
+        assert!(
+            matches!(quote, ModelCostQuote::Applied { amount, .. } if amount.to_string() == expected),
+            "{quote:?}"
         );
     }
 }

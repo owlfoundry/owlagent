@@ -78,7 +78,7 @@ pub fn bind(
         .into_iter()
         .next()
         .ok_or_else(failure)?;
-    let settings = crate::runs::model_settings(root, reference, &primary)?;
+    let settings = crate::runs::model_settings(root, reference, &primary);
     let revision = crate::checkpoint::hash(&serde_json::to_vec(&(
         "app:shell-review:v1",
         reference,

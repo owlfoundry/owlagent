@@ -17,12 +17,14 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use owlagent::{
     Content, RunInput,
     core::{BytesValue, MediaSource},
     harness::subagents::acp::{
         AcpError, Association, AssociationKey, Client, ClientCapabilities, ConfigValue, Limits,
-        Observation, Profile, Prompt, PromptControls, SessionSetup, StdioBinding, StopReason,
+        Observation, Profile, Prompt, PromptControls, SessionSetup, StdioBinding,
+        Steer as PeerSteer, SteeringEvidence, StopReason,
     },
     stream_protocol::{
         acp::AcpRunStream,
@@ -31,6 +33,7 @@ use owlagent::{
 };
 use owlagent_protocol::{
     AcpOptionValue, AcpOptions, AcpOptionsUpdate, AcpPresetStatus, AcpProbe, AgentRuntime, Thread,
+    ThreadConfig,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -41,7 +44,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 const IDLE_TTL: Duration = Duration::from_mins(15);
@@ -61,9 +67,28 @@ pub struct Plan {
     project_id: Option<String>,
 }
 
-impl Plan {
-    pub async fn prepare(app: &Shared, snapshot: &Config, thread: &Thread) -> Result<Self> {
-        let conf = &thread.config;
+pub(crate) fn local_profile(profile: &str) -> bool {
+    matches!(profile, "default" | "local")
+}
+
+struct Launch {
+    key: AssociationKey,
+    cwd: PathBuf,
+    executable: PathBuf,
+    arguments: Vec<String>,
+}
+
+impl Launch {
+    fn select(
+        root: &Path,
+        snapshot: &Config,
+        thread: &Thread,
+        conf: &ThreadConfig,
+    ) -> Result<Self> {
+        require(
+            local_profile(&conf.environment_profile_id),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
         let agent = snapshot
             .resolved
             .root
@@ -71,81 +96,125 @@ impl Plan {
             .get(&conf.agent_id)
             .filter(|agent| agent.runtime() == AgentRuntime::Acp)
             .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
-        // A local peer may use its own native tools. Do not silently move a remote
-        // Device workload onto the Host.
-        require(
-            matches!(conf.environment_profile_id.as_str(), "default" | "local"),
-            Code::UNPROCESSABLE_ENTITY,
-        )?;
-        let cwd = if thread.project_id.is_some() {
-            thread
-                .project_id
-                .as_ref()
-                .and_then(|id| snapshot.projects.iter().find(|p| &p.project_id == id))
-                .and_then(|project| project.roots.first())
-                .map(PathBuf::from)
-        } else {
-            None
-        };
-        let cwd = if let Some(cwd) = cwd {
-            cwd
-        } else {
-            let path = app.root.join("threads").join(&thread.thread_id).join("tmp");
-            tokio::fs::create_dir_all(&path).await?;
-            path
-        };
-        let mut plan = Self::launch(
-            app,
-            snapshot,
+        let cwd = thread
+            .project_id
+            .as_ref()
+            .and_then(|id| snapshot.projects.iter().find(|p| &p.project_id == id))
+            .and_then(|project| project.roots.first())
+            .map_or_else(
+                || root.join("acp_tmp").join(&thread.thread_id),
+                PathBuf::from,
+            );
+        Self::new(
             agent,
             &thread.thread_id,
             &conf.agent_id,
             cwd,
             &conf.environment_profile_id,
-            conf.mcp_servers.as_deref(),
-            &conf.acp_options,
-        )?;
-        plan.project_id.clone_from(&thread.project_id);
-        Ok(plan)
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn launch(
+    fn new(
+        agent: &AgentConfig,
+        thread: &str,
+        id: &str,
+        cwd: PathBuf,
+        profile: &str,
+    ) -> Result<Self> {
+        let (bin, arguments) = command(agent).ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
+        let executable = executable(bin).ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
+        let configuration = checkpoint::hash(&serde_json::to_vec(&json!({
+            "cwd":cwd, "executable":executable, "args":arguments,
+            "env":agent.env, "env_refs":agent.env_refs, "authenticate":agent.authenticate,
+            "environment_profile":profile,
+        }))?);
+        Ok(Self {
+            key: AssociationKey {
+                thread: owlagent::ThreadId::new(thread),
+                peer: id.into(),
+                configuration,
+            },
+            cwd,
+            executable,
+            arguments,
+        })
+    }
+}
+
+pub(crate) fn preserve_association(
+    tx: &rusqlite::Transaction<'_>,
+    root: &Path,
+    snapshot: &Config,
+    thread: &Thread,
+    next: &ThreadConfig,
+) -> Result<()> {
+    let stored: Option<(String, String)> = tx
+        .query_row(
+            "SELECT agent_id,config_digest FROM acp_sessions WHERE thread_id=?",
+            [&thread.thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((peer, digest)) = stored {
+        require(
+            next.agent_runtime == AgentRuntime::Acp && next.agent_id == peer,
+            Code::CONFLICT,
+        )?;
+        let next =
+            Launch::select(root, snapshot, thread, next).map_err(|_| fail(Code::CONFLICT))?;
+        require(next.key.configuration == digest, Code::CONFLICT)?;
+    }
+    Ok(())
+}
+
+impl Plan {
+    pub async fn prepare(app: &Shared, snapshot: &Config, thread: &Thread) -> Result<Self> {
+        let conf = &thread.config;
+        let launch = Launch::select(&app.root, snapshot, thread, conf)?;
+        if launch.cwd.starts_with(app.root.join("acp_tmp")) {
+            tokio::fs::create_dir_all(&launch.cwd).await?;
+        }
+        Self::bind(
+            app,
+            snapshot,
+            &snapshot.resolved.root.agents[&conf.agent_id],
+            launch,
+            &conf.acp_options,
+            thread.project_id.clone(),
+        )
+    }
+
+    fn bind(
         app: &Shared,
         snapshot: &Config,
         agent: &AgentConfig,
-        thread: &str,
-        agent_id: &str,
-        cwd: PathBuf,
-        profile: &str,
-        mcp: Option<&[String]>,
+        launch: Launch,
         overrides: &Options,
+        project_id: Option<String>,
     ) -> Result<Self> {
-        let command = command(agent).ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
-        let executable = executable(command.0).ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
-        let arguments = command.1;
+        let Launch {
+            key,
+            cwd,
+            executable,
+            arguments,
+        } = launch;
         let mut environment = clean_environment();
         for (name, value) in &agent.env {
             require(valid_env_name(name), Code::UNPROCESSABLE_ENTITY)?;
-            environment.insert(name.clone(), value.clone());
+            environment.insert(
+                name.clone(),
+                crate::mcp::expand(value)
+                    .map_err(|error| fail(Code::UNPROCESSABLE_ENTITY).context(error))?,
+            );
         }
         for (name, reference) in &agent.env_refs {
             require(valid_env_name(name), Code::UNPROCESSABLE_ENTITY)?;
             environment.insert(name.clone(), app.credentials.secret(reference)?);
         }
-        let configuration = checkpoint::hash(&serde_json::to_vec(&json!({
-            "cwd":cwd, "executable":executable, "args":arguments,
-            "env":agent.env, "env_refs":agent.env_refs, "authenticate":agent.authenticate,
-            "environment_profile":profile, "mcp_servers":mcp,
-        }))?);
         let mut options = agent.default_options.clone();
         options.extend(overrides.clone());
         Ok(Self {
-            key: AssociationKey {
-                thread: owlagent::ThreadId::new(thread),
-                peer: agent_id.to_owned(),
-                configuration,
-            },
+            key,
             generation: snapshot
                 .status
                 .generation
@@ -163,7 +232,7 @@ impl Plan {
                 web: snapshot.resolved.root.capabilities.web.enabled,
                 network: agent.private_network_access.unwrap_or_default(),
             },
-            project_id: None,
+            project_id,
         })
     }
 
@@ -560,9 +629,13 @@ impl AcpSessionPool {
             .collect::<Vec<_>>()
         };
         let retry = std::mem::take(&mut *self.retiring.lock().unwrap());
-        for peer in expired.into_iter().chain(retry) {
-            self.retire(peer).await;
-        }
+        futures_util::future::join_all(
+            expired
+                .into_iter()
+                .chain(retry)
+                .map(|peer| self.retire(peer)),
+        )
+        .await;
     }
 
     pub async fn maintain(app: Shared) {
@@ -570,6 +643,7 @@ impl AcpSessionPool {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             tokio::select! {
+                biased;
                 () = app.stop.cancelled() => break,
                 changed = config.changed() => { if changed.is_err() { break; } },
                 _ = tick.tick() => {},
@@ -633,6 +707,49 @@ impl AcpWindow {
     }
 }
 
+#[derive(Clone)]
+pub struct Steer(mpsc::Sender<SteeringOffer>);
+
+struct SteeringOffer {
+    content: Vec<Value>,
+    text: Option<String>,
+    submission: String,
+    revision: Option<u64>,
+    reply: oneshot::Sender<Result<Value>>,
+}
+
+pub struct SteeringOffers {
+    peer: PeerSteer,
+    receive: mpsc::Receiver<SteeringOffer>,
+}
+
+impl Steer {
+    pub fn channel(peer: PeerSteer) -> (Self, SteeringOffers) {
+        let (send, receive) = mpsc::channel(1);
+        (Self(send), SteeringOffers { peer, receive })
+    }
+
+    pub async fn send(
+        &self,
+        content: Vec<Value>,
+        text: Option<String>,
+        submission: String,
+        revision: Option<u64>,
+    ) -> Result<Value> {
+        let (reply, answer) = oneshot::channel();
+        self.0
+            .try_send(SteeringOffer {
+                content,
+                text,
+                submission,
+                revision,
+                reply,
+            })
+            .map_err(|_| fail(Code::CONFLICT))?;
+        answer.await.map_err(|_| fail(Code::CONFLICT))?
+    }
+}
+
 pub struct Turn {
     pub plan: Plan,
     pub scope: owlagent::HistoryScope,
@@ -641,6 +758,7 @@ pub struct Turn {
     pub content: Vec<Value>,
     pub initial: Option<String>,
     pub controls: PromptControls,
+    pub steering: SteeringOffers,
     pub broker: Arc<AcpApprovalBroker>,
     pub cancel: CancellationToken,
     pub child_limits: Option<owlagent::harness::subagents::PlanLimits>,
@@ -764,6 +882,7 @@ impl Turn {
                         app,
                         &mut sink,
                         receiver,
+                        self.steering,
                         thread,
                         run,
                         session,
@@ -773,7 +892,7 @@ impl Turn {
                     let (result, (stream, answer)) =
                         tokio::join!(peer.client.prompt(prompt, self.controls), observe);
                     drop(http_prompt);
-                    if let Some(mut stream) = stream {
+                    if let Some((mut stream, mut messages)) = stream {
                         let frames = match result {
                             Ok(reason) => stream.finish(reason).unwrap_or_default(),
                             Err(_) => vec![Event::RunError {
@@ -784,7 +903,7 @@ impl Turn {
                             }],
                         };
                         if sink
-                            .write(app, frames, &[], Vec::new(), None)
+                            .write(app, messages.project(frames), &[], Vec::new(), None)
                             .await
                             .is_err()
                         {
@@ -854,6 +973,94 @@ async fn setup_error(
     }
 }
 
+// The SDK groups successive chunks under the same assistant ID. A steering acknowledgement is
+// an application display boundary; split only that root message, without changing peer ownership.
+#[derive(Default)]
+struct AssistantMessages(Option<AssistantMessage>);
+
+struct AssistantMessage {
+    original: String,
+    displayed: String,
+    header: BaseEvent,
+    part: u64,
+    open: bool,
+}
+
+impl AssistantMessages {
+    fn interrupt(&mut self) -> Vec<Event> {
+        let Some(text) = self.0.as_mut().filter(|text| text.open) else {
+            return vec![];
+        };
+        text.open = false;
+        vec![Event::TextMessageEnd {
+            header: text.header.clone(),
+            subagent_run_id: None,
+            message_id: text.displayed.clone(),
+        }]
+    }
+
+    fn project(&mut self, frames: Vec<Event>) -> Vec<Event> {
+        let mut display = Vec::with_capacity(frames.len());
+        for mut frame in frames {
+            match &mut frame {
+                Event::TextMessageStart {
+                    header,
+                    subagent_run_id: None,
+                    message_id,
+                    ..
+                } => {
+                    self.0 = Some(AssistantMessage {
+                        original: message_id.clone(),
+                        displayed: message_id.clone(),
+                        header: header.clone(),
+                        part: 0,
+                        open: true,
+                    });
+                }
+                Event::TextMessageContent {
+                    subagent_run_id: None,
+                    message_id,
+                    ..
+                } if let Some(text) =
+                    self.0.as_mut().filter(|text| text.original == *message_id) =>
+                {
+                    if !text.open {
+                        text.part += 1;
+                        text.displayed = format!("{}:steer:{}", text.original, text.part);
+                        text.open = true;
+                        display.push(Event::TextMessageStart {
+                            header: text.header.clone(),
+                            subagent_run_id: None,
+                            message_id: text.displayed.clone(),
+                            role: None,
+                            name: None,
+                        });
+                    }
+                    message_id.clone_from(&text.displayed);
+                }
+                Event::TextMessageEnd {
+                    subagent_run_id: None,
+                    message_id,
+                    ..
+                } if self
+                    .0
+                    .as_ref()
+                    .is_some_and(|text| text.original == *message_id) =>
+                {
+                    let text = self.0.take().expect("tracked root text");
+                    if !text.open {
+                        continue;
+                    }
+                    *message_id = text.displayed;
+                }
+                _ => (),
+            }
+            display.push(frame);
+        }
+        display
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the projection driver owns a single scoped ACP observation stream"
@@ -862,16 +1069,63 @@ async fn observe(
     app: &Shared,
     sink: &mut DisplaySink,
     mut receive: mpsc::Receiver<Observation>,
+    mut steering: SteeringOffers,
     thread: String,
     run: String,
     session: String,
     mut projecting: bool,
     host_server: Option<String>,
-) -> (Option<AcpRunStream>, String) {
+) -> (Option<(AcpRunStream, AssistantMessages)>, String) {
     let mut stream = None;
+    let mut messages = AssistantMessages::default();
     let mut answer = String::new();
     let mut remaining = 8_192usize;
-    while let Some(item) = receive.recv().await {
+    let mut pending =
+        FuturesUnordered::<owlagent::BoxFuture<'_, (SteeringOffer, SteeringEvidence)>>::new();
+    let mut observing = true;
+    let mut offering = true;
+    while observing || !pending.is_empty() {
+        let item = tokio::select! {
+            biased;
+            Some((offer, evidence)) = pending.next(), if !pending.is_empty() => {
+                let result = async {
+                    let SteeringEvidence::Acknowledged(ack) = evidence else { return Err(fail(Code::CONFLICT)); };
+                    let value = json!(owlagent_protocol::SteeringReceipt::Acp {
+                        submission_id: offer.submission.clone(), acp_acknowledgement: ack,
+                    });
+                    // The receipt and draft must commit before the accepted text becomes observable.
+                    crate::runs::persist_steering(app, thread.clone(), run.clone(), offer.submission, offer.revision, &value).await?;
+                    if projecting && let Some(text) = offer.text.as_deref()
+                        && sink.write(app, messages.interrupt(), &[], vec![], Some(text)).await.is_err()
+                    {
+                        projecting = false;
+                        sink.reset(app);
+                    }
+                    Ok(value)
+                }.await;
+                let _ = offer.reply.send(result);
+                continue;
+            }
+            offer = steering.receive.recv(), if observing && offering => {
+                if let Some(mut offer) = offer {
+                    let peer = &steering.peer;
+                    pending.push(Box::pin(async move {
+                        let evidence = peer.send(std::mem::take(&mut offer.content)).await;
+                        (offer, evidence)
+                    }));
+                } else {
+                    offering = false;
+                }
+                continue;
+            }
+            item = receive.recv(), if observing => item,
+        };
+        let Some(item) = item else {
+            // Drain any wire acknowledgments that raced the terminal observation.
+            observing = false;
+            steering.receive.close();
+            continue;
+        };
         if item.update["sessionUpdate"] == "agent_message_chunk"
             && item.update["content"]["type"] == "text"
             && let Some(chunk) = item.update["content"]["text"].as_str()
@@ -896,7 +1150,10 @@ async fn observe(
                 .0
             });
             let saved = match stream.observe(&item) {
-                Ok(batch) => sink.write(app, batch, &[], Vec::new(), None).await.is_ok(),
+                Ok(batch) => sink
+                    .write(app, messages.project(batch), &[], Vec::new(), None)
+                    .await
+                    .is_ok(),
                 Err(_) => false,
             };
             if !saved {
@@ -909,7 +1166,7 @@ async fn observe(
         stream
             .unwrap_or_else(|| AcpRunStream::start(thread, run, session, String::new(), 0, None).0)
     });
-    (stream, answer)
+    (stream.map(|stream| (stream, messages)), answer)
 }
 
 pub fn routes() -> Router<Shared> {
@@ -962,17 +1219,8 @@ async fn probe(
         .spawn(async move {
             let cwd = tempfile::tempdir_in(&state.root)?;
             let key = threads::new_id("acp_probe");
-            let plan = Plan::launch(
-                &state,
-                &snapshot,
-                &agent,
-                &key,
-                &id,
-                cwd.path().to_owned(),
-                "local",
-                None,
-                &Options::new(),
-            )?;
+            let launch = Launch::new(&agent, &key, &id, cwd.path().to_owned(), "local")?;
+            let plan = Plan::bind(&state, &snapshot, &agent, launch, &Options::new(), None)?;
             let peer = plan.connect(&state, None, None).await?;
             let config_options = peer.client.config_options().to_vec();
             state.acp.retire(peer).await;

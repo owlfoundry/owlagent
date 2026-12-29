@@ -341,6 +341,11 @@ pub fn preview_config(
         )?;
         config.mcp_servers = Some(servers.clone());
     }
+    require(
+        config.agent_runtime != AgentRuntime::Acp
+            || crate::acp::local_profile(&config.environment_profile_id),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
     Ok(config)
 }
 
@@ -388,11 +393,14 @@ async fn config(
     Json(m): Json<ConfigPatch>,
 ) -> ApiResult<Json<Thread>> {
     let _guard = app.acp.lock(&id).await;
-    let snapshot = app.config.borrow().resolved.clone();
+    let snapshot = app.config.borrow().clone();
+    let root = app.root.clone();
     let t = app
         .db
         .write(move |tx| {
-            let next = preview_config(&snapshot.root, &find(tx, &id)?, &m)?;
+            let thread = find(tx, &id)?;
+            let next = preview_config(&snapshot.resolved.root, &thread, &m)?;
+            crate::acp::preserve_association(tx, &root, &snapshot, &thread, &next)?;
             patch_config(tx, &id, m.expected_config_version, &next)?;
             find(tx, &id)
         })
@@ -433,10 +441,13 @@ async fn remove(
         app.acp.clear(thread).await;
         app.hub.invalidate("thread", thread);
     }
-    let root = app.root.join("threads");
+    let root = app.root.clone();
     tokio::task::spawn_blocking(move || {
-        for thread in deleted {
-            match std::fs::remove_dir_all(root.join(thread)) {
+        for path in deleted
+            .iter()
+            .flat_map(|id| [root.join("threads").join(id), root.join("acp_tmp").join(id)])
+        {
+            match std::fs::remove_dir_all(path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
                 _ => {}
             }

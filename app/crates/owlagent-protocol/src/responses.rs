@@ -80,13 +80,21 @@ pub struct DisplayPage {
     pub content_bindings: Vec<Value>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct SteeringReceipt {
-    pub input: Value,
-    pub submission_id: String,
-    pub mode: String,
-    pub action: String,
-    pub position: u64,
+/// Native admission and ACP wire acknowledgment carry different evidence.
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum SteeringReceipt {
+    Native {
+        input: Value,
+        submission_id: String,
+        mode: String,
+        action: String,
+        position: u64,
+    },
+    Acp {
+        submission_id: String,
+        acp_acknowledgement: Value,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]

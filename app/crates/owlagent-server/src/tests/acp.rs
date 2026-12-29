@@ -45,7 +45,7 @@ while IFS= read -r line; do
     *'"id":"mem1"'*'bridge-fixture-note'*)
       printf '%s\n' host_tool >> "$log"
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"durable-peer","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Peer answer"}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"durable-peer","toolCall":{"toolCallId":"peer-action","title":"Fixture permission"},"options":[{"optionId":"permit","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject once","kind":"reject_once"}]}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"durable-peer","toolCall":{"toolCallId":"peer-action","title":"Fixture permission"},"options":[{"optionId":"permit","name":"Allow always","kind":"allow_always"},{"optionId":"reject","name":"Reject once","kind":"reject_once"}]}}'
       ;;
     *'"id":"p1"'*'"optionId":"permit"'*)
       printf '%s\n' allowed >> "$log"
@@ -241,15 +241,39 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
             usize::from(run_number == 3)
         );
     }
-    let change = server
-        .client
-        .patch(server.url(&format!("threads/{id}/config")))
-        .bearer_auth(&server.file.api_key)
-        .json(&json!({"expected_config_version":expected + 1,"agent_id":"default"}))
-        .send()
+    let patch = |version, field: serde_json::Value| {
+        let mut body = json!({"expected_config_version":version});
+        body.as_object_mut()
+            .unwrap()
+            .extend(field.as_object().unwrap().clone());
+        server
+            .client
+            .patch(server.url(&format!("threads/{id}/config")))
+            .bearer_auth(&server.file.api_key)
+            .json(&body)
+    };
+    for (input, code) in [
+        (json!({"agent_id":"default"}), reqwest::StatusCode::CONFLICT),
+        (
+            json!({"environment_profile_id":"local"}),
+            reqwest::StatusCode::CONFLICT,
+        ),
+        (
+            json!({"environment_profile_id":"envd"}),
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(
+            patch(expected + 1, input).send().await.unwrap().status(),
+            code
+        );
+    }
+    let edited = data(patch(expected + 1, json!({"mcp_servers":[]}))).await;
+    assert_eq!(edited["config_version"], expected + 2);
+    let current = owlagent_client::Client::remote(&server.file.url, server.file.api_key.clone())
         .await
         .unwrap();
-    assert_eq!(change.status(), reqwest::StatusCode::CONFLICT);
+    assert!(current.acp_options(id).await.is_ok());
     server.stop().await;
 }
 
@@ -326,5 +350,134 @@ done
         .query_row("SELECT count(*) FROM acp_sessions", [], |r| r.get(0))
         .unwrap();
     assert_eq!(associations, 0);
+    server.stop().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise uninterrupted ACP streaming, steering and terminal replay together"
+)]
+async fn acp_steering_acknowledgement_replays_after_terminal_without_duplicate_display() {
+    use owlagent_protocol::{Run, Steer, SteerMode, SteeringReceipt};
+    let dir = tempfile::tempdir().unwrap();
+    let peer = dir.path().join("steer.sh");
+    let wire = dir.path().join("steer.log");
+    fs::write(&peer, r#"
+[ "$FIXTURE_PATH" = "prefix:$PATH" ] || exit 8
+while IFS= read -r line; do
+  id=${line#*'"id":'}; id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"_meta":{"owlagent":{"steering":true}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"steering-peer"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      prompt=$id
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"steering-peer","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ready for steering"}}}}' ;;
+    *'"method":"_session/steering"'*'Narrow the topic'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"accepted":true}}\n' "$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"steering-peer","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply to narrowed topic"}}}}' ;;
+    *'"method":"_session/steering"'*'Change the angle'*)
+      printf '%s\n' accepted >> "$1"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"accepted":true}}\n' "$id" ;;
+    *) exit 9 ;;
+  esac
+done
+"#).unwrap();
+    fs::write(dir.path().join("owlagent.yaml"), serde_json::to_vec(&json!({
+        "pricing":{"auto_refresh":false}, "defaults":{"agent":"peer"},
+        "agents":{"peer":{"command":"/bin/sh","args":[peer,wire],"env":{"FIXTURE_PATH":"prefix:${PATH}"}}},
+    })).unwrap()).unwrap();
+    assert!(
+        crate::mcp::expand("${OWLAGENT_FORBIDDEN}")
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid")
+    );
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let client = owlagent_client::Client::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(id).await;
+    let run: Run = serde_json::from_value(
+        data(server.post(
+            &format!("threads/{id}/runs"),
+            &json!({"parts":["Start the turn"]}),
+        ))
+        .await,
+    )
+    .unwrap();
+    loop {
+        let frame = recv(&mut focus).await;
+        assert_ne!(frame["status"], "failed", "{frame}");
+        if frame.to_string().contains("ready for steering") {
+            break;
+        }
+    }
+    let mid_turn = Steer {
+        submission_id: "mid-turn".into(),
+        input_id: "mid-turn-input".into(),
+        parts: vec![json!("Narrow the topic")],
+        mode: SteerMode::BestEffortPreempt,
+        consume_draft_revision: None,
+    };
+    assert!(matches!(
+        client.steer(&run, &mid_turn).await.unwrap(),
+        SteeringReceipt::Acp { .. }
+    ));
+    loop {
+        let frame = recv(&mut focus).await;
+        if frame.to_string().contains("reply to narrowed topic") {
+            break;
+        }
+    }
+    let request = Steer {
+        submission_id: "steer-once".into(),
+        input_id: "steer-input".into(),
+        parts: vec![json!("Change the angle")],
+        mode: SteerMode::BestEffortPreempt,
+        consume_draft_revision: None,
+    };
+    for replay in [false, true] {
+        if replay {
+            loop {
+                let frame = recv(&mut focus).await;
+                if frame["status"] == "completed" {
+                    break;
+                }
+            }
+        }
+        let got = client.steer(&run, &request).await.unwrap();
+        assert!(
+            matches!(got, SteeringReceipt::Acp {submission_id, acp_acknowledgement}
+            if submission_id == "steer-once" && acp_acknowledgement == json!({"accepted":true}))
+        );
+    }
+    let display = client.display(id, None).await.unwrap();
+    let text = display
+        .runs
+        .iter()
+        .flat_map(|run| &run.items)
+        .filter_map(|item| {
+            item.pointer("/data/content/value")
+                .and_then(serde_json::Value::as_str)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        text,
+        [
+            "Start the turn",
+            "ready for steering",
+            "Narrow the topic",
+            "reply to narrowed topic",
+            "Change the angle"
+        ]
+    );
+    assert_eq!(fs::read_to_string(wire).unwrap(), "accepted\n");
+    drop(focus);
     server.stop().await;
 }

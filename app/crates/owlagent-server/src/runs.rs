@@ -40,7 +40,7 @@ use owlagent::{
         environment::Action,
         run::{CheckpointBlobs, HostConfiguration, ModelRequirements},
         steering::{HandoffMode, SteeringAdmission, SteeringHandle, SteeringOptions},
-        subagents::acp::{PromptControls, Steer as AcpSteer, SteeringEvidence, StopReason},
+        subagents::acp::{PromptControls, StopReason},
         tools::{
             ApprovalDecision, DeferredFeedback, DeferredRequestKind, DeferredToolEntry,
             DeferredToolResume, ExternalResult, ThreadOrdering, ToolPermissions,
@@ -85,7 +85,7 @@ enum LiveControl {
         text: crate::display::SteeringText,
     },
     Acp {
-        steering: AcpSteer,
+        steering: acp::Steer,
         approval: Arc<acp::AcpApprovalBroker>,
     },
 }
@@ -573,30 +573,21 @@ pub(crate) fn model_settings(
     root: &crate::config::RootConfig,
     reference: &str,
     binding: &ModelBinding<'_>,
-) -> Result<owlagent::harness::run::ModelSettingsPatch> {
+) -> owlagent::harness::run::ModelSettingsPatch {
     use owlagent::{harness::run::ModelSettingsPatch, model::Support};
     let Some(preset) = root.models.get(reference) else {
-        return Ok(ModelSettingsPatch::default());
+        return ModelSettingsPatch::default();
     };
     let profile = binding.adapter().profile();
-    // The SDK's unary Run settings cannot transport non-default service tiers.
-    require(
-        preset
-            .service_tier
-            .as_deref()
-            .is_none_or(|tier| tier == "auto"),
-        Code::UNPROCESSABLE_ENTITY,
-    )?;
     let native_thinking = profile.capabilities.thinking_control == Support::Yes;
-    Ok(ModelSettingsPatch {
+    ModelSettingsPatch {
         reasoning: (!native_thinking)
             .then(|| preset.thinking.clone())
             .flatten(),
         thinking: native_thinking.then(|| preset.thinking.clone()).flatten(),
-        temperature: preset.temperature.and_then(serde_json::Number::from_f64),
         max_output_tokens: preset.max_output_tokens,
         ..ModelSettingsPatch::default()
-    })
+    }
 }
 
 fn select_profile(
@@ -737,10 +728,11 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
         agent.runtime() == crate::config::AgentRuntime::Native,
         Code::UNPROCESSABLE_ENTITY,
     )?;
+    let inherited_model = p.model.clone();
     let model_id = offer
         .model
         .as_deref()
-        .or(p.model.as_deref())
+        .or(inherited_model.as_deref())
         .or(conf.default_model_id.as_deref())
         .unwrap_or_else(|| snapshot.default_model(&conf.agent_id));
     let mcp = mcp::selected(app, &snapshot, &p.thread, agent).await?;
@@ -801,7 +793,7 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
     let binding = models
         .next()
         .ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
-    let settings = model_settings(&snapshot.resolved.root, model_id, &binding)?;
+    let settings = model_settings(&snapshot.resolved.root, model_id, &binding);
     let upstream_model = binding.adapter().profile().route.model_id.clone();
     let image_generation = binding
         .adapter()
@@ -1083,6 +1075,7 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
         app,
         &snapshot,
         &conf.agent_id,
+        model_id,
         &s.scope.thread_id,
         borrowed_mount,
     )?;
@@ -1220,7 +1213,8 @@ async fn admit_acp(
         s.writer_epoch,
         cancel.clone(),
     ));
-    let (controls, steering) = PromptControls::new(cancel.clone());
+    let (controls, peer_steering) = PromptControls::new(cancel.clone());
+    let (steering, steering_offers) = acp::Steer::channel(peer_steering);
     let turn = acp::Turn {
         plan,
         scope: s.scope.clone(),
@@ -1229,6 +1223,7 @@ async fn admit_acp(
         content,
         initial,
         controls,
+        steering: steering_offers,
         broker: broker.clone(),
         cancel: cancel.clone(),
         child_limits: prepared.limits.clone(),
@@ -1745,18 +1740,7 @@ async fn accept_steering(
         text: steering_text,
     } = live.control
     else {
-        let LiveControl::Acp { steering, .. } = live.control else {
-            unreachable!()
-        };
-        require(matches!(mode, SteerMode::BestEffortPreempt), Code::CONFLICT)?;
-        return match steering.send(acp::content(prompt)?).await {
-            SteeringEvidence::Acknowledged(ack) => {
-                Ok(json!({"submission_id":submission,"acp_acknowledgement":ack}))
-            }
-            SteeringEvidence::Unsupported
-            | SteeringEvidence::Rejected
-            | SteeringEvidence::Unknown => Err(fail(Code::CONFLICT)),
-        };
+        unreachable!("ACP commits its own receipt before projecting the accepted text");
     };
     let text = input_text(&prompt);
     let offer = SteeringAdmission {
@@ -1847,7 +1831,29 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
         return Ok(saved);
     }
     let live = control.ok_or_else(|| fail(Code::CONFLICT))?;
+    if let LiveControl::Acp { steering, .. } = live.control {
+        require(
+            matches!(s.mode, SteerMode::BestEffortPreempt),
+            Code::CONFLICT,
+        )?;
+        let text = input_text(&prompt);
+        return steering
+            .send(acp::content(prompt)?, text, s.submission_id, revision)
+            .await;
+    }
     let value = accept_steering(live, prompt, &s.submission_id, s.mode).await?;
+    persist_steering(app, id, run, s.submission_id, revision, &value).await?;
+    Ok(value)
+}
+
+pub(crate) async fn persist_steering(
+    app: &Shared,
+    id: String,
+    run: String,
+    submission: String,
+    revision: Option<u64>,
+    value: &Value,
+) -> Result<()> {
     let raw = value.to_string();
     let hub = app.hub.clone();
     app.db
@@ -1857,7 +1863,7 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
                     "UPDATE steering_submissions
                      SET receipt_json=?
                      WHERE run_id=? AND submission_id=?",
-                    params![raw, run, s.submission_id],
+                    params![raw, run, submission],
                 )?;
                 drafts::consume(tx, &id, revision)
             },
@@ -1867,8 +1873,8 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
                 }
             },
         )
-        .await?;
-    Ok(value)
+        .await
+        .map(|_| ())
 }
 
 fn recover_steering(tx: &rusqlite::Transaction<'_>, root: &std::path::Path) -> Result<()> {

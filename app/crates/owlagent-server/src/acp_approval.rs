@@ -189,6 +189,12 @@ impl AcpApprovalBroker {
                     .options
                     .iter()
                     .find(|item| item.kind == "allow_once")
+                    .or_else(|| {
+                        current
+                            .options
+                            .iter()
+                            .find(|item| item.kind == "allow_always")
+                    })
                     .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?
                     .id
                     .clone(),

@@ -41,11 +41,24 @@ impl View {
             .as_ref()
             .is_some_and(|r| r.status == "waiting_approval")
     }
+    pub fn question(&self) -> Option<&Value> {
+        match self.approvals.as_slice() {
+            [request] => request
+                .pointer("/kind/external_result/arguments")
+                .filter(|input| input["question"].is_string()),
+            _ => None,
+        }
+    }
     fn status(&mut self, run: Option<Run>, approvals: Vec<Value>, interactions: Vec<Value>) {
+        let previous_question = self
+            .question()
+            .map(|_| &self.approvals[0]["request_id"])
+            .cloned();
         self.run = run;
         self.approvals = approvals;
-        if self.interactions.first().map(|i| &i["interaction_id"])
-            != interactions.first().map(|i| &i["interaction_id"])
+        if previous_question.as_ref() != self.question().map(|_| &self.approvals[0]["request_id"])
+            || self.interactions.first().map(|i| &i["interaction_id"])
+                != interactions.first().map(|i| &i["interaction_id"])
         {
             self.interaction_response.take();
         }
@@ -216,6 +229,8 @@ impl AppState {
             Action::Paste(text) => {
                 if let Some(p) = self.picker.as_mut().filter(|p| !p.inline) {
                     p.search(format!("{}{}", p.query, text.trim()));
+                } else if self.view.question().is_some() {
+                    self.view.interaction_response.paste(&text);
                 } else if self.view.approvals.is_empty() && !self.view.interactions.is_empty() {
                     if self.view.interactions[0]["prompt"]["kind"] == "form" {
                         self.view.interaction_response.paste(&text);
@@ -597,7 +612,7 @@ impl AppState {
             self.view.details = !self.view.details;
             return;
         }
-        if !self.view.approvals.is_empty() {
+        if !self.view.approvals.is_empty() && self.view.question().is_none() {
             out.push(Effect::Decide(
                 run.clone(),
                 if c == 'y' {
@@ -624,7 +639,9 @@ impl AppState {
         }
         if ctrl && key.code == Key::Char('c') {
             self.picker = None;
-            if self.view.approvals.is_empty() && !self.view.interactions.is_empty() {
+            if self.view.question().is_some()
+                || (self.view.approvals.is_empty() && !self.view.interactions.is_empty())
+            {
                 self.view.interaction_response.take();
                 return;
             }
@@ -641,6 +658,9 @@ impl AppState {
         }
         self.quit_armed = false;
         if self.picker.is_some() && self.picker_key(key, out) {
+            return;
+        }
+        if self.view.question().is_some() && self.question_key(key, out) {
             return;
         }
         if self.view.approvals.is_empty()
@@ -700,6 +720,65 @@ impl AppState {
             }
         }
     }
+    fn question_key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) -> bool {
+        match (key.code, key.modifiers) {
+            (Key::Enter, Mod::NONE) => {
+                let question = self.view.question().expect("pending question");
+                let text = self.view.interaction_response.text().trim();
+                let options = question["options"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice);
+                let min = question["min_selections"].as_u64().unwrap_or(0);
+                let max = question["max_selections"].as_u64().unwrap_or(1);
+                let indexes = (!options.is_empty())
+                    .then(|| {
+                        text.split(',')
+                            .map(|number| number.trim().parse::<usize>())
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .and_then(Result::ok);
+                let value = if let Some(indexes) = indexes {
+                    let choices = indexes
+                        .iter()
+                        .map(|i| i.checked_sub(1).and_then(|i| options.get(i)))
+                        .collect::<Option<Vec<_>>>();
+                    let unique = indexes
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == indexes.len();
+                    let count = u64::try_from(indexes.len()).unwrap_or(u64::MAX);
+                    if let Some(choices) =
+                        choices.filter(|_| unique && (min..=max).contains(&count))
+                    {
+                        serde_json::json!({"choices":choices})
+                    } else {
+                        self.toast = Some(format!("Select {min}–{max} distinct option numbers"));
+                        return true;
+                    }
+                } else if min == 0
+                    && question["allow_free_form"] == true
+                    && !text.is_empty()
+                    && text.chars().count() <= 4096
+                {
+                    serde_json::json!({"text":text})
+                } else {
+                    self.toast = Some("Enter a valid answer or press Esc to cancel".into());
+                    return true;
+                };
+                if let Some(run) = &self.view.run {
+                    out.push(Effect::Decide(run.clone(), Decision::Answer(value)));
+                }
+            }
+            (Key::Esc | Key::PageUp | Key::PageDown, _) | (Key::Char('t' | 'p'), Mod::CONTROL) => {
+                return false;
+            }
+            (Key::Char('d'), Mod::CONTROL) => self.approval('d', out),
+            _ => self.view.interaction_response.edit(key),
+        }
+        true
+    }
+
     fn interaction_key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) -> bool {
         let interaction = &self.view.interactions[0];
         let prompt = &interaction["prompt"];

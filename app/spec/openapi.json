@@ -2325,7 +2325,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/SteeringReceipt"
+                }
               }
             }
           },
@@ -4182,6 +4184,51 @@
           "best_effort_preempt",
           "queued"
         ]
+      },
+      "SteeringReceipt": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "input",
+              "submission_id",
+              "mode",
+              "action",
+              "position"
+            ],
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "input": {},
+              "mode": {
+                "type": "string"
+              },
+              "position": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "submission_id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "submission_id",
+              "acp_acknowledgement"
+            ],
+            "properties": {
+              "acp_acknowledgement": {},
+              "submission_id": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "Native admission and ACP wire acknowledgment carry different evidence."
       },
       "SubscriptionKind": {
         "type": "string",

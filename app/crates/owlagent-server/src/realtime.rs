@@ -175,11 +175,12 @@ async fn upgrade(State(app): State<Shared>, ws: WebSocketUpgrade) -> Response {
     ws.max_message_size(2 * 1024 * 1024).on_upgrade(move |mut socket| async move {
         let _token = app.tasks.token();
         tokio::select! {
-            _ = session(&app, &mut socket) => (),
+            biased;
             () = app.stop.cancelled() => {
                 let close = Message::Close(Some(CloseFrame { code: 1012, reason: "Service Restart".into() }));
                 let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(close)).await;
             }
+            _ = session(&app, &mut socket) => (),
         }
     })
 }

@@ -387,7 +387,7 @@ fn html_text(bytes: &[u8], max: usize) -> Result<String, SafeFailure> {
                         space = !result.is_empty();
                     } else {
                         if result.len() + c.len_utf8() + usize::from(space) > max {
-                            return Err(failure());
+                            return Ok(result);
                         }
                         if std::mem::take(&mut space) {
                             result.push(' ');
@@ -471,6 +471,17 @@ mod tests {
         let text = html_text(html, 1024).unwrap();
         assert_eq!(text, "Heading Readable passage & more.");
         assert!(!text.contains("script") && !text.contains("css") && !text.contains('<'));
-        assert!(html_text(html, 4).is_err());
+        assert_eq!(html_text(html, 4).unwrap(), "Head");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn extracts_large_html_at_a_utf8_boundary() {
+    const CAP: usize = 512 * 1024;
+    let html = format!("<p>{}éé</p><script>hidden()</script>", "x".repeat(CAP - 3));
+    let text = html_text(html.as_bytes(), CAP).unwrap();
+    assert_eq!(text.len(), CAP - 1);
+    assert!(text.ends_with('é'));
+    assert_eq!(html_text(b"<p>hello</p> <p>world</p>", 6).unwrap(), "hello");
 }

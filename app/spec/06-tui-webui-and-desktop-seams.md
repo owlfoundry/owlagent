@@ -1,6 +1,6 @@
 # TUI, WebUI and Desktop seams
 
-All surfaces attach through the [application protocol](04-http-ws-and-multi-surface-sync.md). Multiple clients can observe the same Thread, submit steering and compete for a revision-fenced approval. The TUI never subscribes to shared draft state. The embedded WebUI removes the login fragment immediately and exchanges its key for an HTTP-only session. Cache hashed assets immutably; revalidate the HTML shell.
+All surfaces attach through the [application protocol](04-http-ws-and-multi-surface-sync.md). Multiple clients can observe the same Thread, submit steering and compete for a revision-fenced approval. The TUI never subscribes to shared draft state. The approval dock displays ACP permission labels and Native question choices. A blocking Native question uses a separate answer editor, preserving the unsent prompt. The embedded WebUI removes the login fragment immediately and exchanges its key for an HTTP-only session. Cache hashed assets immutably; revalidate the HTML shell.
 
 ## Terminal attachment
 

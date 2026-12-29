@@ -122,7 +122,10 @@ async fn verify_reservation(path: std::path::PathBuf) {
     assert_eq!(credentials, file.load(&scope).await.unwrap());
 }
 
-fn chat_reply(delta: serde_json::Value, reason: &str) -> impl axum::response::IntoResponse {
+pub(super) fn chat_reply(
+    delta: serde_json::Value,
+    reason: &str,
+) -> impl axum::response::IntoResponse {
     let chunk = |delta, finish_reason| {
         json!({
             "id":"fixture-completion", "object":"chat.completion.chunk", "created":1, "model":"example",

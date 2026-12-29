@@ -220,8 +220,13 @@ async fn listen(
     let path = root.join("runtime.json");
     let workers = Arc::new(SubprocessCodeActRuntime::new(worker));
     let hub = Arc::new(realtime::LiveThreadHub::new(status.instance_id.clone()));
-    let executions =
-        executions::open(db.clone(), blobs.clone(), status.instance_id.clone()).await?;
+    let executions = executions::open(
+        db.clone(),
+        blobs.clone(),
+        status.instance_id.clone(),
+        hub.clone(),
+    )
+    .await?;
     let credentials = open(&root)?;
     files::private_dir(&root.join("cache"))?;
     let overlay = config.borrow().price_overlay.clone();

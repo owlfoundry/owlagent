@@ -448,8 +448,9 @@ fn validate(root: &RootConfig) -> Result<()> {
         );
     }
     servers(&root.defaults.mcp_servers)?;
-    for id in root.models.keys() {
-        root.route(id)?;
+    for (id, preset) in &root.models {
+        let (provider, _, _) = root.route(id)?;
+        validate_preset(id, preset, &root.providers[provider])?;
     }
     for (id, project) in &root.projects {
         ensure!(
@@ -535,6 +536,44 @@ fn validate(root: &RootConfig) -> Result<()> {
     Ok(())
 }
 
+fn validate_preset(id: &str, preset: &ModelPreset, provider: &ProviderConfig) -> Result<()> {
+    ensure!(
+        preset.temperature.is_none(),
+        "model {id}: temperature is unsupported for unary runs"
+    );
+    // Run settings cannot pass a tier override into the SDK. Codex's `auto` is its default.
+    if let Some(tier) = preset.service_tier.as_deref() {
+        ensure!(
+            matches!(provider, ProviderConfig::Codex(_)) && tier == "auto",
+            "model {id}: only service_tier auto on Codex is supported"
+        );
+    }
+    if let Some(retained) = preset
+        .prompt_cache
+        .as_ref()
+        .and_then(|cache| cache.retained.as_deref())
+    {
+        let responses = matches!(provider, ProviderConfig::Openai(api)
+            | ProviderConfig::OpenaiCompatible(api) | ProviderConfig::Openrouter(api)
+            if api.api == Some(OpenAiApiDialect::Responses))
+            || matches!(
+                provider,
+                ProviderConfig::Codex(_) | ProviderConfig::Chatgpt(_)
+            );
+        ensure!(
+            responses
+                && matches!(retained, "in_memory" | "24h")
+                && preset
+                    .capabilities_override
+                    .prompt_cache_retentions
+                    .as_ref()
+                    .is_none_or(|values| values.contains(retained)),
+            "model {id}: prompt_cache.retained requires in_memory or 24h on an OpenAI Responses route"
+        );
+    }
+    Ok(())
+}
+
 fn finish(mut resolved: ResolvedConfig) -> Result<Config> {
     add_builtins(&mut resolved.root);
     validate(&resolved.root)?;
@@ -562,7 +601,7 @@ fn finish(mut resolved: ResolvedConfig) -> Result<Config> {
         })
         .collect();
     Ok(Config {
-        price_overlay: resolved.root.pricing.overlay()?,
+        price_overlay: resolved.root.pricing.overlay(&resolved.root.providers)?,
         resolved: Arc::new(resolved),
         origins,
         projects,
@@ -834,4 +873,61 @@ fn rejects_invalid_and_secret_configuration() {
         )
         .is_err()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn validation_rejects_unprojectable_model_presets_without_provider_access() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("owlagent.yaml");
+    for (preset, rejected) in [
+        (
+            json!({"route":"openai/gpt-5","temperature":0.8}),
+            Some("temperature"),
+        ),
+        (
+            json!({"route":"openai/gpt-5","service_tier":"auto"}),
+            Some("service_tier"),
+        ),
+        (
+            json!({"route":"codex/gpt-5","service_tier":"invalid tier"}),
+            Some("service_tier"),
+        ),
+        (
+            json!({"route":"codex/gpt-5","service_tier":"fast"}),
+            Some("service_tier"),
+        ),
+        (
+            json!({"route":"openrouter/auto","prompt_cache":{"retained":"24h"}}),
+            Some("prompt_cache.retained"),
+        ),
+        (
+            json!({"route":"openai/gpt-5","prompt_cache":{"retained":"30d"}}),
+            Some("prompt_cache.retained"),
+        ),
+        (
+            json!({"route":"openai/gpt-5","prompt_cache":{"retained":"24h"},
+            "capabilities_override":{"prompt_cache_retentions":["in_memory"]}}),
+            Some("prompt_cache.retained"),
+        ),
+        (json!({"route":"codex/gpt-5","service_tier":"auto"}), None),
+        (
+            json!({"route":"openai/gpt-5","prompt_cache":{"retained":"in_memory"}}),
+            None,
+        ),
+        (
+            json!({"route":"openai/gpt-5","prompt_cache":{"retained":"24h"}}),
+            None,
+        ),
+    ] {
+        fs::write(&path, json!({"models":{"fixture":preset}}).to_string()).unwrap();
+        let result = validate_file(&path);
+        if let Some(reason) = rejected {
+            let error = result.unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        } else {
+            result.unwrap();
+        }
+    }
 }

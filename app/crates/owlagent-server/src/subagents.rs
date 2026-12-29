@@ -307,6 +307,7 @@ fn terminal(status: &ExecutionStatus) -> bool {
 pub struct Operator {
     pub app: Shared,
     pub snapshot: Config,
+    parent_model: String,
     pub roster: BTreeMap<String, ChildEdge>,
 }
 
@@ -411,7 +412,8 @@ impl Operator {
                 config: ThreadConfig {
                     agent_runtime: runtime,
                     agent_id: request.definition.id.clone(),
-                    default_model_id: agent.model.clone(),
+                    default_model_id: (runtime == AgentRuntime::Native)
+                        .then(|| child_model(agent, &self.parent_model).to_owned()),
                     environment_profile_id: base.config.environment_profile_id,
                     ..ThreadConfig::default()
                 },
@@ -695,10 +697,15 @@ impl InlineHost for Inline {
     }
 }
 
+fn child_model<'a>(agent: &'a crate::config::AgentConfig, parent: &'a str) -> &'a str {
+    agent.model.as_deref().unwrap_or(parent)
+}
+
 pub fn roster(
     app: &Shared,
     snapshot: &Config,
     owner: &str,
+    parent_model: &str,
     scope: &ThreadId,
     mount: Option<MountId>,
 ) -> Result<(Operator, Inline)> {
@@ -717,20 +724,20 @@ pub fn roster(
         let agent = &root.agents[name];
         // ACP definitions describe identity for the SDK roster only. They never run as Native children.
         let mut builder = Agent::builder(name).instructions(&agent.instructions);
+        let model_id = child_model(agent, parent_model);
         if agent.runtime() == AgentRuntime::Native
-            && let Ok(candidates) = app
-                .credentials
-                .model(root, snapshot.default_model(name), scope)
+            && let Ok(candidates) = app.credentials.model(root, model_id, scope)
             && let Some(model) = candidates.into_iter().next()
             && let ModelAdapter::Unary(adapter) = model.adapter()
         {
-            builder = builder.model_settings(runs::model_settings(
-                root,
-                snapshot.default_model(name),
-                &model,
-            )?);
+            builder = builder.model_settings(runs::model_settings(root, model_id, &model));
             if borrowed.is_some() {
-                builder = builder.capability(owlagent::EnvironmentCapability::default());
+                builder = builder
+                    .capability(owlagent::EnvironmentCapability::default())
+                    .capability(
+                        owlagent::harness::capability::builtin::WorkspaceOutlineCapability::default(
+                        ),
+                    );
             }
             if let Some(tools) = &agent.tools {
                 builder = builder.tool_layer(crate::native::ToolAllowlist(tools.clone()));
@@ -757,6 +764,7 @@ pub fn roster(
         Operator {
             app: app.clone(),
             snapshot: snapshot.clone(),
+            parent_model: parent_model.to_owned(),
             roster: edges,
         },
         Inline {

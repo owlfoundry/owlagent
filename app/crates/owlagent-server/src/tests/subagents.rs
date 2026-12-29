@@ -278,3 +278,103 @@ async fn native_async_resume_uses_the_selected_child_cut_and_keeps_the_original_
     await_child(&server, &child, &next_run).await;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn native_async_child_inherits_explicit_parent_run_model_without_a_registry_fixture() {
+    use axum::{Json, Router, extract::State, routing::post};
+    let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let route = post(
+        |State(seen): State<tokio::sync::mpsc::UnboundedSender<Value>>, Json(body): Json<Value>| async move {
+            let messages = body["messages"].to_string();
+            let child = messages.contains("Report the child evidence");
+            let returned = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|msg| msg["role"] == "tool");
+            seen.send(body).unwrap();
+            if child || returned {
+                super::accounts::chat_reply(
+                    json!({"role":"assistant","content":"completed"}),
+                    "stop",
+                )
+            } else {
+                super::accounts::chat_reply(
+                    json!({"role":"assistant","tool_calls":[{
+                        "index":0,"id":"delegate-fixture","type":"function","function":{
+                            "name":"delegate_async", "arguments":json!({"name":"explorer","task":"Report the child evidence"}).to_string()
+                        }
+                    }]}),
+                    "tool_calls",
+                )
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/v1/chat/completions", route)
+                .with_state(seen),
+        )
+        .await
+        .unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("owlagent.yaml"), json!({"pricing":{"auto_refresh":false},
+        "providers":{"gateway":{"kind":"openai_compatible","base_url":endpoint,"allow_loopback":true}},
+        "defaults":{"model":"gateway/global","builtin_subagents":["explorer"]},
+        "agents":{"default":{"private_network_access":"allow_local"},
+                  "explorer":{"private_network_access":"allow_local"}}
+    }).to_string()).unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let client = owlagent_client::Client::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    client
+        .set_key(
+            "gateway",
+            &owlagent_protocol::KeyInput {
+                api_key: "fixture-key".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let (prompt, model) = ("Async parent", "async-picked");
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let input = serde_json::from_value(json!({"expected_config_version":thread["config_version"],"default_model_id":"gateway/thread"})).unwrap();
+    client.patch_config(id, &input).await.unwrap();
+    let mut focus = server.focus(id).await;
+    data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":[prompt],"run_model_id":format!("gateway/{model}")}),
+    ))
+    .await;
+    segment(&mut focus, "completed").await;
+    let mut child = 0;
+    for _ in 0..3 {
+        let request = tokio::time::timeout(super::LIMIT, requests.recv())
+            .await
+            .expect("parent and child model requests")
+            .unwrap();
+        assert_eq!(request["model"], model, "{request}");
+        let messages = request["messages"].as_array().unwrap();
+        child += usize::from(messages.iter().any(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .to_string()
+                    .contains("Report the child evidence")
+        }));
+    }
+    assert_eq!(child, 1);
+
+    let children = data(server.get(&format!("threads/{id}/subagents"))).await;
+    let child = children.as_array().unwrap()[0].as_str().unwrap();
+    let state = data(server.get(&format!("threads/{child}"))).await;
+    assert_eq!(state["config"]["default_model_id"], "gateway/async-picked");
+    server.stop().await;
+    peer.abort();
+}

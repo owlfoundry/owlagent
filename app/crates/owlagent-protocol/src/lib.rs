@@ -403,7 +403,7 @@ fn download() {}
     path = "/api/v1/threads/{id}/runs/{run_id}/steer",
     params(("id" = String, Path), ("run_id" = String, Path)),
     request_body = Steer,
-    responses((status = 200, body = Value), (status = 409))
+    responses((status = 200, body = SteeringReceipt), (status = 409))
 )]
 fn steer() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

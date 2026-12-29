@@ -26,7 +26,7 @@ pub enum Auth {
         provider: Provider,
         #[arg(long, value_enum)]
         flow: Option<Flow>,
-        #[arg(long)]
+        #[arg(long, required_if_eq_any([("provider", "google-ai-plan"), ("provider", "google_ai_plan"), ("provider", "google")]))]
         client_id: Option<String>,
         /// Name of a stored OAuth client secret (Google AI Plan).
         #[arg(long)]
@@ -151,10 +151,6 @@ pub async fn execute(client: &Client, auth: Auth, remote: bool) -> Result<()> {
         } => {
             let flow = flow.unwrap_or_else(|| provider.flow(remote));
             ensure!(
-                !matches!(provider, Provider::GoogleAiPlan | Provider::Grok) || client_id.is_some(),
-                "specify --client-id"
-            );
-            ensure!(
                 !matches!(provider, Provider::GoogleAiPlan) || client_secret_ref.is_some(),
                 "specify --client-secret-ref"
             );
@@ -218,4 +214,45 @@ pub async fn complete_login(client: &Client, start: LoginChallenge, paste: bool)
     })
     .await
     .context("sign-in expired")?
+}
+
+#[cfg(test)]
+#[test]
+fn grok_login_parses_without_an_oauth_client_override() {
+    use clap::Parser as _;
+    let cli = crate::Cli::try_parse_from(["owlagent", "auth", "login", "grok"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(crate::Command::Auth(Auth::Login {
+            provider: Provider::Grok,
+            client_id: None,
+            ..
+        }))
+    ));
+    for name in ["google-ai-plan", "google_ai_plan", "google"] {
+        assert!(
+            crate::Cli::try_parse_from([
+                "owlagent",
+                "auth",
+                "login",
+                name,
+                "--client-secret-ref",
+                "fixture"
+            ])
+            .is_err()
+        );
+        assert!(
+            crate::Cli::try_parse_from([
+                "owlagent",
+                "auth",
+                "login",
+                name,
+                "--client-id",
+                "fixture",
+                "--client-secret-ref",
+                "fixture"
+            ])
+            .is_ok()
+        );
+    }
 }
