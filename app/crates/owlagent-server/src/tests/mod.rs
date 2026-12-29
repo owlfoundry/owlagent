@@ -181,15 +181,28 @@ fn done() -> Vec<Step> {
     )
 }
 
+async fn next_non_invalidation(ws: &mut RealtimeSession) -> Frame {
+    loop {
+        match ws.recv().await.unwrap() {
+            Frame::Invalidation { .. } => (),
+            frame => return frame,
+        }
+    }
+}
 async fn attach(client: &AppClient, id: &str) -> RealtimeSession {
     let mut ws = client.realtime().await.unwrap();
     ws.focus(Some(id)).unwrap();
     assert!(matches!(
-        ws.recv().await.unwrap(),
+        next_non_invalidation(&mut ws).await,
         Frame::SummaryOpen { .. }
     ));
-    assert!(matches!(ws.recv().await.unwrap(),Frame::Snapshot{thread,..} if thread.thread_id==id));
-    assert!(matches!(ws.recv().await.unwrap(), Frame::Ready { .. }));
+    assert!(
+        matches!(next_non_invalidation(&mut ws).await, Frame::Snapshot { thread, .. } if thread.thread_id == id)
+    );
+    assert!(matches!(
+        next_non_invalidation(&mut ws).await,
+        Frame::Ready { .. }
+    ));
     ws
 }
 async fn live_segment(ws: &mut RealtimeSession, status: &str) -> (Vec<Value>, Value, Value) {
@@ -283,17 +296,14 @@ fn draft(base_revision: u64) -> DraftUpdate {
 async fn conflict(b: &mut RealtimeSession, id: &str) {
     b.update_draft(format!("thread:{id}"), draft(0)).unwrap();
     assert!(matches!(
-        b.recv().await.unwrap(),
+        next_non_invalidation(b).await,
         Frame::DraftChanged { revision: 1, .. }
     ));
     b.update_draft(format!("thread:{id}"), draft(0)).unwrap();
-    loop {
-        match b.recv().await.unwrap() {
-            Frame::Invalidation { .. } => (),
-            Frame::DraftError { status: 409, .. } => break,
-            _ => panic!("missing draft conflict"),
-        }
-    }
+    assert!(matches!(
+        next_non_invalidation(b).await,
+        Frame::DraftError { status: 409, .. }
+    ));
 }
 async fn coattached() {
     let dir = tempfile::tempdir().unwrap();
@@ -305,6 +315,8 @@ async fn coattached() {
         .await
         .unwrap();
     let (mut a, mut b) = tokio::join!(attach(&client, id), attach(&client, id));
+    // Queue an unrelated summary invalidation ahead of the first draft acknowledgement.
+    data(server.post("threads", &json!({}))).await;
     conflict(&mut b, id).await;
     let prompt = "durable text ".repeat(40);
     let run = data(server.post(
@@ -346,13 +358,10 @@ async fn coattached() {
         *items.as_array().unwrap()
     );
     b.update_draft(format!("thread:{id}"), draft(3)).unwrap();
-    loop {
-        match b.recv().await.unwrap() {
-            Frame::Invalidation { .. } => (),
-            Frame::DraftChanged { revision: 4, .. } => break,
-            _ => panic!("missing draft update"),
-        }
-    }
+    assert!(matches!(
+        next_non_invalidation(&mut b).await,
+        Frame::DraftChanged { revision: 4, .. }
+    ));
     assert_eq!(slot["pending_approvals"].as_array().unwrap().len(), 1);
     let decision = json!({"expected_cut_id":slot["latest_cut_id"],"expected_approval_revision":slot["approval_revision"],"decision":"approve"});
     let decide = || {
