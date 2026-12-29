@@ -856,6 +856,71 @@
         }
       }
     },
+    "/api/v1/inbox": {
+      "get": {
+        "tags": [],
+        "operationId": "inbox",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Inbox"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/inbox/read-all": {
+      "post": {
+        "tags": [],
+        "operationId": "inbox_read_all",
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/inbox/{item_id}/read": {
+      "post": {
+        "tags": [],
+        "operationId": "inbox_read",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/mcp": {
       "get": {
         "tags": [],
@@ -1566,6 +1631,45 @@
             "description": ""
           }
         }
+      },
+      "patch": {
+        "tags": [],
+        "operationId": "coordinate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoordinationPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Thread"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        }
       }
     },
     "/api/v1/threads/{id}/acp/options": {
@@ -1878,7 +1982,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/DisplayWindow"
+                }
               }
             }
           },
@@ -1915,7 +2021,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/DisplayPage"
+                }
               }
             }
           },
@@ -2077,6 +2185,50 @@
         }
       }
     },
+    "/api/v1/threads/{id}/inbox": {
+      "post": {
+        "tags": [],
+        "operationId": "inbox_publish",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PostInbox"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/threads/{id}/interactions/{interaction_id}/respond": {
       "post": {
         "tags": [],
@@ -2117,6 +2269,148 @@
             "description": ""
           },
           "422": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}/links": {
+      "get": {
+        "tags": [],
+        "operationId": "links",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ThreadLink"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "link",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkResource"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadLink"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "operationId": "unlink",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkResource"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "400": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}/mailbox/drain": {
+      "post": {
+        "tags": [],
+        "operationId": "mailbox_drain",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailboxDelivery"
+                }
+              }
+            }
+          },
+          "404": {
             "description": ""
           }
         }
@@ -2288,6 +2582,45 @@
         }
       }
     },
+    "/api/v1/threads/{id}/runs/{run_id}/retry": {
+      "post": {
+        "tags": [],
+        "operationId": "retry",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/threads/{id}/runs/{run_id}/steer": {
       "post": {
         "tags": [],
@@ -2332,6 +2665,106 @@
             }
           },
           "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}/side": {
+      "post": {
+        "tags": [],
+        "operationId": "side",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SidePrompt"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/SideEvent"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "operationId": "side_delete",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}/side/cancel": {
+      "post": {
+        "tags": [],
+        "operationId": "side_cancel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SideCancel"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "400": {
             "description": ""
           }
         }
@@ -3025,6 +3458,28 @@
           }
         ]
       },
+      "CoordinationPatch": {
+        "type": "object",
+        "properties": {
+          "auto_followup": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "role": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ThreadRole"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateThread": {
         "type": "object",
         "properties": {
@@ -3088,6 +3543,124 @@
           },
           "id": {
             "type": "string"
+          }
+        }
+      },
+      "DisplayHead": {
+        "type": "object",
+        "required": [
+          "run_id",
+          "run_ordinal",
+          "watermark",
+          "active_tail",
+          "sealed_page_digests"
+        ],
+        "properties": {
+          "active_tail": {
+            "type": "array",
+            "items": {}
+          },
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "run_ordinal": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "sealed_page_digests": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "watermark": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "DisplayPage": {
+        "type": "object",
+        "required": [
+          "page_index",
+          "first_ordinal",
+          "last_ordinal",
+          "digest_sha256",
+          "items",
+          "content_bindings"
+        ],
+        "properties": {
+          "content_bindings": {
+            "type": "array",
+            "items": {}
+          },
+          "digest_sha256": {
+            "type": "string"
+          },
+          "first_ordinal": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "last_ordinal": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "page_index": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "DisplayWindow": {
+        "type": "object",
+        "required": [
+          "runs"
+        ],
+        "properties": {
+          "before": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "context_percent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "history_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DisplayHead"
+            }
+          },
+          "turns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TurnAnchor"
+            }
           }
         }
       },
@@ -3199,6 +3772,7 @@
               "kind": {
                 "type": "string"
               },
+              "metadata": {},
               "notice": {
                 "type": [
                   "string",
@@ -3473,6 +4047,47 @@
           }
         ]
       },
+      "GoalStatus": {
+        "type": "string",
+        "enum": [
+          "running",
+          "waiting",
+          "verified",
+          "blocked",
+          "unverified_stop"
+        ]
+      },
+      "GoalView": {
+        "type": "object",
+        "required": [
+          "objective",
+          "iteration",
+          "max_iterations",
+          "status",
+          "needs_restore_audit"
+        ],
+        "properties": {
+          "iteration": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_iterations": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "needs_restore_audit": {
+            "type": "boolean"
+          },
+          "objective": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/GoalStatus"
+          }
+        }
+      },
       "HeadFence": {
         "type": "object",
         "required": [
@@ -3491,6 +4106,78 @@
             "minimum": 0
           }
         }
+      },
+      "Inbox": {
+        "type": "object",
+        "required": [
+          "unread_count",
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxItem"
+            }
+          },
+          "unread_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "InboxItem": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PostInbox"
+          },
+          {
+            "type": "object",
+            "required": [
+              "item_id",
+              "thread_id",
+              "created_at"
+            ],
+            "properties": {
+              "created_at": {
+                "type": "string"
+              },
+              "item_id": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "read_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thread_id": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "InboxKind": {
+        "type": "string",
+        "enum": [
+          "result",
+          "milestone",
+          "needs_human"
+        ]
       },
       "InteractionAction": {
         "type": "string",
@@ -3520,6 +4207,34 @@
         ],
         "properties": {
           "api_key": {
+            "type": "string"
+          }
+        }
+      },
+      "LinkKind": {
+        "type": "string",
+        "enum": [
+          "worktree",
+          "url"
+        ]
+      },
+      "LinkResource": {
+        "type": "object",
+        "required": [
+          "kind",
+          "target"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/LinkKind"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
             "type": "string"
           }
         }
@@ -3624,6 +4339,31 @@
             }
           }
         }
+      },
+      "MailboxDelivery": {
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/MailboxMode"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "MailboxMode": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "steered",
+          "run"
+        ]
       },
       "McpHealth": {
         "type": "string",
@@ -3863,6 +4603,25 @@
           }
         ]
       },
+      "PostInbox": {
+        "type": "object",
+        "required": [
+          "kind",
+          "title",
+          "message"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/InboxKind"
+          },
+          "message": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "Project": {
         "type": "object",
         "required": [
@@ -3937,6 +4696,16 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "goal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GoalView"
+              }
+            ]
           },
           "latest_cut_id": {
             "type": [
@@ -4049,6 +4818,105 @@
         "properties": {
           "expected_instance_id": {
             "type": "string"
+          },
+          "planned_restart": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SideCancel": {
+        "type": "object",
+        "required": [
+          "request_id"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string"
+          }
+        }
+      },
+      "SideEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "delta",
+              "kind"
+            ],
+            "properties": {
+              "delta": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "done"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "cancelled"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "message",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "failed"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "SidePrompt": {
+        "type": "object",
+        "required": [
+          "question"
+        ],
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -4089,6 +4957,14 @@
               "null"
             ],
             "format": "int64",
+            "minimum": 0
+          },
+          "max_iterations": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
             "minimum": 0
           },
           "mode": {
@@ -4252,6 +5128,9 @@
           "archived": {
             "type": "boolean"
           },
+          "auto_followup": {
+            "type": "boolean"
+          },
           "config": {
             "$ref": "#/components/schemas/ThreadConfig"
           },
@@ -4259,8 +5138,29 @@
             "type": "integer",
             "format": "int64"
           },
+          "coordinator_thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "created_at": {
             "type": "string"
+          },
+          "goal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GoalView"
+              }
+            ]
+          },
+          "history_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "latest_input_excerpt": {
             "type": [
@@ -4278,11 +5178,25 @@
             "type": "integer",
             "format": "int64"
           },
+          "pending_mailbox_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "project_id": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "retryable_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/ThreadRole"
           },
           "selected_cut_id": {
             "type": [
@@ -4358,6 +5272,62 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ThreadLink": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/LinkResource"
+          },
+          {
+            "type": "object",
+            "required": [
+              "link_id",
+              "thread_id",
+              "created_at"
+            ],
+            "properties": {
+              "created_at": {
+                "type": "string"
+              },
+              "link_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "ThreadRole": {
+        "type": "string",
+        "enum": [
+          "ordinary",
+          "coordinator",
+          "worker",
+          "async_child"
+        ]
+      },
+      "TurnAnchor": {
+        "type": "object",
+        "required": [
+          "run_id",
+          "ordinal",
+          "input_excerpt"
+        ],
+        "properties": {
+          "input_excerpt": {
+            "type": "string"
+          },
+          "ordinal": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "run_id": {
+            "type": "string"
           }
         }
       }

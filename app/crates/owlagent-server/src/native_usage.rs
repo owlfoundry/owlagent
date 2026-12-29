@@ -46,6 +46,7 @@ impl GenerationAdmission for Admission {
             let state = if holds_budget { "held" } else { "admitted" };
             let inserted = self.db.write(move |t| {
                 if cancel.is_cancelled() { return Ok(0); }
+                t.execute("UPDATE runs SET dispatched=1 WHERE run_id=? AND ended_at IS NULL AND dispatched=0", [&run])?;
                 Ok(t.execute("INSERT INTO generation_admissions(call_id,run_id,binding_json,state) SELECT ?1,run_id,?3,?4 FROM runs WHERE run_id=?2 AND ended_at IS NULL", params![call_key, run, evidence, state])?)
             }).await.map_err(|_| failure())?;
             if inserted != 1 {

@@ -11,6 +11,7 @@ pub fn prompt(text: String) -> StartRun {
         config_patch: None,
         run_model_id: None,
         mode: None,
+        max_iterations: None,
         consume_draft_revision: None,
     }
 }
@@ -29,10 +30,17 @@ pub async fn run(
     client: &Client,
     thread: Option<String>,
     project: Option<String>,
-    text: String,
+    input: StartRun,
     json: bool,
 ) -> Result<()> {
-    ensure!(!text.trim().is_empty(), "empty prompt");
+    ensure!(
+        input
+            .parts
+            .first()
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty()),
+        "empty prompt"
+    );
     let thread = if let Some(id) = thread {
         let t = client.thread(&id).await?;
         ensure!(
@@ -57,7 +65,7 @@ pub async fn run(
             _ => (),
         }
     }
-    let run = client.admit(&thread.thread_id, &prompt(text)).await?;
+    let run = client.admit(&thread.thread_id, &input).await?;
     if json {
         super::print_json(&serde_json::json!({"op":"admitted","run":run}))?;
     }

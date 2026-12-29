@@ -2,10 +2,12 @@
 use crate::{
     acp,
     checkpoint::{self, Owner},
+    collaboration,
     display::Projection,
-    drafts,
+    drafts, goal,
     http::{ApiResult, Shared, fail, require},
     mcp, now, subagents,
+    thread_bus::{self, ThreadBus},
     threads::{self, new_id},
 };
 use anyhow::{Context, Result, ensure};
@@ -64,6 +66,7 @@ pub fn routes() -> Router<Shared> {
         .route("/runs", get(list))
         .route("/threads/{id}/runs", post(start))
         .route("/threads/{id}/runs/{run_id}/steer", post(steer))
+        .route("/threads/{id}/runs/{run_id}/retry", post(retry))
         .route("/threads/{id}/runs/{run_id}/cancel", post(cancel))
         .route("/threads/{id}/runs/{run_id}/approvals", post(approve))
 }
@@ -93,14 +96,18 @@ impl RunSupervisor {
     pub fn count(&self) -> u32 {
         u32::try_from(self.live.lock().unwrap().len()).unwrap_or(u32::MAX)
     }
-    pub fn shutdown_if_idle(&self, stop: &CancellationToken) -> bool {
+    pub fn shutdown_if_idle(
+        &self,
+        stop: &CancellationToken,
+        prepare: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
         let live = self.live.lock().unwrap();
-        if live.is_empty() {
-            stop.cancel();
-            true
-        } else {
-            false
+        if !live.is_empty() || stop.is_cancelled() {
+            return Ok(false);
         }
+        prepare()?;
+        stop.cancel();
+        Ok(true)
     }
     pub fn cancel_all(&self) {
         for live in self.live.lock().unwrap().values() {
@@ -129,10 +136,10 @@ async fn list(
         app.db
             .read(move |db| {
                 let mut q = db.prepare(if filter.active {
-                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id FROM
+                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id, goal_json FROM
                      runs WHERE ended_at IS NULL ORDER BY started_at DESC"
                 } else {
-                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id FROM
+                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id, goal_json FROM
                      runs ORDER BY started_at DESC LIMIT 200"
                 })?;
                 Ok(q.query_map([], |r| {
@@ -142,6 +149,7 @@ async fn list(
                         status: r.get(2)?,
                         approval_revision: r.get(3)?,
                         latest_cut_id: r.get(4)?,
+                        goal: threads::json_field(r, 5, "null")?,
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?)
@@ -205,18 +213,115 @@ async fn start(
         matches!(start.mode.as_deref(), None | Some("normal" | "goal")),
         Code::BAD_REQUEST,
     )?;
-    let prompt = input(&app, id.clone(), new_id("input"), start.parts).await?;
+    let _gate = app.thread_bus.lock(&id).await;
+    require(
+        start.max_iterations.is_none() || start.mode.as_deref() == Some("goal"),
+        Code::BAD_REQUEST,
+    )?;
+    let prompt = input(&app, id.clone(), new_id("input"), start.parts.clone()).await?;
+    let goal = if start.mode.as_deref() == Some("goal") {
+        Some(goal::start(input_text(&prompt), start.max_iterations)?)
+    } else {
+        None
+    };
+    let key = id.clone();
+    let mailbox = app.db.read(move |db| thread_bus::pending(db, &key)).await?;
     let plan = Offer {
-        recovery: None,
         prompt: Some(prompt),
         patch: start.config_patch,
-        approval: None,
-        model: start.run_model_id,
+        model: start.run_model_id.clone(),
         draft: start.consume_draft_revision,
+        authored: Some(AuthoredInput {
+            parts: start.parts,
+            model: start.run_model_id,
+            mode: start.mode,
+            max_iterations: start.max_iterations,
+            excerpt: None,
+        }),
+        mailbox,
+        goal,
         ..Offer::default()
     };
     Ok((Code::ACCEPTED, Json(spawn(app, id, plan).await?)))
 }
+
+async fn retry(
+    State(app): State<Shared>,
+    Path((id, run)): Path<(String, String)>,
+) -> ApiResult<(Code, Json<Run>)> {
+    let _gate = app.thread_bus.lock(&id).await;
+    let key = id.clone();
+    let old = run.clone();
+    let authored = app
+        .db
+        .read(move |db| {
+            let thread = threads::find(db, &key)?;
+            require(
+                thread.retryable_run_id.as_deref() == Some(&old),
+                Code::CONFLICT,
+            )?;
+            let raw: String =
+                db.query_row("SELECT input_json FROM runs WHERE run_id=?", [old], |r| {
+                    r.get(0)
+                })?;
+            Ok(serde_json::from_str::<AuthoredInput>(&raw)?)
+        })
+        .await?;
+    let prompt = input(&app, id.clone(), new_id("input"), authored.parts.clone()).await?;
+    let goal = if authored.mode.as_deref() == Some("goal") {
+        Some(goal::start(input_text(&prompt), authored.max_iterations)?)
+    } else {
+        None
+    };
+    let key = id.clone();
+    let mailbox = app.db.read(move |db| thread_bus::pending(db, &key)).await?;
+    let plan = Offer {
+        model: authored.model.clone(),
+        authored: Some(authored),
+        retry: Some(run),
+        goal,
+        mailbox,
+        prompt: Some(prompt),
+        ..Offer::default()
+    };
+    Ok((Code::ACCEPTED, Json(spawn(app, id, plan).await?)))
+}
+
+pub fn start_mailbox(
+    app: Shared,
+    id: String,
+    mailbox: Vec<thread_bus::Pending>,
+    goal: Option<owlagent_protocol::GoalView>,
+    carry_goal: bool,
+) -> owlagent::BoxFuture<'static, Result<Run>> {
+    let prompt = if mailbox.is_empty() {
+        "Verify progress toward the active goal.".to_owned()
+    } else {
+        thread_bus::message_block(&mailbox)
+    };
+    Box::pin(spawn(
+        app,
+        id,
+        Offer {
+            prompt: Some(RunInput::keyed_text("thread_bus", new_id("input"), prompt)),
+            mailbox,
+            automatic: true,
+            carry_goal,
+            goal,
+            ..Offer::default()
+        },
+    ))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AuthoredInput {
+    parts: Vec<Value>,
+    model: Option<String>,
+    mode: Option<String>,
+    max_iterations: Option<u32>,
+    excerpt: Option<String>,
+}
+
 async fn approve(
     State(app): State<Shared>,
     Path((id, run)): Path<(String, String)>,
@@ -274,6 +379,13 @@ struct Offer {
     draft: Option<u64>,
     child: Option<subagents::Admission>,
     snapshot: Option<crate::config::Config>,
+    authored: Option<AuthoredInput>,
+    retry: Option<String>,
+    mailbox: Vec<thread_bus::Pending>,
+    automatic: bool,
+    carry_goal: bool,
+    silent: Arc<std::sync::atomic::AtomicBool>,
+    goal: Option<owlagent_protocol::GoalView>,
 }
 struct Prepared {
     snapshot: crate::config::Config,
@@ -882,6 +994,26 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
             }
         };
     }
+    if p.thread.role != owlagent_protocol::ThreadRole::AsyncChild {
+        builder = builder.capability(collaboration::ThreadCollaborationCapability::new(
+            app.clone(),
+            thread_bus::Source {
+                thread: p.thread.thread_id.clone(),
+                run: s.writer_run.as_str().to_owned(),
+            },
+            collaboration::Surface {
+                role: p.thread.role,
+                inbox: patch.and_then(|p| p.inbox).unwrap_or(capabilities.inbox),
+            },
+            p.thread.coordinator_thread_id.as_deref(),
+            offer.authored.is_some(),
+        ));
+    }
+    builder = builder.capability(collaboration::GoalCapability::new(
+        offer.goal.clone(),
+        offer.automatic,
+        offer.silent.clone(),
+    ));
     enable!(working_state, WorkingStateCapability);
     enable!(user_interaction, UserInteractionCapability::default());
     enable!(handoff, HandoffCapability::default());
@@ -1132,9 +1264,29 @@ fn input_text(input: &RunInput) -> Option<String> {
 async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     let mut prepared = prepare(&app, id.clone(), &offer).await?;
     let initial = offer.prompt.as_ref().and_then(input_text);
-    let excerpt = initial
-        .as_ref()
-        .map(|text| text.chars().take(240).collect());
+    let excerpt = (!offer.automatic)
+        .then(|| {
+            initial
+                .as_ref()
+                .map(|text| text.chars().take(240).collect())
+        })
+        .flatten();
+    if let Some(authored) = &mut offer.authored {
+        authored.excerpt.clone_from(&excerpt);
+    }
+    if !offer.automatic
+        && !offer.mailbox.is_empty()
+        && let Some(prompt) = &mut offer.prompt
+    {
+        prompt
+            .content
+            .push(Content::Text(thread_bus::message_block(&offer.mailbox)));
+    }
+    if offer.goal.is_none()
+        && (offer.authored.is_some() || offer.approval.is_some() || offer.recovery.is_some())
+    {
+        offer.goal = goal::carry(&prepared.thread);
+    }
     if prepared.thread.config.agent_runtime == AgentRuntime::Acp {
         return admit_acp(app, id, prepared, offer, initial, excerpt).await;
     }
@@ -1147,7 +1299,9 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     let run = s.writer_run.as_str().to_owned();
     let old = prepared.approval.as_ref().map(|a| a.0.clone());
     let previous = old.clone().or_else(|| offer.recovery.clone());
-    let projection = Projection::new(&app, &s.scope, &s.writer_run, previous, initial).await?;
+    let mut projection = Projection::new(&app, &s.scope, &s.writer_run, previous, initial).await?;
+    projection.silent.clone_from(&offer.silent);
+    let silent = offer.silent.clone();
     let live = Live {
         run: run.clone(),
         control: LiveControl::Native {
@@ -1156,6 +1310,7 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
         },
         cancel: cancel.clone(),
     };
+    let goal = offer.goal.clone();
     if let Err(e) = reserve(&app, prepared, live, offer, composition, excerpt).await {
         app.runs.remove(&id, &run);
         return Err(e);
@@ -1167,6 +1322,12 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     app.tasks.spawn(async move {
         let terminal = Box::pin(drive(&state, stream, projection)).await;
         cancel.cancel();
+        let terminal = terminal.map(|mut result| {
+            if silent.load(std::sync::atomic::Ordering::Acquire) {
+                result.output = None;
+            }
+            result
+        });
         if finish(&state, key.clone(), rid.clone(), old, terminal)
             .await
             .is_err()
@@ -1174,9 +1335,13 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
             state.runs.remove(&key, &rid);
         }
     });
-    Ok(running(id, run))
+    Ok(running(id, run, goal))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "ACP admission publishes one fenced Run before the peer starts"
+)]
 async fn admit_acp(
     app: Shared,
     id: String,
@@ -1194,7 +1359,36 @@ async fn admit_acp(
     )?;
     let _guard = app.acp.lock(&id).await;
     let plan = acp::Plan::prepare(&app, &prepared.snapshot, &prepared.thread).await?;
-    let content = acp::content(offer.prompt.take().ok_or_else(|| fail(Code::BAD_REQUEST))?)?;
+    let mut content = acp::content(offer.prompt.take().ok_or_else(|| fail(Code::BAD_REQUEST))?)?;
+    let mut guidance = vec![];
+    let allow_silent = offer.automatic && offer.goal.is_none();
+    if let Some(guide) = collaboration::guidance(
+        prepared.thread.role,
+        prepared.thread.coordinator_thread_id.as_deref(),
+    ) {
+        guidance.push(guide);
+    }
+    if let Some(links) = collaboration::links_context(&app, id.clone()).await? {
+        guidance.push(links);
+    }
+    let inbox_reminder = offer.authored.is_some()
+        && plan.inbox_enabled()
+        && matches!(
+            prepared.thread.role,
+            owlagent_protocol::ThreadRole::Ordinary | owlagent_protocol::ThreadRole::Coordinator
+        );
+    if inbox_reminder {
+        guidance.push(collaboration::INBOX_REMINDER.to_owned());
+    }
+    if let Some(goal) = &offer.goal {
+        guidance.push(goal::instruction(goal));
+    }
+    if allow_silent {
+        guidance.push("If there is nothing new to report on this automatic wake, reply with only [FINISH_SILENTLY].".to_owned());
+    }
+    if !guidance.is_empty() {
+        content.insert(0, json!({"type":"text", "text":guidance.join("\n")}));
+    }
     let raw = serde_json::to_vec(
         &json!({"runtime":"acp", "generation":prepared.snapshot.status.generation,
         "config":prepared.thread.config,"project_id":prepared.thread.project_id}),
@@ -1227,6 +1421,8 @@ async fn admit_acp(
         broker: broker.clone(),
         cancel: cancel.clone(),
         child_limits: prepared.limits.clone(),
+        allow_silent,
+        inbox_reminder,
     };
     let live = Live {
         run: run.clone(),
@@ -1236,6 +1432,7 @@ async fn admit_acp(
         },
         cancel,
     };
+    let goal = offer.goal.clone();
     if let Err(e) = reserve(&app, prepared, live, offer, composition, excerpt).await {
         app.runs.remove(&id, &run);
         return Err(e);
@@ -1247,19 +1444,23 @@ async fn admit_acp(
     app.tasks.spawn(async move {
         let result = turn.drive(&state).await;
         let terminal = match result {
-            Ok((StopReason::EndTurn, reply)) => Terminal {
+            Ok((StopReason::EndTurn, reply, marker)) => Terminal {
+                marker,
                 reply: (!reply.is_empty()).then_some(reply),
                 ..Terminal::new("completed")
             },
-            Ok((StopReason::Cancelled, _)) => Terminal::new("cancelled"),
-            Ok((StopReason::MaxTokens, _)) => Terminal::failure("acp_max_tokens"),
-            Ok((StopReason::MaxTurnRequests, _)) => Terminal::failure("acp_max_turn_requests"),
-            Ok((StopReason::Refusal, _)) => Terminal::failure("acp_refusal"),
+            Ok((StopReason::Cancelled, _, _)) => Terminal::new("cancelled"),
+            Ok((StopReason::MaxTokens, _, _)) => Terminal::failure("acp_max_tokens"),
+            Ok((StopReason::MaxTurnRequests, _, _)) => Terminal::failure("acp_max_turn_requests"),
+            Ok((StopReason::Refusal, _, _)) => Terminal::failure("acp_refusal"),
             Err(e) if e.downcast_ref::<acp::SetupStop>() == Some(&acp::SetupStop::Cancelled) => {
                 Terminal::new("cancelled")
             }
             Err(e) if e.downcast_ref::<acp::SetupStop>() == Some(&acp::SetupStop::Deadline) => {
                 Terminal::failure("acp_deadline")
+            }
+            Err(e) if e.downcast_ref::<acp::OptionConfiguration>().is_some() => {
+                Terminal::failure("invalid_configuration")
             }
             Err(e) => Terminal::failure(
                 if e.downcast_ref::<owlagent::harness::subagents::acp::AcpError>()
@@ -1278,7 +1479,7 @@ async fn admit_acp(
             state.runs.remove(&key, &rid);
         }
     });
-    Ok(running(id, run))
+    Ok(running(id, run, goal))
 }
 
 async fn announce(app: &Shared, id: &str) {
@@ -1302,13 +1503,14 @@ async fn announce(app: &Shared, id: &str) {
         .await;
 }
 
-fn running(id: String, run: String) -> Run {
+fn running(id: String, run: String, goal: Option<owlagent_protocol::GoalView>) -> Run {
     Run {
         thread_id: id,
         run_id: run,
         status: "running".into(),
         latest_cut_id: None,
         approval_revision: 0,
+        goal,
     }
 }
 
@@ -1357,6 +1559,10 @@ fn reserve_segment(
     Ok(segment)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the writer owns composition, admission and mailbox claim in one transaction"
+)]
 async fn reserve(
     app: &Shared,
     prepared: Prepared,
@@ -1404,6 +1610,20 @@ async fn reserve(
                         && current.selected_cut_id == prepared.thread.selected_cut_id,
                     Code::CONFLICT,
                 )?;
+                if let Some(old) = offer.retry.as_deref() {
+                    require(current.retryable_run_id.as_deref() == Some(old), Code::CONFLICT)?;
+                }
+                if offer.automatic {
+                    require(!current.archived, Code::CONFLICT)?;
+                    if let Some(goal) = &offer.goal {
+                        let admitted = if offer.carry_goal {
+                            crate::goal::carry(&current)
+                        } else {
+                            crate::goal::next(tx, &current)?
+                        };
+                        require(admitted.as_ref() == Some(goal), Code::CONFLICT)?;
+                    }
+                }
                 if let Some(patch) = offer.patch {
                     acp::preserve_association(tx, &root, &prepared.snapshot, &current, &prepared.thread.config)?;
                     threads::patch_config(tx, id, patch.expected_config_version, &prepared.thread.config)?;
@@ -1427,8 +1647,8 @@ async fn reserve(
                 )?;
                 tx.execute(
                     "INSERT INTO runs(run_id, thread_id, segment_index, instance_id, writer_epoch,
-                     composition_digest, predecessor_cut_id, status, started_at)
-                     VALUES(?, ?, ?, ?, ?, ?, ?, 'running', ?)",
+                     composition_digest, predecessor_cut_id, status, started_at, input_json, goal_json, history_revision)
+                     VALUES(?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)",
                     params![
                         run,
                         id,
@@ -1437,9 +1657,15 @@ async fn reserve(
                         s.writer_epoch,
                         composition,
                         s.predecessor_cut_id.as_ref().map(CutId::as_str),
-                        now
+                        now,
+                        offer.authored.as_ref().map(serde_json::to_string).transpose()?,
+                        offer.goal.as_ref().map(serde_json::to_string).transpose()?,
+                        current.history_revision,
                     ],
                 )?;
+                for msg in &offer.mailbox {
+                    thread_bus::claim(tx, id, run, msg, &now)?;
+                }
                 if let Some(child) = &offer.child {
                     child.reserve_execution(tx, run, &now)?;
                 } else if continuation {
@@ -1502,6 +1728,7 @@ async fn finish(
     let mut approvals = json!([]);
     let mut usage = None;
     let mut reply = None;
+    let mut marker = None;
     let mut error = None;
     let status = if let Ok(result) = outcome {
         usage = Some(
@@ -1509,6 +1736,7 @@ async fn finish(
         );
         match result.view() {
             RunResultView::Completed(text) => {
+                marker = text.and_then(|reply| goal::Marker::parse(reply));
                 reply = text.map(|v| v.chars().take(8_192).collect::<String>());
                 "completed"
             }
@@ -1538,6 +1766,7 @@ async fn finish(
             approvals,
             usage,
             reply,
+            marker,
             error,
         },
     )
@@ -1549,6 +1778,7 @@ struct Terminal {
     approvals: Value,
     usage: Option<String>,
     reply: Option<String>,
+    marker: Option<goal::Marker>,
     error: Option<String>,
 }
 
@@ -1559,6 +1789,7 @@ impl Terminal {
             approvals: json!([]),
             usage: None,
             reply: None,
+            marker: None,
             error: None,
         }
     }
@@ -1570,6 +1801,10 @@ impl Terminal {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the writer orders terminal state, delivery bookkeeping and notifications"
+)]
 async fn settle(
     app: &Shared,
     id: String,
@@ -1582,11 +1817,12 @@ async fn settle(
         approvals,
         usage,
         reply,
+        marker,
         error,
     } = terminal;
     let state = app.clone();
     let waiting = status == "waiting_approval";
-    app.db
+    let (settled_thread, _, _, _, _, _, coordinator, deferred) = app.db
         .publish(
             move |tx| {
                 let timestamp = now()?;
@@ -1625,6 +1861,10 @@ async fn settle(
                 if let Some(answer) = &reply {
                     tx.execute("UPDATE subagent_executions SET answer_excerpt=? WHERE child_run_id=?", params![answer,run])?;
                 }
+                goal::settle(tx, &id, &run, status, marker)?;
+                let deferred = matches!(status, "failed" | "cancelled")
+                    && thread_bus::release_before_dispatch(tx, Some(&run))? != 0;
+                let coordinator = if waiting { None } else { thread_bus::worker_settled(tx, &id, &run, status, &timestamp)? };
                 let excerpt = reply.map(|text| text.chars().take(240).collect::<String>());
                 tx.execute(
                     "UPDATE threads
@@ -1645,12 +1885,15 @@ async fn settle(
                     |r| Ok((r.get(0)?,r.get(1)?)),
                 )?;
                 let interactions = crate::mcp::interactions::pending(tx, &id)?;
-                Ok((id, run, approvals, latest, revision, interactions))
+                Ok((id, run, approvals, latest, revision, interactions, coordinator, deferred))
             },
-            move |(id, run, approvals, latest, revision, interactions)| {
+            move |(id, run, approvals, latest, revision, interactions, coordinator, _)| {
                 state.runs.remove(id, run);
                 state.interactions.clear_run(run);
                 state.hub.invalidate("run", id);
+                if let Some(coordinator) = coordinator {
+                    state.hub.invalidate("thread", coordinator);
+                }
                 state.hub.focus(
                     id,
                     json!({
@@ -1662,6 +1905,12 @@ async fn settle(
             },
         )
         .await?;
+    if !waiting && !deferred {
+        ThreadBus::schedule(app, settled_thread);
+    }
+    if let Some(coordinator) = coordinator {
+        ThreadBus::schedule(app, coordinator);
+    }
     Ok(())
 }
 pub(crate) async fn cancel(
@@ -1717,6 +1966,7 @@ pub(crate) async fn steer(
     Path((id, run)): Path<(String, String)>,
     Json(s): Json<Steer>,
 ) -> ApiResult<Json<Value>> {
+    require(!s.submission_id.starts_with("mailbox:"), Code::BAD_REQUEST)?;
     let state = app.clone();
     let receipt = app
         .tasks
@@ -1729,6 +1979,25 @@ pub(crate) async fn steer(
         .await
         .context("steer")??;
     Ok(Json(receipt))
+}
+
+pub async fn steer_mailbox(
+    app: &Shared,
+    id: &str,
+    run: &str,
+    message: &thread_bus::Pending,
+) -> Result<()> {
+    let _gate = app.runs.draft_gate.lock().await;
+    let admission = Steer {
+        submission_id: format!("mailbox:{}", message.id),
+        input_id: message.id.clone(),
+        mode: SteerMode::Queued,
+        parts: vec![json!(message.text())],
+        consume_draft_revision: None,
+    };
+    submit(app, id.to_owned(), run.to_owned(), admission).await?;
+    app.hub.invalidate("thread", id);
+    Ok(())
 }
 
 async fn accept_steering(
@@ -1867,6 +2136,9 @@ pub(crate) async fn persist_steering(
                      WHERE run_id=? AND submission_id=?",
                     params![raw, run, submission],
                 )?;
+                if let Some(message) = submission.strip_prefix("mailbox:") {
+                    thread_bus::delivered(tx, &id, &run, message, &now()?)?;
+                }
                 drafts::consume(tx, &id, revision)
             },
             move |draft| {
@@ -1907,6 +2179,9 @@ fn recover_steering(tx: &rusqlite::Transaction<'_>, root: &std::path::Path) -> R
                     submission
                 ],
             )?;
+            if let Some(message) = submission.strip_prefix("mailbox:") {
+                thread_bus::delivered(tx, &id, &row.get::<_, String>(0)?, message, &now()?)?;
+            }
             if let Some(rev) = row.get::<_, Option<u64>>(2)? {
                 let current = tx
                     .query_row(
@@ -1933,12 +2208,14 @@ pub async fn recover(app: &Shared) -> Result<()> {
         tx.execute("UPDATE generation_admissions SET state='uncertain' WHERE state IN ('admitted','held')", [])?;
         tx.execute("DELETE FROM pending_interactions", [])?;
         tx.execute("UPDATE envd_sessions SET status='detached' WHERE status='active'", [])?;
+        let failed_at = now()?;
         tx.execute(
             "UPDATE runs SET status='failed', ended_at=?, pending_approvals_json=NULL,
-             safe_failure_json=json_object('code','daemon_restarted')
+             safe_failure_json=json_object('code','daemon_restarted'),
+             goal_json=CASE WHEN goal_json IS NOT NULL THEN json_set(goal_json,'$.status','waiting','$.needs_restore_audit',json('true')) END
              WHERE ended_at IS NULL AND (status IN ('running', 'preparing') OR
                 (status='waiting_approval' AND latest_cut_id IS NULL))",
-            [now()?],
+            [&failed_at],
         )?;
         tx.execute(
             "UPDATE runs SET ended_at=NULL WHERE status='waiting_approval'
@@ -1949,6 +2226,14 @@ pub async fn recover(app: &Shared) -> Result<()> {
             WHERE r.parent_execution_id=e.execution_id AND r.thread_id=e.child_thread_id
             AND r.status='waiting_approval' AND r.ended_at IS NULL", [])?;
         recover_waiting(tx, &root)?;
+        thread_bus::release_before_dispatch(tx, None)?;
+        let interrupted = tx.prepare("SELECT r.thread_id,r.run_id FROM runs r JOIN threads t USING(thread_id)
+            WHERE t.role='worker' AND r.status='failed' AND r.ended_at=? AND r.safe_failure_json=json_object('code','daemon_restarted')")?
+            .query_map([&failed_at], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, run) in interrupted {
+            thread_bus::worker_settled(tx, &id, &run, "failed", &failed_at)?;
+        }
         tx.execute("UPDATE restart_handoffs SET state='ready' WHERE state='watching'", [])?;
         let mut q = tx.prepare(
             "SELECT r.thread_id, r.run_id FROM restart_handoffs h

@@ -19,6 +19,8 @@ Publish `runtime.json` using an exclusive sibling temporary file, Unix mode `060
 
 Probe `/api/v1/status` directly without proxies or redirects. Check the instance and versions against discovery. A matching protocol permits different binary versions with a diagnostic. A protocol mismatch permits automatic replacement only for an idle local daemon. Remote clients, foreground instances and active Runs fail closed. Shutdown requires `expected_instance_id`; wait for lock release before replacement.
 
+A shutdown request can mark a planned restart. The next daemon consumes this marker once and resumes eligible mailbox and Goal work under the [collaboration contract](04-http-ws-and-multi-surface-sync.md#thread-collaboration). A plain stop does not mark a planned restart.
+
 ## HTTP authority
 
 Loopback uses an explicit key from `--api-key-file` or `OWLAGENT_API_KEY`, otherwise a fresh 256-bit secret. Only generated keys appear in the foreground fragment URL. Non-loopback requires an explicit key. The explicit `--dangerously-skip-permissions` exception disables key checks only when no key was provided.

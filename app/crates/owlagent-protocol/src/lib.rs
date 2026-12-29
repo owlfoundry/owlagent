@@ -4,10 +4,12 @@ use serde_json::Value;
 use utoipa::{OpenApi, ToSchema};
 
 mod acp;
+mod collaboration;
 mod mcp;
 mod requests;
 mod responses;
 pub use acp::*;
+pub use collaboration::*;
 pub use mcp::*;
 pub use requests::*;
 pub use responses::*;
@@ -52,6 +54,8 @@ pub struct Session {
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct Shutdown {
     pub expected_instance_id: String,
+    #[serde(default)]
+    pub planned_restart: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, ToSchema, Default)]
@@ -94,6 +98,21 @@ pub struct Thread {
     pub touched_at: String,
     pub latest_input_excerpt: Option<String>,
     pub latest_reply_excerpt: Option<String>,
+    #[serde(default)]
+    pub role: ThreadRole,
+    pub coordinator_thread_id: Option<String>,
+    #[serde(default = "auto_followup_default")]
+    pub auto_followup: bool,
+    #[serde(default)]
+    pub history_revision: u64,
+    #[serde(default)]
+    pub pending_mailbox_count: u64,
+    pub retryable_run_id: Option<String>,
+    pub goal: Option<GoalView>,
+}
+
+fn auto_followup_default() -> bool {
+    true
 }
 
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
@@ -103,6 +122,7 @@ pub struct Run {
     pub status: String,
     pub approval_revision: u64,
     pub latest_cut_id: Option<String>,
+    pub goal: Option<GoalView>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -111,6 +131,7 @@ pub struct StartRun {
     pub config_patch: Option<ConfigPatch>,
     pub run_model_id: Option<String>,
     pub mode: Option<String>,
+    pub max_iterations: Option<u32>,
     pub consume_draft_revision: Option<u64>,
 }
 
@@ -164,6 +185,8 @@ pub enum Frame {
         kind: String,
         id: String,
         notice: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
         cursor: String,
     },
     #[serde(rename = "summary.reset")]
@@ -369,7 +392,7 @@ fn clear_context() {}
     get,
     path = "/api/v1/threads/{id}/display",
     params(("id" = String, Path), ("before" = Option<u64>, Query), ("limit" = Option<u32>, Query), ("view" = Option<String>, Query)),
-    responses((status = 200, body = Value), (status = 404))
+    responses((status = 200, body = DisplayWindow), (status = 404))
 )]
 fn display() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -377,7 +400,7 @@ fn display() {}
     get,
     path = "/api/v1/threads/{id}/display/pages/{digest}",
     params(("id" = String, Path), ("digest" = String, Path)),
-    responses((status = 200, body = Value), (status = 404))
+    responses((status = 200, body = DisplayPage), (status = 404))
 )]
 fn display_page() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -731,6 +754,128 @@ fn revoke_mcp_trust() {}
 #[utoipa::path(post, path = "/api/v1/threads/{id}/interactions/{interaction_id}/respond", params(("id" = String, Path), ("interaction_id" = String, Path)),
     request_body = InteractionResponse, responses((status = 204), (status = 409), (status = 422)))]
 fn respond_to_interaction() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    patch,
+    path = "/api/v1/threads/{id}",
+    params(("id" = String, Path)),
+    request_body = CoordinationPatch,
+    responses((status = 200, body = Thread), (status = 409))
+)]
+fn coordinate() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/mailbox/drain",
+    params(("id" = String, Path)),
+    responses((status = 200, body = MailboxDelivery), (status = 404))
+)]
+fn mailbox_drain() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/runs/{run_id}/retry",
+    params(("id" = String, Path), ("run_id" = String, Path)),
+    responses((status = 202, body = Run), (status = 409))
+)]
+fn retry() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/inbox",
+    params(("limit" = Option<u16>, Query)),
+    responses((status = 200, body = Inbox))
+)]
+fn inbox() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/{item_id}/read",
+    params(("item_id" = String, Path)),
+    responses((status = 204), (status = 404))
+)]
+fn inbox_read() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/read-all",
+    responses((status = 204))
+)]
+fn inbox_read_all() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/inbox",
+    params(("id" = String, Path)),
+    request_body = PostInbox,
+    responses((status = 201, body = InboxItem), (status = 400), (status = 404))
+)]
+fn inbox_publish() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/threads/{id}/links",
+    params(("id" = String, Path)),
+    responses((status = 200, body = Vec<ThreadLink>), (status = 404))
+)]
+fn links() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/links",
+    params(("id" = String, Path)),
+    request_body = LinkResource,
+    responses((status = 200, body = ThreadLink), (status = 400), (status = 404))
+)]
+fn link() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    delete,
+    path = "/api/v1/threads/{id}/links",
+    params(("id" = String, Path)),
+    request_body = LinkResource,
+    responses((status = 204), (status = 400), (status = 404))
+)]
+fn unlink() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/side",
+    params(("id" = String, Path)),
+    request_body = SidePrompt,
+    responses((status = 200, content_type = "text/event-stream", body = SideEvent), (status = 409))
+)]
+fn side() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/side/cancel",
+    params(("id" = String, Path)),
+    request_body = Option<SideCancel>,
+    responses((status = 204), (status = 400))
+)]
+fn side_cancel() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    delete,
+    path = "/api/v1/threads/{id}/side",
+    params(("id" = String, Path)),
+    responses((status = 204))
+)]
+fn side_delete() {}
+
 #[derive(OpenApi)]
 #[openapi(
     info(title = "OwlAgent", version = "1"),
@@ -808,7 +953,20 @@ fn respond_to_interaction() {}
         logout_mcp,
         trust_mcp,
         revoke_mcp_trust,
-        respond_to_interaction
+        respond_to_interaction,
+        coordinate,
+        mailbox_drain,
+        retry,
+        inbox,
+        inbox_read,
+        inbox_read_all,
+        inbox_publish,
+        links,
+        link,
+        unlink,
+        side,
+        side_cancel,
+        side_delete
     ),
     components(schemas(Control, Frame, Position, BrowserAction, BrowserAttach, BindMode))
 )]

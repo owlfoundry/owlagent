@@ -486,7 +486,11 @@ fn validate(root: &RootConfig) -> Result<()> {
             AgentRuntime::Acp => {
                 ensure!(
                     agent.model.is_none()
-                        && agent.capabilities.is_none()
+                        && agent.capabilities.as_ref().is_none_or(|patch| *patch
+                            == AgentCapabilitiesPatch {
+                                inbox: patch.inbox,
+                                ..Default::default()
+                            })
                         && agent.tools.is_none()
                         && agent.subagents.is_empty()
                         && agent.skill_rules.is_empty()

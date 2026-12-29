@@ -47,6 +47,8 @@ pub struct App {
     pub sources: std::sync::Mutex<std::path::PathBuf>,
     pub hub: Arc<crate::realtime::LiveThreadHub>,
     pub runs: crate::runs::RunSupervisor,
+    pub thread_bus: crate::thread_bus::ThreadBus,
+    pub side: crate::side::SideSessionManager,
     pub acp: crate::acp::AcpSessionPool,
     pub mcp: crate::mcp::McpManager,
     pub interactions: crate::mcp::interactions::McpInteractionBroker,
@@ -247,13 +249,24 @@ async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Response, Cod
         .into_response())
 }
 
-async fn shutdown(State(app): State<Shared>, Json(input): Json<Shutdown>) -> Code {
-    if input.expected_instance_id != app.status.instance_id || !app.runs.shutdown_if_idle(&app.stop)
-    {
-        return Code::CONFLICT;
-    }
-    app.stop.cancel();
-    Code::ACCEPTED
+async fn shutdown(State(app): State<Shared>, Json(input): Json<Shutdown>) -> ApiResult<Code> {
+    require(
+        input.expected_instance_id == app.status.instance_id,
+        Code::CONFLICT,
+    )?;
+    require(
+        app.runs.shutdown_if_idle(&app.stop, || {
+            if input.planned_restart {
+                crate::files::publish(
+                    &app.root.join("planned-restart"),
+                    app.status.instance_id.as_bytes(),
+                )?;
+            }
+            Ok(())
+        })?,
+        Code::CONFLICT,
+    )?;
+    Ok(Code::ACCEPTED)
 }
 
 async fn status(State(app): State<Shared>) -> Json<Status> {
@@ -287,6 +300,9 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
                 .merge(crate::executions::routes())
                 .merge(crate::sources::routes())
                 .merge(crate::runs::routes())
+                .merge(crate::thread_bus::routes())
+                .merge(crate::inbox::routes())
+                .merge(crate::side::routes())
                 .merge(crate::acp::routes())
                 .merge(crate::mcp::routes())
                 .merge(crate::realtime::routes())
