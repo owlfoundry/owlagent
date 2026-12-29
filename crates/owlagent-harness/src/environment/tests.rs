@@ -1044,6 +1044,173 @@ pub(super) fn assert_search_boundaries(
 }
 
 #[tokio::test]
+async fn protected_files_apply_to_live_mounts_and_unregister_independently() {
+    use direct_local::{LocalEnvironmentSource, ProtectedFilesGuard, protect_local_files};
+    use std::fs;
+
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<ProtectedFilesGuard>();
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let db = dir.path().join("metadata.db");
+    fs::write(&db, "private").unwrap();
+    let root = other.path().to_str().unwrap();
+    let host = LocalEnvironmentSource::new(root, root, None)
+        .unwrap()
+        .with_filesystem_scope(FilesystemScope::Host);
+    let (owner, _) = live(
+        [local_mount(&dir, "work"), mount(Arc::new(host), "host")],
+        Some("work"),
+    );
+    let view = owner.view();
+    let read = || call(view.clone(), Action::Read, json!({"path":"metadata.db"}));
+    let host_read = || {
+        call(
+            view.clone(),
+            Action::Read,
+            json!({"alias":"host", "path":db}),
+        )
+    };
+    read().await.unwrap();
+    host_read().await.unwrap();
+    // An open followed by a denied read would still release POSIX record locks on close.
+    #[cfg(target_os = "linux")]
+    let opens = {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+        let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(&fd, &db, WatchFlags::OPEN).unwrap();
+        fd
+    };
+    let first = protect_local_files([db.clone()]);
+    let second = protect_local_files([db.clone()]);
+    assert_eq!(host_read().await, Err(EnvironmentError::Denied));
+    for (action, args) in [
+        (Action::Read, json!({"path":"metadata.db"})),
+        (Action::Stream, json!({"path":"metadata.db"})),
+        (
+            Action::Search,
+            json!({"path":"metadata.db","literal":"private"}),
+        ),
+        (
+            Action::Patch,
+            json!({"path":"metadata.db","old":"private","new":"private extra"}),
+        ),
+        (
+            Action::CopyDestination,
+            json!({"src":"metadata.db","dst_alias":"host","dst":"copy"}),
+        ),
+    ] {
+        assert_eq!(
+            call(view.clone(), action, args).await,
+            Err(EnvironmentError::Denied),
+            "{action:?}"
+        );
+    }
+    assert!(!other.path().join("copy").exists());
+    let stat = call(view.clone(), Action::Stat, json!({"path":"metadata.db"}))
+        .await
+        .unwrap();
+    assert_eq!(stat["size"], 7);
+    let list = call(view.clone(), Action::List, json!({})).await.unwrap();
+    assert_eq!(list["entries"][0]["size"], 7);
+    assert_eq!(
+        call(
+            view.clone(),
+            Action::Read,
+            json!({"path":"metadata.db", "offset":8})
+        )
+        .await,
+        Err(EnvironmentError::InvalidOffset)
+    );
+    drop(first);
+    assert_eq!(read().await, Err(EnvironmentError::Denied));
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        rustix::io::read(&opens, &mut [0_u8; 512][..]),
+        Err(rustix::io::Errno::WOULDBLOCK)
+    );
+    drop(second);
+    read().await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(rustix::io::read(&opens, &mut [0_u8; 512][..]).unwrap() > 0);
+    host_read().await.unwrap();
+    assert_eq!(fs::read_to_string(db).unwrap(), "private");
+    close(&owner).await;
+}
+
+#[tokio::test]
+async fn protected_files_skip_late_sidecars_and_gitignore_before_search_paging() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let wal = data.join("metadata.db-wal");
+    let shm = data.join("metadata.db-shm");
+    let ignore = dir.path().join(".gitignore");
+    let _guard = direct_local::protect_local_files([wal.clone(), shm.clone(), ignore.clone()]);
+    fs::write(&wal, "needle private").unwrap();
+    fs::write(shm, vec![0; 1024 * 1024 + 1]).unwrap();
+    fs::write(ignore, "needle ignore").unwrap();
+    fs::write(dir.path().join("public"), "needle public").unwrap();
+    let (owner, _) = live([local_mount(&dir, "work")], None);
+    for path in ["data/metadata.db-wal", "data/metadata.db-shm", ".gitignore"] {
+        assert_eq!(
+            call(owner.view(), Action::Read, json!({"path":path})).await,
+            Err(EnvironmentError::Denied)
+        );
+    }
+    let search = call(
+        owner.view(),
+        Action::Search,
+        json!({"literal":"needle","limit":1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(search["matches"][0]["text"], "needle public");
+    assert_eq!(search["has_more"], false);
+    close(&owner).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_files_follow_symlinks_and_current_hard_link_identities() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("metadata.db-wal");
+    let ignore = dir.path().join(".gitignore");
+    let _guard = direct_local::protect_local_files([wal.clone()]);
+    fs::write(&wal, "needle private").unwrap();
+    symlink(&wal, dir.path().join("link")).unwrap();
+    fs::hard_link(&wal, &ignore).unwrap();
+    let root = dir.path().to_str().unwrap();
+    let host = direct_local::LocalEnvironmentSource::new(root, root, None)
+        .unwrap()
+        .with_filesystem_scope(FilesystemScope::Host);
+    let (owner, _) = live([mount(Arc::new(host), "host")], None);
+    for alias in ["link", ".gitignore"] {
+        assert_eq!(
+            call(owner.view(), Action::Read, json!({"path":alias})).await,
+            Err(EnvironmentError::Denied)
+        );
+    }
+    let search = call(owner.view(), Action::Search, json!({"literal":"needle"}))
+        .await
+        .unwrap();
+    assert_eq!(search["matches"], json!([]));
+    fs::remove_file(&wal).unwrap();
+    fs::write(&wal, "replacement").unwrap();
+    fs::hard_link(&wal, dir.path().join("new-alias")).unwrap();
+    call(owner.view(), Action::Read, json!({"path":".gitignore"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        call(owner.view(), Action::Read, json!({"path":"new-alias"})).await,
+        Err(EnvironmentError::Denied)
+    );
+    close(&owner).await;
+}
+
+#[tokio::test]
 async fn native_files_write_patch_move_and_copy_without_overwriting_by_default() {
     use std::fs;
     let source = tempfile::tempdir().unwrap();
