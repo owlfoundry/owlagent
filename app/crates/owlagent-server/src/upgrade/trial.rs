@@ -250,7 +250,10 @@ impl Boot {
             .arg("--self-test")
             .kill_on_drop(true);
         let outcome = tokio::time::timeout(TIMEOUT, command.status()).await??;
-        ensure!(outcome.success(), "candidate CodeAct self-test failed");
+        ensure!(
+            outcome.success(),
+            "candidate CodeAct self-test failed: {outcome}"
+        );
         if oneshot {
             write_json(&txn.join("oneshot-passed"), &true)?;
             return Ok(None);

@@ -282,9 +282,14 @@ fn evaluate(
     }
 }
 
-fn arm(memory: usize) -> Result<()> {
-    monty_alloc::set_hard_limit(memory_limit_with_headroom(Some(memory), false))
-        .map_err(|_| Failure::MemoryLimit)
+fn arm(memory: usize) -> std::result::Result<(), &'static str> {
+    let budget = memory_limit_with_headroom(Some(memory), false);
+    monty_alloc::set_hard_limit(budget).or_else(|_| {
+        // Monty detects the installed allocator via live bytes. Keep a nonzero
+        // allocation alive when retrying on a fresh worker with an empty heap.
+        let _live = std::hint::black_box(Box::new(0u8));
+        monty_alloc::set_hard_limit(budget)
+    })
 }
 
 fn serve() -> Result<()> {
@@ -310,7 +315,7 @@ fn serve() -> Result<()> {
     else {
         return Err(Failure::Script);
     };
-    arm(memory_bytes)?;
+    arm(memory_bytes).map_err(|_| Failure::MemoryLimit)?;
     bridge.limit = frame_bytes;
     let tracker = ResourceLimits {
         max_memory: Some(memory_bytes),
@@ -362,28 +367,54 @@ fn serve() -> Result<()> {
         if mode == Mode::Program {
             return Ok(());
         }
-        arm(memory_bytes)?;
+        arm(memory_bytes).map_err(|_| Failure::MemoryLimit)?;
+    }
+}
+
+fn self_test() -> std::result::Result<(), String> {
+    arm(100 * 1024 * 1024).map_err(|error| format!("arming hard memory limit: {error}"))?;
+    let mut run = MontyRun::new(
+        "6 * 7".into(),
+        "self_test.py",
+        vec![],
+        CompileOptions::default(),
+    )
+    .map_err(|error| format!("compiling Monty test expression: {error}"))?;
+    let result = run
+        .run_no_limits(vec![])
+        .map_err(|error| format!("evaluating Monty test expression: {error}"))?;
+    if result == Object::int(42) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Monty test expression returned {result:?} instead of 42"
+        ))
     }
 }
 
 /// Enter the worker before initializing any runtime or application services.
 pub fn run_stdio() -> ExitCode {
-    let ok = if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--self-test")) {
-        arm(100 * 1024 * 1024).is_ok()
-            && MontyRun::new(
-                "6 * 7".into(),
-                "self_test.py",
-                vec![],
-                CompileOptions::default(),
-            )
-            .and_then(|mut r| r.run_no_limits(vec![]))
-            .is_ok_and(|n| n == Object::int(42))
-    } else {
-        serve().is_ok()
-    };
-    if ok {
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--self-test")) {
+        return match self_test() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("CodeAct worker self-test failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if serve().is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+#[test]
+fn self_test_requires_the_limited_allocator() {
+    // The worker library's test binary uses the default allocator, unlike the CLI.
+    assert_eq!(
+        self_test().unwrap_err(),
+        "arming hard memory limit: monty-alloc is not installed as the global allocator"
+    );
 }
