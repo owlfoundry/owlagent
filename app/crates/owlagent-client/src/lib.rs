@@ -10,6 +10,8 @@ use std::{
 };
 use tokio::time::{Instant, sleep};
 
+const DAEMON_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub struct Local {
     pub config: PathBuf,
     pub root: PathBuf,
@@ -351,7 +353,7 @@ impl Local {
     /// # Errors
     /// Fails closed on discovery/setup errors or if the daemon is operator-managed.
     pub async fn attach_with_state(&self, spawn: bool, state: Option<&Path>) -> Result<Client> {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + DAEMON_LIFECYCLE_TIMEOUT;
         match self.probe().await {
             Ok(Some(c)) if !needs_restart(&c.status, false)? => return Ok(c),
             Err(error) if !spawn => return Err(error),
@@ -419,7 +421,10 @@ impl Local {
                 return Ok(c);
             }
         }
-        bail!("daemon did not become ready in 5s")
+        bail!(
+            "daemon did not become ready in {}s",
+            DAEMON_LIFECYCLE_TIMEOUT.as_secs()
+        )
     }
 
     /// # Errors
@@ -481,7 +486,7 @@ impl Local {
         client.request_shutdown(restart).await?;
         let _stopped = lock(
             &self.root.join("daemon.lock"),
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + DAEMON_LIFECYCLE_TIMEOUT,
         )
         .await
         .context("waiting for daemon shutdown")?;

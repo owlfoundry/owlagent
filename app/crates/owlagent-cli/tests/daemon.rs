@@ -129,10 +129,7 @@ async fn start(dir: &Path) -> (RuntimeFile, tokio::task::JoinHandle<anyhow::Resu
             args: vec!["__codeact-worker".into()],
         },
     }));
-    tokio::time::timeout(Duration::from_secs(5), rx)
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(CLI_TIMEOUT, rx).await.unwrap().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -157,11 +154,7 @@ async fn stop(runtime: &RuntimeFile, task: tokio::task::JoinHandle<anyhow::Resul
     };
     assert_eq!(shutdown("stale").await.unwrap().status(), 409);
     assert_eq!(shutdown(&runtime.instance_id).await.unwrap().status(), 202);
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    timeout(CLI_TIMEOUT, task).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]
