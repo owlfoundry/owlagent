@@ -1,6 +1,8 @@
 #![cfg(feature = "oauth")]
 
 mod common;
+#[path = "oauth/subscriptions.rs"]
+mod subscriptions;
 
 use std::{
     future::pending,

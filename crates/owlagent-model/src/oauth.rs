@@ -4,6 +4,22 @@
 //! same refresh token. For independent processes use an [`AtomicStore`]: only a
 //! durable reservation coordinates writers across process boundaries.
 
+macro_rules! secret_debug {
+    ($($t:ty),+) => {$(impl std::fmt::Debug for $t {
+        fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.debug_struct(stringify!($t)).finish_non_exhaustive() }
+    })+};
+}
+pub mod chatgpt;
+pub mod codex;
+pub mod copilot;
+pub mod google_ai_plan;
+pub mod grok;
+mod identity;
+mod protocol;
+pub(crate) mod subscription;
+pub use protocol::{DeviceChallenge, LoginError, OAuthClient};
+pub use subscription::{GrantDetails, Subscription};
+secret_debug!(DeviceChallenge, OAuthClient, GrantDetails, Subscription);
 mod rotation;
 mod token;
 
@@ -64,6 +80,7 @@ pub struct CredentialSet {
     expires_at: SystemTime,
     access_token: String,
     refresh_token: Option<String>,
+    details: GrantDetails,
 }
 
 impl fmt::Debug for CredentialSet {
@@ -94,7 +111,14 @@ impl CredentialSet {
             expires_at,
             access_token,
             refresh_token,
+            details: GrantDetails::Bearer,
         })
+    }
+
+    /// Additional secret state to persist atomically with this generation.
+    #[must_use]
+    pub const fn details(&self) -> &GrantDetails {
+        &self.details
     }
 
     #[must_use]
@@ -141,10 +165,12 @@ pub enum OAuthError {
     Persistence,
     Reconcile,
     NotDispatched,
+    ReconsentRequired,
 }
 
 impl OAuthError {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
+        Self::ReconsentRequired,
         Self::TargetDenied,
         Self::Incompatible,
         Self::Reauthenticate,
@@ -155,6 +181,7 @@ impl OAuthError {
 
     const fn code(self) -> &'static str {
         match self {
+            Self::ReconsentRequired => "oauth_reconsent_required",
             Self::TargetDenied => "oauth_target_denied",
             Self::Incompatible => "oauth_incompatible_credentials",
             Self::Reauthenticate => "oauth_reauthenticate",
@@ -183,6 +210,7 @@ impl std::error::Error for OAuthError {}
 impl From<OAuthError> for SafeFailure {
     fn from(error: OAuthError) -> Self {
         let (message, hint) = match error {
+            OAuthError::ReconsentRequired => ("OAuth consent is required.", RetryHint::Never),
             OAuthError::TargetDenied => (
                 "OAuth credentials are not bound to this destination.",
                 RetryHint::Never,
@@ -326,6 +354,20 @@ fn scope_headers(
         HeaderValue::from_str(&format!("Bearer {}", grant.access_token()))
             .map_err(|_| OAuthError::Incompatible)?,
     );
+    if owner.is_subscription() {
+        match owner.scope().provider_family.as_str() {
+            "codex" => {
+                headers.insert(
+                    "chatgpt-account-id",
+                    HeaderValue::from_str(&owner.scope().account)
+                        .map_err(|_| OAuthError::Incompatible)?,
+                );
+                headers.insert("originator", HeaderValue::from_static("pydantic-ai"));
+            }
+            "copilot" => headers.extend(copilot::headers()),
+            _ => (),
+        }
+    }
     let mut scoped = ScopedHeaders::from_header_map(
         target,
         headers,

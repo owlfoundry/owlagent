@@ -1,6 +1,12 @@
 //! Google `GenerateContent` streaming with separate Generative Language and Vertex AI bindings.
 
 mod decode;
+#[cfg(feature = "oauth")]
+mod interactions;
+#[cfg(feature = "oauth")]
+pub use interactions::GoogleAiPlan;
+#[cfg(feature = "oauth")]
+pub(super) use interactions::burst_rejection;
 mod lower;
 #[cfg(feature = "realtime")]
 pub mod realtime;

@@ -31,7 +31,7 @@ fn env_key(variable: &str) -> Result<String, owlagent_core::SafeFailure> {
     })
 }
 
-fn env_profile(
+pub(crate) fn env_profile(
     model_id: impl Into<String>,
     provider: &str,
     dialect: &str,

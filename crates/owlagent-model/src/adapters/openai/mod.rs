@@ -7,6 +7,8 @@ mod lower;
 pub mod realtime;
 mod rejection;
 mod responses;
+#[cfg(feature = "oauth")]
+pub(super) mod subscription;
 
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
@@ -208,6 +210,15 @@ impl Connection {
 }
 
 impl OpenAiResponses {
+    #[cfg(feature = "oauth")]
+    pub(crate) fn subscription(mut self, codex: bool) -> Self {
+        self.common.http.plan = Some(if codex {
+            subscription::Plan::Codex(std::sync::Mutex::default())
+        } else {
+            subscription::Plan::ChatGpt
+        });
+        self
+    }
     /// Bind the named model to the official HTTPS API with environment credentials.
     /// # Errors
     /// Rejects missing or invalid credentials and an invalid binding.
@@ -392,12 +403,19 @@ impl OpenAiResponses {
         prepared: &PreparedModelRequest,
         transport: Transport,
     ) -> Result<ResponsesRequest, SafeFailure> {
-        lower::responses(
+        let lowered = lower::responses(
             prepared,
             &self.options,
             transport,
             self.destination(transport)?,
-        )
+        )?;
+        #[cfg(feature = "oauth")]
+        if let Some(plan) = &self.common.http.plan {
+            let mut lowered = lowered;
+            plan.lower(prepared, &mut lowered.body)?;
+            return Ok(lowered);
+        }
+        Ok(lowered)
     }
 
     #[expect(

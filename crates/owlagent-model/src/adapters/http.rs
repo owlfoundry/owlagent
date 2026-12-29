@@ -40,6 +40,8 @@ pub(super) enum SseOperation<'a> {
 pub(super) struct SseConnection {
     pub endpoint: BoundEndpoint,
     pub auth: Arc<dyn AuthSource>,
+    #[cfg(feature = "oauth")]
+    pub plan: Option<super::openai::subscription::Plan>,
     client: Client,
 }
 
@@ -59,19 +61,16 @@ impl SseConnection {
         Ok(Self {
             endpoint,
             auth,
+            #[cfg(feature = "oauth")]
+            plan: None,
             client: scoped_client(policy, crate::Transport::Http)?,
         })
     }
 
-    pub(super) async fn send(
+    fn retrieval(
         &self,
-        dispatch: &DispatchRequest,
-        operation: SseOperation<'_>,
-        owned: &HeaderMap,
-        attempt: &mut ReplayAttempt,
-        validate: impl FnOnce(&ScopedHeaders) -> Result<(), DispatchError>,
-        before_create: Option<impl FnOnce() -> Result<(), SafeFailure>>,
-    ) -> Result<SseResponse, DispatchError> {
+        operation: &SseOperation<'_>,
+    ) -> Result<Option<BoundEndpoint>, DispatchError> {
         let bad = || before_send(projection_failure("provider_request_invalid"));
         let mut retrieval = None;
         if let SseOperation::Retrieve {
@@ -95,6 +94,20 @@ impl SseConnection {
                 .append_pair("starting_after", &starting_after.to_string());
             retrieval = Some(endpoint);
         }
+        Ok(retrieval)
+    }
+
+    pub(super) async fn send(
+        &self,
+        dispatch: &DispatchRequest,
+        operation: SseOperation<'_>,
+        owned: &HeaderMap,
+        attempt: &mut ReplayAttempt,
+        validate: impl FnOnce(&ScopedHeaders) -> Result<(), DispatchError>,
+        before_create: Option<impl FnOnce() -> Result<(), SafeFailure>>,
+    ) -> Result<SseResponse, DispatchError> {
+        let bad = || before_send(projection_failure("provider_request_invalid"));
+        let retrieval = self.retrieval(&operation)?;
         let endpoint = retrieval.as_ref().unwrap_or(&self.endpoint);
         let auth = attempt
             .authorize(endpoint, dispatch, self.auth.as_ref())
@@ -108,6 +121,17 @@ impl SseConnection {
             )));
         }
         validate(&auth)?;
+        #[cfg(feature = "oauth")]
+        let auth = if let Some(plan) = &self.plan
+            && let SseOperation::Create(body) = operation
+        {
+            let mut auth = auth;
+            plan.headers(dispatch, body, &mut auth.headers)
+                .map_err(before_send)?;
+            auth
+        } else {
+            auth
+        };
         let headers = headers(&dispatch.prepared, &auth, owned)?;
         let request = match operation {
             SseOperation::Create(body) => {
@@ -158,6 +182,10 @@ impl SseConnection {
         }
         if !is_sse(&response) {
             return Err(after_send(protocol("provider_sse_content_type")));
+        }
+        #[cfg(feature = "oauth")]
+        if let Some(plan) = &self.plan {
+            plan.observe(dispatch, response.headers());
         }
         Ok(SseResponse::Stream(Box::new(SseReader::new(
             response,

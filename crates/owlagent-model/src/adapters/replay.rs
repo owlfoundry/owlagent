@@ -21,6 +21,7 @@ use {
 #[derive(Default)]
 struct RecoverySlot {
     ticket: Option<RecoveryTicket>,
+    burst: bool,
     authorization: Option<HeaderValue>,
 }
 
@@ -56,6 +57,13 @@ impl ReplayAttempt {
     #[cfg(feature = "oauth")]
     pub(super) fn can_recover(&self) -> bool {
         self.outbound.is_some()
+    }
+
+    #[cfg(feature = "oauth")]
+    pub(super) fn record_burst(&self) {
+        if let Some(slot) = &self.outbound {
+            slot.lock().expect("recovery slot").burst = true;
+        }
     }
 
     #[cfg(feature = "oauth")]
@@ -140,6 +148,7 @@ where
     #[cfg(feature = "oauth")]
     let RecoverySlot {
         ticket,
+        burst,
         authorization,
     } = slot.map_or_else(RecoverySlot::default, |slot| {
         std::mem::take(
@@ -148,10 +157,10 @@ where
                 .expect("no Host code or awaits in the recovery slot"),
         )
     });
-    let auth_retry = {
+    let same_route_retry = {
         #[cfg(feature = "oauth")]
         {
-            ticket.is_some() && error.rejection.is_none()
+            (ticket.is_some() || burst) && error.rejection.is_none()
         }
         #[cfg(not(feature = "oauth"))]
         {
@@ -159,7 +168,7 @@ where
         }
     };
     let switch = permit_switch && error.rejection == Some(Rejection::Availability);
-    if (auth_retry || switch)
+    if (same_route_retry || switch)
         && !cancel.is_cancelled()
         && let Some((prepared, binding, limits, authorize_reuse)) = replay
         && let Some(proof) = error.reuse.take()

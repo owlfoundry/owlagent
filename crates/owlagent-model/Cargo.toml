@@ -13,7 +13,7 @@ categories = ["api-bindings"]
 [features]
 default = []
 testing = []
-oauth = []
+oauth = ["dep:ring", "dep:time"]
 realtime = []
 
 [dependencies]
@@ -23,6 +23,8 @@ futures-core.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 owlagent-core.workspace = true
 reqwest.workspace = true
+ring = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -37,7 +39,7 @@ uuid = { workspace = true, features = ["v5"] }
 owlagent-model = { path = ".", features = ["testing"] }
 insta.workspace = true
 pretty_assertions.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "test-util"] }
 
 [lints]
 workspace = true
