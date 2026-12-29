@@ -50,6 +50,12 @@ enum Command {
     #[command(subcommand)]
     Auth(auth::Auth),
     #[command(subcommand)]
+    Agents(Agents),
+    #[command(subcommand)]
+    Config(Config),
+    #[command(subcommand)]
+    Mcp(Mcp),
+    #[command(subcommand)]
     Envd(Envd),
     #[command(subcommand)]
     Projects(Projects),
@@ -69,6 +75,37 @@ enum Command {
     Daemon(Daemon),
     #[command(subcommand)]
     Threads(Threads),
+}
+
+#[derive(Subcommand)]
+enum Agents {
+    List,
+    Probe { id: String },
+}
+
+#[derive(Subcommand)]
+enum Config {
+    Validate,
+}
+
+#[derive(Subcommand)]
+enum Mcp {
+    List,
+    Login {
+        id: String,
+        #[arg(long)]
+        paste: bool,
+    },
+    Logout {
+        id: String,
+    },
+    Probe {
+        id: String,
+    },
+    Trust {
+        project_id: String,
+        server_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -153,6 +190,11 @@ async fn run(args: Cli) -> Result<()> {
         )
         .join(".owlagent/owlagent.yaml"),
     };
+    if matches!(args.command, Some(Command::Config(Config::Validate))) {
+        owlagent_server::validate_configuration(&config)?;
+        println!("Configuration is valid");
+        return Ok(());
+    }
     let root = std::path::absolute(
         args.data_root
             .unwrap_or_else(|| config.with_file_name("data")),
@@ -233,6 +275,10 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "route the complete CLI command tree through one dispatcher"
+)]
 async fn dispatch(
     command: Option<Command>,
     local: Local,
@@ -257,6 +303,48 @@ async fn dispatch(
     match command {
         Command::Run { prompt, json } => turn::run(&client, thread, project, prompt, json).await?,
         Command::Auth(auth) => auth::execute(&client, auth, remote).await?,
+        Command::Agents(Agents::List) => print_json(&client.selectors().await?.agents)?,
+        Command::Agents(Agents::Probe { id }) => print_json(&client.probe_agent(&id).await?)?,
+        Command::Mcp(Mcp::List) => print_json(&client.mcp_servers(project.as_deref()).await?)?,
+        Command::Mcp(Mcp::Login { id, paste }) => {
+            let paste = paste || remote;
+            let start = client
+                .mcp_login(
+                    &id,
+                    &owlagent_protocol::McpOAuthLogin {
+                        flow: if paste { "paste" } else { "loopback" }.into(),
+                    },
+                )
+                .await?;
+            auth::complete_login(&client, start, paste).await?;
+        }
+        Command::Mcp(Mcp::Logout { id }) => client.mcp_logout(&id).await?,
+        Command::Mcp(Mcp::Probe { id }) => {
+            print_json(&client.probe_mcp(&id, project.as_deref()).await?)?;
+        }
+        Command::Mcp(Mcp::Trust {
+            project_id,
+            server_id,
+        }) => {
+            use owlagent_protocol::{McpTrust, McpTrustRequest};
+            let server = client
+                .mcp_servers(Some(&project_id))
+                .await?
+                .into_iter()
+                .find(|s| {
+                    s.id == server_id && !matches!(s.trust, McpTrust::Global | McpTrust::Shadowed)
+                })
+                .context("Project MCP server not found")?;
+            client
+                .trust_mcp(
+                    &project_id,
+                    &server_id,
+                    &McpTrustRequest {
+                        expected_sha256: server.config_sha256,
+                    },
+                )
+                .await?;
+        }
         Command::Envd(op) => match op {
             Envd::Status => print_json(&client.envd_status().await?)?,
             Envd::Start => print_json(&client.envd_start().await?)?,
@@ -297,7 +385,7 @@ async fn dispatch(
                     .await?
             )?
         ),
-        Command::Server { .. } => unreachable!(),
+        Command::Server { .. } | Command::Config(_) => unreachable!(),
     }
     Ok(())
 }

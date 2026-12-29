@@ -1,0 +1,609 @@
+use owlagent::{
+    core::{PricingRuleFamily, PrivateNetworkAccess},
+    harness::tools::PermissionMode,
+    model::ModelProfileOverride,
+};
+pub use owlagent_protocol::{AcpOptionValue, AgentRuntime};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, num::NonZeroU64};
+use url::Url;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RootConfig {
+    pub defaults: GlobalDefaults,
+    pub providers: BTreeMap<String, ProviderConfig>,
+    pub models: BTreeMap<String, ModelPreset>,
+    pub agents: BTreeMap<String, AgentConfig>,
+    pub mcp: BTreeMap<String, McpServerConfig>,
+    pub projects: BTreeMap<String, ProjectConfig>,
+    pub devices: BTreeMap<String, DeviceConfig>,
+    pub capabilities: CapabilitiesConfig,
+    pub security: SecurityConfig,
+    pub pricing: PricingConfig,
+    pub webui: WebUiConfig,
+    pub envd: Option<LocalDeviceConfig>,
+    pub computer: Option<ComputerConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GlobalDefaults {
+    pub model: Option<String>,
+    pub agent: String,
+    pub project: Option<String>,
+    pub environment_profile: String,
+    pub mcp_servers: Vec<String>,
+    pub builtin_subagents: Vec<BuiltinSubagent>,
+}
+
+impl Default for GlobalDefaults {
+    fn default() -> Self {
+        Self {
+            model: None,
+            agent: "default".into(),
+            project: None,
+            environment_profile: "default".into(),
+            mcp_servers: Vec::new(),
+            builtin_subagents: vec![
+                BuiltinSubagent::Explorer,
+                BuiltinSubagent::Executor,
+                BuiltinSubagent::CodeReviewer,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BuiltinSubagent {
+    Explorer,
+    Executor,
+    CodeReviewer,
+}
+
+impl BuiltinSubagent {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Explorer => "explorer",
+            Self::Executor => "executor",
+            Self::CodeReviewer => "code-reviewer",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProviderConfig {
+    Openai(ApiProviderConfig),
+    OpenaiCompatible(ApiProviderConfig),
+    Anthropic(ApiProviderConfig),
+    Google(ApiProviderConfig),
+    Openrouter(ApiProviderConfig),
+    Codex(SubscriptionPoolConfig),
+    Chatgpt(SubscriptionPoolConfig),
+    Copilot(SubscriptionPoolConfig),
+    Grok(SubscriptionPoolConfig),
+    GoogleAiPlan(SubscriptionPoolConfig),
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiProviderConfig {
+    pub api: Option<OpenAiApiDialect>,
+    pub base_url: Option<String>,
+    pub auth: Option<SecretRef>,
+    pub session_affinity_header: Option<String>,
+    pub allow_loopback: bool,
+    pub extra_headers: BTreeMap<String, ValueSource>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiApiDialect {
+    Responses,
+    ChatCompletions,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SecretRef {
+    Env { env: String },
+    Key { key_ref: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ValueSource {
+    Literal(String),
+    Secret(SecretRef),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubscriptionPoolConfig {
+    pub accounts: Vec<String>,
+    pub strategy: PoolStrategy,
+    pub cooldown_seconds: u64,
+}
+
+impl Default for SubscriptionPoolConfig {
+    fn default() -> Self {
+        Self {
+            accounts: Vec::new(),
+            strategy: PoolStrategy::Ordered,
+            cooldown_seconds: 60,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolStrategy {
+    #[default]
+    Ordered,
+    RoundRobin,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPreset {
+    pub route: String,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    pub thinking: Option<String>,
+    pub service_tier: Option<String>,
+    pub temperature: Option<f64>,
+    pub max_output_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    pub prompt_cache: Option<PromptCacheSetting>,
+    #[serde(default)]
+    pub capabilities_override: ModelProfileOverride,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptCacheSetting {
+    pub retained: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub runtime: Option<AgentRuntime>,
+    pub instructions: String,
+    pub model: Option<String>,
+    pub capabilities: Option<AgentCapabilitiesPatch>,
+    pub tools: Option<Vec<String>>,
+    pub subagents: Vec<String>,
+    pub skill_rules: Vec<SkillRuleConfig>,
+    pub tool_permissions: BTreeMap<String, PermissionModeConfig>,
+    pub preset: Option<AcpPreset>,
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub env: BTreeMap<String, String>,
+    pub env_refs: BTreeMap<String, SecretRef>,
+    pub default_options: BTreeMap<String, AcpOptionValue>,
+    pub authenticate: Option<String>,
+    pub mcp_servers: Option<Vec<String>>,
+    pub private_network_access: Option<PrivateNetworkAccess>,
+}
+
+impl AgentConfig {
+    pub fn runtime(&self) -> AgentRuntime {
+        self.runtime
+            .unwrap_or(if self.preset.is_some() || self.command.is_some() {
+                AgentRuntime::Acp
+            } else {
+                AgentRuntime::Native
+            })
+    }
+}
+
+pub use owlagent_protocol::AcpPreset;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillRuleConfig {
+    pub pattern: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionModeConfig {
+    #[default]
+    Inherit,
+    Allow,
+    Deny,
+    Ask,
+    Review,
+}
+
+impl From<PermissionModeConfig> for PermissionMode {
+    fn from(value: PermissionModeConfig) -> Self {
+        match value {
+            PermissionModeConfig::Inherit => Self::Inherit,
+            PermissionModeConfig::Allow => Self::Allow,
+            PermissionModeConfig::Deny => Self::Deny,
+            PermissionModeConfig::Ask => Self::Ask,
+            PermissionModeConfig::Review => Self::Review,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpServerConfig {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub env_refs: BTreeMap<String, SecretRef>,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub header_refs: BTreeMap<String, SecretRef>,
+    pub oauth: Option<McpOAuthConfig>,
+    pub init_timeout_secs: Option<u64>,
+    pub protocol: McpProtocolMode,
+    pub exposure: McpExposure,
+    pub codeact: McpCodeActMode,
+    pub on_error: McpErrorPolicy,
+    pub tool_prefix: Option<String>,
+    pub tools: Option<Vec<String>>,
+    pub respect_annotations: bool,
+    pub default_permission: PermissionModeConfig,
+    pub tool_permissions: BTreeMap<String, PermissionModeConfig>,
+    pub task_release_after_secs: Option<u64>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: None,
+            description: None,
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            env_refs: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            header_refs: BTreeMap::new(),
+            oauth: None,
+            init_timeout_secs: None,
+            protocol: McpProtocolMode::Auto,
+            exposure: McpExposure::Eager,
+            codeact: McpCodeActMode::Deny,
+            on_error: McpErrorPolicy::Skip,
+            tool_prefix: None,
+            tools: None,
+            respect_annotations: false,
+            default_permission: PermissionModeConfig::Inherit,
+            tool_permissions: BTreeMap::new(),
+            task_release_after_secs: Some(15),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuthConfig {
+    pub scope: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub enum McpProtocolMode {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "2026-07-28")]
+    Current,
+    #[serde(rename = "2025-11-25")]
+    November2025,
+    #[serde(rename = "2025-06-18")]
+    June2025,
+    #[serde(rename = "2025-03-26")]
+    March2025,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpExposure {
+    #[default]
+    Eager,
+    Lazy,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpCodeActMode {
+    #[default]
+    Deny,
+    Inline,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpErrorPolicy {
+    #[default]
+    Skip,
+    Fail,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    pub roots: Vec<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub environment_profile: Option<String>,
+    pub mcp_servers: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceConfig {
+    pub transport: DeviceTransport,
+    pub device_id: Option<String>,
+    pub credential_ref: String,
+    pub generation: NonZeroU64,
+    #[serde(flatten)]
+    pub mount: DeviceMountConfig,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceTransport {
+    ReverseWs,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalDeviceConfig {
+    pub binary: String,
+    pub args: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub mount: DeviceMountConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeviceMountConfig {
+    pub configuration: serde_json::Value,
+    pub path_style: Option<RemotePathStyle>,
+    pub root: String,
+    pub shell_profile: Option<String>,
+}
+
+impl Default for DeviceMountConfig {
+    fn default() -> Self {
+        Self {
+            configuration: serde_json::json!({"commands":false}),
+            path_style: None,
+            root: String::new(),
+            shell_profile: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemotePathStyle {
+    Posix,
+    Windows,
+}
+
+impl RemotePathStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Posix => "posix",
+            Self::Windows => "windows",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputerConfig {
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent configuration switch"
+)]
+pub struct CapabilitiesConfig {
+    pub working_state: bool,
+    pub handoff: bool,
+    pub compaction: CompactionConfig,
+    pub runtime_context: bool,
+    pub file_context: bool,
+    pub workspace_outline: bool,
+    pub skills: bool,
+    pub file_memory: bool,
+    pub record_memory: Option<RecordMemoryConfig>,
+    pub web: WebConfig,
+    pub media: MediaConfig,
+    pub codeact: bool,
+    pub documents: bool,
+    pub user_interaction: bool,
+    pub detect_loops: bool,
+}
+
+impl Default for CapabilitiesConfig {
+    fn default() -> Self {
+        Self {
+            working_state: true,
+            handoff: true,
+            compaction: CompactionConfig::default(),
+            runtime_context: true,
+            file_context: true,
+            workspace_outline: true,
+            skills: true,
+            file_memory: true,
+            record_memory: None,
+            web: WebConfig::default(),
+            media: MediaConfig::default(),
+            codeact: true,
+            documents: true,
+            user_interaction: true,
+            detect_loops: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentCapabilitiesPatch {
+    pub working_state: Option<bool>,
+    pub handoff: Option<bool>,
+    pub compaction: Option<bool>,
+    pub runtime_context: Option<bool>,
+    pub file_context: Option<bool>,
+    pub workspace_outline: Option<bool>,
+    pub skills: Option<bool>,
+    pub file_memory: Option<bool>,
+    pub record_memory: Option<bool>,
+    pub web: Option<bool>,
+    pub media: Option<bool>,
+    pub codeact: Option<bool>,
+    pub documents: Option<bool>,
+    pub user_interaction: Option<bool>,
+    pub detect_loops: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactionConfig {
+    pub enabled: bool,
+    pub background: bool,
+    pub model: Option<String>,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            background: true,
+            model: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordMemoryConfig {
+    pub endpoint: String,
+    pub auth: SecretRef,
+    #[serde(default)]
+    pub backend: Mem0BackendConfig,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mem0BackendConfig {
+    #[default]
+    Platform,
+    Oss,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebConfig {
+    pub enabled: bool,
+    pub search: Option<WebSearchConfig>,
+}
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            search: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WebSearchConfig {
+    Tavily { auth: SecretRef },
+    Brave { auth: SecretRef },
+    Exa { auth: SecretRef },
+    Searxng { endpoint: Url },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MediaConfig {
+    pub enabled: bool,
+    pub understanding_model: Option<String>,
+}
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            understanding_model: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecurityConfig {
+    pub shell_review: ShellReviewConfig,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShellReviewConfig {
+    pub enabled: bool,
+    pub model: Option<String>,
+    pub threshold: Option<ReviewThreshold>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewThreshold {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PricingConfig {
+    pub auto_refresh: bool,
+    pub overrides: BTreeMap<String, Vec<PricingRuleFamily>>,
+}
+impl Default for PricingConfig {
+    fn default() -> Self {
+        Self {
+            auto_refresh: true,
+            overrides: BTreeMap::new(),
+        }
+    }
+}
+impl PricingConfig {
+    pub fn overlay(&self) -> anyhow::Result<owlagent::prices::PriceOverlay> {
+        use anyhow::Context as _;
+        use owlagent::prices::{PriceKey, PriceOverlay};
+        let mut overlay = PriceOverlay::default();
+        for (route, rules) in &self.overrides {
+            let (provider, model) = route
+                .split_once('/')
+                .context("expected pricing provider/model key")?;
+            overlay.set(PriceKey::new(provider, model), rules.clone())?;
+        }
+        Ok(overlay)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebUiConfig {
+    pub allowed_origins: Vec<String>,
+}

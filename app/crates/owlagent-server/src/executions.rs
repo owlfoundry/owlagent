@@ -68,17 +68,22 @@ impl ExecutionRecordHead for Db {
 pub async fn open(
     db: Db,
     store: Arc<dyn StateBlobStore>,
-) -> Result<Arc<LocalToolExecutionRuntime>> {
-    let records = Arc::new(BlobBackedExecutionRecordStore::new(store, Arc::new(db)));
+    instance: String,
+) -> Result<Arc<crate::mcp::supervision::Runtime>> {
+    let records = Arc::new(BlobBackedExecutionRecordStore::new(
+        store,
+        Arc::new(db.clone()),
+    ));
+    let local = LocalToolExecutionRuntime::open(
+        records,
+        LocalExecutionLimits::default(),
+        Arc::new(|i, _, _| i.principal == "owner"),
+        Arc::new(|_, _| None),
+    )
+    .await
+    .map_err(|_| fail(Code::INTERNAL_SERVER_ERROR))?;
     Ok(Arc::new(
-        LocalToolExecutionRuntime::open(
-            records,
-            LocalExecutionLimits::default(),
-            Arc::new(|i, _, _| i.principal == "owner"),
-            Arc::new(|_, _| None),
-        )
-        .await
-        .map_err(|_| fail(Code::INTERNAL_SERVER_ERROR))?,
+        crate::mcp::supervision::Runtime::new(local, db, instance).await?,
     ))
 }
 async fn caller(app: &Shared, id: String) -> Result<RunIdentity> {
@@ -236,17 +241,18 @@ pub fn retain(
         let kind = if matches!(entry.admission.owner, EffectOwner::External { .. }) {
             "external_question"
         } else {
-            match target.map(|v| v.surface.as_str()) {
-                Some("shell" | "shell_exec") => "shell",
-                Some("mcp" | "mcp_task") => "mcp_task",
-                Some("codeact") => "codeact",
+            match target.map(|v| (v.provider.as_deref(), v.surface.as_str())) {
+                Some((Some("mcp"), _)) => "mcp_task",
+                Some((_, "shell" | "shell_exec")) => "shell",
+                Some((_, "codeact")) => "codeact",
                 _ => "tool",
             }
         };
         let status = json!(entry.owner);
         tx.execute("INSERT INTO retained_executions(execution_id,thread_id,origin_run_id,kind,status,target_json,updated_at)
             VALUES(?,?,?,?,?,?,?) ON CONFLICT(execution_id) DO UPDATE SET status=excluded.status,
-            target_json=excluded.target_json,updated_at=excluded.updated_at WHERE thread_id=excluded.thread_id",
+            target_json=excluded.target_json,updated_at=excluded.updated_at WHERE thread_id=excluded.thread_id
+            AND json_extract(retained_executions.target_json,'$.association') IS NULL",
             params![exec.as_str(),id,entry.producing_run.as_str(),kind,status.as_str(),serde_json::to_string(&target)?,crate::now()?])?;
     }
     Ok(())

@@ -1,8 +1,12 @@
 //! Single-owner application daemon.
+mod acp;
+mod acp_approval;
+mod acp_bridge;
 mod browser;
 mod checkpoint;
 pub mod codeact;
 mod config;
+pub use config::validate_file as validate_configuration;
 mod credentials;
 mod db;
 mod display;
@@ -11,10 +15,18 @@ mod envd;
 mod executions;
 mod files;
 mod http;
+mod mcp;
 pub mod migrations;
+mod native;
+mod native_documents;
+mod native_objects;
+mod native_review;
+mod native_usage;
+mod native_web;
 mod realtime;
 mod runs;
 mod sources;
+mod subagents;
 #[cfg(test)]
 mod tests;
 mod threads;
@@ -174,6 +186,10 @@ fn discovery(addr: SocketAddr, child: bool, key: Option<&str>) -> Result<(Status
     Ok((status, runtime))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "construct the daemon and drain its resources in startup order"
+)]
 async fn listen(
     options: Options,
     db: db::Db,
@@ -204,15 +220,30 @@ async fn listen(
     let path = root.join("runtime.json");
     let workers = Arc::new(SubprocessCodeActRuntime::new(worker));
     let hub = Arc::new(realtime::LiveThreadHub::new(status.instance_id.clone()));
-    let executions = executions::open(db.clone(), blobs.clone()).await?;
+    let executions =
+        executions::open(db.clone(), blobs.clone(), status.instance_id.clone()).await?;
     let credentials = open(&root)?;
+    files::private_dir(&root.join("cache"))?;
+    let overlay = config.borrow().price_overlay.clone();
+    let prices = owlagent::PriceCache::builder()
+        .disk(root.join("cache/prices-v3.json"))
+        .overlay(overlay)
+        .open()
+        .await?;
+    let refresh = prices.clone();
     let mut changes = config.clone();
     let notifications = hub.clone();
     let closing = stop.clone();
     let notifier = tokio::spawn(async move {
         loop {
+            let auto_refresh = {
+                let current = changes.borrow_and_update();
+                let _ = refresh.set_overlay(current.price_overlay.clone());
+                current.resolved.root.pricing.auto_refresh
+            };
             tokio::select! {
                 () = closing.cancelled() => break,
+                () = refresh.run_until(closing.clone()), if auto_refresh && !cfg!(test) => break,
                 res = changes.changed() => {
                     if res.is_err() { break; }
                     notifications.invalidate("config", "current");
@@ -225,12 +256,17 @@ async fn listen(
         sources,
         hub,
         credentials,
+        prices,
         blobs,
+        objects: native_objects::ObjectCatalogs::default(),
         workers: workers.clone(),
         executions: executions.clone(),
         envd: envd::LocalEnvdManager::default(),
         browsers: browser::BrowserRegistry::default(),
         runs: runs::RunSupervisor::default(),
+        acp: acp::AcpSessionPool::default(),
+        mcp: mcp::McpManager::default(),
+        interactions: mcp::interactions::McpInteractionBroker::default(),
         tasks: tokio_util::task::TaskTracker::new(),
         db,
         config,
@@ -241,6 +277,7 @@ async fn listen(
     let result = async {
         runs::recover(&app).await?;
         files::publish(&path, &serde_json::to_vec(&runtime)?)?;
+        app.tasks.spawn(acp::AcpSessionPool::maintain(app.clone()));
         if let Some(tx) = ready {
             let _ = tx.send(addr);
         }

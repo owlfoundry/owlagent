@@ -3,8 +3,10 @@
 use super::Client;
 use anyhow::{Result, ensure};
 use owlagent_protocol::{
-    Accounts, Approval, Callback, ConfigPatch, ConfigStatus, DisplayPage, DisplayWindow,
-    EnvdStatus, HeadFence, KeyInput, Login, LoginChallenge, LoginStatus, MetadataPatch, Project,
+    Account, AccountPatch, Accounts, AcpOptions, AcpOptionsUpdate, AcpPresetStatus, AcpProbe,
+    Approval, Callback, ConfigPatch, ConfigStatus, DisplayPage, DisplayWindow, EnvdStatus,
+    HeadFence, InteractionResponse, KeyInput, Login, LoginChallenge, LoginStatus, McpOAuthLogin,
+    McpProbe, McpServer, McpTrustRequest, MetadataPatch, ModelDiscovery, ModelRequest, Project,
     ResolveCwd, Run, Selectors, StartRun, Steer, SteeringReceipt, Thread,
 };
 use reqwest::{Method, RequestBuilder, Url};
@@ -50,6 +52,97 @@ impl Client {
     }
     pub async fn selectors(&self) -> Result<Selectors> {
         read(self.endpoint(Method::GET, &["selectors"])?).await
+    }
+    pub async fn project_selectors(&self, project_id: &str) -> Result<Selectors> {
+        read(
+            self.endpoint(Method::GET, &["selectors"])?
+                .query(&[("project_id", project_id)]),
+        )
+        .await
+    }
+    pub async fn discover_models(&self, provider: &str) -> Result<ModelDiscovery> {
+        read(
+            self.endpoint(Method::POST, &["models", "discover"])?
+                .json(&ModelRequest {
+                    provider_id: Some(provider.into()),
+                    model_spec: None,
+                }),
+        )
+        .await
+    }
+    pub async fn acp_presets(&self) -> Result<Vec<AcpPresetStatus>> {
+        read(self.endpoint(Method::GET, &["acp", "presets"])?).await
+    }
+    pub async fn probe_agent(&self, id: &str) -> Result<AcpProbe> {
+        read(self.endpoint(Method::POST, &["agents", id, "acp", "probe"])?).await
+    }
+    pub async fn acp_options(&self, thread: &str) -> Result<AcpOptions> {
+        read(self.endpoint(Method::GET, &["threads", thread, "acp", "options"])?).await
+    }
+    pub async fn update_acp_options(
+        &self,
+        thread: &str,
+        update: &AcpOptionsUpdate,
+    ) -> Result<AcpOptions> {
+        read(
+            self.endpoint(Method::PUT, &["threads", thread, "acp", "options"])?
+                .json(update),
+        )
+        .await
+    }
+    pub async fn mcp_servers(&self, project: Option<&str>) -> Result<Vec<McpServer>> {
+        let mut request = self.endpoint(Method::GET, &["mcp"])?;
+        if let Some(project) = project {
+            request = request.query(&[("project_id", project)]);
+        }
+        read(request).await
+    }
+    pub async fn probe_mcp(&self, id: &str, project: Option<&str>) -> Result<McpProbe> {
+        let mut request = self.endpoint(Method::POST, &["mcp", id, "probe"])?;
+        if let Some(project) = project {
+            request = request.query(&[("project_id", project)]);
+        }
+        read(request).await
+    }
+    pub async fn mcp_login(&self, id: &str, input: &McpOAuthLogin) -> Result<LoginChallenge> {
+        read(
+            self.endpoint(Method::POST, &["mcp", id, "oauth", "login"])?
+                .json(input),
+        )
+        .await
+    }
+    pub async fn mcp_logout(&self, id: &str) -> Result<()> {
+        submit(self.endpoint(Method::DELETE, &["mcp", id, "oauth"])?).await
+    }
+    pub async fn trust_mcp(
+        &self,
+        project: &str,
+        id: &str,
+        request: &McpTrustRequest,
+    ) -> Result<()> {
+        submit(
+            self.endpoint(Method::POST, &["projects", project, "mcp", id, "trust"])?
+                .json(request),
+        )
+        .await
+    }
+    pub async fn revoke_mcp_trust(&self, project: &str, id: &str) -> Result<()> {
+        submit(self.endpoint(Method::DELETE, &["projects", project, "mcp", id, "trust"])?).await
+    }
+    pub async fn respond_to_interaction(
+        &self,
+        thread: &str,
+        id: &str,
+        response: &InteractionResponse,
+    ) -> Result<()> {
+        submit(
+            self.endpoint(
+                Method::POST,
+                &["threads", thread, "interactions", id, "respond"],
+            )?
+            .json(response),
+        )
+        .await
     }
     pub async fn config_status(&self) -> Result<ConfigStatus> {
         read(self.endpoint(Method::GET, &["config", "status"])?).await
@@ -145,8 +238,18 @@ impl Client {
     pub async fn approve(&self, run: &Run, approval: &Approval) -> Result<Run> {
         read(self.operation(run, "approvals")?.json(approval)).await
     }
+    pub async fn patch_account(&self, id: &str, patch: AccountPatch) -> Result<Account> {
+        read(
+            self.endpoint(Method::PATCH, &["auth", "accounts", id])?
+                .json(&patch),
+        )
+        .await
+    }
     pub async fn accounts(&self) -> Result<Accounts> {
         read(self.endpoint(Method::GET, &["auth", "accounts"])?).await
+    }
+    pub async fn import_account(&self, provider: &str) -> Result<Account> {
+        read(self.endpoint(Method::POST, &["auth", "import", provider])?).await
     }
     pub async fn login_start(&self, provider: &str, login: &Login) -> Result<LoginChallenge> {
         read(

@@ -115,12 +115,12 @@ impl Account {
             state: Arc::new(Mutex::new(record)),
         })
     }
-    pub fn create(
+    pub fn prepare(
         path: PathBuf,
         set: &CredentialSet,
         id_token: Option<String>,
         client_secret: Option<String>,
-    ) -> Result<Self> {
+    ) -> Self {
         let guard = protect_local_files([path.clone()]);
         let record = Record {
             grant: set.into(),
@@ -131,12 +131,20 @@ impl Account {
             id_token,
             client_secret,
         };
-        write(&path, &record)?;
-        Ok(Self {
+        Self {
             path,
             _guard: guard,
             state: Arc::new(Mutex::new(record)),
-        })
+        }
+    }
+    pub fn publish(&self, predecessor: Option<&Self>) -> Result<()> {
+        let mut old = predecessor.map(|a| a.state.lock().unwrap());
+        write(&self.path, &*self.state.lock().unwrap())?;
+        if let Some(record) = old.as_mut() {
+            // Fence a stale rotation owner before releasing the account lock.
+            record.retired = true;
+        }
+        Ok(())
     }
     pub fn scope(&self) -> CredentialScope {
         self.state.lock().unwrap().grant.scope()

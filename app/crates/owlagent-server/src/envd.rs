@@ -126,7 +126,7 @@ impl LocalEnvdManager {
         t: &Thread,
     ) -> Result<Option<MountCatalog>> {
         let profile = t.config.environment_profile_id.as_str();
-        let tree = &config.tree;
+        let root = &config.resolved.root;
         if matches!(profile, "local" | "default") {
             let roots = match &t.project_id {
                 Some(id) => config
@@ -143,49 +143,46 @@ impl LocalEnvdManager {
         let (device, settings) = if profile == "envd" {
             (
                 self.local.lock().await.as_ref().map(|l| l.device.clone()),
-                tree.get("root").map(|r| &r["envd"]),
+                root.envd.as_ref().map(|config| &config.mount),
             )
         } else {
-            (
-                self.remote
-                    .lock()
-                    .unwrap()
-                    .get(profile)
-                    .map(|(_, d)| d.clone()),
-                tree.get(&format!("devices/{profile}")),
-            )
+            let settings = root
+                .devices
+                .get(profile)
+                .ok_or_else(|| fail(Code::CONFLICT))?;
+            let remote = self.remote.lock().unwrap();
+            let device = remote.get(profile).map(|(_, device)| device.clone());
+            if let Some(device) = &device {
+                let actual = device.identity();
+                require(
+                    settings.device_id.as_deref().unwrap_or(profile) == actual.id
+                        && settings.generation == actual.generation,
+                    Code::CONFLICT,
+                )?;
+            }
+            (device, Some(&settings.mount))
         };
         let device = device.ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
         let settings = settings.ok_or_else(|| fail(Code::CONFLICT))?;
-        if profile != "envd" {
-            let actual = device.identity();
-            require(
-                settings["transport"] == "reverse_ws"
-                    && settings["device_id"].as_str().unwrap_or(profile) == actual.id
-                    && settings["generation"].as_u64() == Some(actual.generation.get()),
-                Code::CONFLICT,
-            )?;
-        }
         Self::remote_mount(db, t, device, settings)
     }
     fn remote_mount(
         db: Db,
         t: &Thread,
         device: Device,
-        settings: &Value,
+        settings: &crate::config::DeviceMountConfig,
     ) -> Result<Option<MountCatalog>> {
         let profile = &t.config.environment_profile_id;
-        let configuration = settings
-            .get("configuration")
-            .cloned()
-            .unwrap_or_else(|| json!({"commands":false}));
         let policy = SessionPolicy {
-            configuration,
-            path_style: settings["path_style"].as_str().unwrap_or("").into(),
+            configuration: settings.configuration.clone(),
+            path_style: settings
+                .path_style
+                .map_or("", |style| style.as_str())
+                .into(),
             required_methods: vec![],
             check: Arc::new(|_| true),
         };
-        let root = settings["root"].as_str().unwrap_or("");
+        let root = &settings.root;
         let style = if policy.path_style == "windows" {
             PathStyle::Windows
         } else {
@@ -212,7 +209,7 @@ impl LocalEnvdManager {
         let descriptor = EnvironmentDescriptor {
             target,
             style,
-            root: root.into(),
+            root: root.clone(),
             cwd: String::new(),
             actions: [
                 Action::Read,
@@ -235,7 +232,7 @@ impl LocalEnvdManager {
         let config = EnvdConfig {
             descriptor,
             policy,
-            shell_profile: settings["shell_profile"].as_str().map(str::to_owned),
+            shell_profile: settings.shell_profile.clone(),
         };
         let source = EnvdEnvironmentSource::new(
             config,
@@ -401,21 +398,20 @@ async fn status(State(app): State<Shared>) -> ApiResult<Json<Value>> {
 async fn start(State(app): State<Shared>) -> ApiResult<Json<Value>> {
     let mut slot = app.envd.local.lock().await;
     require(slot.is_none(), Code::CONFLICT)?;
-    let tree = app.config.borrow().tree.clone();
-    let envd = &tree.get("root").ok_or_else(|| fail(Code::BAD_REQUEST))?["envd"];
-    let program = envd["binary"]
-        .as_str()
+    let configuration = app.config.borrow().resolved.clone();
+    let envd = configuration
+        .root
+        .envd
+        .as_ref()
         .ok_or_else(|| fail(Code::BAD_REQUEST))?;
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(&envd.binary);
     cmd.env_clear();
     #[cfg(windows)]
     if let Some(root) = std::env::var_os("SystemRoot") {
         cmd.env("SystemRoot", root);
     }
-    if let Some(args) = envd["args"].as_array() {
-        for arg in args {
-            cmd.arg(arg.as_str().ok_or_else(|| fail(Code::BAD_REQUEST))?);
-        }
+    if let Some(args) = &envd.args {
+        cmd.args(args);
     } else {
         cmd.arg("stdio");
     }
@@ -457,19 +453,10 @@ fn device_identity(app: &Shared, request: &Request) -> ApiResult<(String, Device
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or_else(|| fail(Code::UNAUTHORIZED))?;
-    let tree = app.config.borrow().tree.clone();
+    let configuration = app.config.borrow();
     let mut selected = None;
-    for (name, v) in tree.iter() {
-        let Some(name) = name.strip_prefix("devices/") else {
-            continue;
-        };
-        if v["transport"] != "reverse_ws" {
-            continue;
-        }
-        let Some(r) = v["credential_ref"].as_str() else {
-            continue;
-        };
-        if let Ok(key) = app.credentials.key(r)
+    for (name, device) in &configuration.resolved.root.devices {
+        if let Ok(key) = app.credentials.key(&device.credential_ref)
             && bool::from(
                 hash(key.as_bytes())
                     .as_bytes()
@@ -478,13 +465,10 @@ fn device_identity(app: &Shared, request: &Request) -> ApiResult<(String, Device
         {
             require(selected.is_none(), Code::CONFLICT)?;
             selected = Some((
-                name.to_owned(),
+                name.clone(),
                 DeviceIdentity {
-                    id: v["device_id"].as_str().unwrap_or(name).into(),
-                    generation: v["generation"]
-                        .as_u64()
-                        .and_then(std::num::NonZeroU64::new)
-                        .ok_or_else(|| fail(Code::BAD_REQUEST))?,
+                    id: device.device_id.clone().unwrap_or_else(|| name.clone()),
+                    generation: device.generation,
                 },
             ));
         }

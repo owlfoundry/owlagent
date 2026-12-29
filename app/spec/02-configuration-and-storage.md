@@ -1,8 +1,12 @@
 # Configuration and storage
 
-`owlagent.yaml`, optional `AGENTS.md` and sibling resource files describe desired configuration. YAML directories are `models`, `subscription_groups`, `agents`, `acp_agents`, `projects` and `devices`. `mcp` also accepts JSON; `subagents` contains Markdown and `skills/<name>/SKILL.md` describes a global skill. Resource IDs come from filenames. Projects declare ordered `roots`. Agents refer to models and subagents by ID.
+`owlagent.yaml` is the primary typed configuration. Its sections include `defaults`, `providers`, `models`, `agents`, `mcp`, `projects`, `devices`, `capabilities`, `security`, `pricing` and `webui`. An optional sibling `AGENTS.md` supplies global instructions. Split `providers/`, `agents/`, `mcp/`, `projects/` and `devices/` files into YAML when useful; IDs come from filenames. Agent Markdown uses YAML front matter and a body of instructions. MCP JSON or YAML may also contain an `mcpServers` map whose entries supply their own IDs. `skills/<name>/SKILL.md` describes a global skill. Model presets live in the root `models` map. There are no separate model, subscription-pool, ACP-agent or subagent directories.
 
-Read the tree twice around validation. Reject invalid mappings, duplicate IDs, malformed WebUI origins, invalid roots, unknown model or subagent references and cyclic delegation. A debounced watcher retries on edits. If native watch registration fails, the daemon reports the error and rechecks configuration sources every two seconds. Write the normalized snapshot to `cas/generations/<sha256>.json` before selecting it in a transaction. Broken edits expose diagnostics at `/api/v1/config/status` and retain the prior accepted generation, including across restart. Credentials belong in [private files](03-oauth-and-credential-stores.md); use references in resources.
+Projects declare ordered roots. A model selection is either `<provider>/<model>` or a preset with a `route` in that form. The provider prefix selects a typed API route or subscription pool. Implicit providers are `openai`, `anthropic`, `google`, `openrouter`, `codex`, `chatgpt`, `copilot`, `grok` and `google_ai_plan`; a configured provider with the same ID replaces the implicit entry. Model profiles combine deterministic family inference with explicit capability overrides. Price refresh updates `cache/prices-v3.json` asynchronously; configured pricing overlays participate in normal configuration reload.
+
+An Agent has a `native` or `acp` runtime. A command or ACP preset implies `acp` when no runtime is declared. Native subagents refer to entries in the same Agent catalog. The implicit `default` and built-in `explorer`, `executor` and `code-reviewer` fill absent definitions according to `defaults.builtin_subagents`.
+
+Read the tree twice around validation. Reject unknown typed fields, duplicate IDs across inline and split declarations, inline secrets, malformed WebUI origins, invalid roots, unknown model or subagent references and cyclic delegation. A debounced watcher retries on edits. If native watch registration fails, the daemon reports the error and rechecks configuration sources every two seconds. Write the normalized snapshot to `cas/generations/<sha256>.json` before selecting it in a transaction. Broken edits expose diagnostics at `/api/v1/config/status` and retain the prior accepted generation, including across restart. Credentials belong in [private files](03-oauth-and-credential-stores.md); use references in resources.
 
 ```mermaid
 flowchart LR
@@ -13,15 +17,22 @@ flowchart LR
     Head --> Consumers
 ```
 
+## Native capabilities
+
+The implicit Native Agent enables Working State, handoff, context management, runtime and file context, workspace outline, skills, file memory, web, media, CodeAct, user interaction and loop detection. Global and Project settings determine its sources; Native Agents can opt out. File memory separates global and Project stores. Record memory requires a configured Mem0 service. Tool permissions apply before dispatch, and `security.shell_review` can require shell review. Native web and media access use the configured network policy; a separate configured media-understanding model receives attachments only through its disclosure binding.
+
+The SDK document tools read authorized bytes from local files or published objects. Conversion is local and bounded. `pdf_convert` extracts standard single-byte text from unencrypted PDF files with classic cross-reference tables. `office_to_markdown` extracts text from DOCX and PPTX packages. These tools do not perform OCR or fetch embedded resources. Models whose profiles support the attachment type can still receive original authorized bytes directly.
+
 ## Durable authority
 
 The [migration directory](../crates/owlagent-server/migrations) groups the baseline by configuration and Threads, Runs and recovery, environments and executions, and display and streaming. Use bundled SQLite in WAL mode, one writer thread with immediate transactions and four read-only connections. No transaction crosses an await.
 
 - `threads` owns metadata, lineage and selected checkpoint cuts. `thread_configs` has a separate version for sticky choices. Create both rows atomically. Root navigation orders by touch time and ID.
-- `runs` owns segment, writer epoch, composition, checkpoint and approval revisions. `retained_executions` preserves cancellable work; `envd_sessions` fences attachment by owner epoch. `restart_handoffs` separates watching, ready and consumed recovery batches.
+- `runs` owns segment, writer epoch, composition, checkpoint and approval revisions. `acp_sessions` binds peer session IDs and option revisions to Threads and launch configurations. Asynchronous subagent admissions bind a parent call to a real child Thread, Run, definition and any predecessor execution. Inline admissions fence reuse by parent Run, call and selected cut.
+- `retained_executions` indexes SDK execution identity and records supervised MCP task observations. The SDK execution head remains the authority for live ownership and results. `pending_interactions` holds presentation and expiry, not answers. `envd_sessions` fences attachment by owner epoch. `restart_handoffs` separates watching, ready and consumed recovery batches.
 - `display_runs`, `display_pages` and `display_journal` own projection heads, immutable 64-item page references and replay positions. `composer_drafts` owns revisioned text and attachment IDs.
 
-Private checkpoint payloads live under `blobs/` in the SDK state store. Objects, memory, Thread files and content-addressed snapshots have separate namespaces. Register `state.db` and its WAL, SHM and journal names, `runtime.json`, credential files and blob files with Direct Local before exposing reads. The SDK guards exact names and Unix file identities, not directory prefixes. Enumerate existing private files and register future names before publication; shell execution remains a separate authority. Keep guards until native handles close.
+Private checkpoint payloads live under `blobs/` in the SDK state store. Objects, memory, Thread files and content-addressed snapshots have separate namespaces. Direct Local protects `auth/`, `blobs/`, `memory/`, `objects/` and `cas/` recursively, including later files. It also protects `state.db`, its WAL, SHM and journal names, and `runtime.json` as files. Shell execution remains a separate authority.
 
 ## Migration history
 

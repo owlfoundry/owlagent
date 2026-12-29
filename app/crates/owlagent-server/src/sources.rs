@@ -11,9 +11,11 @@ use axum::{
     http::StatusCode as Code,
     routing::{get, post},
 };
-use owlagent_protocol::{Project, PutSource, ResolveCwd, Source};
+use owlagent_protocol::{
+    AgentRuntime, AgentSummary, ModelPresetSummary, Project, ProviderSummary, PutSource,
+    ResolveCwd, Selectors, Source,
+};
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path as FsPath, PathBuf},
@@ -25,36 +27,74 @@ pub fn routes() -> Router<Shared> {
         .route("/projects/resolve-cwd", post(resolve))
         .route("/selectors", get(selectors))
 }
-async fn selectors(State(app): State<Shared>) -> Json<Value> {
-    let c = app.config.borrow();
-    let ids = |prefix: &str| {
-        c.tree
-            .keys()
-            .filter_map(|s| s.strip_prefix(prefix))
-            .collect::<Vec<_>>()
-    };
-    let agent_models: std::collections::BTreeMap<_, _> = ids("agents/")
-        .into_iter()
-        .map(|id| (id, c.default_model(id)))
-        .collect();
-    let model_names: std::collections::BTreeMap<_, _> = ids("models/")
-        .into_iter()
-        .filter_map(|id| {
-            let model = &c.tree[&format!("models/{id}")];
-            let name = model["model"]
-                .as_str()
-                .or_else(|| model["model_id"].as_str())?;
-            Some((id, name))
-        })
-        .collect();
-    Json(json!({
-        "model_names":model_names,
-        "default_model_id": c.default_model("default"), "agent_models": agent_models,
-        "default_environment_profile_id": "default",
-        "projects": c.projects, "agents": ids("agents/"), "models": ids("models/"),
-        "mcp": ids("mcp/"), "devices": ids("devices/"),
-        "subscription_groups": ids("subscription_groups/"),
-        "environment_profiles": ["default", "local", "envd"], "browsers": app.browsers.keys(),
+#[derive(Deserialize)]
+struct SelectorScope {
+    project_id: Option<String>,
+}
+
+async fn selectors(
+    State(app): State<Shared>,
+    Query(scope): Query<SelectorScope>,
+) -> ApiResult<Json<Selectors>> {
+    let c = app.config.borrow().clone();
+    let root = &c.resolved.root;
+    let project_id = scope.project_id.or_else(|| root.defaults.project.clone());
+    let project = project_id.as_ref().and_then(|id| root.projects.get(id));
+    let default_agent = project
+        .and_then(|p| p.agent.as_deref())
+        .unwrap_or(&root.defaults.agent);
+    let default_model_id =
+        (root.agents[default_agent].runtime() == AgentRuntime::Native).then(|| {
+            project
+                .and_then(|p| p.model.clone())
+                .unwrap_or_else(|| c.default_model(default_agent).to_owned())
+        });
+    let mcp_servers = crate::mcp::summaries(&app, &c, project_id, true).await?;
+    Ok(Json(Selectors {
+        default_model_id,
+        default_environment_profile_id: Some(
+            project
+                .and_then(|p| p.environment_profile.as_ref())
+                .unwrap_or(&root.defaults.environment_profile)
+                .clone(),
+        ),
+        projects: c.projects.clone(),
+        agents: root
+            .agents
+            .iter()
+            .map(|(id, agent)| AgentSummary {
+                id: id.clone(),
+                name: agent.name.clone().unwrap_or_else(|| id.clone()),
+                runtime: agent.runtime(),
+                default_model: (agent.runtime() == AgentRuntime::Native)
+                    .then(|| c.default_model(id).to_owned()),
+                preset: agent.preset,
+            })
+            .collect(),
+        providers: root
+            .providers
+            .iter()
+            .map(|(id, config)| ProviderSummary {
+                id: id.clone(),
+                ready: app.credentials.provider_ready(id, config),
+            })
+            .collect(),
+        model_presets: root
+            .models
+            .iter()
+            .map(|(id, model)| ModelPresetSummary {
+                id: id.clone(),
+                name: model
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| model.route.clone()),
+                route: model.route.clone(),
+            })
+            .collect(),
+        mcp_servers,
+        devices: root.devices.keys().cloned().collect(),
+        environment_profiles: ["default", "local", "envd"].map(String::from).to_vec(),
+        browsers: app.browsers.keys().into_iter().map(String::from).collect(),
     }))
 }
 async fn resolve(State(app): State<Shared>, Json(r): Json<ResolveCwd>) -> Json<Option<Project>> {
@@ -81,18 +121,7 @@ fn path(config: &FsPath, relative: &str) -> Result<PathBuf> {
     let ok = match parts.as_slice() {
         ["owlagent.yaml"] => return Ok(config.into()),
         ["AGENTS.md"] | ["skills", _, "SKILL.md"] => true,
-        ["subagents", p] => ext(p) == Some("md"),
-        ["mcp", p] if ext(p) == Some("json") => true,
-        [
-            "models"
-            | "agents"
-            | "projects"
-            | "devices"
-            | "acp_agents"
-            | "mcp"
-            | "subscription_groups",
-            p,
-        ] => matches!(ext(p), Some("yaml" | "yml")),
+        [kind, name] => crate::config::source_extension(kind, ext(name)),
         _ => false,
     };
     require(ok, Code::BAD_REQUEST)?;
@@ -134,7 +163,7 @@ async fn edit(app: Shared, key: String, edit: Edit) -> ApiResult<Source> {
         }
         let content = match edit {
             Edit::Put(p) => {
-                crate::config::text_source(&dest, &p.content)
+                crate::config::text_source(&key, &dest, &p.content)
                     .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
                 fs::create_dir_all(dest.parent().context("parent")?)?;
                 files::publish(&dest, p.content.as_bytes())?;
@@ -142,7 +171,7 @@ async fn edit(app: Shared, key: String, edit: Edit) -> ApiResult<Source> {
             }
             Edit::Read => {
                 let text = old.ok_or_else(|| fail(Code::NOT_FOUND))?;
-                crate::config::text_source(&dest, &text)
+                crate::config::text_source(&key, &dest, &text)
                     .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
                 text
             }

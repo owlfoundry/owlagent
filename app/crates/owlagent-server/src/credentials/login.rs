@@ -66,7 +66,15 @@ impl SignedIn {
 fn challenge(d: &DeviceChallenge) -> Value {
     json!({"user_code":d.user_code,"verification_uri":d.verification_uri,"verification_uri_complete":d.verification_uri_complete})
 }
-const SCOPES: &[&str] = &["openid", "profile", "email", "offline_access"];
+const GROK_CLIENT: &str = "b1a00492-073a-47ea-816f-4c329264a828";
+const SCOPES: &[&str] = &[
+    "openid",
+    "profile",
+    "email",
+    "offline_access",
+    "api:access",
+    "grok-cli:access",
+];
 impl Flow {
     async fn begin(c: &CredentialRegistry, p: &str, l: &Login) -> Result<Self> {
         let client = c.client.clone();
@@ -80,8 +88,13 @@ impl Flow {
                     GitHubCopilotDeviceFlow::start(client, "Ov23ctDVkRmgkPke0Mmm").await?,
                 )),
                 GROK => Ok(Self::DeviceGrok(
-                    GrokDeviceAuthorizationFlow::start(client, "https://auth.x.ai", id()?, SCOPES)
-                        .await?,
+                    GrokDeviceAuthorizationFlow::start(
+                        client,
+                        "https://auth.x.ai",
+                        l.client_id.as_deref().unwrap_or(GROK_CLIENT),
+                        SCOPES,
+                    )
+                    .await?,
                 )),
                 _ => Err(invalid()),
             };
@@ -120,7 +133,7 @@ impl Flow {
                 GrokOAuthFlow::new(
                     client,
                     "https://auth.x.ai",
-                    id()?,
+                    l.client_id.as_deref().unwrap_or(GROK_CLIENT),
                     &format!("http://127.0.0.1:{port}/auth/callback"),
                     SCOPES,
                 )
@@ -232,36 +245,55 @@ impl Flow {
         }
     }
 }
+pub(crate) struct Ticket {
+    pub id: String,
+    pub expires: Instant,
+    pub paste: oneshot::Receiver<String>,
+}
+
+pub(crate) fn begin_session(c: &CredentialRegistry, accepts_paste: bool) -> Result<Ticket> {
+    let id = new_id("login");
+    let (tx, paste) = oneshot::channel();
+    let expires = Instant::now() + Duration::from_mins(15);
+    let mut sessions = c.sessions.lock().unwrap();
+    sessions.retain(|_, s| s.expires > Instant::now());
+    require(sessions.len() < 64, Code::TOO_MANY_REQUESTS)?;
+    sessions.insert(
+        id.clone(),
+        Session {
+            expires,
+            callback: accepts_paste.then_some(tx),
+            state: json!({"status":"pending"}),
+        },
+    );
+    Ok(Ticket { id, expires, paste })
+}
+
+pub(crate) fn finish_session(c: &CredentialRegistry, id: &str, state: Value) {
+    if let Some(s) = c.sessions.lock().unwrap().get_mut(id) {
+        s.callback = None;
+        s.state = state;
+    }
+}
+
 pub async fn start(
     State(app): State<Shared>,
     Path(provider): Path<String>,
     Json(l): Json<Login>,
 ) -> ApiResult<Json<Value>> {
     let c = &app.credentials;
-    let flow = Flow::begin(c, &provider, &l).await.map_err(|_| invalid())?;
+    let provider = owlagent_protocol::SubscriptionKind::from_name(&provider).ok_or_else(invalid)?;
+    let flow = Flow::begin(c, provider.storage_kind(), &l)
+        .await
+        .map_err(|_| invalid())?;
     let mut result = flow.public();
-    let id = new_id("login");
-    let (tx, rx) = oneshot::channel();
-    let expires = Instant::now() + Duration::from_mins(15);
-    {
-        let mut sessions = c.sessions.lock().unwrap();
-        sessions.retain(|_, s| s.expires > Instant::now());
-        require(sessions.len() < 64, Code::TOO_MANY_REQUESTS)?;
-        sessions.insert(
-            id.clone(),
-            Session {
-                expires,
-                callback: (l.flow != "device_code").then_some(tx),
-                state: json!({"status":"pending"}),
-            },
-        );
-    }
+    let Ticket { id, expires, paste } = begin_session(c, l.flow != "device_code")?;
     result["session_id"] = json!(id);
     result["expires_in"] = json!(900);
     let state = app.clone();
     app.tasks.spawn(async move {
         let c = &state.credentials;
-        let complete = flow.complete(&c.client, rx, l.flow == "loopback");
+        let complete = flow.complete(&c.client, paste, l.flow == "loopback");
         let grant = tokio::select! {
             () = state.stop.cancelled() => return,
             result = tokio::time::timeout_at(expires, complete) => result,
@@ -270,7 +302,14 @@ pub async fn start(
             let s = state.clone();
             tokio::task::spawn_blocking(move || {
                 s.credentials
-                    .install(&provider, &g.credentials, g.id_token, g.registration)
+                    .install(
+                        provider,
+                        &g.credentials,
+                        g.id_token,
+                        g.registration,
+                        owlagent_protocol::AccountOrigin::Native,
+                    )
+                    .map(|meta| meta.account_id)
             })
             .await
             .ok()
@@ -278,14 +317,15 @@ pub async fn start(
         } else {
             None
         };
-        if let Some(s) = c.sessions.lock().unwrap().get_mut(&id) {
-            s.callback = None;
-            s.state = if let Some(account) = result {
+        finish_session(
+            c,
+            &id,
+            if let Some(account) = result {
                 json!({"status":"complete","account_id":account})
             } else {
                 json!({"status":"failed"})
-            };
-        }
+            },
+        );
         state.hub.invalidate("account", &id);
     });
     Ok(Json(result))

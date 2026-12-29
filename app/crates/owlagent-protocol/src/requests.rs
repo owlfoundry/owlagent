@@ -1,14 +1,36 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use utoipa::ToSchema;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
 pub struct ThreadConfig {
+    #[serde(default)]
+    pub agent_runtime: AgentRuntime,
     pub agent_id: String,
     pub default_model_id: Option<String>,
     pub environment_profile_id: String,
     pub browser_bindings: Vec<String>,
+    pub mcp_servers: Option<Vec<String>>,
+    #[serde(default)]
+    pub acp_options: BTreeMap<String, AcpOptionValue>,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRuntime {
+    #[default]
+    Native,
+    Acp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum AcpOptionValue {
+    Select(String),
+    Boolean(bool),
+}
+
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MetadataPatch {
@@ -25,6 +47,7 @@ pub struct ConfigPatch {
     pub default_model_id: Option<String>,
     pub environment_profile_id: Option<String>,
     pub browser_bindings: Option<Vec<String>>,
+    pub mcp_servers: Option<Vec<String>>,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct HeadFence {
@@ -65,7 +88,7 @@ pub enum SteerMode {
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct Approval {
-    pub expected_cut_id: String,
+    pub expected_cut_id: Option<String>,
     pub expected_approval_revision: u64,
     pub decision: Decision,
 }
@@ -121,6 +144,16 @@ pub struct Login {
     pub client_secret_ref: Option<String>,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ModelRequest {
-    pub model_id: String,
+    pub provider_id: Option<String>,
+    #[serde(alias = "model_id")]
+    pub model_spec: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccountPatch {
+    pub label: Option<String>,
+    pub enabled: Option<bool>,
 }

@@ -451,8 +451,12 @@ fn immediate_http_results_and_late_context_responses_respect_focus() {
     assert_eq!(app.model(), "configured");
     app.index
         .selectors
-        .model_names
-        .insert("configured".into(), "actual-model".into());
+        .model_presets
+        .push(owlagent_protocol::ModelPresetSummary {
+            id: "configured".into(),
+            name: "actual-model".into(),
+            route: "openai/actual-model".into(),
+        });
     assert_eq!(app.model(), "actual-model");
     app.reduce(Action::Sent("one".into(), Some(run("one", "running"))))
         .unwrap();
@@ -569,4 +573,32 @@ fn inline_completion_releases_global_shortcuts() {
         app.picker.as_ref().map(|p| p.kind),
         Some(Kind::Threads)
     ));
+}
+
+#[test]
+fn mcp_elicitation_keeps_the_ordinary_draft_and_submits_the_exact_request() {
+    let mut app = sample();
+    app.reduce(Action::Paste("Existing draft".into())).unwrap();
+    app.reduce(Action::Frame(Frame::ApprovalState {
+        channel: "focus".into(), run_id: "run-one".into(), status: "running".into(),
+        latest_cut_id: None, approval_revision: 0, pending_approvals: vec![],
+        pending_interactions: vec![json!({"interaction_id":"interaction-original","message":"Choose a region","server_id":"fixture","prompt":{"kind":"form","schema":{"type":"object","properties":{"region":{"type":"string"}}}}})],
+    })).unwrap();
+    assert!(
+        app.reduce(Action::Key(KeyEvent::new(Key::Enter, Mod::NONE)))
+            .unwrap()
+            .is_empty()
+    );
+    app.reduce(Action::Paste(r#"{"region":"west"}"#.into()))
+        .unwrap();
+    let effects = app
+        .reduce(Action::Key(KeyEvent::new(Key::Enter, Mod::NONE)))
+        .unwrap();
+    let [Effect::Respond(thread, interaction, response)] = effects.as_slice() else {
+        panic!("Expected MCP response");
+    };
+    assert_eq!(thread, "one");
+    assert_eq!(interaction, "interaction-original");
+    assert_eq!(response.content, Some(json!({"region":"west"})));
+    assert_eq!(app.view.composer.text(), "Existing draft");
 }

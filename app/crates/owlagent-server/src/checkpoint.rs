@@ -64,7 +64,7 @@ fn failed() -> SafeFailure {
         "The current checkpoint or operation could not be verified.",
     )
 }
-fn receipt_insert(
+pub(crate) fn receipt_insert(
     tx: &Transaction,
     cut: &CheckpointCandidate,
     digest: &str,
@@ -665,9 +665,9 @@ pub async fn fork(
                 ],
             )?;
             tx.execute(
-                "INSERT INTO thread_configs SELECT ?, 1, project_id, agent_source_kind,
+                "INSERT INTO thread_configs SELECT ?, 1, project_id, agent_runtime,
                  agent_id, default_model_id, environment_profile_id, working_directory_mode,
-                 mounts_json, mcp_servers_json, browser_bindings_json
+                 mounts_json, mcp_servers_json, acp_options_json, browser_bindings_json
                  FROM thread_configs
                  WHERE thread_id=?",
                 [dest, &id],

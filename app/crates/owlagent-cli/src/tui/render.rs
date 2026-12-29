@@ -28,6 +28,10 @@ fn middle(area: Rect, width: u16) -> Rect {
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "render the composed terminal viewport and preserve public layout seams"
+)]
 pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
     let area = frame.area();
     let mut map = Viewport {
@@ -52,7 +56,17 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
         area.height,
     );
     let width = usize::from(body.width);
-    let (lines, (cx, cy)) = app.view.composer.rows(width.saturating_sub(2));
+    let interaction = app
+        .view
+        .interactions
+        .first()
+        .filter(|_| app.view.approvals.is_empty());
+    let editor = if interaction.is_some() {
+        &app.view.interaction_response
+    } else {
+        &app.view.composer
+    };
+    let (lines, (cx, cy)) = editor.rows(width.saturating_sub(2));
     let h = n(lines.len()).min(6).min(area.height / 3);
     let offset = (n(cy) + 1).saturating_sub(h);
     let input_y = area.height.saturating_sub(2 + h);
@@ -61,6 +75,44 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
     let mut above = divider;
     if !app.view.approvals.is_empty() {
         above = approval(frame, app, body, above, &mut map);
+    } else if let Some(interaction) = interaction {
+        above = above.saturating_sub(3);
+        let message = interaction["message"].as_str().unwrap_or("");
+        let server = interaction["server_id"].as_str().unwrap_or("MCP");
+        let safe_line = |s: &str| {
+            clip(
+                &s.chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect::<String>(),
+                width,
+            )
+        };
+        frame.render_widget(
+            Line::from(safe_line(&format!("{server} · {message}")).yellow()),
+            row(body, above),
+        );
+        let prompt = &interaction["prompt"];
+        let detail = if prompt["kind"] == "form" {
+            let fields = prompt["schema"]["properties"]
+                .as_object()
+                .map_or_default(|keys| {
+                    keys.iter()
+                        .map(|(k, v)| format!("{k}: {}", v["type"].as_str().unwrap_or("value")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                });
+            format!("Fields: {fields}")
+        } else {
+            format!(
+                "Open {} · Ctrl+Y copies URL",
+                prompt["host"].as_str().unwrap_or("verification URL")
+            )
+        };
+        frame.render_widget(Line::from(safe_line(&detail)), row(body, above + 1));
+        frame.render_widget(
+            Line::from("Enter accept · Ctrl+D decline · Esc cancel".dark_gray()),
+            row(body, above + 2),
+        );
     }
     let history = Rect::new(body.x, 1, body.width, above.saturating_sub(2));
     transcript(frame, app, history, &mut map);
@@ -70,9 +122,15 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
         } else {
             "│ ".dark_gray()
         }];
-        if app.view.composer.text().is_empty() {
+        if editor.text().is_empty() {
             spans.push(
-                if app.view.waiting() {
+                if let Some(interaction) = interaction {
+                    if interaction["prompt"]["kind"] == "form" {
+                        "Enter response as a JSON object…"
+                    } else {
+                        "Return after completing verification…"
+                    }
+                } else if app.view.waiting() {
                     "Resolve approval above (y/n/d, Esc cancel)…"
                 } else if app.view.running() {
                     "Steer this run…"
@@ -86,7 +144,9 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
         }
         frame.render_widget(Line::from(spans), row(body, input_y + i));
     }
-    if !app.view.waiting() || !app.view.composer.text().is_empty() {
+    if interaction.is_some_and(|i| i["prompt"]["kind"] == "form")
+        || (interaction.is_none() && (!app.view.waiting() || !editor.text().is_empty()))
+    {
         frame.set_cursor_position((
             body.x + 2 + n(cx).min(body.width.saturating_sub(3)),
             input_y + n(cy).saturating_sub(offset),

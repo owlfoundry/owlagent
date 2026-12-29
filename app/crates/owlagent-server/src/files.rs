@@ -1,8 +1,10 @@
-use owlagent::harness::environment::direct_local::{ProtectedFilesGuard, protect_local_files};
+use owlagent::harness::environment::direct_local::{
+    ProtectedFilesGuard, protect_local_dirs, protect_local_files,
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use uuid::Uuid;
 
@@ -74,35 +76,18 @@ pub fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            collect_files(&entry.path(), files)?;
-        } else {
-            files.push(entry.path());
-        }
-    }
-    Ok(())
-}
-
-pub fn protect(root: &Path) -> io::Result<ProtectedFilesGuard> {
-    let mut files: Vec<_> = [
+pub fn protect(root: &Path) -> io::Result<[ProtectedFilesGuard; 2]> {
+    let files = [
         "state.db",
         "state.db-wal",
         "state.db-shm",
         "state.db-journal",
         "runtime.json",
-        "auth/api_keys.json",
-        "auth/oauth_accounts.json",
     ]
-    .iter()
-    .map(|p| root.join(p))
-    .collect();
-    for dir in ["auth", "blobs"] {
-        let dir = root.join(dir);
-        private_dir(&dir)?;
-        collect_files(&dir, &mut files)?;
+    .map(|name| root.join(name));
+    let dirs = ["auth", "blobs", "memory", "objects", "cas"].map(|name| root.join(name));
+    for dir in &dirs {
+        private_dir(dir)?;
     }
-    Ok(protect_local_files(files))
+    Ok([protect_local_files(files), protect_local_dirs(dirs)])
 }

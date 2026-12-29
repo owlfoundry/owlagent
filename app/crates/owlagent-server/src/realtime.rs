@@ -47,6 +47,9 @@ impl LiveThreadHub {
             focus: Mutex::default(),
         }
     }
+    pub fn notifications(&self) -> broadcast::Receiver<Arc<Value>> {
+        self.global.subscribe()
+    }
     pub fn invalidate(&self, kind: &str, id: &str) {
         let mut s = self.summary.lock().unwrap();
         s.sequence += 1;
@@ -124,6 +127,7 @@ impl LiveThreadHub {
             .optional()?;
         let (active, raw) = active.unwrap_or_default();
         let pending: Value = serde_json::from_str(raw.as_deref().unwrap_or("[]"))?;
+        let interactions = crate::mcp::interactions::pending(db, id)?;
         let mut frames = if let Some(after) = after {
             let Some(n) = after
                 .strip_prefix(&prefix)
@@ -140,7 +144,7 @@ impl LiveThreadHub {
         } else {
             vec![json!({
                 "op":"focus.snapshot", "thread":t, "active_run":active,
-                "pending_approvals":pending, "pending_interactions":[],
+                "pending_approvals":pending, "pending_interactions":interactions,
                 "display":h, "resume_cursor":cursor,
             })]
         };
@@ -149,8 +153,12 @@ impl LiveThreadHub {
                 "op":"focus.approval_state", "run_id":active["run_id"],
                 "latest_cut_id":active["latest_cut_id"], "status":active["status"],
                 "approval_revision":active["approval_revision"],
-                "pending_approvals":pending, "pending_interactions":[],
+                "pending_approvals":pending, "pending_interactions":interactions,
             }));
+        } else if after.is_some()
+            && let Some(state) = crate::mcp::interactions::focus(db, id)?
+        {
+            frames.push(state);
         }
         frames.push(json!({"op":"focus.ready","resume_cursor":cursor}));
         Ok((frames, Some(rx)))

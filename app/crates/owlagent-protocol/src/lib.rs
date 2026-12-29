@@ -3,8 +3,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::{OpenApi, ToSchema};
 
+mod acp;
+mod mcp;
 mod requests;
 mod responses;
+pub use acp::*;
+pub use mcp::*;
 pub use requests::*;
 pub use responses::*;
 pub mod worker;
@@ -296,7 +300,8 @@ fn remove_source() {}
 #[utoipa::path(
     get,
     path = "/api/v1/selectors",
-    responses((status = 200, body = Selectors))
+    params(("project_id" = Option<String>, Query)),
+    responses((status = 200, body = Selectors), (status = 404))
 )]
 fn selectors() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -582,16 +587,35 @@ fn computer_checkpoint() {}
 #[utoipa::path(
     get,
     path = "/api/v1/auth/accounts",
-    responses((status = 200, body = Value))
+    responses((status = 200, body = Accounts))
 )]
 fn accounts() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    patch,
+    path = "/api/v1/auth/accounts/{account_id}",
+    params(("account_id" = String, Path)),
+    request_body = AccountPatch,
+    responses((status = 200, body = Account), (status = 404))
+)]
+fn patch_account() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/import/{provider}",
+    params(("provider" = String, Path, description = "CLI to import: codex or grok")),
+    responses((status = 200, body = Account), (status = 404), (status = 422))
+)]
+fn import_account() {}
+
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     post,
     path = "/api/v1/auth/login/{provider}",
     params(("provider" = String, Path)),
     request_body = Login,
-    responses((status = 200, body = Value), (status = 409))
+    responses((status = 200, body = LoginChallenge), (status = 409))
 )]
 fn login() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -599,7 +623,7 @@ fn login() {}
     get,
     path = "/api/v1/auth/login/sessions/{id}",
     params(("id" = String, Path)),
-    responses((status = 200, body = Value), (status = 404))
+    responses((status = 200, body = LoginStatus), (status = 404))
 )]
 fn login_status() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -657,9 +681,56 @@ fn probe() {}
     post,
     path = "/api/v1/models/discover",
     request_body = ModelRequest,
-    responses((status = 200, body = Value), (status = 409))
+    responses((status = 200, body = ModelDiscovery), (status = 400), (status = 404), (status = 502))
 )]
 fn discover() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/acp/presets", responses((status = 200, body = [AcpPresetStatus])))]
+fn acp_presets() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/agents/{id}/acp/probe", params(("id" = String, Path)),
+    responses((status = 200, body = AcpProbe), (status = 404), (status = 422)))]
+fn acp_probe() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/threads/{id}/acp/options", params(("id" = String, Path)),
+    responses((status = 200, body = AcpOptions), (status = 404), (status = 409), (status = 422), (status = 502)))]
+fn acp_options() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(put, path = "/api/v1/threads/{id}/acp/options", params(("id" = String, Path)), request_body = AcpOptionsUpdate,
+    responses((status = 200, body = AcpOptions), (status = 404), (status = 409), (status = 422), (status = 502)))]
+fn update_acp_options() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/mcp", params(("project_id" = Option<String>, Query)),
+    responses((status = 200, body = [McpServer]), (status = 404)))]
+fn mcp_servers() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/projects/{id}/mcp", params(("id" = String, Path)),
+    responses((status = 200, body = [McpServer]), (status = 404)))]
+fn project_mcp_servers() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/mcp/{id}/probe", params(("id" = String, Path), ("project_id" = Option<String>, Query)),
+    responses((status = 200, body = McpProbe), (status = 404), (status = 409)))]
+fn probe_mcp() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/mcp/{id}/oauth/login", params(("id" = String, Path)), request_body = McpOAuthLogin,
+    responses((status = 200, body = LoginChallenge), (status = 400), (status = 404), (status = 422), (status = 429), (status = 502), (status = 504)))]
+fn login_mcp() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(delete, path = "/api/v1/mcp/{id}/oauth", params(("id" = String, Path)), responses((status = 204), (status = 400)))]
+fn logout_mcp() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/projects/{id}/mcp/{server_id}/trust", params(("id" = String, Path), ("server_id" = String, Path)),
+    request_body = McpTrustRequest, responses((status = 204), (status = 404), (status = 409)))]
+fn trust_mcp() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(delete, path = "/api/v1/projects/{id}/mcp/{server_id}/trust", params(("id" = String, Path), ("server_id" = String, Path)),
+    responses((status = 204), (status = 404)))]
+fn revoke_mcp_trust() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/threads/{id}/interactions/{interaction_id}/respond", params(("id" = String, Path), ("interaction_id" = String, Path)),
+    request_body = InteractionResponse, responses((status = 204), (status = 409), (status = 422)))]
+fn respond_to_interaction() {}
 #[derive(OpenApi)]
 #[openapi(
     info(title = "OwlAgent", version = "1"),
@@ -715,6 +786,8 @@ fn discover() {}
         computer,
         computer_checkpoint,
         accounts,
+        patch_account,
+        import_account,
         login,
         login_status,
         callback,
@@ -723,7 +796,19 @@ fn discover() {}
         put_key,
         delete_key,
         probe,
-        discover
+        discover,
+        acp_presets,
+        acp_probe,
+        acp_options,
+        update_acp_options,
+        mcp_servers,
+        project_mcp_servers,
+        probe_mcp,
+        login_mcp,
+        logout_mcp,
+        trust_mcp,
+        revoke_mcp_trust,
+        respond_to_interaction
     ),
     components(schemas(Control, Frame, Position, BrowserAction, BrowserAttach, BindMode))
 )]

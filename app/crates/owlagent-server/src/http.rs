@@ -47,12 +47,17 @@ pub struct App {
     pub sources: std::sync::Mutex<std::path::PathBuf>,
     pub hub: Arc<crate::realtime::LiveThreadHub>,
     pub runs: crate::runs::RunSupervisor,
+    pub acp: crate::acp::AcpSessionPool,
+    pub mcp: crate::mcp::McpManager,
+    pub interactions: crate::mcp::interactions::McpInteractionBroker,
     pub credentials: crate::credentials::CredentialRegistry,
+    pub prices: owlagent::PriceCache,
     pub browsers: crate::browser::BrowserRegistry,
     pub envd: crate::envd::LocalEnvdManager,
     pub blobs: Arc<owlagent::storage::reference::LocalDirStateBlobStore>,
+    pub objects: crate::native_objects::ObjectCatalogs,
     pub workers: Arc<crate::codeact::SubprocessCodeActRuntime>,
-    pub executions: Arc<owlagent::LocalToolExecutionRuntime>,
+    pub executions: Arc<crate::mcp::supervision::Runtime>,
     pub tasks: tokio_util::task::TaskTracker,
     pub config: watch::Receiver<Config>,
     pub status: Status,
@@ -282,6 +287,8 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
                 .merge(crate::executions::routes())
                 .merge(crate::sources::routes())
                 .merge(crate::runs::routes())
+                .merge(crate::acp::routes())
+                .merge(crate::mcp::routes())
                 .merge(crate::realtime::routes())
                 .merge(crate::display::routes())
                 .merge(crate::drafts::routes())
@@ -331,6 +338,7 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
     {
         connections.shutdown().await;
     }
+    app.acp.shutdown().await;
     app.envd.shutdown().await;
     Ok(())
 }

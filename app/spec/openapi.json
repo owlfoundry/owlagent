@@ -10,6 +10,61 @@
     "version": "1"
   },
   "paths": {
+    "/api/v1/acp/presets": {
+      "get": {
+        "tags": [],
+        "operationId": "acp_presets",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AcpPresetStatus"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/agents/{id}/acp/probe": {
+      "post": {
+        "tags": [],
+        "operationId": "acp_probe",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcpProbe"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          },
+          "422": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/auth/accounts": {
       "get": {
         "tags": [],
@@ -19,9 +74,87 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Accounts"
+                }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/accounts/{account_id}": {
+      "patch": {
+        "tags": [],
+        "operationId": "patch_account",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/auth/import/{provider}": {
+      "post": {
+        "tags": [],
+        "operationId": "import_account",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "description": "CLI to import: codex or grok",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          },
+          "422": {
+            "description": ""
           }
         }
       }
@@ -128,7 +261,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/LoginStatus"
+                }
               }
             }
           },
@@ -201,7 +336,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/LoginChallenge"
+                }
               }
             }
           },
@@ -719,6 +856,162 @@
         }
       }
     },
+    "/api/v1/mcp": {
+      "get": {
+        "tags": [],
+        "operationId": "mcp_servers",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/McpServer"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/mcp/{id}/oauth": {
+      "delete": {
+        "tags": [],
+        "operationId": "logout_mcp",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "400": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/mcp/{id}/oauth/login": {
+      "post": {
+        "tags": [],
+        "operationId": "login_mcp",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpOAuthLogin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginChallenge"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "422": {
+            "description": ""
+          },
+          "429": {
+            "description": ""
+          },
+          "502": {
+            "description": ""
+          },
+          "504": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/mcp/{id}/probe": {
+      "post": {
+        "tags": [],
+        "operationId": "probe_mcp",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpProbe"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/models/discover": {
       "post": {
         "tags": [],
@@ -738,11 +1031,19 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ModelDiscovery"
+                }
               }
             }
           },
-          "409": {
+          "400": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "502": {
             "description": ""
           }
         }
@@ -836,6 +1137,115 @@
         }
       }
     },
+    "/api/v1/projects/{id}/mcp": {
+      "get": {
+        "tags": [],
+        "operationId": "project_mcp_servers",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/McpServer"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{id}/mcp/{server_id}/trust": {
+      "post": {
+        "tags": [],
+        "operationId": "trust_mcp",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "server_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpTrustRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "operationId": "revoke_mcp_trust",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "server_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/realtime/ws": {
       "get": {
         "tags": [],
@@ -888,6 +1298,16 @@
       "get": {
         "tags": [],
         "operationId": "selectors",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "",
@@ -898,6 +1318,9 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": ""
           }
         }
       }
@@ -1140,6 +1563,94 @@
             "description": ""
           },
           "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}/acp/options": {
+      "get": {
+        "tags": [],
+        "operationId": "acp_options",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcpOptions"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "422": {
+            "description": ""
+          },
+          "502": {
+            "description": ""
+          }
+        }
+      },
+      "put": {
+        "tags": [],
+        "operationId": "update_acp_options",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcpOptionsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcpOptions"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "422": {
+            "description": ""
+          },
+          "502": {
             "description": ""
           }
         }
@@ -1566,6 +2077,51 @@
         }
       }
     },
+    "/api/v1/threads/{id}/interactions/{interaction_id}/respond": {
+      "post": {
+        "tags": [],
+        "operationId": "respond_to_interaction",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "interaction_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InteractionResponse"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "422": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/threads/{id}/metadata": {
       "patch": {
         "tags": [],
@@ -1864,10 +2420,270 @@
   },
   "components": {
     "schemas": {
+      "Account": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "provider",
+          "subject",
+          "label",
+          "enabled",
+          "source",
+          "health",
+          "login_revision",
+          "updated_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "cooldown_until": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "health": {
+            "$ref": "#/components/schemas/AccountHealth"
+          },
+          "label": {
+            "type": "string"
+          },
+          "login_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "provider": {
+            "$ref": "#/components/schemas/SubscriptionKind"
+          },
+          "source": {
+            "$ref": "#/components/schemas/AccountOrigin"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        }
+      },
+      "AccountHealth": {
+        "type": "string",
+        "enum": [
+          "healthy",
+          "cooldown",
+          "reauth_required",
+          "disabled"
+        ]
+      },
+      "AccountOrigin": {
+        "type": "string",
+        "enum": [
+          "native",
+          "imported_cli"
+        ]
+      },
+      "AccountPatch": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "Accounts": {
+        "type": "object",
+        "required": [
+          "accounts",
+          "keys"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Account"
+            }
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "AcpOptionValue": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "boolean"
+          }
+        ]
+      },
+      "AcpOptions": {
+        "type": "object",
+        "required": [
+          "config_version",
+          "overrides",
+          "config_options"
+        ],
+        "properties": {
+          "config_options": {
+            "type": "array",
+            "items": {}
+          },
+          "config_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "overrides": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/AcpOptionValue"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "AcpOptionsUpdate": {
+        "type": "object",
+        "required": [
+          "expected_config_version",
+          "options"
+        ],
+        "properties": {
+          "expected_config_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "options": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/AcpOptionValue"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "AcpPreset": {
+        "type": "string",
+        "enum": [
+          "antigravity",
+          "claude_code",
+          "codex",
+          "gemini_cli",
+          "github_copilot",
+          "opencode",
+          "goose",
+          "kimi_cli",
+          "custom"
+        ]
+      },
+      "AcpPresetStatus": {
+        "type": "object",
+        "required": [
+          "preset",
+          "installed"
+        ],
+        "properties": {
+          "detected_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "installed": {
+            "type": "boolean"
+          },
+          "preset": {
+            "$ref": "#/components/schemas/AcpPreset"
+          }
+        }
+      },
+      "AcpProbe": {
+        "type": "object",
+        "required": [
+          "available",
+          "config_options"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "config_options": {
+            "type": "array",
+            "items": {}
+          }
+        }
+      },
+      "AgentRuntime": {
+        "type": "string",
+        "enum": [
+          "native",
+          "acp"
+        ]
+      },
+      "AgentSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "runtime"
+        ],
+        "properties": {
+          "default_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "preset": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AcpPreset"
+              }
+            ]
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/AgentRuntime"
+          }
+        }
+      },
       "Approval": {
         "type": "object",
         "required": [
-          "expected_cut_id",
           "expected_approval_revision",
           "decision"
         ],
@@ -1881,7 +2697,10 @@
             "minimum": 0
           },
           "expected_cut_id": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -2038,6 +2857,15 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "mcp_servers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
           }
         },
         "additionalProperties": false
@@ -2243,6 +3071,23 @@
             }
           }
         ]
+      },
+      "DiscoveredModel": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          }
+        }
       },
       "Draft": {
         "type": "object",
@@ -2645,6 +3490,27 @@
           }
         }
       },
+      "InteractionAction": {
+        "type": "string",
+        "enum": [
+          "accept",
+          "decline",
+          "cancel"
+        ]
+      },
+      "InteractionResponse": {
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/InteractionAction"
+          },
+          "content": {}
+        },
+        "additionalProperties": false
+      },
       "KeyInput": {
         "type": "object",
         "required": [
@@ -2679,6 +3545,70 @@
           }
         }
       },
+      "LoginChallenge": {
+        "type": "object",
+        "required": [
+          "session_id",
+          "expires_in"
+        ],
+        "properties": {
+          "authorization_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "user_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verification_uri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verification_uri_complete": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "LoginStatus": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mcp_server_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
       "Lookup": {
         "type": "object",
         "required": [
@@ -2692,6 +3622,138 @@
             }
           }
         }
+      },
+      "McpHealth": {
+        "type": "string",
+        "enum": [
+          "unknown",
+          "ready",
+          "unavailable"
+        ]
+      },
+      "McpOAuthLogin": {
+        "type": "object",
+        "required": [
+          "flow"
+        ],
+        "properties": {
+          "flow": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpOAuthStatus": {
+        "type": "string",
+        "enum": [
+          "not_configured",
+          "login_required",
+          "authorized"
+        ]
+      },
+      "McpProbe": {
+        "type": "object",
+        "required": [
+          "ok",
+          "tools",
+          "skills_supported",
+          "tasks_supported"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "protocol_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skills_supported": {
+            "type": "boolean"
+          },
+          "tasks_supported": {
+            "type": "boolean"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "McpServer": {
+        "type": "object",
+        "required": [
+          "id",
+          "transport",
+          "trust",
+          "config_sha256",
+          "health",
+          "oauth"
+        ],
+        "properties": {
+          "config_sha256": {
+            "type": "string"
+          },
+          "health": {
+            "$ref": "#/components/schemas/McpHealth"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oauth": {
+            "$ref": "#/components/schemas/McpOAuthStatus"
+          },
+          "protocol_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transport": {
+            "$ref": "#/components/schemas/McpTransportKind"
+          },
+          "trust": {
+            "$ref": "#/components/schemas/McpTrust"
+          }
+        }
+      },
+      "McpTransportKind": {
+        "type": "string",
+        "enum": [
+          "stdio",
+          "http"
+        ]
+      },
+      "McpTrust": {
+        "type": "string",
+        "enum": [
+          "global",
+          "trusted",
+          "untrusted",
+          "untrusted_changed",
+          "shadowed"
+        ]
+      },
+      "McpTrustRequest": {
+        "type": "object",
+        "required": [
+          "expected_sha256"
+        ],
+        "properties": {
+          "expected_sha256": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "MetadataPatch": {
         "type": "object",
@@ -2725,16 +3787,56 @@
         },
         "additionalProperties": false
       },
-      "ModelRequest": {
+      "ModelDiscovery": {
         "type": "object",
         "required": [
-          "model_id"
+          "models"
         ],
         "properties": {
-          "model_id": {
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiscoveredModel"
+            }
+          }
+        }
+      },
+      "ModelPresetSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "route"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "route": {
             "type": "string"
           }
         }
+      },
+      "ModelRequest": {
+        "type": "object",
+        "properties": {
+          "model_spec": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "Position": {
         "oneOf": [
@@ -2774,6 +3876,21 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ProviderSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "ready"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
           }
         }
       },
@@ -2841,27 +3958,18 @@
         "required": [
           "projects",
           "agents",
-          "models",
-          "mcp",
+          "providers",
+          "model_presets",
+          "mcp_servers",
           "devices",
-          "subscription_groups",
           "environment_profiles",
           "browsers"
         ],
         "properties": {
-          "agent_models": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "string"
-            },
-            "propertyNames": {
-              "type": "string"
-            }
-          },
           "agents": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/AgentSummary"
             }
           },
           "browsers": {
@@ -2894,25 +4002,16 @@
               "type": "string"
             }
           },
-          "mcp": {
+          "mcp_servers": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/McpServer"
             }
           },
-          "model_names": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "string"
-            },
-            "propertyNames": {
-              "type": "string"
-            }
-          },
-          "models": {
+          "model_presets": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/ModelPresetSummary"
             }
           },
           "projects": {
@@ -2921,10 +4020,10 @@
               "$ref": "#/components/schemas/Project"
             }
           },
-          "subscription_groups": {
+          "providers": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/ProviderSummary"
             }
           }
         }
@@ -3084,6 +4183,16 @@
           "queued"
         ]
       },
+      "SubscriptionKind": {
+        "type": "string",
+        "enum": [
+          "codex",
+          "chatgpt",
+          "copilot",
+          "grok",
+          "google_ai_plan"
+        ]
+      },
       "Thread": {
         "type": "object",
         "required": [
@@ -3164,8 +4273,20 @@
           "browser_bindings"
         ],
         "properties": {
+          "acp_options": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/AcpOptionValue"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "agent_id": {
             "type": "string"
+          },
+          "agent_runtime": {
+            "$ref": "#/components/schemas/AgentRuntime"
           },
           "browser_bindings": {
             "type": "array",
@@ -3181,6 +4302,15 @@
           },
           "environment_profile_id": {
             "type": "string"
+          },
+          "mcp_servers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
           }
         }
       }

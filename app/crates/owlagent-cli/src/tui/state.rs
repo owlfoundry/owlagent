@@ -5,7 +5,10 @@ use super::{
 };
 use anyhow::Result;
 use crossterm::event::{KeyCode as Key, KeyEvent, KeyModifiers as Mod};
-use owlagent_protocol::{Decision, DisplayWindow, Frame, Position, Run, Selectors, Thread};
+use owlagent_protocol::{
+    AcpOptionValue, AgentRuntime, Decision, DisplayWindow, Frame, InteractionAction,
+    InteractionResponse, McpServer, McpTrust, Position, Run, Selectors, Thread,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -20,6 +23,8 @@ pub struct View {
     pub composer: Composer,
     pub log: Transcript,
     pub approvals: Vec<Value>,
+    pub interactions: Vec<Value>,
+    pub interaction_response: Composer,
     pub details: bool,
     pub pending: Option<String>,
     pub run: Option<Run>,
@@ -36,9 +41,15 @@ impl View {
             .as_ref()
             .is_some_and(|r| r.status == "waiting_approval")
     }
-    fn status(&mut self, run: Option<Run>, approvals: Vec<Value>) {
+    fn status(&mut self, run: Option<Run>, approvals: Vec<Value>, interactions: Vec<Value>) {
         self.run = run;
         self.approvals = approvals;
+        if self.interactions.first().map(|i| &i["interaction_id"])
+            != interactions.first().map(|i| &i["interaction_id"])
+        {
+            self.interaction_response.take();
+        }
+        self.interactions = interactions;
         self.details = false;
         self.result = None;
     }
@@ -53,6 +64,7 @@ pub struct AppState {
     cache: HashMap<String, View>,
     pub generation: u64,
     pub picker: Option<Picker>,
+    mcp_servers: Vec<McpServer>,
     pub sidebar: Sidebar,
     pub remote: bool,
     pub reconnecting: bool,
@@ -103,6 +115,7 @@ pub enum Action {
     NewFailed(u64, String),
     LoadFailed(u64, String),
     Entries(u64, Kind, Vec<Entry>),
+    McpRows(u64, Option<String>, Vec<McpServer>),
     Sent(String, Option<Run>),
     Updated(Thread, bool),
     Context(u64, u64, Option<u64>),
@@ -117,6 +130,10 @@ pub enum Effect {
     Context(String, u64),
     Files(String),
     Accounts,
+    Models(Vec<String>, Vec<Entry>),
+    AcpModels(String),
+    McpList(Option<String>),
+    McpSelect(Option<String>, McpServer),
     Webui,
     Copy(String, &'static str),
     New(Option<String>),
@@ -127,9 +144,20 @@ pub enum Effect {
     Send(String, Option<Run>, String),
     Cancel(Run),
     Decide(Run, Decision),
+    Respond(String, String, InteractionResponse),
 }
 impl AppState {
     pub fn model(&self) -> &str {
+        if let Some(thread) = self
+            .current
+            .as_ref()
+            .filter(|t| t.config.agent_runtime == AgentRuntime::Acp)
+        {
+            return match thread.config.acp_options.get("model") {
+                Some(AcpOptionValue::Select(model)) => model,
+                _ => &thread.config.agent_id,
+            };
+        }
         let id = self
             .current
             .as_ref()
@@ -137,18 +165,20 @@ impl AppState {
                 t.config.default_model_id.as_deref().or_else(|| {
                     self.index
                         .selectors
-                        .agent_models
-                        .get(&t.config.agent_id)
-                        .map(String::as_str)
+                        .agents
+                        .iter()
+                        .find(|agent| agent.id == t.config.agent_id)
+                        .and_then(|agent| agent.default_model.as_deref())
                 })
             })
             .or(self.index.selectors.default_model_id.as_deref())
             .unwrap_or("default");
         self.index
             .selectors
-            .model_names
-            .get(id)
-            .map_or(id, String::as_str)
+            .model_presets
+            .iter()
+            .find(|preset| preset.id == id)
+            .map_or(id, |preset| &preset.name)
     }
     pub fn env(&self) -> &str {
         self.current
@@ -174,6 +204,10 @@ impl AppState {
             None => "·",
         }
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "route each terminal action through one reducer"
+    )]
     pub fn reduce(&mut self, action: Action) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
         match action {
@@ -182,6 +216,10 @@ impl AppState {
             Action::Paste(text) => {
                 if let Some(p) = self.picker.as_mut().filter(|p| !p.inline) {
                     p.search(format!("{}{}", p.query, text.trim()));
+                } else if self.view.approvals.is_empty() && !self.view.interactions.is_empty() {
+                    if self.view.interactions[0]["prompt"]["kind"] == "form" {
+                        self.view.interaction_response.paste(&text);
+                    }
                 } else {
                     self.picker = None;
                     self.view.composer.paste(&text);
@@ -231,6 +269,35 @@ impl AppState {
             }
             Action::Created(generation, t) if generation == self.generation => {
                 self.created(t, &mut effects);
+            }
+            Action::McpRows(generation, project, rows)
+                if generation == self.generation && project == self.project =>
+            {
+                if let Some(p) = self.picker.as_mut().filter(|p| p.kind == Kind::Mcp) {
+                    p.replace(
+                        rows.iter()
+                            .enumerate()
+                            .map(|(i, s)| Entry {
+                                id: i.to_string(),
+                                label: s.name.as_ref().map_or_else(
+                                    || s.id.clone(),
+                                    |name| format!("{} · {name}", s.id),
+                                ),
+                                detail: match s.trust {
+                                    McpTrust::Untrusted | McpTrust::UntrustedChanged => {
+                                        format!("Trust {}", s.config_sha256)
+                                    }
+                                    McpTrust::Shadowed => "Shadowed by global server".into(),
+                                    McpTrust::Trusted | McpTrust::Global => format!(
+                                        "Probe · {}",
+                                        s.protocol_version.as_deref().unwrap_or("not probed")
+                                    ),
+                                },
+                            })
+                            .collect(),
+                    );
+                    self.mcp_servers = rows;
+                }
             }
             Action::Entries(generation, kind, entries) if generation == self.generation => {
                 if let Some(p) = self.picker.as_mut().filter(|p| p.kind == kind) {
@@ -332,7 +399,7 @@ impl AppState {
         self.generation += 1;
         self.view.log.loading = None;
         self.view.log.scroll = None;
-        self.view.status(None, vec![]);
+        self.view.status(None, vec![], vec![]);
         out.push(Effect::Focus(self.id().map(str::to_owned)));
     }
     fn view_for(&mut self, id: &str) -> &mut View {
@@ -356,12 +423,14 @@ impl AppState {
                 thread,
                 active_run,
                 pending_approvals,
+                pending_interactions,
                 ..
             } => {
                 if Some(thread.thread_id.as_str()) != self.id() {
                     return Ok(());
                 }
-                self.view.status(active_run, pending_approvals);
+                self.view
+                    .status(active_run, pending_approvals, pending_interactions);
                 self.generation += 1;
                 self.view.context_revision = 0;
                 self.view.log.loading = Some(vec![]);
@@ -393,6 +462,7 @@ impl AppState {
                 latest_cut_id,
                 approval_revision,
                 pending_approvals,
+                pending_interactions,
                 ..
             } => {
                 let Some(id) = self.id().map(str::to_owned) else {
@@ -411,18 +481,19 @@ impl AppState {
                         approval_revision,
                     };
                     self.index.runs.insert(id, run.clone());
-                    self.view.status(Some(run), pending_approvals);
+                    self.view
+                        .status(Some(run), pending_approvals, pending_interactions);
                 } else {
                     self.index.runs.remove(&id);
                     self.view.last_closed = Some(run_id);
-                    self.view.status(None, vec![]);
+                    self.view.status(None, vec![], pending_interactions);
                     if status != "completed" {
                         self.view.result = Some(status);
                     }
                 }
             }
             Frame::Reset { reason, .. } => {
-                self.view.status(None, vec![]);
+                self.view.status(None, vec![], vec![]);
                 self.generation += 1;
                 self.view.log.loading = None;
                 if reason != "cursor_unavailable" {
@@ -447,7 +518,7 @@ impl AppState {
                 .remove(t.project_id.as_deref().unwrap_or_default());
             self.view = self.cache.remove(&t.thread_id).unwrap_or_default();
             self.view
-                .status(self.index.runs.get(&t.thread_id).cloned(), vec![]);
+                .status(self.index.runs.get(&t.thread_id).cloned(), vec![], vec![]);
         }
         self.sidebar.offset = None;
         self.current = target;
@@ -553,6 +624,10 @@ impl AppState {
         }
         if ctrl && key.code == Key::Char('c') {
             self.picker = None;
+            if self.view.approvals.is_empty() && !self.view.interactions.is_empty() {
+                self.view.interaction_response.take();
+                return;
+            }
             if !self.view.composer.text().is_empty() {
                 self.view.composer.take();
                 self.quit_armed = false;
@@ -566,6 +641,12 @@ impl AppState {
         }
         self.quit_armed = false;
         if self.picker.is_some() && self.picker_key(key, out) {
+            return;
+        }
+        if self.view.approvals.is_empty()
+            && !self.view.interactions.is_empty()
+            && self.interaction_key(key, out)
+        {
             return;
         }
         let empty = self.view.composer.text().is_empty();
@@ -619,6 +700,51 @@ impl AppState {
             }
         }
     }
+    fn interaction_key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) -> bool {
+        let interaction = &self.view.interactions[0];
+        let prompt = &interaction["prompt"];
+        let form = prompt["kind"] == "form";
+        let action = match (key.code, key.modifiers) {
+            (Key::Enter, Mod::NONE) => InteractionAction::Accept,
+            (Key::Char('d'), Mod::CONTROL) => InteractionAction::Decline,
+            (Key::Esc, _) => InteractionAction::Cancel,
+            (Key::Char('y'), Mod::CONTROL) if !form => {
+                if let Some(url) = prompt["url"].as_str() {
+                    out.push(Effect::Copy(url.into(), "Copied verification URL"));
+                }
+                return true;
+            }
+            (Key::Char('t' | 'p'), Mod::CONTROL) | (Key::PageUp | Key::PageDown, _) => {
+                return false;
+            }
+            _ => {
+                if form {
+                    self.view.interaction_response.edit(key);
+                }
+                return true;
+            }
+        };
+        let content = if form && matches!(action, InteractionAction::Accept) {
+            match serde_json::from_str::<Value>(self.view.interaction_response.text()) {
+                Ok(value) if value.is_object() => Some(value),
+                _ => {
+                    self.toast = Some("Enter a JSON object for the requested fields".into());
+                    return true;
+                }
+            }
+        } else {
+            None
+        };
+        if let (Some(thread), Some(id)) = (self.id(), interaction["interaction_id"].as_str()) {
+            out.push(Effect::Respond(
+                thread.into(),
+                id.into(),
+                InteractionResponse { action, content },
+            ));
+        }
+        true
+    }
+
     fn submit(&mut self, out: &mut Vec<Effect>) {
         if self.view.waiting()
             || self.view.composer.text().trim().is_empty()
@@ -636,6 +762,10 @@ impl AppState {
             out.push(Effect::New(self.project.clone()));
         }
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "construct pickers consistently for both inline and modal launch"
+    )]
     fn open(&mut self, kind: Kind, inline: bool, out: &mut Vec<Effect>) {
         let selectors = &self.index.selectors;
         let entries = match kind {
@@ -669,17 +799,51 @@ impl AppState {
                     .map(|p| Entry::plain(&p.project_id)),
             )
             .collect(),
-            Kind::Models => selectors
-                .models
+            Kind::Models => {
+                let entries: Vec<_> = selectors
+                    .model_presets
+                    .iter()
+                    .map(|model| Entry {
+                        id: model.id.clone(),
+                        label: model.name.clone(),
+                        detail: model.route.clone(),
+                    })
+                    .collect();
+                let ready = selectors
+                    .providers
+                    .iter()
+                    .filter(|provider| provider.ready)
+                    .map(|provider| provider.id.clone())
+                    .collect();
+                out.push(Effect::Models(ready, entries.clone()));
+                entries
+            }
+            Kind::AcpModels => {
+                let Some(id) = self.id() else {
+                    return;
+                };
+                out.push(Effect::AcpModels(id.to_owned()));
+                vec![]
+            }
+            Kind::Agents => selectors
+                .agents
                 .iter()
-                .map(|id| {
-                    let mut entry = Entry::plain(id);
-                    if let Some(name) = selectors.model_names.get(id).filter(|name| *name != id) {
-                        entry.detail.clone_from(name);
+                .map(|agent| Entry {
+                    id: agent.id.clone(),
+                    label: agent.name.clone(),
+                    detail: if agent.runtime == AgentRuntime::Acp {
+                        "ACP"
+                    } else {
+                        "Native"
                     }
-                    entry
+                    .into(),
                 })
                 .collect(),
+            Kind::Mcp => {
+                self.mcp_servers.clear();
+                out.push(Effect::McpList(self.project.clone()));
+                vec![]
+            }
             Kind::Environments => selectors
                 .environment_profiles
                 .iter()
@@ -725,7 +889,22 @@ impl AppState {
             Key::PageDown => p.selected = (p.selected + 8).min(p.matches.len().saturating_sub(1)),
             Key::Enter | Key::Tab if key.modifiers.is_empty() => {
                 let i = p.selected;
-                if p.at(i).is_some() {
+                if p.kind == Kind::Models
+                    && p.query.split_once('/').is_some_and(|(provider, model)| {
+                        !model.is_empty()
+                            && !model.contains(char::is_whitespace)
+                            && self
+                                .index
+                                .selectors
+                                .providers
+                                .iter()
+                                .any(|p| p.id == provider)
+                    })
+                {
+                    let id = p.query.clone();
+                    self.picker = None;
+                    self.select_configuration(Kind::Models, id, out);
+                } else if p.at(i).is_some() {
                     self.choose(i, out);
                 } else {
                     self.picker = None;
@@ -785,7 +964,15 @@ impl AppState {
                     "new" => out.push(Effect::New(self.project.clone())),
                     "threads" => self.open(Kind::Threads, false, out),
                     "projects" => self.open(Kind::Projects, false, out),
-                    "model" => self.open(Kind::Models, false, out),
+                    "model" => {
+                        let acp = self
+                            .current
+                            .as_ref()
+                            .is_some_and(|t| t.config.agent_runtime == AgentRuntime::Acp);
+                        self.open(if acp { Kind::AcpModels } else { Kind::Models }, false, out);
+                    }
+                    "agent" => self.open(Kind::Agents, false, out),
+                    "mcp" => self.open(Kind::Mcp, false, out),
                     "env" => self.open(Kind::Environments, false, out),
                     "auth" => self.open(Kind::Accounts, false, out),
                     "fork" | "clear" => {
@@ -805,14 +992,27 @@ impl AppState {
             Kind::Threads => self.click(Hit::Thread(id), out),
             Kind::Projects => self.select_project(id, out),
             Kind::Files => self.view.composer.complete_file(&id),
-            Kind::Models | Kind::Environments => {
-                if let Some(t) = &self.current {
-                    out.push(Effect::Configure(t.clone(), p.kind, id));
-                } else {
-                    out.push(Effect::NewConfigured(self.project.clone(), p.kind, id));
+            Kind::Models | Kind::AcpModels | Kind::Agents | Kind::Environments => {
+                self.select_configuration(p.kind, id, out);
+            }
+            Kind::Mcp => {
+                if let Some(server) = id
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| self.mcp_servers.get(i))
+                {
+                    out.push(Effect::McpSelect(self.project.clone(), server.clone()));
                 }
             }
             Kind::Accounts => (),
+        }
+    }
+
+    fn select_configuration(&self, kind: Kind, id: String, out: &mut Vec<Effect>) {
+        if let Some(t) = &self.current {
+            out.push(Effect::Configure(t.clone(), kind, id));
+        } else {
+            out.push(Effect::NewConfigured(self.project.clone(), kind, id));
         }
     }
 }

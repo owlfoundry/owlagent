@@ -41,6 +41,19 @@ def test_migration_history():
         first = fixture(app)
         assert check_migrations(app) == 1
         rejects(check_migrations, app, require_locked=True)
+        # A loose Git tree is enough to exercise --base-ref without making a commit.
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=root).decode().strip()
+        git("init", "-q")
+        git("add", "app")
+        development_tree = git("write-tree")
+        original = first.read_bytes()
+        first.write_bytes(b"SELECT 2;\n")
+        assert check_migrations(app, development_tree) == 1
+        renamed = first.rename(first.with_name(first.name.replace("config", "renamed")))
+        rejects(check_migrations, app, development_tree)
+        renamed.rename(first)
+        first.write_bytes(original)
         lock(first)
         assert check_migrations(app, require_locked=True) == 1
         rejects(migration_versions, [first.name, first.name.replace("config", "runs")])
@@ -51,10 +64,6 @@ def test_migration_history():
         first.write_bytes(b"changed")
         rejects(check_migrations, app)
         lock(first)
-        # A loose Git tree is enough to exercise --base-ref without making a commit.
-        def git(*args):
-            return subprocess.check_output(["git", *args], cwd=root).decode().strip()
-        git("init", "-q")
         git("add", "app")
         tree = git("write-tree")
         assert check_migrations(app, tree) == 2

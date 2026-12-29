@@ -235,7 +235,12 @@ async fn live_segment(ws: &mut RealtimeSession, status: &str) -> (Vec<Value>, Va
                 cleared = true;
             }
             Frame::ApprovalState { status: actual, .. } => {
-                assert_eq!(actual, status);
+                assert_eq!(
+                    actual,
+                    status,
+                    "terminal frame {}; display events {frames:?}",
+                    json!(frame)
+                );
                 assert!(cleared);
                 assert_ne!(replica.items(), []);
                 return (frames, json!(frame), json!(replica.items()));
@@ -437,6 +442,8 @@ async fn replay(server: &Server, id: &str, frames: &[Value], second: &[Value]) {
     );
 }
 mod accounts;
+#[cfg(unix)]
+mod acp;
 impl Server {
     async fn summary(&self) -> Socket {
         let mut ws = self.ws("realtime/ws").await;
@@ -523,6 +530,9 @@ async fn cookie_upgrade_requires_origin_and_never_accepts_query_secrets() {
     server.stop().await;
 }
 mod devices;
+mod mcp;
+mod rebind;
+mod subagents;
 
 #[tokio::test]
 async fn restart_before_claim_reopens_the_slot_and_cancel_preserves_history() {
@@ -686,25 +696,29 @@ async fn local_restart_rediscovers_the_endpoint_for_ws_and_http_clones() {
 async fn selectors_resolve_default_and_per_agent_models() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    fs::create_dir(root.join("models")).unwrap();
     fs::create_dir(root.join("agents")).unwrap();
-    fs::write(root.join("owlagent.yaml"), "defaults:\n  model: main\n").unwrap();
-    fs::write(root.join("models/main.yaml"), "model: primary-model\n").unwrap();
-    fs::write(
-        root.join("models/other.yaml"),
-        "model_id: secondary-model\n",
-    )
-    .unwrap();
-    fs::write(root.join("agents/alternate.yaml"), "model_id: other\n").unwrap();
+    fs::write(root.join("owlagent.yaml"), "defaults:\n  model: main\nmodels:\n  main: {route: openai/primary-model, display_name: primary-model}\n  other: {route: openai/secondary-model, display_name: secondary-model}\n").unwrap();
+    fs::write(root.join("agents/alternate.yaml"), "model: other\n").unwrap();
     let server = Server::start(root, CredentialRegistry::open).await;
     let client = AppClient::remote(&server.file.url, server.file.api_key.clone())
         .await
         .unwrap();
     let selectors = client.selectors().await.unwrap();
     assert_eq!(selectors.default_model_id.as_deref(), Some("main"));
-    assert_eq!(selectors.model_names["main"], "primary-model");
-    assert_eq!(selectors.agent_models["alternate"], "other");
-    assert_eq!(selectors.model_names["other"], "secondary-model");
+    assert_eq!(
+        selectors
+            .model_presets
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["primary-model", "secondary-model"]
+    );
+    let alternate = selectors
+        .agents
+        .iter()
+        .find(|a| a.id == "alternate")
+        .unwrap();
+    assert_eq!(alternate.default_model.as_deref(), Some("other"));
     let thread = data(server.post("threads", &json!({}))).await;
     assert_eq!(
         thread["config"]["environment_profile_id"],
