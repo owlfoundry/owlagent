@@ -48,6 +48,8 @@ github_latest() {
     page=1
     while [ "$page" -le 5 ]; do
         curl_fetch -o "$tmp/releases.$page" "$api?per_page=100&page=$page" || return 1
+        count=$(python3 -c 'import json, sys; print(len(json.load(sys.stdin)))' < "$tmp/releases.$page") || return 1
+        [ "$count" -ge 100 ] || break
         page=$((page + 1))
     done
     python3 - "$tmp" <<'PY'

@@ -92,7 +92,7 @@ pub enum Supervisor {
 
 #[utoipa::path(get, path = "/api/v1/update",
     params(("source" = Option<UpdateSource>, Query), ("version" = Option<String>, Query)),
-    responses((status = 200, body = UpdateCheck), (status = 502)))]
+    responses((status = 200, body = UpdateCheck), (status = 502), (status = 503)))]
 pub fn check_update() {}
 
 #[utoipa::path(post, path = "/api/v1/update", request_body = StartUpdate,
@@ -100,5 +100,5 @@ pub fn check_update() {}
 pub fn start_update() {}
 
 #[utoipa::path(get, path = "/api/v1/update/{txn_id}", params(("txn_id" = String, Path)),
-    responses((status = 200, body = UpdateStatus), (status = 404)))]
+    responses((status = 200, body = UpdateStatus), (status = 404), (status = 503)))]
 pub fn update_status() {}

@@ -139,6 +139,8 @@ pub struct ManagedStartup {
     pub supervisor: Option<Supervisor>,
     pub trial: Option<Uuid>,
     pub probation_oneshot: bool,
+    #[cfg(test)]
+    distribution: Option<upgrade::TestDistribution>,
 }
 
 /// Run the daemon with user-mode installation and update admission.
@@ -181,6 +183,12 @@ async fn serve_inner(
         ensure!(options.child, "daemon already running");
         return Ok(());
     };
+    let path = root.join("runtime.json");
+    match fs::remove_file(&path) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
     let _protected = files::protect(&root)?;
     let listener = if let Some(boot) = &mut boot {
         boot.admit();
@@ -193,7 +201,6 @@ async fn serve_inner(
     } else {
         None
     };
-    let path = root.join("runtime.json");
     let handoff = boot
         .as_ref()
         .map(upgrade::trial::Boot::take_handoff)
@@ -346,8 +353,8 @@ async fn listen(
         .as_ref()
         .map(|mode| mode.install.identity())
         .transpose()?;
-    let deployment = startup
-        .map(|mode| upgrade::routes::Deployment::new(mode.install, runtime.clone(), use_generated));
+    let deployment =
+        startup.map(|mode| upgrade::routes::Deployment::new(mode, runtime.clone(), use_generated));
     let path = root.join("runtime.json");
     let workers = Arc::new(SubprocessCodeActRuntime::new(worker));
     let hub = Arc::new(realtime::LiveThreadHub::new(status.instance_id.clone()));

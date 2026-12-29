@@ -352,10 +352,10 @@ impl Local {
     /// Fails closed on discovery/setup errors or if the daemon is operator-managed.
     pub async fn attach_with_state(&self, spawn: bool, state: Option<&Path>) -> Result<Client> {
         let until = Instant::now() + Duration::from_secs(5);
-        if let Some(c) = self.probe().await?
-            && !needs_restart(&c.status, false)?
-        {
-            return Ok(c);
+        match self.probe().await {
+            Ok(Some(c)) if !needs_restart(&c.status, false)? => return Ok(c),
+            Err(error) if !spawn => return Err(error),
+            _ => (),
         }
         if !spawn {
             bail!("no compatible local daemon")
@@ -369,17 +369,44 @@ impl Local {
         }
         dir.create(&self.root)?;
         let _flight = lock(&self.root.join("spawn.lock"), until).await?;
+        let probe_error = match self.probe().await {
+            Ok(Some(client)) => {
+                if !needs_restart(&client.status, false)? {
+                    return Ok(client);
+                }
+                self.shutdown(&client, true).await?;
+                None
+            }
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
         ensure!(
-            !self.manager_owned()?,
+            !self.manager_owned(None)?,
             "daemon startup or restart is supervisor-owned, or an upgrade is in progress"
         );
-        if let Some(c) = self.probe().await? {
-            if !needs_restart(&c.status, false)? {
-                return Ok(c);
+        let daemon = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join("daemon.lock"))?;
+        match daemon.try_lock() {
+            Ok(()) => {
+                match fs::remove_file(self.root.join("runtime.json")) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
+                drop(daemon);
+                self.spawn(state)?;
             }
-            self.shutdown(&c, true).await?;
+            Err(fs::TryLockError::WouldBlock) => {
+                if let Some(error) = probe_error {
+                    return Err(error);
+                }
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        self.spawn(state)?;
         let mut pause = 10;
         while Instant::now() < until {
             sleep(Duration::from_millis(pause)).await;
@@ -409,8 +436,12 @@ impl Local {
         self.shutdown(client, true).await
     }
 
-    fn manager_owned(&self) -> Result<bool> {
-        let discovered = discovery(&self.root.join("runtime.json"))?;
+    fn manager_owned(&self, instance: Option<&str>) -> Result<bool> {
+        let discovered = if instance.is_some() {
+            discovery(&self.root.join("runtime.json"))?
+        } else {
+            None
+        };
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .context("no account home")?;
         let pointer = PathBuf::from(home)
@@ -435,7 +466,8 @@ impl Local {
         Ok(self.root.join("service.json").try_exists()?
             || updating
             || discovered.as_ref().is_some_and(|runtime| {
-                runtime.launch_mode != owlagent_protocol::LaunchMode::Detached
+                Some(runtime.instance_id.as_str()) == instance
+                    && runtime.launch_mode != owlagent_protocol::LaunchMode::Detached
             })
             || Path::new("/.dockerenv").exists()
             || Path::new("/run/.containerenv").exists())
@@ -443,7 +475,7 @@ impl Local {
 
     async fn shutdown(&self, client: &Client, restart: bool) -> Result<()> {
         ensure!(
-            !self.manager_owned()?,
+            !self.manager_owned(Some(&client.status.instance_id))?,
             "daemon lifecycle is supervisor-owned; use owlagent service"
         );
         client.request_shutdown(restart).await?;

@@ -96,7 +96,10 @@ try {
         if ($old -and -not (Test-Path -LiteralPath $destination)) { [IO.File]::Move($old, $destination) }
         throw
     }
-    if ($old) { Remove-Item -LiteralPath $old }
+    if ($old) {
+        try { Remove-Item -LiteralPath $old -ErrorAction Stop }
+        catch { Write-Warning "The previous executable is still at $old; remove it after the old process exits." }
+    }
     Write-Output "Installed $tag at $destination"
 } finally {
     if ($stage -and (Test-Path -LiteralPath $stage)) { Remove-Item -LiteralPath $stage }

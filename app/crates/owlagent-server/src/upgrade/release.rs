@@ -63,7 +63,7 @@ pub(super) struct Release {
     pub source: UpdateSource,
 }
 
-pub(super) struct Distribution {
+pub(crate) struct Distribution {
     mirror: Url,
     github: Url,
     api: Url,
@@ -128,7 +128,7 @@ impl Distribution {
         })
     }
 
-    pub async fn resolve(
+    pub(super) async fn resolve(
         &self,
         selection: &UpdateSelection,
         installed: &Version,
@@ -242,17 +242,26 @@ impl Distribution {
         let raw = bounded(http, base.join("release-manifest.json")?, 256 * 1024).await?;
         let signatures = bounded(http, base.join("release-manifest.sig")?, 16 * 1024).await?;
         let (manifest, digest) = self.verify(&raw, &signatures, &tag, pointer.as_deref())?;
-        let current = super::read_optional::<Watermark>(watermark)?;
-        let advance = check_floor(&manifest.version, &digest, installed, current.as_ref())?;
-        if advance {
-            super::write_json(
-                watermark,
-                &Watermark {
-                    version: manifest.version.clone(),
-                    manifest_sha256: digest,
-                },
-            )?;
-        }
+        // Serialize only compare-and-publish, not the outbound requests.
+        let watermark = watermark.to_owned();
+        let version = manifest.version.clone();
+        let installed_version = installed.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = super::lock_file(&watermark.with_extension("lock"))?;
+            file.lock()?;
+            let current = super::read_optional::<Watermark>(&watermark)?;
+            if check_floor(&version, &digest, &installed_version, current.as_ref())? {
+                super::write_json(
+                    &watermark,
+                    &Watermark {
+                        version,
+                        manifest_sha256: digest,
+                    },
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
         let target = manifest
             .targets
             .iter()
@@ -339,6 +348,19 @@ fn parse_tag(tag: &str) -> Result<Version> {
         "invalid app release tag"
     );
     Ok(version)
+}
+
+pub(super) async fn replacement_guard(watermark: &Path, version: &Version) -> Result<fs::File> {
+    // A concurrent check may verify a newer release while this archive downloads.
+    // Fence the final floor check and binary promotion together.
+    let guard = super::wait_exclusive(&watermark.with_extension("lock")).await?;
+    if let Some(watermark) = super::read_optional::<Watermark>(watermark)? {
+        ensure!(
+            *version >= watermark.version,
+            "verified high-water mark advanced while staging this release"
+        );
+    }
+    Ok(guard)
 }
 
 fn check_floor(
@@ -466,6 +488,27 @@ mod tests {
         signature::{Ed25519KeyPair, KeyPair as _},
     };
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_newer_verified_floor_invalidates_a_staged_release_before_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let watermark = directory.path().join("high-water.json");
+        let mark = Watermark {
+            version: Version::new(2, 0, 0),
+            manifest_sha256: "a".repeat(64),
+        };
+        super::super::write_json(&watermark, &mark).unwrap();
+        assert!(
+            super::replacement_guard(&watermark, &Version::new(1, 0, 0))
+                .await
+                .is_err()
+        );
+        assert!(
+            super::replacement_guard(&watermark, &mark.version)
+                .await
+                .is_ok()
+        );
+    }
 
     #[test]
     fn only_the_exact_signed_manifest_for_the_selected_tag_is_accepted() {

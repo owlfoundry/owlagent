@@ -1,4 +1,4 @@
-use super::{Install, check, start};
+use super::{Install, check_with, release::Distribution, start};
 use crate::{http::Shared, service};
 use axum::{
     Json, Router,
@@ -16,13 +16,17 @@ pub(crate) struct Deployment {
     pub runtime: RuntimeFile,
     pub generated_key: bool,
     admission: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    distribution: Option<super::release::Distribution>,
 }
 
 impl Deployment {
-    pub fn new(install: Install, runtime: RuntimeFile, generated_key: bool) -> Self {
+    pub fn new(startup: crate::ManagedStartup, runtime: RuntimeFile, generated_key: bool) -> Self {
         Self {
-            install,
+            install: startup.install,
             runtime,
+            #[cfg(test)]
+            distribution: startup.distribution,
             generated_key,
             admission: tokio::sync::Mutex::new(()),
         }
@@ -37,10 +41,20 @@ async fn discover(
         .deployment
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    check(&deployment.install, &selection)
-        .await
-        .map(Json)
-        .map_err(|_| StatusCode::BAD_GATEWAY)
+    let distribution = Distribution::production().map_err(|_| StatusCode::BAD_GATEWAY)?;
+    #[cfg(test)]
+    let distribution = deployment.distribution.as_ref().unwrap_or(&distribution);
+    #[cfg(not(test))]
+    let distribution = &distribution;
+    check_with(
+        &deployment.install,
+        Some(&deployment.runtime),
+        &selection,
+        distribution,
+    )
+    .await
+    .map(Json)
+    .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
 async fn apply(
@@ -113,3 +127,6 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/update", get(discover).post(apply))
         .route("/update/{txn_id}", get(status))
 }
+
+#[cfg(test)]
+mod tests;

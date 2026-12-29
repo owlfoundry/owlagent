@@ -10,6 +10,23 @@ use uuid::Uuid;
 
 pub struct DaemonLock(File);
 impl DaemonLock {
+    pub(crate) fn held(root: &Path) -> io::Result<bool> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("daemon.lock"))
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(err)) => Err(err),
+        }
+    }
+
     pub fn acquire(root: &Path) -> io::Result<Option<Self>> {
         let file = OpenOptions::new()
             .create(true)

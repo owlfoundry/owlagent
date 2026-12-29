@@ -1,5 +1,7 @@
 //! Signed application updates. The external helper owns the transaction journal.
 mod release;
+#[cfg(test)]
+pub(crate) use release::Distribution as TestDistribution;
 pub(crate) mod routes;
 mod storage;
 pub(crate) mod trial;
@@ -85,6 +87,30 @@ impl Install {
     pub(crate) fn runtime(&self) -> Result<Option<RuntimeFile>> {
         read_optional(&self.root.join("runtime.json"))
     }
+
+    // Only call under startup admission locks: checking the OS lease takes it
+    // briefly if idle, which must not race an admitted daemon's startup.
+    pub(crate) fn owned_runtime(&self) -> Result<Option<RuntimeFile>> {
+        if files::DaemonLock::held(&self.root)? {
+            return self.runtime();
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn live_runtime(&self) -> Result<Option<RuntimeFile>> {
+        if let Some(runtime) = self.runtime()?
+            && service::live(&runtime).await
+        {
+            return Ok(Some(runtime));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn clear_discovery(&self) -> Result<()> {
+        // The caller holds the daemon lease; no new owner can publish concurrently.
+        remove_if_exists(&self.root.join("runtime.json"))
+    }
+
     pub(crate) fn active(&self) -> Result<Option<Uuid>> {
         let active: Option<ActiveUpdate> = read_optional(&Self::active_path()?)?;
         if let Some(active) = active {
@@ -287,6 +313,10 @@ fn copy_new(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(
+    not(unix),
+    expect(clippy::unnecessary_wraps, reason = "Unix syncs the parent directory")
+)]
 fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
@@ -409,11 +439,25 @@ pub(crate) async fn wait_file<T: DeserializeOwned>(path: &Path, timeout: Duratio
 /// # Errors
 /// Returns an error if release discovery, authentication, or the version guard fails.
 pub async fn check(install: &Install, selection: &UpdateSelection) -> Result<UpdateCheck> {
-    let external = service::external(install, install.runtime()?.as_ref())
-        || service::owned_binary(install).is_err();
-    let _update = install.update_lock()?;
+    let runtime = install.live_runtime().await?;
+    check_with(
+        install,
+        runtime.as_ref(),
+        selection,
+        &release::Distribution::production()?,
+    )
+    .await
+}
+
+async fn check_with(
+    install: &Install,
+    runtime: Option<&RuntimeFile>,
+    selection: &UpdateSelection,
+    distribution: &release::Distribution,
+) -> Result<UpdateCheck> {
+    let external = service::external(install, runtime) || service::owned_binary(install).is_err();
     let installed = Install::installed_version()?;
-    let release = release::Distribution::production()?
+    let release = distribution
         .resolve(selection, &installed, &install.watermark()?, None)
         .await?;
     Ok(UpdateCheck {
@@ -465,7 +509,8 @@ pub async fn start(
     selection: &UpdateSelection,
     expected: Option<&str>,
 ) -> Result<UpdateAccepted> {
-    let runtime = install.runtime()?;
+    let root_lock = install.root_lock()?;
+    let runtime = install.owned_runtime()?;
     let manager = eligible(install, runtime.as_ref())?;
     if let Some(expected) = expected {
         ensure!(
@@ -473,7 +518,6 @@ pub async fn start(
             "daemon instance has changed"
         );
     }
-    let root_lock = install.root_lock()?;
     ensure!(
         install.active()?.is_none(),
         "upgrade already active; use owlagent update --recover if interrupted"
@@ -580,6 +624,8 @@ async fn apply_with(
         },
     )?;
     write_json(&install.txn(journal.txn).join("admitted"), &true)?;
+    #[cfg(windows)]
+    sweep_recovery_helpers(&install, Some(journal.txn));
     let result = match distribution {
         Ok(distribution) => transaction(&mut journal, &distribution).await,
         Err(err) => Err(err),
@@ -704,6 +750,7 @@ async fn transaction(journal: &mut Journal, distribution: &release::Distribution
             .image_lock(false)
             .context("another data root is using this installation")?;
         let _daemon = wait_daemon_lock(&install.root).await?;
+        install.clear_discovery()?;
         journal.backup = storage::snapshot(&install.root, &txn)?;
         let old = install.artifact("old", journal.txn);
         if !cfg!(windows) {
@@ -715,6 +762,7 @@ async fn transaction(journal: &mut Journal, distribution: &release::Distribution
                 .parent()
                 .context("missing installation directory")?,
         )?;
+        let _floor = release::replacement_guard(&install.watermark()?, &release.version).await?;
         journal.advance(Phase::Swapping)?;
         ensure!(
             Some(digest_file(&new)?) == journal.candidate_image
@@ -851,14 +899,11 @@ async fn converge(journal: &mut Journal) -> Result<()> {
                         journal.backup.as_deref(),
                     )?;
                 }
+                let _daemon = wait_daemon_lock(&install.root).await?;
+                install.clear_discovery()?;
                 journal.advance(Phase::RollbackCommitted)?;
             }
             if journal.old_instance.is_some() {
-                if let Some(discovered) = install.runtime()?
-                    && !service::live(&discovered).await
-                {
-                    remove_if_exists(&install.root.join("runtime.json"))?;
-                }
                 start_resident(journal, false).await?;
             }
         }
@@ -903,18 +948,12 @@ async fn finish(journal: &Journal) -> Result<()> {
     if journal.phase != Phase::Aborted {
         decided_image(journal)?;
         if journal.old_instance.is_some() {
-            let path = install.root.join("runtime.json");
-            let runtime: RuntimeFile = wait_file(&path, TIMEOUT).await?;
-            if journal.phase == Phase::Committed {
-                ensure!(
-                    Some(&runtime.instance_id) != journal.old_instance.as_ref(),
-                    "previous daemon still owns discovery"
-                );
-            }
-            ensure!(
-                service::live(&runtime).await,
-                "decided daemon is not ready; run owlagent update --recover"
-            );
+            let previous = if journal.phase == Phase::Committed {
+                journal.old_instance.as_deref()
+            } else {
+                None
+            };
+            service::wait_live(install, previous, TIMEOUT).await?;
         }
     }
     if let Some(enabled) = journal.task_enabled {
@@ -949,6 +988,40 @@ async fn finish(journal: &Journal) -> Result<()> {
     clear_active(install, journal.txn)
 }
 
+#[cfg(any(windows, test))]
+fn sweep_recovery_helpers(install: &Install, active: Option<Uuid>) {
+    let Some(entries) = install.exe.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(txn) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".owlagent.recover."))
+            .and_then(|name| name.strip_suffix(".exe"))
+            .and_then(|id| id.parse::<Uuid>().ok())
+        else {
+            continue;
+        };
+        if Some(txn) == active {
+            continue;
+        }
+        // A supervisor can queue a helper before it publishes admission. Keep recent
+        // unclassified images for longer than the full launch/admission timeout budget.
+        let finished = install.txn(txn).join("finished").is_file();
+        let old_enough = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| {
+                time.elapsed()
+                    .is_ok_and(|age| age > Duration::from_secs(120))
+            });
+        if finished || old_enough {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn clear_active(install: &Install, txn: Uuid) -> Result<()> {
     if install.active()? == Some(txn) {
         remove_if_exists(&Install::active_path()?)?;
@@ -960,14 +1033,29 @@ fn clear_active(install: &Install, txn: Uuid) -> Result<()> {
 /// # Errors
 /// Returns an error when evidence or OS ownership does not permit a safe recovery.
 pub async fn recover(install: &Install, helper: Option<&Path>) -> Result<()> {
-    ensure!(
-        !service::external(install, install.runtime()?.as_ref()),
-        "external deployment is check-only"
-    );
     let _account = lock_now(&Install::authority()?.join("transaction.lock"), false)?;
     let _update = install.update_lock()?;
     let _root = install.root_lock()?;
-    let Some(txn) = install.active()? else {
+    let active = install.active()?;
+    let runtime = if active.is_some() {
+        // A decided or trial daemon may still be converging through the active journal.
+        install.live_runtime().await?
+    } else {
+        install.owned_runtime()?
+    };
+    ensure!(
+        !service::external(install, runtime.as_ref()),
+        "external deployment is check-only"
+    );
+    #[cfg(windows)]
+    {
+        let account_active: Option<ActiveUpdate> = read_optional(&Install::active_path()?)?;
+        let protected = account_active
+            .map(|active| active.txn.parse())
+            .transpose()?;
+        sweep_recovery_helpers(install, protected);
+    }
+    let Some(txn) = active else {
         return Ok(());
     };
     let mut journal = read_optional::<Journal>(&install.journal(txn))?
@@ -1001,8 +1089,9 @@ pub async fn recover(install: &Install, helper: Option<&Path>) -> Result<()> {
             None => false,
         };
         decided_image(&journal)?;
-        if !live && files::DaemonLock::acquire(&install.root)?.is_some() {
-            remove_if_exists(&install.root.join("runtime.json"))?;
+        if !live && let Some(daemon) = files::DaemonLock::acquire(&install.root)? {
+            install.clear_discovery()?;
+            drop(daemon);
             start_resident(&journal, false).await?;
         }
     }
@@ -1041,6 +1130,48 @@ pub mod fixtures {
 
     pub const TARGET: &str = env!("OWLAGENT_TARGET");
 
+    /// Record a committed hot decision, with the daemon stopped before publication.
+    /// # Errors
+    /// Returns an error if the fixture files cannot be written.
+    pub fn interrupted_commit(
+        install: &Install,
+        home: &std::path::Path,
+        previous: &owlagent_protocol::RuntimeFile,
+    ) -> Result<Uuid> {
+        let txn = Uuid::new_v4();
+        files::private_dir(&install.txn(txn))?;
+        Journal {
+            txn,
+            install: install.clone(),
+            selection: UpdateSelection::default(),
+            phase: Phase::Committed,
+            manager: owlagent_protocol::Supervisor::Detached,
+            target: Some("0.0.1".into()),
+            old_image: None,
+            candidate_image: Some(super::digest_file(&install.exe)?),
+            backup: None,
+            old_instance: Some(previous.instance_id.clone()),
+            bind: Some(super::trial::bind_address(previous)?),
+            fixed_port: previous.fixed_port,
+            task_enabled: None,
+            trial_open: true,
+            error: None,
+            recovery_required: true,
+        }
+        .save()?;
+        let authority = home.join(owlagent_protocol::UPDATE_AUTHORITY_DIR);
+        files::private_dir(&authority)?;
+        super::write_json(
+            &authority.join("active.json"),
+            &owlagent_protocol::ActiveUpdate {
+                txn: txn.to_string(),
+                root: install.root.clone(),
+                exe: install.exe.clone(),
+            },
+        )?;
+        Ok(txn)
+    }
+
     /// Exercise the actual helper transaction with a test-owned distribution origin and trust root.
     /// # Errors
     /// Returns the underlying release, filesystem, or daemon failure.
@@ -1051,7 +1182,7 @@ pub mod fixtures {
         public_key: [u8; 32],
     ) -> Result<UpdateStatus> {
         let txn = Uuid::new_v4();
-        let manager = eligible(&install, install.runtime()?.as_ref())?;
+        let manager = eligible(&install, install.live_runtime().await?.as_ref())?;
         files::private_dir(&install.updates())?;
         super::service::private_transaction(&install.txn(txn)).await?;
         let request = Journal {
@@ -1156,4 +1287,40 @@ async fn rollback_resumes_with_main_missing_between_windows_renames() {
     converge(&mut journal).await.unwrap();
     assert_eq!(journal.phase, Phase::RollbackCommitted);
     assert!(journal.advance(Phase::RollingBack).is_err());
+}
+
+#[test]
+fn sweep_retains_active_and_unadmitted_recovery_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = Install {
+        root: dir.path().join("data"),
+        config: dir.path().join("config"),
+        state: dir.path().join("state"),
+        exe: dir.path().join("owlagent.exe"),
+        key_file: None,
+        remote: false,
+    };
+    let prepare = |finished| {
+        let txn = Uuid::new_v4();
+        let path = dir.path().join(format!(".owlagent.recover.{txn}.exe"));
+        fs::write(&path, b"helper").unwrap();
+        if finished {
+            fs::create_dir_all(install.txn(txn)).unwrap();
+            fs::write(install.txn(txn).join("finished"), b"true").unwrap();
+        }
+        (txn, path)
+    };
+    let (active, active_path) = prepare(true);
+    let (_, completed) = prepare(true);
+    let (_, queued) = prepare(false);
+    let (_, abandoned) = prepare(false);
+    OpenOptions::new()
+        .write(true)
+        .open(&abandoned)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(121))
+        .unwrap();
+    sweep_recovery_helpers(&install, Some(active));
+    assert!(active_path.exists() && queued.exists());
+    assert!(!completed.exists() && !abandoned.exists());
 }

@@ -1,5 +1,5 @@
 //! User-owned daemon supervision shared by the CLI and updater.
-use crate::upgrade::{Install, read_optional, wait_file, write_json};
+use crate::upgrade::{Changed, Install, read_optional, write_json};
 use anyhow::{Context, Result, bail, ensure};
 use owlagent_protocol::{LaunchMode, RuntimeFile, Shutdown, Supervisor};
 use serde::{Deserialize, Serialize};
@@ -179,24 +179,20 @@ pub enum Action {
 /// # Errors
 /// Returns an error if ownership, registration, or an OS operation fails.
 pub async fn control(install: &Install, action: Action, manager: Option<Supervisor>) -> Result<()> {
-    let runtime = install.runtime()?;
-    let external = external(install, runtime.as_ref());
-    let registration = install.registration()?;
-    let selected = manager
-        .or_else(|| registration.as_ref().map(|r| r.manager))
-        .unwrap_or(Supervisor::Detached);
     if matches!(action, Action::Status) {
+        let runtime = install.live_runtime().await?;
+        let external = external(install, runtime.as_ref());
+        let registration = install.registration()?;
+        let selected = manager
+            .or_else(|| registration.as_ref().map(|r| r.manager))
+            .unwrap_or(Supervisor::Detached);
         println!(
             "{}",
             serde_json::json!({"manager": manager_name(selected), "registered": registration.is_some(),
-            "running": match &runtime { Some(runtime) => live(runtime).await, None => false }, "external": external})
+            "running": runtime.is_some(), "external": external})
         );
         return Ok(());
     }
-    ensure!(
-        !external,
-        "external deployment: use its supervisor to manage the daemon"
-    );
     owned_binary(install)?;
     let lock = install.update_lock()?;
     ensure!(
@@ -205,7 +201,7 @@ pub async fn control(install: &Install, action: Action, manager: Option<Supervis
     );
     let root_lock = install.root_lock()?;
     let registration = install.registration()?;
-    let runtime = install.runtime()?;
+    let runtime = install.owned_runtime()?;
     ensure!(
         !self::external(install, runtime.as_ref()),
         "external deployment is check-only"
@@ -222,6 +218,7 @@ pub async fn control(install: &Install, action: Action, manager: Option<Supervis
             );
             let _daemon = crate::files::DaemonLock::acquire(&install.root)?
                 .context("daemon is starting; stop it before registering a service")?;
+            install.clear_discovery()?;
             register(install, selected).await?;
             write_json(
                 &install.root.join("service.json"),
@@ -247,22 +244,58 @@ pub async fn control(install: &Install, action: Action, manager: Option<Supervis
             {
                 return Ok(());
             }
+            let daemon = crate::files::DaemonLock::acquire(&owner.root)?
+                .context("daemon is still starting or stopping")?;
+            owner.clear_discovery()?;
+            drop(daemon);
             drop(root_lock);
             drop(lock);
-            start(owner, selected, None).await?;
-            let _: RuntimeFile =
-                wait_file(&owner.root.join("runtime.json"), Duration::from_secs(20)).await?;
+            let mut child = start(owner, selected, None).await?;
+            let previous = runtime.as_ref().map(|runtime| runtime.instance_id.as_str());
+            let ready = wait_live(owner, previous, Duration::from_secs(20));
+            if let Some(child) = &mut child {
+                tokio::select! {
+                    result = ready => result?,
+                    status = child.wait() => bail!("service exited before readiness: {}", status?),
+                }
+            } else {
+                ready.await?;
+            }
         }
         Action::Status => unreachable!(),
     }
     Ok(())
 }
 
+pub(crate) async fn wait_live(
+    install: &Install,
+    previous: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
+    let mut changed = Changed::new(&install.root)?;
+    let runtime = changed
+        .until(timeout, || {
+            Ok(install
+                .runtime()?
+                .filter(|latest| Some(latest.instance_id.as_str()) != previous))
+        })
+        .await?;
+    ensure!(
+        live(&runtime).await,
+        "daemon did not authenticate as the discovered instance"
+    );
+    Ok(())
+}
+
 pub(crate) async fn live(runtime: &RuntimeFile) -> bool {
     let result = async {
-        let status = local_http()?
-            .get(endpoint(runtime, "/api/v1/status")?)
-            .bearer_auth(&runtime.api_key)
+        let request = local_http()?.get(endpoint(runtime, "/api/v1/status")?);
+        let request = if runtime.api_key.is_empty() {
+            request
+        } else {
+            request.bearer_auth(&runtime.api_key)
+        };
+        let status = request
             .send()
             .await?
             .error_for_status()?
@@ -342,6 +375,11 @@ async fn stop_current(
         );
         request_shutdown(runtime, planned, None).await?;
         let _stopped = crate::upgrade::wait_daemon_lock(&install.root).await?;
+    } else {
+        ensure!(
+            !crate::files::DaemonLock::held(&install.root)?,
+            "daemon is starting or could not be authenticated"
+        );
     }
     stop_manager(install, manager).await
 }
@@ -354,12 +392,17 @@ pub(crate) async fn stop_manager(install: &Install, manager: Supervisor) -> Resu
             let label = launch_label(install)?;
             let mut command = Command::new("launchctl");
             command.args(["bootout", &label]);
-            if let Err(err) = run(command).await
-                && launch_loaded(&label).await?
-            {
-                return Err(err);
-            }
-            Ok(())
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let bootout = run(command).await;
+                while launch_loaded(&label).await? {
+                    if let Err(error) = &bootout {
+                        bail!("{error}");
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .context("launchd did not unload the service")?
         }
         Supervisor::WindowsTask => {
             let id = install.service_id();
@@ -386,13 +429,15 @@ pub(crate) async fn start(
         }
         Supervisor::Launchd => {
             let label = launch_label(install)?;
-            if !launch_loaded(&label).await? {
-                let mut command = Command::new("launchctl");
+            let mut command = Command::new("launchctl");
+            if launch_loaded(&label).await? {
+                command.args(["kickstart", &label]);
+            } else {
                 command
                     .args(["bootstrap", &launch_domain()?])
                     .arg(service_file(install, manager)?);
-                run(command).await?;
             }
+            run(command).await?;
             Ok(None)
         }
         Supervisor::WindowsTask => {
@@ -509,7 +554,7 @@ fn systemd_word(word: &str) -> String {
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn windows_word(word: &str) -> String {
     let mut quoted = String::from("\"");
     let mut slashes = 0;
@@ -648,11 +693,13 @@ pub(crate) async fn private_transaction(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-async fn register_task(id: &str, exe: &Path, args: &[OsString], resident: bool) -> Result<()> {
-    use std::io::Write as _;
-    let sid = user_sid().await?;
-    let exe = xml(&exe.to_string_lossy());
+#[cfg(any(windows, test))]
+fn task_xml(sid: &str, exe: &Path, args: &[OsString], resident: bool) -> String {
+    let exe = exe.to_string_lossy();
+    let drive_path = exe.strip_prefix(r"\\?\").filter(
+        |path| matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()),
+    );
+    let exe = xml(drive_path.unwrap_or(&exe));
     let args = xml(&args
         .iter()
         .map(|arg| windows_word(&arg.to_string_lossy()))
@@ -670,11 +717,17 @@ async fn register_task(id: &str, exe: &Path, args: &[OsString], resident: bool) 
     } else {
         ""
     };
-    let mut file = tempfile::NamedTempFile::new()?;
-    write!(
-        file,
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">{trigger}<Principals><Principal id="Owner"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>{restart}</Settings><Actions Context="Owner"><Exec><Command>{exe}</Command><Arguments>{args}</Arguments></Exec></Actions></Task>"#
-    )?;
+    )
+}
+
+#[cfg(windows)]
+async fn register_task(id: &str, exe: &Path, args: &[OsString], resident: bool) -> Result<()> {
+    use std::io::Write as _;
+    let sid = user_sid().await?;
+    let mut file = tempfile::NamedTempFile::new()?;
+    file.write_all(task_xml(&sid, exe, args, resident).as_bytes())?;
     let mut command = task(&["/Create", "/TN", id, "/XML"]);
     command.arg(file.path());
     run(command).await.map(drop)
@@ -741,7 +794,10 @@ fn launch_label(install: &Install) -> Result<String> {
 
 async fn launch_loaded(label: &str) -> Result<bool> {
     let mut command = Command::new("launchctl");
-    command.args(["print", label]).stdin(Stdio::null());
+    command
+        .args(["print", label])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
     Ok(
         tokio::time::timeout(Duration::from_secs(10), command.output())
             .await??
@@ -872,13 +928,10 @@ pub(crate) async fn owns_live_instance(
             }))
         }
         Supervisor::WindowsTask => {
-            let mut command = Command::new("powershell.exe");
-            let script = format!(
-                r"$s=New-Object -ComObject Schedule.Service; $s.Connect(); $t=$s.GetFolder('').GetTask('{}'); $p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; if ($null -eq $p) {{ exit 1 }}; foreach($i in $t.GetInstances(0)) {{ if($i.EnginePID -eq $p.ParentProcessId -or $i.EnginePID -eq {pid}) {{ exit 0 }} }}; exit 1",
-                install.service_id()
+            let query = format!(
+                r"$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; if ($null -ne $p) {{ foreach($i in $t.GetInstances(0)) {{ if($i.EnginePID -eq $p.ParentProcessId -or $i.EnginePID -eq {pid}) {{ $true; return }} }} }}; $false"
             );
-            command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-            Ok(run(command).await.is_ok())
+            Ok(task_query(install, &query).await?.trim() == "True")
         }
         Supervisor::SystemdSystem => Ok(false),
     }
@@ -932,12 +985,36 @@ pub(crate) async fn stable_stopped(install: &Install, manager: Supervisor) -> Re
     }
 }
 
+fn task_script(id: &str, query: &str) -> String {
+    format!(
+        r"$ErrorActionPreference='Stop'; $s=New-Object -ComObject Schedule.Service; $s.Connect(); $t=$s.GetFolder('\').GetTask('{id}'); {query}"
+    )
+}
+
 async fn task_query(install: &Install, query: &str) -> Result<String> {
     let mut cmd = Command::new("powershell.exe");
-    let script = format!(
-        r"$ErrorActionPreference='Stop'; $s=New-Object -ComObject Schedule.Service; $s.Connect(); $t=$s.GetFolder('\').GetTask('{}'); {query}",
-        install.service_id()
-    );
+    let script = task_script(&install.service_id(), query);
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
     run(cmd).await
+}
+
+#[test]
+fn windows_uses_root_task_folder_and_a_drive_path_in_xml() {
+    let script = task_script("owlagent-test", "$t.State");
+    assert!(script.contains(r"$s.GetFolder('\').GetTask('owlagent-test')"));
+    assert!(script.starts_with("$ErrorActionPreference='Stop';"));
+    let task = task_xml(
+        "S-1-5-18",
+        Path::new(r"\\?\C:\Owl & Co\owlagent.exe"),
+        &[],
+        true,
+    );
+    assert!(task.contains(r"<Command>C:\Owl &amp; Co\owlagent.exe</Command>"));
+    let task = task_xml(
+        "S-1-5-18",
+        Path::new(r"\\?\UNC\host\share\owlagent.exe"),
+        &[],
+        false,
+    );
+    assert!(task.contains(r"<Command>\\?\UNC\host\share\owlagent.exe</Command>"));
 }

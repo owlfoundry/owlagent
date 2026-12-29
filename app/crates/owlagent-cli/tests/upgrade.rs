@@ -28,7 +28,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_owlagent");
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 struct Installation {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     install: Install,
 }
 
@@ -51,41 +51,47 @@ impl Installation {
         };
         fs::write(&install.config, "pricing: {auto_refresh: false}\n").unwrap();
         Self {
-            _tmp: tmp,
+            tmp,
             install: install.normalize().unwrap(),
         }
     }
 
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(&self.install.exe);
+        command
+            .arg("--config")
+            .arg(&self.install.config)
+            .arg("--data-root")
+            .arg(&self.install.root)
+            .arg("--state-dir")
+            .arg(&self.install.state)
+            .args(args)
+            .env_remove("OWLAGENT_API_KEY")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
     async fn cli(&self, args: &[&str]) -> Vec<u8> {
-        let output = tokio::time::timeout(
-            TIMEOUT,
-            Command::new(&self.install.exe)
-                .arg("--config")
-                .arg(&self.install.config)
-                .arg("--data-root")
-                .arg(&self.install.root)
-                .arg("--state-dir")
-                .arg(&self.install.state)
-                .args(args)
-                .env_remove("OWLAGENT_API_KEY")
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output.stdout
+        checked(self.command(args)).await
     }
 
     fn runtime(&self) -> RuntimeFile {
         serde_json::from_slice(&fs::read(self.install.root.join("runtime.json")).unwrap()).unwrap()
     }
+}
+
+async fn checked(mut command: Command) -> Vec<u8> {
+    let output = tokio::time::timeout(TIMEOUT, command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{command:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
 }
 
 struct Mirror {
@@ -332,4 +338,112 @@ async fn signed_cold_upgrade_runs_migrations_without_a_resident_daemon() {
         .open(fixture.install.root.join("daemon.lock"))
         .unwrap();
     lock.try_lock().unwrap();
+}
+
+fn write_stale(path: &Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path).unwrap().write_all(bytes).unwrap();
+}
+
+#[tokio::test]
+async fn stale_foreground_discovery_does_not_own_the_service() {
+    let fixture = Installation::new();
+    fixture.cli(&["daemon", "status"]).await;
+    let mut dead = fixture.runtime();
+    fixture.cli(&["daemon", "stop"]).await;
+    let path = fixture.install.root.join("runtime.json");
+    wait_absent(&path).await;
+    dead.launch_mode = owlagent_protocol::LaunchMode::Foreground;
+    dead.supervisor = None;
+    let stale = serde_json::to_vec(&dead).unwrap();
+    write_stale(&path, &stale);
+    // Auto-spawn must ignore the dead foreground record.
+    fixture.cli(&["daemon", "status"]).await;
+    assert_ne!(fixture.runtime().instance_id, dead.instance_id);
+    fixture.cli(&["daemon", "stop"]).await;
+    wait_absent(&path).await;
+
+    write_stale(&path, &stale);
+    fixture
+        .cli(&["service", "install", "--manager", "detached"])
+        .await;
+    assert!(!path.exists());
+    write_stale(&path, &stale);
+    fixture.cli(&["service", "start"]).await;
+    let started = fixture.runtime();
+    assert_ne!(started.instance_id, dead.instance_id);
+    fixture.cli(&["service", "restart"]).await;
+    let restarted = fixture.runtime();
+    assert_ne!(restarted.instance_id, started.instance_id);
+    fixture.cli(&["service", "stop"]).await;
+    wait_absent(&path).await;
+    write_stale(&path, &stale);
+    fixture.cli(&["service", "restart"]).await;
+    assert_ne!(fixture.runtime().instance_id, restarted.instance_id);
+    fixture.cli(&["service", "stop"]).await;
+    wait_absent(&path).await;
+    let database = fixture.install.root.join("state.db");
+    fs::rename(&database, fixture.install.root.join("state.test-backup")).unwrap();
+    fs::create_dir(database).unwrap();
+    write_stale(&path, &stale);
+    let failed = tokio::time::timeout(TIMEOUT, fixture.command(&["service", "start"]).output())
+        .await
+        .unwrap()
+        .unwrap();
+    if failed.status.success() {
+        fixture.cli(&["service", "stop"]).await;
+        panic!("a stale file must not make startup succeed");
+    }
+    assert!(!path.exists());
+    fixture.cli(&["service", "uninstall"]).await;
+}
+
+#[tokio::test]
+async fn cli_recovers_committed_hot_update_with_stale_discovery_and_an_occupied_port() {
+    let fixture = Installation::new();
+    let home = fixture.tmp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let in_home = |args: &[&str]| {
+        let mut command = fixture.command(args);
+        command.env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }, &home);
+        command
+    };
+    checked(in_home(&["daemon", "status"])).await;
+    let mut old = fixture.runtime();
+    checked(in_home(&["daemon", "stop"])).await;
+    let path = fixture.install.root.join("runtime.json");
+    wait_absent(&path).await;
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    old.url = format!("http://{}", occupied.local_addr().unwrap());
+    assert!(!old.fixed_port);
+    fs::write(path, serde_json::to_vec(&old).unwrap()).unwrap();
+    let txn = fixtures::interrupted_commit(&fixture.install, &home, &old).unwrap();
+    checked(in_home(&["update", "--recover"])).await;
+    let recovered = fixture.runtime();
+    assert_ne!(recovered.instance_id, old.instance_id);
+    assert_ne!(recovered.url, old.url);
+    assert!(
+        fixture
+            .install
+            .root
+            .join("updates")
+            .join(txn.to_string())
+            .join("finished")
+            .is_file()
+    );
+    assert!(
+        !home
+            .join(owlagent_protocol::UPDATE_AUTHORITY_DIR)
+            .join("active.json")
+            .exists()
+    );
+    checked(in_home(&["update", "--recover"])).await;
+    checked(in_home(&["daemon", "stop"])).await;
 }

@@ -228,7 +228,7 @@ impl Boot {
         }
         if journal.phase != Phase::Trial {
             super::decided_image(&persisted)?;
-            return Ok(None);
+            return Ok(Some(bind_listener(options.bind, journal.fixed_port).await?));
         }
         ensure!(
             persisted.candidate_image == journal.candidate_image,
@@ -255,13 +255,7 @@ impl Boot {
             write_json(&txn.join("oneshot-passed"), &true)?;
             return Ok(None);
         }
-        let listener = match TcpListener::bind(options.bind).await {
-            Ok(listener) => listener,
-            Err(error) if !journal.fixed_port && error.kind() == std::io::ErrorKind::AddrInUse => {
-                TcpListener::bind(SocketAddr::new(options.bind.ip(), 0)).await?
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let listener = bind_listener(options.bind, journal.fixed_port).await?;
         let mut changed = Changed::new(&txn)?;
         let token = crate::secret()?;
         write_json(
@@ -325,5 +319,14 @@ async fn probe(State(token): State<ProbeState>, headers: HeaderMap) -> StatusCod
         StatusCode::NO_CONTENT
     } else {
         StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+async fn bind_listener(addr: SocketAddr, fixed_port: bool) -> std::io::Result<TcpListener> {
+    match TcpListener::bind(addr).await {
+        Err(error) if !fixed_port && error.kind() == std::io::ErrorKind::AddrInUse => {
+            TcpListener::bind(SocketAddr::new(addr.ip(), 0)).await
+        }
+        result => result,
     }
 }
