@@ -1385,6 +1385,7 @@ async fn reserve(
         None
     };
     let supervisor = app.clone();
+    let root = app.root.clone();
     app.db
         .publish(
             move |tx| {
@@ -1404,6 +1405,7 @@ async fn reserve(
                     Code::CONFLICT,
                 )?;
                 if let Some(patch) = offer.patch {
+                    acp::preserve_association(tx, &root, &prepared.snapshot, &current, &prepared.thread.config)?;
                     threads::patch_config(tx, id, patch.expected_config_version, &prepared.thread.config)?;
                 }
                 let draft = drafts::consume(tx, id, offer.draft)?;

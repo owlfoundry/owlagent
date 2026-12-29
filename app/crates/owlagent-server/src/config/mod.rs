@@ -41,7 +41,6 @@ pub struct ResolvedConfig {
 pub struct Config {
     pub resolved: Arc<ResolvedConfig>,
     pub status: ConfigStatus,
-    pub price_overlay: owlagent::prices::PriceOverlay,
     pub origins: Vec<Url>,
     pub projects: Vec<Project>,
 }
@@ -600,8 +599,12 @@ fn finish(mut resolved: ResolvedConfig) -> Result<Config> {
             roots: config.roots.clone(),
         })
         .collect();
+    // Validate the rule shape and provider references independently of stored OAuth accounts.
+    resolved
+        .root
+        .pricing
+        .overlay(&resolved.root.providers, |_, id| Some(id.to_owned()))?;
     Ok(Config {
-        price_overlay: resolved.root.pricing.overlay(&resolved.root.providers)?,
         resolved: Arc::new(resolved),
         origins,
         projects,

@@ -270,6 +270,22 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
     }
     let edited = data(patch(expected + 1, json!({"mcp_servers":[]}))).await;
     assert_eq!(edited["config_version"], expected + 2);
+    let before = data(server.get(&format!("threads/{id}"))).await;
+    let rejected = server
+        .post(
+            &format!("threads/{id}/runs"),
+            &json!({
+                "parts":["Must not reach the peer"], "config_patch":{
+                    "expected_config_version":expected + 2,"environment_profile_id":"local"
+                }
+            }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::CONFLICT);
+    let after = data(server.get(&format!("threads/{id}"))).await;
+    assert_eq!(after, before);
     let current = owlagent_client::Client::remote(&server.file.url, server.file.api_key.clone())
         .await
         .unwrap();

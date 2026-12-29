@@ -591,6 +591,7 @@ impl PricingConfig {
     pub fn overlay(
         &self,
         providers: &BTreeMap<String, ProviderConfig>,
+        subject: impl Fn(&str, &str) -> Option<String>,
     ) -> anyhow::Result<owlagent::prices::PriceOverlay> {
         use anyhow::{Context as _, ensure};
         use owlagent::prices::{PriceKey, PriceOverlay};
@@ -602,7 +603,8 @@ impl PricingConfig {
             let provider = providers
                 .get(id)
                 .with_context(|| format!("unknown pricing provider {id}"))?;
-            let (adapter, origins) = crate::credentials::pricing_route(id, model, provider);
+            let (adapter, origins) =
+                crate::credentials::pricing_route(id, model, provider, &subject);
             let model = if matches!(provider, ProviderConfig::GoogleAiPlan(_))
                 && model == "gemini-flash-lite-latest"
             {
@@ -610,7 +612,9 @@ impl PricingConfig {
             } else {
                 model
             };
-            let card = cards.entry((adapter, model)).or_default();
+            if rules.is_empty() {
+                cards.entry((adapter, model)).or_default();
+            }
             for mut rule in rules.iter().cloned() {
                 ensure!(
                     rule.matcher
@@ -622,14 +626,16 @@ impl PricingConfig {
                 );
                 rule.matcher.provider = Some(adapter.into());
                 rule.matcher.model = Some(model.into());
-                if rule.matcher.route.is_some() || origins.is_empty() {
-                    card.push(rule);
-                } else {
-                    for origin in &origins {
+                if let Some(origins) = &origins
+                    && rule.matcher.route.is_none()
+                {
+                    for origin in origins {
                         let mut scoped = rule.clone();
                         scoped.matcher.route = Some(origin.clone());
-                        card.push(scoped);
+                        cards.entry((adapter, model)).or_default().push(scoped);
                     }
+                } else {
+                    cards.entry((adapter, model)).or_default().push(rule);
                 }
             }
         }

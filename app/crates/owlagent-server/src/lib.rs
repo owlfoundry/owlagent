@@ -229,33 +229,13 @@ async fn listen(
     .await?;
     let credentials = open(&root)?;
     files::private_dir(&root.join("cache"))?;
-    let overlay = config.borrow().price_overlay.clone();
+    let overlay = credentials.price_overlay(&config.borrow().resolved.root)?;
+    let mut accounts = credentials.accounts_changed.subscribe();
     let prices = owlagent::PriceCache::builder()
         .disk(root.join("cache/prices-v3.json"))
         .overlay(overlay)
         .open()
         .await?;
-    let refresh = prices.clone();
-    let mut changes = config.clone();
-    let notifications = hub.clone();
-    let closing = stop.clone();
-    let notifier = tokio::spawn(async move {
-        loop {
-            let auto_refresh = {
-                let current = changes.borrow_and_update();
-                let _ = refresh.set_overlay(current.price_overlay.clone());
-                current.resolved.root.pricing.auto_refresh
-            };
-            tokio::select! {
-                () = closing.cancelled() => break,
-                () = refresh.run_until(closing.clone()), if auto_refresh && !cfg!(test) => break,
-                res = changes.changed() => {
-                    if res.is_err() { break; }
-                    notifications.invalidate("config", "current");
-                }
-            }
-        }
-    });
     let app = Arc::new(http::App {
         root,
         sources,
@@ -278,6 +258,30 @@ async fn listen(
         status,
         stop: stop.clone(),
         auth: http::Auth::new(key.as_deref(), addr),
+    });
+    let state = app.clone();
+    let mut changes = app.config.clone();
+    let closing = stop.clone();
+    let notifier = tokio::spawn(async move {
+        loop {
+            let auto_refresh = {
+                let current = changes.borrow_and_update();
+                let root = &current.resolved.root;
+                if let Ok(overlay) = state.credentials.price_overlay(root) {
+                    let _ = state.prices.set_overlay(overlay);
+                }
+                root.pricing.auto_refresh
+            };
+            tokio::select! {
+                () = closing.cancelled() => break,
+                () = state.prices.run_until(closing.clone()), if auto_refresh && !cfg!(test) => break,
+                res = accounts.changed() => { if res.is_err() { break; } },
+                res = changes.changed() => {
+                    if res.is_err() { break; }
+                    state.hub.invalidate("config", "current");
+                }
+            }
+        }
     });
     let result = async {
         runs::recover(&app).await?;

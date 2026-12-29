@@ -56,6 +56,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use store::Account;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const CODEX: &str = "codex_subscription";
@@ -125,6 +126,7 @@ pub struct CredentialRegistry {
     client: OAuthClient,
     scheduler: Arc<PoolScheduler>,
     sessions: Mutex<BTreeMap<String, login::Session>>,
+    pub(crate) accounts_changed: watch::Sender<()>,
     #[cfg(test)]
     pub fixture: Mutex<Option<Arc<dyn owlagent::Model>>>,
 }
@@ -243,6 +245,7 @@ impl CredentialRegistry {
             client,
             scheduler,
             sessions: Mutex::default(),
+            accounts_changed: watch::Sender::new(()),
             #[cfg(test)]
             fixture: Mutex::default(),
         })
@@ -321,6 +324,7 @@ impl CredentialRegistry {
         files.index = index;
         files.accounts.insert(id, (account, subscription));
         self.scheduler.reset(&meta);
+        self.accounts_changed.send_replace(());
         Ok(meta)
     }
 
@@ -359,6 +363,7 @@ impl CredentialRegistry {
         )?;
         store::write(&self.root.join("oauth_accounts.json"), &index)?;
         files.index = index;
+        self.accounts_changed.send_replace(());
         let (account, _) = files.accounts.remove(id).context("account")?;
         account.logout()
     }
@@ -489,6 +494,17 @@ impl CredentialRegistry {
         };
         self.key(id)
             .or_else(|_| self.secret(&SecretRef::Env { env: var.into() }))
+    }
+    pub fn price_overlay(&self, root: &RootConfig) -> Result<owlagent::prices::PriceOverlay> {
+        let files = self.files.lock().unwrap();
+        root.pricing.overlay(&root.providers, |family, id| {
+            files
+                .index
+                .accounts
+                .get(id)
+                .filter(|account| account.provider.storage_kind() == family)
+                .map(|account| account.subject.clone())
+        })
     }
     pub fn provider_ready(&self, id: &str, config: &ProviderConfig) -> bool {
         if let Some((kind, pool_config)) = pool(config) {
@@ -732,7 +748,8 @@ pub(crate) fn pricing_route(
     id: &str,
     name: &str,
     config: &ProviderConfig,
-) -> (&'static str, Vec<ProviderOrigin>) {
+    subject: &impl Fn(&str, &str) -> Option<String>,
+) -> (&'static str, Option<Vec<ProviderOrigin>>) {
     if let Some((kind, api)) = api_provider(config) {
         let origin = static_origin(id, name, kind, api);
         let adapter = match kind {
@@ -740,7 +757,7 @@ pub(crate) fn pricing_route(
             ApiProvider::Google => "google",
             _ => "openai",
         };
-        return (adapter, vec![origin]);
+        return (adapter, Some(vec![origin]));
     }
     let (adapter, family, endpoint, model, accounts) = match config {
         ProviderConfig::Codex(pool) => (
@@ -784,17 +801,23 @@ pub(crate) fn pricing_route(
         ),
         _ => unreachable!("only subscription providers remain"),
     };
-    let origins = accounts
-        .iter()
-        .map(|account| ProviderOrigin {
-            adapter: adapter.into(),
-            api_family: family.into(),
-            endpoint_or_deployment: endpoint.into(),
-            account: Some(account.clone()),
-            model: Some(model.into()),
-            session: None,
-        })
-        .collect();
+    let kind = pool(config).expect("subscription provider").0;
+    let origins = (!accounts.is_empty()).then(|| {
+        accounts
+            .iter()
+            .filter_map(|id| subject(kind, id))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|account| ProviderOrigin {
+                adapter: adapter.into(),
+                api_family: family.into(),
+                endpoint_or_deployment: endpoint.into(),
+                account: Some(account),
+                model: Some(model.into()),
+                session: None,
+            })
+            .collect()
+    });
     (adapter, origins)
 }
 
@@ -1028,14 +1051,20 @@ fn shared_gateway_providers_keep_distinct_account_origins_and_price_cards() {
             "input_audio":"included","input_other":"included","reasoning":"included","output_audio":"included","output_other":"included"}
         }]}]})
     };
-    let root: RootConfig = serde_json::from_value(json!({"providers":{
-        "gateway-a": provider, "gateway-b": provider, "grok":{"kind":"grok","accounts":["grok-test-account"]}
-    },"pricing":{"overrides":{
-        "gateway-a/gpt-5":[rule("gateway-a","1")],"gateway-b/gpt-5":[rule("gateway-b","2")],
-        "grok/gpt-5":[rule("grok","3")]
-    }}})).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let registry = CredentialRegistry::open(dir.path()).unwrap();
+    let mut accounts = registry.accounts_changed.subscribe();
+    let account_id = registry.fixture_copilot("fixture-subject").unwrap();
+    assert!(accounts.has_changed().unwrap());
+    accounts.borrow_and_update();
+    let root: RootConfig = serde_json::from_value(json!({"providers":{
+        "gateway-a": provider, "gateway-b": provider,
+        "copilot":{"kind":"copilot","accounts":[account_id]}
+    },"pricing":{"overrides":{
+        "gateway-a/gpt-5":[rule("gateway-a","1")],"gateway-b/gpt-5":[rule("gateway-b","2")],
+        "copilot/gpt-5":[rule("copilot","3")]
+    }}}))
+    .unwrap();
     let origin = |id: &str| {
         registry
             .save_key(id.into(), Some(format!("fixture-{id}")))
@@ -1059,28 +1088,39 @@ fn shared_gateway_providers_keep_distinct_account_origins_and_price_cards() {
     assert_eq!(a.account.as_deref(), Some("gateway-a"));
     assert_eq!(b.account.as_deref(), Some("gateway-b"));
     assert!(!a.is_compatible_with(&b));
-    let catalog =
-        owlagent::prices::bundled().with_overlay(root.pricing.overlay(&root.providers).unwrap());
-    let (_, grok) = pricing_route("grok", "gpt-5", &root.providers["grok"]);
+    let catalog = owlagent::prices::bundled().with_overlay(registry.price_overlay(&root).unwrap());
+    let served = origin("copilot");
+    assert_eq!(served.account.as_deref(), Some("fixture-subject"));
+    assert_ne!(served.account.as_deref(), Some(account_id.as_str()));
     let time = time::OffsetDateTime::now_utc();
-    for (origin, expected) in [(a, "1"), (b, "2"), (grok[0].clone(), "3")] {
-        let quote = catalog.evaluate(&ModelCostInput {
-            selected_model_id: None,
-            provider: origin.adapter.clone(),
-            model: "gpt-5".into(),
-            origin,
-            request_start: time,
-            response_at: time,
-            usage: Usage {
-                input_tokens: Some(1_000_000),
-                output_tokens: Some(0),
-                ..Usage::default()
-            },
-            price_context: PriceContext::default(),
-        });
+    let input = |origin: ProviderOrigin| ModelCostInput {
+        selected_model_id: None,
+        provider: origin.adapter.clone(),
+        model: "gpt-5".into(),
+        origin,
+        request_start: time,
+        response_at: time,
+        usage: Usage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(0),
+            ..Usage::default()
+        },
+        price_context: PriceContext::default(),
+    };
+    for (route, expected) in [(a, "1"), (b, "2"), (served.clone(), "3")] {
+        let quote = catalog.evaluate(&input(route));
         assert!(
             matches!(quote, ModelCostQuote::Applied { amount, .. } if amount.to_string() == expected),
             "{quote:?}"
         );
     }
+    registry
+        .logout(SubscriptionKind::Copilot, &account_id)
+        .unwrap();
+    assert!(accounts.has_changed().unwrap());
+    let catalog = owlagent::prices::bundled().with_overlay(registry.price_overlay(&root).unwrap());
+    assert!(!matches!(
+        catalog.evaluate(&input(served)),
+        ModelCostQuote::Applied { .. }
+    ));
 }
