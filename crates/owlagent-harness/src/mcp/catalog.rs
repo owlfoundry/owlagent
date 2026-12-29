@@ -234,6 +234,10 @@ impl BoundedPrefixToolset<'_> {
                     .filter(|text| text.len() <= 4096)
                     .map(str::to_owned);
                 declaration.permission = permission;
+                #[cfg(feature = "codeact")]
+                {
+                    declaration.codeact = policy.codeact;
+                }
                 declaration.grant.clone_from(&policy.grant);
                 declaration.supports_object_refs = !policy.object_fields.is_empty();
                 declaration.max_dispatch_bytes =

@@ -556,6 +556,7 @@ impl<'a> RunBindings<'a> {
         self
     }
 
+    /// Append a distinct route for an eligible pre-stream refusal, in the Host's preferred order.
     #[must_use]
     pub fn with_fallback_model(mut self, model: ModelBinding<'a>) -> Self {
         self.fallbacks.push(model);

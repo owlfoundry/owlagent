@@ -41,7 +41,10 @@ impl RecoveryPolicy for SelfHealingPolicy {
         failure: &EstablishError,
         allowed_routes: &[ModelRoute],
     ) -> Option<RecoveryProposal> {
-        let rejection = eligible(model, projection, failure)?;
+        if !eligible(model, projection, failure) {
+            return None;
+        }
+        let rejection = failure.rejection?;
         if rejection == Rejection::Availability || !allowed_routes.contains(&model.profile().route)
         {
             return None;
@@ -72,7 +75,13 @@ impl RecoveryPolicy for FallbackPolicy {
         failure: &EstablishError,
         allowed_routes: &[ModelRoute],
     ) -> Option<RecoveryProposal> {
-        if eligible(model, projection, failure)? != Rejection::Availability {
+        if !eligible(model, projection, failure)
+            || !(failure.rejection == Some(Rejection::Availability)
+                || (is_subscription_family(&projection.profile().route.origin.api_family)
+                    && failure
+                        .cause
+                        .is_some_and(crate::PrimaryFailureCause::is_account_refusal)))
+        {
             return None;
         }
         let route = allowed_routes
@@ -84,22 +93,22 @@ impl RecoveryPolicy for FallbackPolicy {
     }
 }
 
-fn eligible(
-    model: &dyn Model,
-    projection: &PreparedModelRequest,
-    error: &EstablishError,
-) -> Option<Rejection> {
-    let evidence = error.evidence.as_ref()?;
-    if evidence.binding.route != model.profile().route
-        || evidence.binding.route != projection.profile().route
-        || error.cleanup_failure.is_some()
-        || error.reuse.is_some()
-        || evidence.dispatch != DispatchEvidence::NotDispatched
-        || evidence.usage != UsageAccumulatorState::default()
-        || !evidence.native_effects.is_empty()
-        || evidence.provider_response_id.is_some()
-    {
-        return None;
-    }
-    error.rejection
+pub(crate) fn is_subscription_family(family: &str) -> bool {
+    matches!(
+        family,
+        "codex" | "chatgpt" | "copilot" | "grok" | "google-ai-plan"
+    )
+}
+
+fn eligible(model: &dyn Model, projection: &PreparedModelRequest, error: &EstablishError) -> bool {
+    error.cleanup_failure.is_none()
+        && error.reuse.is_none()
+        && error.evidence.as_ref().is_some_and(|evidence| {
+            evidence.binding.route == model.profile().route
+                && evidence.binding.route == projection.profile().route
+                && evidence.dispatch == DispatchEvidence::NotDispatched
+                && evidence.usage == UsageAccumulatorState::default()
+                && evidence.native_effects.is_empty()
+                && evidence.provider_response_id.is_none()
+        })
 }

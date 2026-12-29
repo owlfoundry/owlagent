@@ -12,10 +12,11 @@ use super::{
 };
 use crate::{
     CancellationToken, EstablishError, FinishReason, GenerationAdmission, Model, ModelFuture,
-    ModelProfile, ModelStream, ModelStreamRequest, PreparedModelRequest, Support, ToolDefinition,
-    stream::protocol,
+    ModelProfile, ModelStream, ModelStreamRequest, PreparedModelRequest, Support, ToolChoice,
+    ToolDefinition, stream::protocol,
 };
-use owlagent_core::{Content, Message, SafeFailure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use owlagent_core::{BytesValue, Content, MediaSource, Message, SafeFailure};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -32,8 +33,6 @@ impl GoogleAiPlan {
         auth: Arc<dyn AuthSource>,
     ) -> Result<Self, SafeFailure> {
         let url = profile.route.origin.endpoint_or_deployment.clone();
-        profile.capabilities.reasoning_control = Support::No;
-        profile.capabilities.thinking_control = Support::Yes;
         profile.capabilities.reasoning_replay = Support::Yes;
         profile.capabilities.native_json_schema = Support::No;
         let model = HttpModel::bind(
@@ -100,13 +99,35 @@ fn texts(content: &[Content]) -> Result<Vec<String>, SafeFailure> {
         .map(|c| portable_text(c).ok_or_else(unsupported))
         .collect()
 }
-fn blocks(content: &[Content]) -> Result<Vec<Value>, SafeFailure> {
-    Ok(texts(content)?
+fn blocks(content: &[Content], documents: bool) -> Result<Vec<Value>, SafeFailure> {
+    content
         .iter()
-        .map(|s| json!({"type":"text","text":s}))
-        .collect())
+        .map(|part| {
+            if let Some(text) = portable_text(part) {
+                return Ok(json!({"type":"text","text":text}));
+            }
+            let (kind, mime, source) = match part {
+                Content::Image {
+                    media_type, source, ..
+                } => ("image", media_type, source),
+                Content::Document {
+                    media_type, source, ..
+                } if documents => ("document", media_type, source),
+                _ => return Err(unsupported()),
+            };
+            match source {
+                MediaSource::Bytes(BytesValue::Inline(bytes)) => {
+                    Ok(json!({"type":kind,"mime_type":mime,"data":STANDARD.encode(bytes.as_ref())}))
+                }
+                _ => Err(unsupported()),
+            }
+        })
+        .collect()
 }
 fn project(prepared: &PreparedModelRequest) -> Result<Value, SafeFailure> {
+    if prepared.settings().parallel_tools == Some(false) {
+        return Err(unsupported());
+    }
     let mut steps = vec![];
     let mut system = vec![];
     let mut pending: Vec<(Call<'_>, Option<String>)> = vec![];
@@ -119,14 +140,14 @@ fn project(prepared: &PreparedModelRequest) -> Result<Value, SafeFailure> {
             Message::Request(req) => {
                 let (replies, parts) = batch(req, pending.len())?;
                 for ((call, id), reply) in pending.drain(..).zip(replies) {
-                    steps.push(json!({"type":"function_result","call_id":id,"name":call.name,"result":blocks(reply.content)?,"is_error":reply.is_error()}));
+                    steps.push(json!({"type":"function_result","call_id":id,"name":call.name,"result":blocks(reply.content, false)?,"is_error":reply.is_error()}));
                 }
                 for part in parts {
                     let (instruction, content) = plain_part(part)?;
                     if instruction {
                         system.extend(texts(content)?);
                     } else {
-                        steps.push(json!({"type":"user_input","content":blocks(content)?}));
+                        steps.push(json!({"type":"user_input","content":blocks(content, true)?}));
                     }
                 }
             }
@@ -175,6 +196,21 @@ fn project(prepared: &PreparedModelRequest) -> Result<Value, SafeFailure> {
     if !system.is_empty() {
         body["system_instruction"] = system.join("\n\n").into();
     }
+    add_tools(prepared, &mut body)?;
+    if let Some(max) = output_limit(prepared)? {
+        body["generation_config"]["max_output_tokens"] = max.into();
+    }
+    if let Some(level) = &prepared.settings().thinking {
+        if !matches!(level.as_str(), "minimal" | "low" | "medium" | "high") {
+            return Err(unsupported());
+        }
+        body["generation_config"]["thinking_level"] = level.as_str().into();
+        body["generation_config"]["thinking_summaries"] = "auto".into();
+    }
+    Ok(body)
+}
+
+fn add_tools(prepared: &PreparedModelRequest, body: &mut Value) -> Result<(), SafeFailure> {
     let mut tools = vec![];
     for tool in prepared.tools() {
         let ToolDefinition::Function {
@@ -190,19 +226,21 @@ fn project(prepared: &PreparedModelRequest) -> Result<Value, SafeFailure> {
     }
     if !tools.is_empty() {
         body["tools"] = tools.into();
-        body["generation_config"]["tool_choice"] = "auto".into();
     }
-    if let Some(max) = output_limit(prepared)? {
-        body["generation_config"]["max_output_tokens"] = max.into();
-    }
-    if let Some(level) = &prepared.settings().thinking {
-        if !matches!(level.as_str(), "minimal" | "low" | "medium" | "high") {
-            return Err(unsupported());
+    let choice = match &prepared.settings().tool_choice {
+        Some(ToolChoice::Auto) => Some(json!("auto")),
+        Some(ToolChoice::None) => Some(json!("none")),
+        Some(ToolChoice::Required) => Some(json!("any")),
+        Some(ToolChoice::Named(name)) => {
+            Some(json!({"allowed_tools":{"mode":"any","tools":[name]}}))
         }
-        body["generation_config"]["thinking_level"] = level.as_str().into();
-        body["generation_config"]["thinking_summaries"] = "auto".into();
+        None if body.get("tools").is_some() => Some(json!("auto")),
+        None => None,
+    };
+    if let Some(choice) = choice {
+        body["generation_config"]["tool_choice"] = choice;
     }
-    Ok(body)
+    Ok(())
 }
 
 enum Step {
@@ -389,7 +427,9 @@ pub(in crate::adapters) async fn burst_rejection(
     attempt: &super::super::replay::ReplayAttempt,
     decoder: &mut impl Decoder,
 ) -> crate::DispatchError {
-    use super::super::http::{after_send, extract_http_cause, non_consumption_envelope};
+    use super::super::http::{
+        account_refusal_envelope, after_send, extract_http_cause, non_consumption_envelope,
+    };
     use crate::{DispatchDisposition, DispatchError};
     let status = response.status();
     let seconds = response
@@ -400,18 +440,28 @@ pub(in crate::adapters) async fn burst_rejection(
         .clamp(15, 60);
     let result = response
         .read(attempt, |body, bytes| {
+            let cause = extract_http_cause(status, body);
             (
-                body.is_some_and(burst) && non_consumption_envelope(bytes),
-                extract_http_cause(status, body),
+                !cause.kind.is_permanent()
+                    && body.is_some_and(burst)
+                    && non_consumption_envelope(bytes),
+                cause,
+                account_refusal_envelope("google-ai-plan", cause, body, bytes),
             )
         })
         .await;
-    let (body, (retry, cause)) = match result {
+    let (body, (retry, cause, account_refused)) = match result {
         Ok(result) => result,
         Err(e) => return e,
     };
     if !retry {
-        return super::super::generate::rejected(status, body.as_ref(), decoder, cause);
+        return super::super::generate::rejected(
+            status,
+            body.as_ref(),
+            decoder,
+            cause,
+            account_refused,
+        );
     }
     if let Err(failure) = attempt
         .io

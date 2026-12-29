@@ -279,6 +279,13 @@ impl PrimaryFailureCause {
         }
     }
 
+    pub(crate) const fn is_account_refusal(self) -> bool {
+        matches!(
+            (self.http_status, self.kind),
+            (Some(401), PrimaryFailureKind::Auth) | (Some(429), PrimaryFailureKind::Quota)
+        )
+    }
+
     pub(crate) fn from_safe_code(failure: &SafeFailure) -> Option<Self> {
         let kind = match failure.code.as_str() {
             "missing_terminal_frame"

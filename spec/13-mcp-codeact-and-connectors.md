@@ -298,7 +298,8 @@ new call.
 server annotations cannot establish eligibility. Reject canonical, sanitized and reserved-name
 collisions before exposing sandbox identifiers. Exclude runners, delegation, client and
 provider-native tools, deferred-loading controls, compaction, handoff, structured interaction
-and any target requiring cross-turn suspension.
+and any target requiring cross-turn suspension. MCP tools default to excluded; the Host can opt
+in to inline calls for tools without release enabled.
 
 ```mermaid
 flowchart LR

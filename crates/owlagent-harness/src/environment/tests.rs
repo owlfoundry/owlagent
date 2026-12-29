@@ -1139,6 +1139,52 @@ async fn protected_files_apply_to_live_mounts_and_unregister_independently() {
 }
 
 #[tokio::test]
+async fn protected_directory_trees_cover_late_files_and_symlink_targets() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let host = direct_local::LocalEnvironmentSource::new(root, root, None)
+        .unwrap()
+        .with_filesystem_scope(FilesystemScope::Host);
+    let (owner, _) = live(
+        [local_mount(&dir, "work"), mount(Arc::new(host), "host")],
+        Some("work"),
+    );
+    let guard = direct_local::protect_local_dirs([dir.path().join("data/auth")]);
+    let private = dir.path().join("data/auth/accounts/new.json");
+    fs::create_dir_all(private.parent().unwrap()).unwrap();
+    fs::write(&private, "private").unwrap();
+    let public = dir.path().join("data/authors.txt");
+    fs::write(&public, "public").unwrap();
+    let read = |path: &str| call(owner.view(), Action::Read, json!({"path":path}));
+
+    assert_eq!(
+        read("data/auth/accounts/new.json").await,
+        Err(EnvironmentError::Denied)
+    );
+    read("data/authors.txt").await.unwrap();
+    #[cfg(unix)]
+    let read_alias = || {
+        call(
+            owner.view(),
+            Action::Read,
+            json!({"alias":"host","path":"alias.json"}),
+        )
+    };
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&private, dir.path().join("alias.json")).unwrap();
+        assert_eq!(read_alias().await, Err(EnvironmentError::Denied));
+    }
+    drop(guard);
+    read("data/auth/accounts/new.json").await.unwrap();
+    #[cfg(unix)]
+    read_alias().await.unwrap();
+    close(&owner).await;
+}
+
+#[tokio::test]
 async fn protected_files_skip_late_sidecars_and_gitignore_before_search_paging() {
     use std::fs;
     let dir = tempfile::tempdir().unwrap();

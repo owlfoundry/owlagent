@@ -34,8 +34,8 @@ use super::{
     AuthSource, EndpointPolicy, TransportLimits,
     endpoint::{BoundEndpoint, IoScope, scoped_client},
     http::{
-        ReadFailure, SseConnection, SseOperation, SseResponse, after_send, before_send,
-        extract_http_cause, headers, stream_error_cause,
+        ReadFailure, SseConnection, SseOperation, SseResponse, account_refusal_envelope,
+        after_send, before_send, extract_http_cause, headers, stream_error_cause,
     },
     replay::{ReplayAttempt, establish_once},
     sse::SseReader,
@@ -168,7 +168,7 @@ impl Connection {
             StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
         );
         let streaming = response.is_sse();
-        let (mut body, (rejection, cause)) = response
+        let (mut body, (rejection, cause, account_refused)) = response
             .read(attempt, |body, bytes| {
                 let cause = extract_http_cause(status, body);
                 let rejection = if !streaming
@@ -179,7 +179,17 @@ impl Connection {
                 } else {
                     body.and_then(|body| rejection::classify(Some(status), body, lowered))
                 };
-                (rejection, cause)
+                (
+                    rejection,
+                    cause,
+                    !streaming
+                        && account_refusal_envelope(
+                            &self.profile.route.origin.api_family,
+                            cause,
+                            body,
+                            bytes,
+                        ),
+                )
             })
             .await?;
         if matches!(rejection, Some(Rejection::InputCount { .. }))
@@ -205,7 +215,11 @@ impl Connection {
         if gateway {
             return Err(after_send(protocol("openai_gateway_uncertain")).with_cause(cause));
         }
-        Err(rejection::error(Some(status), code, rejection).with_cause(cause))
+        let mut error = rejection::error(Some(status), code, rejection).with_cause(cause);
+        if account_refused {
+            error.disposition = DispatchDisposition::NeverStarted;
+        }
+        Err(error)
     }
 }
 
@@ -1023,7 +1037,9 @@ async fn open(
 ) -> Result<DispatchStream, DispatchError> {
     #[cfg(feature = "oauth")]
     if let Wire::Unauthorized(rejection) = wire {
-        return Err(rejection.into_error(attempt, |body| unauthorized_error(body, &mut decoder)));
+        return Err(rejection.into_error(attempt, |body, cause| {
+            unauthorized_error(body, cause, &mut decoder)
+        }));
     }
     let first = wire
         .next()
@@ -1167,10 +1183,13 @@ impl StreamState {
 }
 
 #[cfg(feature = "oauth")]
-fn unauthorized_error(body: Option<Value>, decoder: &mut Decoder) -> DispatchError {
+fn unauthorized_error(
+    body: Option<Value>,
+    cause: PrimaryFailureCause,
+    decoder: &mut Decoder,
+) -> DispatchError {
     let status = StatusCode::UNAUTHORIZED;
-    let mut error = rejection::error(Some(status), None, None)
-        .with_cause(extract_http_cause(status, body.as_ref()));
+    let mut error = rejection::error(Some(status), None, None).with_cause(cause);
     if let Some(Value::Object(mut body)) = body {
         preserve_observation_fields(&mut body, matches!(decoder, Decoder::Chat(_)));
         body.insert("type".into(), Value::String("error".into()));

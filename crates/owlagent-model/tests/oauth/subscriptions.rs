@@ -478,7 +478,7 @@ async fn grok_verifies_real_signatures_and_pins_discovered_token_origin() {
     );
     assert_eq!(wire.accepts(), 1);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn grok_device_pending_slow_down_and_denial() {
     let wire = Wire::new([
         device(),
@@ -723,6 +723,187 @@ async fn google_grant() -> google::GoogleAiPlanCredentials {
 }
 
 #[tokio::test]
+async fn subscription_routes_declare_supported_media_and_tool_controls() {
+    let wire = Wire::new([]).await;
+    let limits = TransportLimits::default();
+    let set = codex_set();
+    let codex = codex::connect(client(&wire), set.scope().clone(), Sdk::new(set))
+        .unwrap()
+        .responses("demo", limits)
+        .unwrap();
+    let set = chatgpt::OpenAiChatGptCredentials {
+        client_id: "registered".into(),
+        access_token: ACCESS_OLD.into(),
+        refresh_token: REFRESH_OLD.into(),
+        id_token: None,
+        scope: "chatgpt.tokens.use.direct".into(),
+    }
+    .into_set("host".into(), "alice".into(), 1)
+    .unwrap();
+    let chatgpt = chatgpt::connect(client(&wire), set.scope().clone(), Sdk::new(set))
+        .unwrap()
+        .responses("demo", limits)
+        .unwrap();
+    let set = copilot_set(false);
+    let copilot = copilot::connect(
+        client(&wire),
+        set.scope().clone(),
+        Store::new(set, Ack::Normal),
+    )
+    .unwrap()
+    .chat_completions("demo", limits)
+    .unwrap();
+    let set = grok::GrokCredentials {
+        account_id: "alice".into(),
+        issuer: ISSUER.into(),
+        client_id: "public".into(),
+        create_time: SystemTime::now(),
+        expires_at: fresh(),
+        access_token: ACCESS_OLD.into(),
+        refresh_token: None,
+    }
+    .into_set("host".into(), 1)
+    .unwrap();
+    let grok = grok::connect(
+        client(&wire),
+        set.scope().clone(),
+        Store::new(set, Ack::Normal),
+    )
+    .unwrap()
+    .chat_completions("demo", limits)
+    .unwrap();
+    let set = google_grant().await.into_set("host".into(), 1).unwrap();
+    let google = google::connect(
+        client(&wire),
+        set.scope().clone(),
+        Store::new(set, Ack::Normal),
+        registration(),
+    )
+    .unwrap()
+    .interactions("demo", limits)
+    .unwrap();
+
+    for (model, gif, pdf, thinking) in [
+        (&codex as &dyn Model, true, true, false),
+        (&chatgpt, true, true, false),
+        (&copilot, true, false, false),
+        (&grok, false, false, false),
+        (&google, true, true, true),
+    ] {
+        let caps = &model.profile().capabilities;
+        let mut images = std::collections::BTreeSet::from([
+            "image/png".into(),
+            "image/jpeg".into(),
+            "image/webp".into(),
+        ]);
+        if gif {
+            images.insert("image/gif".into());
+        }
+        assert_eq!(caps.image_mime.as_ref(), Some(&images));
+        assert_eq!(
+            caps.document_mime,
+            pdf.then(|| ["application/pdf".into()].into())
+        );
+        assert_eq!(caps.media_bytes, Support::Yes);
+        assert_eq!(caps.parallel_tools, Support::Yes);
+        assert_eq!(caps.tool_choice, Support::Yes);
+        assert_eq!(caps.thinking_control == Support::Yes, thinking);
+        assert_eq!(caps.reasoning_control == Support::Yes, !thinking);
+    }
+    assert_eq!(wire.accepts(), 0);
+}
+
+#[tokio::test]
+async fn google_subscription_lowers_inline_media_and_named_tool_choice() {
+    use owlagent_core::{BytesValue, MediaSource};
+    use owlagent_model::{ToolChoice, ToolDefinition};
+
+    let wire = Wire::new([steps()]).await;
+    let set = google_grant().await.into_set("host".into(), 1).unwrap();
+    let model = google::connect(
+        client(&wire),
+        set.scope().clone(),
+        Store::new(set, Ack::Normal),
+        registration(),
+    )
+    .unwrap()
+    .interactions("demo", TransportLimits::default())
+    .unwrap();
+    let mut history = request_with_prompt(&model).prepared.history().clone();
+    let Message::Request(req) = &mut history.messages[0] else {
+        unreachable!()
+    };
+    let RequestPart::UserInput { content, .. } = &mut req.parts[0] else {
+        unreachable!()
+    };
+    let source = MediaSource::Bytes(BytesValue::Inline(bytes::Bytes::from_static(b"fixture")));
+    content.extend([
+        Content::Image {
+            media_type: "image/webp".into(),
+            source: source.clone(),
+            detail: None,
+        },
+        Content::Document {
+            media_type: "application/pdf".into(),
+            source,
+            display_name: None,
+        },
+    ]);
+    let mut opts = options();
+    opts.settings.parallel_tools = Some(true);
+    opts.settings.thinking = Some("low".into());
+    opts.settings.tool_choice = Some(ToolChoice::Named("search".into()));
+    opts.tools.push(ToolDefinition::Function {
+        name: "search".into(),
+        description: None,
+        input_schema: json!({"type":"object"}),
+        strict: owlagent_model::Strictness::Auto,
+        defer_loading: false,
+    });
+    let admission = Admission::default();
+    let result = model
+        .stream(
+            request_with(model.profile(), 1, &history, opts.clone()),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_complete(&result, &admission, Transport::Http);
+    let request = http(&wire)[0].json();
+    assert_eq!(
+        request["input"][0]["content"],
+        json!([
+            {"type":"text","text":"hello"},
+            {"type":"image","mime_type":"image/webp","data":"Zml4dHVyZQ=="},
+            {"type":"document","mime_type":"application/pdf","data":"Zml4dHVyZQ=="}
+        ])
+    );
+    assert_eq!(
+        request["generation_config"]["tool_choice"],
+        json!({"allowed_tools":{"mode":"any","tools":["search"]}})
+    );
+    assert_eq!(request["generation_config"]["thinking_level"], "low");
+    opts.settings.parallel_tools = Some(false);
+    let failure = model
+        .stream(
+            request_with(model.profile(), 2, &history, opts),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        failure.evidence.unwrap().dispatch,
+        DispatchEvidence::NotDispatched
+    );
+    assert_eq!(wire.accepts(), 1);
+}
+
+#[tokio::test]
 async fn expired_plan_grant_blocks_even_a_fresh_access_token() {
     let mut grant = google_grant().await;
     grant.refresh_expires_at = Some(SystemTime::UNIX_EPOCH);
@@ -751,7 +932,7 @@ async fn expired_plan_grant_blocks_even_a_fresh_access_token() {
     assert_eq!(wire.accepts(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn google_only_replays_a_pre_stream_burst_without_usage() {
     let set = google_grant().await.into_set("host".into(), 1).unwrap();
     for (body, eligible) in [
@@ -810,6 +991,81 @@ async fn google_only_replays_a_pre_stream_burst_without_usage() {
     }
 }
 
+#[tokio::test]
+async fn subscription_account_fallback_requires_pre_content_refusal() {
+    use owlagent_model::{
+        FallbackPolicy, PrimaryFailureCause, PrimaryFailureKind, RecoveryPolicy, RecoveryProposal,
+    };
+
+    let native = json!({"type":"web_search_call","id":"ws_123","status":"completed","action":{"type":"search","query":"owl"}});
+    let wire = Wire::new([
+        Action::json_error(429, &json!({"error":{"type":"insufficient_quota"}})),
+        Action::json_error(401, &json!({"error":{"type":"authentication_error"}})),
+        denial(json!({"response":{"id":"resp_known","output":[native]}})),
+        invalid_token_response(&json!({"error":{"type":"billing_error"}})),
+        Action::sse(vec![
+            sse(&json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg","type":"message","role":"assistant","content":[]}})),
+            sse(&json!({"type":"response.output_text.delta","item_id":"msg","output_index":0,"content_index":0,"delta":"partial"})),
+            sse(&json!({"type":"error","error":{"type":"insufficient_quota"}})),
+        ]),
+    ]).await;
+    let set = codex_set();
+    let model = codex::connect(client(&wire), set.scope().clone(), Sdk::new(set))
+        .unwrap()
+        .responses("demo", TransportLimits::default())
+        .unwrap();
+    let mut next = model.profile().route.clone();
+    next.origin.account = Some("next-account".into());
+    let routes = std::slice::from_ref(&next);
+    for (status, kind, eligible, effects) in [
+        (429, PrimaryFailureKind::Quota, true, 0),
+        (401, PrimaryFailureKind::Auth, true, 0),
+        (401, PrimaryFailureKind::Auth, false, 1),
+        (401, PrimaryFailureKind::Billing, false, 0),
+    ] {
+        let request = request_with_prompt(&model);
+        let prepared = request.prepared.clone();
+        let admission = Admission::default();
+        let error = model
+            .stream(request, &admission, CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.cause, Some(PrimaryFailureCause::http(status, kind)));
+        let evidence = error.evidence.as_deref().unwrap();
+        assert_eq!(
+            evidence.dispatch,
+            if eligible {
+                DispatchEvidence::NotDispatched
+            } else {
+                DispatchEvidence::Possible
+            }
+        );
+        assert_eq!(evidence.native_effects.len(), effects);
+        assert_eq!(
+            FallbackPolicy.propose(&model, &prepared, &error, routes),
+            eligible.then(|| RecoveryProposal::Fallback {
+                route: Box::new(next.clone())
+            })
+        );
+    }
+    let outcome = model
+        .stream(
+            request_with_prompt(&model),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(outcome.disposition, StreamDisposition::Interrupted { prefix, .. } if !prefix.is_empty())
+    );
+    assert_eq!(outcome.evidence.dispatch, DispatchEvidence::Dispatched);
+    assert_eq!(wire.accepts(), 5);
+}
+
 fn copilot_set(rotating: bool) -> CredentialSet {
     copilot::CopilotCredentials {
         login: "alice".into(),
@@ -842,6 +1098,41 @@ async fn copilot_never_resends_an_exhausted_access_only_grant() {
     for _ in 0..2 {
         assert!(copilot::discover_copilot_models(&session).await.is_err());
     }
+    assert_eq!(wire.accepts(), 1);
+}
+
+#[tokio::test]
+async fn access_only_subscription_preserves_the_verified_401_when_reauthorization_fails() {
+    use owlagent_model::{PrimaryFailureCause, PrimaryFailureKind};
+
+    let wire = Wire::new([denial(json!({}))]).await;
+    let set = copilot_set(false);
+    let model = copilot::connect(
+        client(&wire),
+        set.scope().clone(),
+        Store::new(set, Ack::Normal),
+    )
+    .unwrap()
+    .chat_completions("demo", TransportLimits::default())
+    .unwrap();
+    let error = model
+        .stream(
+            request_with_prompt(&model),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.failure.code, "oauth_reauthenticate");
+    assert_eq!(
+        error.cause,
+        Some(PrimaryFailureCause::http(401, PrimaryFailureKind::Auth))
+    );
+    assert_eq!(
+        error.evidence.unwrap().dispatch,
+        DispatchEvidence::NotDispatched
+    );
     assert_eq!(wire.accepts(), 1);
 }
 
