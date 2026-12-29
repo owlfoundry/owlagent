@@ -8,7 +8,7 @@ mod tests;
 mod transcript;
 
 use super::turn;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossterm::{
     cursor::Show,
@@ -17,7 +17,10 @@ use crossterm::{
 };
 use futures_util::StreamExt;
 use owlagent_client::{Client, RealtimeSession};
-use owlagent_protocol::{Approval, ConfigPatch, CreateThread, Frame};
+use owlagent_protocol::{
+    AcpOptionValue, AcpOptionsUpdate, Approval, ConfigPatch, CreateThread, Frame, McpTrust,
+    McpTrustRequest,
+};
 use picker::{Entry, Kind};
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Position};
 use state::{Action, AppState, Effect, Index};
@@ -251,6 +254,10 @@ async fn run(
         }
     }
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustively map TUI effects to one result or error"
+)]
 async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Action> {
     Ok(match effect {
         Effect::Context(id, rev) => {
@@ -265,6 +272,79 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
             Kind::Files,
             tokio::task::spawn_blocking(move || picker::files(root.as_ref())).await?,
         ),
+        Effect::Models(providers, mut entries) => {
+            let mut results = futures_util::stream::iter(providers)
+                .map(|provider| {
+                    let client = &client;
+                    async move { (client.discover_models(&provider).await, provider) }
+                })
+                .buffered(4);
+            while let Some((result, provider)) = results.next().await {
+                if let Ok(result) = result {
+                    entries.extend(result.models.into_iter().map(|model| Entry {
+                        id: format!("{provider}/{}", model.id),
+                        label: model.display_name.unwrap_or(model.id),
+                        detail: provider.clone(),
+                    }));
+                }
+            }
+            Action::Entries(generation, Kind::Models, entries)
+        }
+        Effect::AcpModels(thread) => {
+            let options = client.acp_options(&thread).await?;
+            let model = options
+                .config_options
+                .iter()
+                .find(|option| option["category"] == "model" || option["id"] == "model");
+            let mut entries = Vec::new();
+            if let Some(options) = model.and_then(|m| m["options"].as_array()) {
+                for option in options {
+                    if let Some(children) = option["options"].as_array() {
+                        entries.extend(children.iter().filter_map(acp_choice));
+                    } else if let Some(entry) = acp_choice(option) {
+                        entries.push(entry);
+                    }
+                }
+            }
+            if entries.is_empty() {
+                Action::Toast("ACP peer does not advertise model choices".into())
+            } else {
+                Action::Entries(generation, Kind::AcpModels, entries)
+            }
+        }
+        Effect::McpList(project) => {
+            let servers = client.mcp_servers(project.as_deref()).await?;
+            Action::McpRows(generation, project, servers)
+        }
+        Effect::McpSelect(project, server) => {
+            let notice = match server.trust {
+                McpTrust::Untrusted | McpTrust::UntrustedChanged => {
+                    let project = project
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("No project selected"))?;
+                    client
+                        .trust_mcp(
+                            project,
+                            &server.id,
+                            &McpTrustRequest {
+                                expected_sha256: server.config_sha256,
+                            },
+                        )
+                        .await?;
+                    format!("Trusted {}", server.id)
+                }
+                McpTrust::Global | McpTrust::Trusted => {
+                    let probe = client.probe_mcp(&server.id, project.as_deref()).await?;
+                    if probe.ok {
+                        format!("{} · {} tools", server.id, probe.tools.len())
+                    } else {
+                        format!("{} is unavailable", server.id)
+                    }
+                }
+                McpTrust::Shadowed => format!("{} is shadowed by a global server", server.id),
+            };
+            Action::Toast(notice)
+        }
         Effect::Accounts => {
             let accounts = client.accounts().await?;
             let mut entries: Vec<_> = accounts
@@ -272,8 +352,8 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
                 .into_iter()
                 .map(|a| Entry {
                     id: a.account_id.clone(),
-                    label: a.account_id,
-                    detail: format!("{} · {}", a.provider, a.status),
+                    label: a.label,
+                    detail: format!("{:?} · {:?}", a.provider, a.health),
                 })
                 .collect();
             entries.extend(accounts.keys.into_iter().map(|k| Entry {
@@ -331,12 +411,15 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
             client.cancel(&run).await?;
             Action::Toast("Cancelling".into())
         }
+        Effect::Respond(thread, id, response) => {
+            client
+                .respond_to_interaction(&thread, &id, &response)
+                .await?;
+            Action::Toast("MCP response submitted".into())
+        }
         Effect::Decide(run, decision) => {
             let approval = Approval {
-                expected_cut_id: run
-                    .latest_cut_id
-                    .clone()
-                    .context("missing approval checkpoint")?,
+                expected_cut_id: run.latest_cut_id.clone(),
                 expected_approval_revision: run.approval_revision,
                 decision,
             };
@@ -373,21 +456,43 @@ async fn open_webui(client: &Client) -> Result<Action> {
     Ok(Action::Toast("Opened".into()))
 }
 
+fn acp_choice(value: &serde_json::Value) -> Option<Entry> {
+    let id = value["value"].as_str()?;
+    Some(Entry {
+        id: id.to_owned(),
+        label: value["name"].as_str().unwrap_or(id).to_owned(),
+        detail: value["description"].as_str().unwrap_or_default().to_owned(),
+    })
+}
+
 async fn configure(
     client: &Client,
     t: &owlagent_protocol::Thread,
     kind: Kind,
     id: String,
 ) -> Result<owlagent_protocol::Thread> {
+    if kind == Kind::AcpModels {
+        client
+            .update_acp_options(
+                &t.thread_id,
+                &AcpOptionsUpdate {
+                    expected_config_version: t.config_version.try_into()?,
+                    options: [("model".into(), AcpOptionValue::Select(id))].into(),
+                },
+            )
+            .await?;
+        return client.thread(&t.thread_id).await;
+    }
     client
         .patch_config(
             &t.thread_id,
             &ConfigPatch {
                 expected_config_version: t.config_version.try_into()?,
-                agent_id: None,
+                agent_id: (kind == Kind::Agents).then(|| id.clone()),
                 default_model_id: (kind == Kind::Models).then(|| id.clone()),
                 environment_profile_id: (kind == Kind::Environments).then_some(id),
                 browser_bindings: None,
+                mcp_servers: None,
             },
         )
         .await

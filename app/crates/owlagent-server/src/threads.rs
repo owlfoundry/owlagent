@@ -1,5 +1,6 @@
 //! Thread navigation, independent heads and immutable attachment staging.
 use crate::{
+    config::RootConfig,
     files,
     http::{ApiError, ApiResult, Shared, fail, require},
     now,
@@ -13,10 +14,11 @@ use axum::{
     routing::{get, patch, post},
 };
 use owlagent_protocol::{
-    Attachment, ConfigPatch, CreateThread, HeadFence, Lookup, MetadataPatch, Thread, ThreadConfig,
+    AgentRuntime, Attachment, ConfigPatch, CreateThread, HeadFence, Lookup, MetadataPatch, Thread,
+    ThreadConfig,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 pub fn routes() -> Router<Shared> {
@@ -40,8 +42,27 @@ pub fn new_id(kind: &str) -> String {
 const SELECT: &str = "SELECT thread_id, title, project_id, metadata_version, config_version,
     created_at, archived, starred, selected_cut_id, writer_epoch, agent_id,
     default_model_id, environment_profile_id, browser_bindings_json,
-    touched_at, latest_input_excerpt, latest_reply_excerpt FROM threads JOIN
+    touched_at, latest_input_excerpt, latest_reply_excerpt, agent_runtime, mcp_servers_json,
+    acp_options_json FROM threads JOIN
     thread_configs USING(thread_id)";
+fn json_field<T: DeserializeOwned>(
+    r: &rusqlite::Row,
+    index: usize,
+    default: &str,
+) -> rusqlite::Result<T> {
+    let raw: Option<String> = r.get(index)?;
+    serde_json::from_str(raw.as_deref().unwrap_or(default)).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+const fn runtime_name(runtime: AgentRuntime) -> &'static str {
+    match runtime {
+        AgentRuntime::Native => "native",
+        AgentRuntime::Acp => "acp",
+    }
+}
+
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
     Ok(Thread {
         thread_id: r.get(0)?,
@@ -55,16 +76,17 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         selected_cut_id: r.get(8)?,
         writer_epoch: r.get(9)?,
         config: ThreadConfig {
+            agent_runtime: if r.get::<_, String>(17)? == "acp" {
+                AgentRuntime::Acp
+            } else {
+                AgentRuntime::Native
+            },
             agent_id: r.get(10)?,
             default_model_id: r.get(11)?,
             environment_profile_id: r.get(12)?,
-            browser_bindings: serde_json::from_str(&r.get::<_, String>(13)?).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    13,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?,
+            browser_bindings: json_field(r, 13, "[]")?,
+            mcp_servers: json_field(r, 18, "null")?,
+            acp_options: json_field(r, 19, "{}")?,
         },
         touched_at: r.get(14)?,
         latest_input_excerpt: r.get(15)?,
@@ -88,6 +110,36 @@ pub fn idle(c: &Connection, id: &str) -> Result<()> {
         Code::CONFLICT,
     )
 }
+pub(crate) fn require_root(db: &Connection, id: &str) -> Result<()> {
+    require(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND kind='root')",
+            [id],
+            |row| row.get(0),
+        )?,
+        Code::CONFLICT,
+    )
+}
+
+const OWNED_TREE: &str = "WITH RECURSIVE owned(id) AS (
+    SELECT ?1 UNION ALL SELECT t.thread_id FROM threads t JOIN owned o ON t.parent_thread_id=o.id
+)";
+
+fn idle_tree(db: &Connection, id: &str) -> Result<()> {
+    require_root(db, id)?;
+    let active: bool = db.query_row(
+        &format!(
+            "{OWNED_TREE} SELECT EXISTS(
+        SELECT 1 FROM runs r JOIN owned o ON r.thread_id=o.id WHERE r.ended_at IS NULL
+        UNION ALL SELECT 1 FROM retained_executions e JOIN owned o ON e.thread_id=o.id
+        WHERE e.kind='mcp_task' AND e.status='running')"
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    require(!active, Code::CONFLICT)
+}
+
 pub fn fenced(c: &Connection, id: &str, f: &HeadFence) -> Result<Thread> {
     let t = find(c, id)?;
     idle(c, id)?;
@@ -168,16 +220,27 @@ async fn create(
     State(app): State<Shared>,
     Json(input): Json<CreateThread>,
 ) -> ApiResult<(Code, Json<Thread>)> {
-    require(
-        input.project_id.as_ref().is_none_or(|id| {
-            app.config
-                .borrow()
-                .projects
-                .iter()
-                .any(|p| &p.project_id == id)
-        }),
-        Code::UNPROCESSABLE_ENTITY,
-    )?;
+    let snapshot = app.config.borrow().resolved.clone();
+    let cfg = &snapshot.root;
+    let project_id = input.project_id.or_else(|| cfg.defaults.project.clone());
+    let project = project_id
+        .as_ref()
+        .map(|id| {
+            cfg.projects
+                .get(id)
+                .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))
+        })
+        .transpose()?;
+    let agent = project
+        .and_then(|p| p.agent.as_ref())
+        .unwrap_or(&cfg.defaults.agent)
+        .clone();
+    let runtime = runtime_name(cfg.agents[&agent].runtime());
+    let model = project.and_then(|p| p.model.clone());
+    let environment = project
+        .and_then(|p| p.environment_profile.as_ref())
+        .unwrap_or(&cfg.defaults.environment_profile)
+        .clone();
     let t = app
         .db
         .write(move |tx| {
@@ -189,10 +252,10 @@ async fn create(
                 params![id, new_id("lineage"), input.title, now()?],
             )?;
             tx.execute(
-                "INSERT INTO thread_configs(thread_id, project_id, agent_source_kind, agent_id,
-                 environment_profile_id)
-                 VALUES(?1, ?2, 'native', 'default', 'default')",
-                params![id, input.project_id],
+                "INSERT INTO thread_configs(thread_id, project_id, agent_runtime, agent_id,
+                 environment_profile_id, default_model_id)
+                 VALUES(?, ?, ?, ?, ?, ?)",
+                params![id, project_id, runtime, agent, environment, model],
             )?;
             find(tx, &id)
         })
@@ -230,23 +293,96 @@ async fn metadata(
     app.hub.invalidate("thread", &t.thread_id);
     Ok(Json(t))
 }
-pub fn patch_config(tx: &Transaction, id: &str, m: ConfigPatch) -> Result<()> {
+pub fn preview_config(
+    root: &RootConfig,
+    thread: &Thread,
+    patch: &ConfigPatch,
+) -> Result<ThreadConfig> {
+    require(
+        u64::try_from(thread.config_version).ok() == Some(patch.expected_config_version),
+        Code::CONFLICT,
+    )?;
+    let mut config = thread.config.clone();
+    if let Some(agent) = &patch.agent_id {
+        let runtime = root
+            .agents
+            .get(agent)
+            .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?
+            .runtime();
+        if runtime != config.agent_runtime
+            || (runtime == AgentRuntime::Acp && *agent != config.agent_id)
+        {
+            config.acp_options.clear();
+        }
+        config.agent_id.clone_from(agent);
+        config.agent_runtime = runtime;
+    }
+    if let Some(model) = &patch.default_model_id {
+        require(
+            config.agent_runtime == AgentRuntime::Native && root.route(model).is_ok(),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
+        config.default_model_id = Some(model.clone());
+    }
+    if let Some(env) = &patch.environment_profile_id {
+        require(
+            matches!(env.as_str(), "default" | "local" | "envd") || root.devices.contains_key(env),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
+        config.environment_profile_id.clone_from(env);
+    }
+    if let Some(browsers) = &patch.browser_bindings {
+        config.browser_bindings.clone_from(browsers);
+    }
+    if let Some(servers) = &patch.mcp_servers {
+        require(
+            servers.iter().all(|id| root.mcp.contains_key(id)),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
+        config.mcp_servers = Some(servers.clone());
+    }
+    require(
+        config.agent_runtime != AgentRuntime::Acp
+            || crate::acp::local_profile(&config.environment_profile_id),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
+    Ok(config)
+}
+
+pub fn patch_config(tx: &Transaction, id: &str, expected: u64, next: &ThreadConfig) -> Result<()> {
+    require_root(tx, id)?;
+    let previous = find(tx, id)?;
+    if previous.config.agent_runtime != next.agent_runtime
+        || (next.agent_runtime == AgentRuntime::Acp && previous.config.agent_id != next.agent_id)
+    {
+        idle(tx, id)?;
+        let acp_history: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM acp_sessions WHERE thread_id=?)",
+            [id],
+            |r| r.get(0),
+        )?;
+        require(
+            previous.selected_cut_id.is_none() && !acp_history,
+            Code::CONFLICT,
+        )?;
+    }
     let n = tx.execute(
-        "UPDATE thread_configs
-         SET agent_id=coalesce(?1, agent_id), default_model_id=coalesce(?2,
-         default_model_id), environment_profile_id=coalesce(?3,
-         environment_profile_id), browser_bindings_json=coalesce(?4,
-         browser_bindings_json), config_version=config_version+1
-         WHERE thread_id=?5 AND config_version=?6",
+        "UPDATE thread_configs SET agent_runtime=?, agent_id=?, default_model_id=?,
+         environment_profile_id=?, browser_bindings_json=?, mcp_servers_json=?, acp_options_json=?,
+         config_version=config_version+1 WHERE thread_id=? AND config_version=?",
         params![
-            m.agent_id,
-            m.default_model_id,
-            m.environment_profile_id,
-            m.browser_bindings
-                .map(|v| serde_json::to_string(&v))
+            runtime_name(next.agent_runtime),
+            next.agent_id,
+            next.default_model_id,
+            next.environment_profile_id,
+            serde_json::to_string(&next.browser_bindings)?,
+            next.mcp_servers
+                .as_ref()
+                .map(serde_json::to_string)
                 .transpose()?,
+            serde_json::to_string(&next.acp_options)?,
             id,
-            m.expected_config_version
+            expected
         ],
     )?;
     require(n == 1, Code::CONFLICT)
@@ -256,10 +392,16 @@ async fn config(
     Path(id): Path<String>,
     Json(m): Json<ConfigPatch>,
 ) -> ApiResult<Json<Thread>> {
+    let _guard = app.acp.lock(&id).await;
+    let snapshot = app.config.borrow().clone();
+    let root = app.root.clone();
     let t = app
         .db
         .write(move |tx| {
-            patch_config(tx, &id, m)?;
+            let thread = find(tx, &id)?;
+            let next = preview_config(&snapshot.resolved.root, &thread, &m)?;
+            crate::acp::preserve_association(tx, &root, &snapshot, &thread, &next)?;
+            patch_config(tx, &id, m.expected_config_version, &next)?;
             find(tx, &id)
         })
         .await?;
@@ -275,29 +417,46 @@ async fn remove(
     Path(id): Path<String>,
     Query(v): Query<Version>,
 ) -> ApiResult<Code> {
+    let _guard = app.acp.lock(&id).await;
     let key = id.clone();
-    app.db
+    let deleted = app
+        .db
         .write(move |tx| {
-            idle(tx, &key)?;
+            idle_tree(tx, &key)?;
+            let ids = tx
+                .prepare(&format!("{OWNED_TREE} SELECT id FROM owned"))?
+                .query_map([&key], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             require(
                 tx.execute(
-                    "DELETE
-                         FROM threads
-                         WHERE thread_id=? AND metadata_version=? AND kind='root'",
+                    "DELETE FROM threads WHERE thread_id=? AND metadata_version=? AND kind='root'",
                     params![key, v.expected_metadata_version],
                 )? == 1,
                 Code::CONFLICT,
-            )
+            )?;
+            Ok(ids)
         })
         .await?;
-    app.hub.invalidate("thread", &id);
-    let path = app.root.join("threads").join(&id);
-    if path.exists() {
-        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path))
-            .await
-            .context("remove files")?
-            .context("remove thread")?;
+    for thread in &deleted {
+        app.acp.clear(thread).await;
+        app.hub.invalidate("thread", thread);
     }
+    let root = app.root.clone();
+    tokio::task::spawn_blocking(move || {
+        for path in deleted
+            .iter()
+            .flat_map(|id| [root.join("threads").join(id), root.join("acp_tmp").join(id)])
+        {
+            match std::fs::remove_dir_all(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+    .await
+    .context("remove files")?
+    .context("remove thread")?;
     Ok(Code::NO_CONTENT)
 }
 async fn clear(
@@ -305,10 +464,13 @@ async fn clear(
     Path(id): Path<String>,
     Json(f): Json<HeadFence>,
 ) -> ApiResult<Json<Thread>> {
+    let _guard = app.acp.lock(&id).await;
     let t = app
         .db
         .write(move |tx| {
             fenced(tx, &id, &f)?;
+            idle_tree(tx, &id)?;
+            tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [&id])?;
             tx.execute(
                 "UPDATE threads
                  SET selected_cut_id=NULL, selected_checkpoint_digest=NULL,
@@ -320,6 +482,7 @@ async fn clear(
             find(tx, &id)
         })
         .await?;
+    app.acp.clear(&t.thread_id).await;
     app.hub.invalidate("thread", &t.thread_id);
     Ok(Json(t))
 }

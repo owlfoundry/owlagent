@@ -68,6 +68,11 @@ async fn remote(server: &Server) -> Socket {
 async fn reverse_carrier_reserves_the_epoch_before_reattach() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("devices")).unwrap();
+    fs::write(
+        dir.path().join("owlagent.yaml"),
+        "capabilities: {file_context: false, workspace_outline: false}\n",
+    )
+    .unwrap();
     fs::write(dir.path().join("devices/remote.yaml"),"transport: reverse_ws\ndevice_id: fixture\ngeneration: 7\ncredential_ref: remote\npath_style: posix\nroot: /test\nconfiguration:\n  working_directory: /test\n").unwrap();
     let mut id = String::new();
     for epoch in 1..=2 {

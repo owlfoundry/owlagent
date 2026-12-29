@@ -1,0 +1,60 @@
+use crate::AcpOptionValue;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use utoipa::ToSchema;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpPreset {
+    Antigravity,
+    ClaudeCode,
+    Codex,
+    GeminiCli,
+    GithubCopilot,
+    Opencode,
+    Goose,
+    KimiCli,
+    Custom,
+}
+
+impl AcpPreset {
+    pub const ALL: [Self; 9] = [
+        Self::Antigravity,
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::GeminiCli,
+        Self::GithubCopilot,
+        Self::Opencode,
+        Self::Goose,
+        Self::KimiCli,
+        Self::Custom,
+    ];
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct AcpPresetStatus {
+    pub preset: AcpPreset,
+    pub installed: bool,
+    pub detected_path: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct AcpProbe {
+    pub available: bool,
+    pub config_options: Vec<Value>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct AcpOptions {
+    pub config_version: u64,
+    pub overrides: BTreeMap<String, AcpOptionValue>,
+    pub config_options: Vec<Value>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcpOptionsUpdate {
+    pub expected_config_version: u64,
+    pub options: BTreeMap<String, AcpOptionValue>,
+}

@@ -16,7 +16,9 @@ use owlagent::{
     ExecutionRecordPointer, HistoryScope, LineageId, LocalExecutionLimits,
     LocalToolExecutionRuntime, RunId, RunIdentity, SafeFailure, ThreadId, ToolExecutionRuntime,
     core::BytesValue,
-    harness::tools::{ExecutionControl, ExternalResult},
+    harness::tools::{
+        EffectOwner, EffectTarget, ExecutionControl, ExternalContract, ExternalResult,
+    },
     storage::state::StateBlobStore,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -68,19 +70,118 @@ impl ExecutionRecordHead for Db {
 pub async fn open(
     db: Db,
     store: Arc<dyn StateBlobStore>,
-) -> Result<Arc<LocalToolExecutionRuntime>> {
-    let records = Arc::new(BlobBackedExecutionRecordStore::new(store, Arc::new(db)));
+    instance: String,
+    hub: Arc<crate::realtime::LiveThreadHub>,
+) -> Result<Arc<crate::mcp::supervision::Runtime>> {
+    let records = Arc::new(BlobBackedExecutionRecordStore::new(
+        store,
+        Arc::new(db.clone()),
+    ));
+    let local = LocalToolExecutionRuntime::open(
+        records,
+        LocalExecutionLimits::default(),
+        Arc::new(|i, _, _| i.principal == "owner"),
+        Arc::new(|effect, version| {
+            question_contract(
+                &effect.method,
+                &effect.target,
+                &effect.owner,
+                &effect.decision,
+                version,
+            )
+        }),
+    )
+    .await
+    .map_err(|_| fail(Code::INTERNAL_SERVER_ERROR))?;
     Ok(Arc::new(
-        LocalToolExecutionRuntime::open(
-            records,
-            LocalExecutionLimits::default(),
-            Arc::new(|i, _, _| i.principal == "owner"),
-            Arc::new(|_, _| None),
-        )
-        .await
-        .map_err(|_| fail(Code::INTERNAL_SERVER_ERROR))?,
+        crate::mcp::supervision::Runtime::new(local, db, instance, hub).await?,
     ))
 }
+// The SDK caches live external contracts but deliberately persists only their identity. Rehydrate
+// the built-in question v1 contract, not arbitrary similarly named external tools.
+fn question_contract(
+    method: &str,
+    target: &EffectTarget,
+    owner: &EffectOwner,
+    decision: &Value,
+    version: &str,
+) -> Option<ExternalContract> {
+    (version == "1"
+        && matches!(owner, EffectOwner::External { .. })
+        && method == "ask_user_question_async"
+        && target.surface == "tool/owlagent.user_interaction/ask_user_question_async"
+        && target.provider.is_none() && target.device.is_none()
+        && target.generation.is_none() && target.session.is_none()
+        && decision["contract"] == version
+        && decision["owner"] == "owlagent.user_interaction")
+        .then(|| ExternalContract::new(version, json!({
+            "type":"object", "additionalProperties":false,
+            "properties":{
+                "choices":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":256}},
+                "text":{"type":"string","maxLength":4096}
+            }
+        }), Ok, question_answer))
+}
+
+fn question_answer(arguments: &Value, result: &ExternalResult) -> Result<Value, SafeFailure> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Answer {
+        #[serde(default)]
+        choices: Vec<String>,
+        text: Option<String>,
+    }
+    let invalid = || {
+        SafeFailure::new(
+            ErrorKind::ToolOrExecution,
+            "external_result_invalid",
+            "Invalid structured question answer.",
+        )
+    };
+    let ExternalResult::Answer(value) = result else {
+        return Err(invalid());
+    };
+    let Answer { mut choices, text } =
+        serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    // The SDK validated and normalized these operands before admitting the original execution.
+    let options = arguments["options"].as_array().ok_or_else(invalid)?;
+    let min = arguments["min_selections"].as_u64().ok_or_else(invalid)?;
+    let max = arguments["max_selections"].as_u64().ok_or_else(invalid)?;
+    let count = u64::try_from(choices.len()).map_err(|_| invalid())?;
+    if count > 32 || !(min..=max).contains(&count) {
+        return Err(invalid());
+    }
+    let mut selected = std::collections::BTreeSet::new();
+    for choice in &mut choices {
+        if choice.chars().count() > 256 {
+            return Err(invalid());
+        }
+        *choice = choice.split_whitespace().collect::<Vec<_>>().join(" ");
+        if choice.is_empty()
+            || !selected.insert(choice.as_str())
+            || !options.iter().any(|option| option.as_str() == Some(choice))
+        {
+            return Err(invalid());
+        }
+    }
+    let text = match &text {
+        Some(text)
+            if arguments["allow_free_form"] == true
+                && text.chars().count() <= 4096
+                && !text.trim().is_empty() =>
+        {
+            Some(text.trim())
+        }
+        None if !choices.is_empty() => None,
+        _ => return Err(invalid()),
+    };
+    Ok(if let Some(text) = text {
+        json!({"choices":choices,"text":text})
+    } else {
+        json!({"choices":choices})
+    })
+}
+
 async fn caller(app: &Shared, id: String) -> Result<RunIdentity> {
     app.db
         .read(move |c| {
@@ -236,17 +337,18 @@ pub fn retain(
         let kind = if matches!(entry.admission.owner, EffectOwner::External { .. }) {
             "external_question"
         } else {
-            match target.map(|v| v.surface.as_str()) {
-                Some("shell" | "shell_exec") => "shell",
-                Some("mcp" | "mcp_task") => "mcp_task",
-                Some("codeact") => "codeact",
+            match target.map(|v| (v.provider.as_deref(), v.surface.as_str())) {
+                Some((Some("mcp"), _)) => "mcp_task",
+                Some((_, "shell" | "shell_exec")) => "shell",
+                Some((_, "codeact")) => "codeact",
                 _ => "tool",
             }
         };
         let status = json!(entry.owner);
         tx.execute("INSERT INTO retained_executions(execution_id,thread_id,origin_run_id,kind,status,target_json,updated_at)
             VALUES(?,?,?,?,?,?,?) ON CONFLICT(execution_id) DO UPDATE SET status=excluded.status,
-            target_json=excluded.target_json,updated_at=excluded.updated_at WHERE thread_id=excluded.thread_id",
+            target_json=excluded.target_json,updated_at=excluded.updated_at WHERE thread_id=excluded.thread_id
+            AND json_extract(retained_executions.target_json,'$.association') IS NULL",
             params![exec.as_str(),id,entry.producing_run.as_str(),kind,status.as_str(),serde_json::to_string(&target)?,crate::now()?])?;
     }
     Ok(())

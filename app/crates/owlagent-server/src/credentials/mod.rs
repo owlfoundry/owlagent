@@ -1,9 +1,16 @@
 //! Only SDK subscriptions cross this boundary. Each clone shares the SDK's
 //! single rotation owner with all model adapters and account discovery calls.
-mod login;
+mod import;
+pub(crate) mod login;
+mod metadata;
+mod pool;
 pub(crate) mod store;
 use crate::{
     checkpoint::hash,
+    config::{
+        ApiProviderConfig, ModelPreset, OpenAiApiDialect, ProviderConfig, RootConfig, SecretRef,
+        SubscriptionPoolConfig, ValueSource,
+    },
     files,
     http::{ApiResult, Shared, fail, require},
 };
@@ -12,7 +19,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode as Code,
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use owlagent::{
     ModelBinding, ModelProfile, ThreadId,
@@ -20,7 +27,7 @@ use owlagent::{
     model::{
         ApiProvider, ModelCapabilities, ModelRoute, ProbeOptions, Support,
         adapters::{
-            EndpointPolicy, StaticApiKey, TransportLimits,
+            AuthSource, AuthorizedTarget, EndpointPolicy, ScopedHeaders, TransportLimits,
             anthropic::{AnthropicMessages, MessagesOptions},
             google::{GenerateContentOptions, GoogleDeployment, GoogleGenerateContent},
             openai::{
@@ -35,7 +42,12 @@ use owlagent::{
         probe_connection,
     },
 };
-use owlagent_protocol::{KeyInput, ModelRequest};
+use owlagent_protocol::{
+    Account as PublicAccount, AccountOrigin, AccountPatch, Accounts, KeyInput, ModelRequest,
+    SubscriptionKind,
+};
+pub(crate) use pool::unavailable_model;
+use pool::{PoolScheduler, PoolScope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -44,6 +56,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use store::Account;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const CODEX: &str = "codex_subscription";
@@ -57,11 +70,13 @@ fn invalid() -> anyhow::Error {
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/auth/accounts", get(accounts))
+        .route("/auth/accounts/{account_id}", patch(patch_account))
         .route(
             "/auth/keys/{key}",
             get(key_status).put(put_key).delete(delete_key),
         )
         .route("/auth/logout/{provider}/{account_id}", post(logout))
+        .route("/auth/import/{provider}", post(import::account))
         .route("/auth/login/{provider}", post(login::start))
         .route("/auth/login/sessions/{id}/callback", post(login::callback))
         .route("/auth/login/sessions/{id}", get(login::status))
@@ -74,11 +89,31 @@ struct Keys {
     keys: BTreeMap<String, String>,
 }
 #[derive(Serialize, Deserialize, Clone)]
-struct Index {
+struct Index<T = AccountMeta> {
     version: u32,
     installation: String,
     chatgpt_client: Option<String>,
-    accounts: BTreeMap<String, String>,
+    accounts: BTreeMap<String, T>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct AccountMeta {
+    account_id: String,
+    provider: SubscriptionKind,
+    subject: String,
+    label: String,
+    enabled: bool,
+    source: AccountOrigin,
+    login_revision: u64,
+    updated_at: String,
+    registered_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IndexEntry {
+    Legacy(String),
+    Current(AccountMeta),
 }
 struct StateFiles {
     index: Index,
@@ -89,7 +124,9 @@ pub struct CredentialRegistry {
     root: PathBuf,
     files: Mutex<StateFiles>,
     client: OAuthClient,
+    scheduler: Arc<PoolScheduler>,
     sessions: Mutex<BTreeMap<String, login::Session>>,
+    pub(crate) accounts_changed: watch::Sender<()>,
     #[cfg(test)]
     pub fixture: Mutex<Option<Arc<dyn owlagent::Model>>>,
 }
@@ -131,32 +168,72 @@ impl CredentialRegistry {
             }
         };
         let path = root.join("oauth_accounts.json");
-        let index = if path.try_exists()? {
+        let index: Index<IndexEntry> = if path.try_exists()? {
             store::read(&path)?
         } else {
-            let index = Index {
-                version: 1,
+            Index {
+                version: 2,
                 installation: Uuid::new_v4().urn().to_string(),
                 chatgpt_client: None,
                 accounts: BTreeMap::new(),
-            };
-            store::write(&path, &index)?;
-            index
+            }
         };
         ensure!(
-            keys.version == 1 && index.version == 1,
+            keys.version == 1 && matches!(index.version, 1 | 2),
             "unknown credential version"
         );
+        let scheduler = Arc::new(PoolScheduler::default());
         let mut accounts = BTreeMap::new();
-        for (id, provider) in &index.accounts {
+        let mut metadata = BTreeMap::new();
+        for (id, entry) in index.accounts {
             ensure!(
                 id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
                 "bad account id"
             );
-            let a = Arc::new(Account::open(root.join(format!("oauth/{id}.json")))?);
-            ensure!(account_id(provider, &a.scope()) == *id, "account mismatch");
-            let sub = connect(client.clone(), provider, a.clone())?;
-            accounts.insert(id.clone(), (a, sub));
+            let account = Arc::new(Account::open(root.join(format!("oauth/{id}.json")))?);
+            let scope = account.scope();
+            let meta = match entry {
+                IndexEntry::Legacy(name) => {
+                    ensure!(index.version == 1, "legacy entry in current index");
+                    let provider = SubscriptionKind::from_name(&name).ok_or_else(invalid)?;
+                    AccountMeta {
+                        account_id: id.clone(),
+                        provider,
+                        subject: scope.account.clone(),
+                        label: scope.account.clone(),
+                        enabled: true,
+                        source: AccountOrigin::Native,
+                        login_revision: 1,
+                        updated_at: crate::now()?,
+                        registered_at: String::new(),
+                    }
+                }
+                IndexEntry::Current(meta) => meta,
+            };
+            let kind = meta.provider.storage_kind();
+            ensure!(
+                account_id(kind, &scope) == id
+                    && meta.account_id == id
+                    && meta.subject == scope.account,
+                "account mismatch"
+            );
+            let sub = connect(client.clone(), kind, account.clone())?;
+            scheduler.reset(&meta);
+            if account.status() != "current" {
+                scheduler.reauthenticate(&meta);
+            }
+            metadata.insert(id.clone(), meta);
+            accounts.insert(id, (account, sub));
+        }
+        let changed = index.version != 2 || !path.try_exists()?;
+        let index = Index {
+            version: 2,
+            installation: index.installation,
+            chatgpt_client: index.chatgpt_client,
+            accounts: metadata,
+        };
+        if changed {
+            store::write(&path, &index)?;
         }
         Ok(Self {
             root,
@@ -166,7 +243,9 @@ impl CredentialRegistry {
                 accounts,
             }),
             client,
+            scheduler,
             sessions: Mutex::default(),
+            accounts_changed: watch::Sender::new(()),
             #[cfg(test)]
             fixture: Mutex::default(),
         })
@@ -201,133 +280,322 @@ impl CredentialRegistry {
     }
     fn install(
         &self,
-        provider: &str,
+        provider: SubscriptionKind,
         set: &CredentialSet,
         id_token: Option<String>,
         client_secret: Option<String>,
-    ) -> Result<String> {
-        let id = account_id(provider, set.scope());
-        let mut f = self.files.lock().unwrap();
-        require(!f.accounts.contains_key(&id), Code::CONFLICT)?;
-        let a = Arc::new(Account::create(
+        source: AccountOrigin,
+    ) -> Result<AccountMeta> {
+        let kind = provider.storage_kind();
+        let id = account_id(kind, set.scope());
+        let mut files = self.files.lock().unwrap();
+        let previous = files.index.accounts.get(&id);
+        let login_revision = self
+            .scheduler
+            .last_login_revision(&id)
+            .checked_add(1)
+            .context("account login revisions exhausted")?;
+        let now = crate::now()?;
+        let meta = AccountMeta {
+            account_id: id.clone(),
+            provider,
+            subject: set.scope().account.clone(),
+            label: previous.map_or_else(|| set.scope().account.clone(), |a| a.label.clone()),
+            enabled: previous.is_none_or(|a| a.enabled),
+            source,
+            login_revision,
+            registered_at: previous.map_or_else(|| now.clone(), |a| a.registered_at.clone()),
+            updated_at: now,
+        };
+        let account = Arc::new(Account::prepare(
             self.root.join(format!("oauth/{id}.json")),
             set,
             id_token,
             client_secret,
-        )?);
-        let subscription = connect(self.client.clone(), provider, a.clone())?;
-        let mut idx = f.index.clone();
-        idx.accounts.insert(id.clone(), provider.into());
-        if provider == CHATGPT {
-            idx.chatgpt_client = Some(set.scope().application.clone());
+        ));
+        let subscription = connect(self.client.clone(), kind, account.clone())?;
+        account.publish(files.accounts.get(&id).map(|(old, _)| old.as_ref()))?;
+        let mut index = files.index.clone();
+        index.accounts.insert(id.clone(), meta.clone());
+        if provider == SubscriptionKind::Chatgpt {
+            index.chatgpt_client = Some(set.scope().application.clone());
         }
-        store::write(&self.root.join("oauth_accounts.json"), &idx)?;
-        f.index = idx;
-        f.accounts.insert(id.clone(), (a, subscription));
-        Ok(id)
+        store::write(&self.root.join("oauth_accounts.json"), &index)?;
+        files.index = index;
+        files.accounts.insert(id, (account, subscription));
+        self.scheduler.reset(&meta);
+        self.accounts_changed.send_replace(());
+        Ok(meta)
     }
-    fn subscription(&self, kind: &str, auth: &Value) -> Result<Subscription> {
-        let f = self.files.lock().unwrap();
-        let id = auth["account_id"].as_str().ok_or_else(invalid)?;
+
+    #[cfg(test)]
+    pub(crate) fn fixture_copilot(&self, subject: &str) -> Result<String> {
+        let grant = copilot::CopilotCredentials {
+            login: subject.into(),
+            issuer: "https://github.com".into(),
+            client_id: "fixture-client".into(),
+            source: "fixture".into(),
+            access_token: format!("fixture-{subject}"),
+            refresh_token: None,
+            access_expires_at: None,
+            refresh_expires_at: None,
+        }
+        .into_set(0)?;
+        self.install(
+            SubscriptionKind::Copilot,
+            &grant,
+            None,
+            None,
+            AccountOrigin::Native,
+        )
+        .map(|account| account.account_id)
+    }
+
+    fn logout(&self, provider: SubscriptionKind, id: &str) -> Result<()> {
+        let mut files = self.files.lock().unwrap();
+        let mut index = files.index.clone();
         require(
-            f.index.accounts.get(id).is_some_and(|p| p == kind),
+            index
+                .accounts
+                .remove(id)
+                .is_some_and(|a| a.provider == provider),
             Code::NOT_FOUND,
         )?;
-        let (a, s) = f.accounts.get(id).ok_or_else(invalid)?;
-        // A concurrent refresh may have reserved the record. The shared SDK owner
-        // joins the in-flight rotation or rejects a persisted orphan reservation.
-        require(a.status() != "retired", Code::CONFLICT)?;
-        Ok(s.clone())
+        store::write(&self.root.join("oauth_accounts.json"), &index)?;
+        files.index = index;
+        self.accounts_changed.send_replace(());
+        let (account, _) = files.accounts.remove(id).context("account")?;
+        account.logout()
     }
-    fn api_key(&self, auth: &Value) -> Result<String> {
-        if let Some(key) = auth["credential_ref"].as_str() {
-            return self.key(key);
+
+    fn subscriptions(
+        &self,
+        id: &str,
+        kind: &str,
+        pool: &SubscriptionPoolConfig,
+        thread: Option<&ThreadId>,
+    ) -> Vec<(AccountMeta, Subscription)> {
+        let f = self.files.lock().unwrap();
+        let eligible = |a: &&AccountMeta| {
+            a.provider.storage_kind() == kind
+                && f.accounts
+                    .get(&a.account_id)
+                    .is_some_and(|(a, _)| a.status() != "retired")
+        };
+        let candidates = if pool.accounts.is_empty() {
+            let mut all: Vec<_> = f.index.accounts.values().filter(eligible).collect();
+            all.sort_by_key(|a| (&a.registered_at, &a.account_id));
+            all
+        } else {
+            pool.accounts
+                .iter()
+                .filter_map(|id| f.index.accounts.get(id))
+                .filter(eligible)
+                .collect()
+        };
+        self.scheduler
+            .select(
+                id,
+                thread,
+                pool.strategy,
+                candidates,
+                time::OffsetDateTime::now_utc(),
+            )
+            .into_iter()
+            .map(|a| (a.clone(), f.accounts[&a.account_id].1.clone()))
+            .collect()
+    }
+
+    fn subscription(
+        &self,
+        id: &str,
+        kind: &str,
+        pool: &SubscriptionPoolConfig,
+    ) -> Result<Subscription> {
+        self.subscriptions(id, kind, pool, None)
+            .into_iter()
+            .next()
+            .map(|(_, subscription)| subscription)
+            .ok_or_else(invalid)
+    }
+
+    fn account_view(&self, meta: &AccountMeta) -> PublicAccount {
+        let (health, cooldown_until) = self.scheduler.health(meta, time::OffsetDateTime::now_utc());
+        PublicAccount {
+            account_id: meta.account_id.clone(),
+            provider: meta.provider,
+            subject: meta.subject.clone(),
+            label: meta.label.clone(),
+            enabled: meta.enabled,
+            source: meta.source,
+            health,
+            cooldown_until: cooldown_until.and_then(|time| {
+                time.format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            }),
+            login_revision: meta.login_revision,
+            updated_at: meta.updated_at.clone(),
         }
-        let var = auth["env"].as_str().ok_or_else(invalid)?;
-        require(
-            !var.starts_with("OWLAGENT_") && !var.contains(['\0', '=']),
-            Code::BAD_REQUEST,
-        )?;
-        std::env::var(var).map_err(|_| invalid())
     }
-    pub fn model(&self, m: &Value, _thread: &ThreadId) -> Result<ModelBinding<'static>> {
+
+    fn patch_account(&self, id: &str, patch: AccountPatch) -> Result<PublicAccount> {
+        let mut files = self.files.lock().unwrap();
+        let mut index = files.index.clone();
+        let meta = index
+            .accounts
+            .get_mut(id)
+            .ok_or_else(|| fail(Code::NOT_FOUND))?;
+        if let Some(label) = patch.label {
+            require(
+                !label.trim().is_empty()
+                    && label.len() <= 256
+                    && !label.chars().any(char::is_control),
+                Code::BAD_REQUEST,
+            )?;
+            meta.label = label;
+        }
+        if let Some(enabled) = patch.enabled {
+            meta.enabled = enabled;
+        }
+        meta.updated_at = crate::now()?;
+        let result = self.account_view(meta);
+        store::write(&self.root.join("oauth_accounts.json"), &index)?;
+        files.index = index;
+        Ok(result)
+    }
+
+    pub fn secret(&self, reference: &SecretRef) -> Result<String> {
+        match reference {
+            SecretRef::Key { key_ref } => self.key(key_ref),
+            SecretRef::Env { env } => {
+                require(
+                    !env.to_ascii_uppercase().starts_with("OWLAGENT_")
+                        && !env.contains(['\0', '=']),
+                    Code::BAD_REQUEST,
+                )?;
+                std::env::var(env).map_err(|_| invalid())
+            }
+        }
+    }
+    fn api_key(
+        &self,
+        id: &str,
+        provider: ApiProvider,
+        config: &ApiProviderConfig,
+    ) -> Result<String> {
+        if let Some(reference) = &config.auth {
+            return self.secret(reference);
+        }
+        let var = match provider {
+            ApiProvider::Anthropic => "ANTHROPIC_API_KEY",
+            ApiProvider::Google => "GOOGLE_API_KEY",
+            ApiProvider::OpenRouter => "OPENROUTER_API_KEY",
+            _ => "OPENAI_API_KEY",
+        };
+        self.key(id)
+            .or_else(|_| self.secret(&SecretRef::Env { env: var.into() }))
+    }
+    pub fn price_overlay(&self, root: &RootConfig) -> Result<owlagent::prices::PriceOverlay> {
+        let files = self.files.lock().unwrap();
+        root.pricing.overlay(&root.providers, |family, id| {
+            files
+                .index
+                .accounts
+                .get(id)
+                .filter(|account| account.provider.storage_kind() == family)
+                .map(|account| account.subject.clone())
+        })
+    }
+    pub fn provider_ready(&self, id: &str, config: &ProviderConfig) -> bool {
+        if let Some((kind, pool_config)) = pool(config) {
+            return self.subscription(id, kind, pool_config).is_ok();
+        }
+        api_provider(config).is_some_and(|(kind, config)| self.api_key(id, kind, config).is_ok())
+    }
+
+    pub fn model(
+        &self,
+        root: &RootConfig,
+        spec: &str,
+        thread: &ThreadId,
+    ) -> Result<Vec<ModelBinding<'static>>> {
         #[cfg(test)]
         if let Some(f) = self.fixture.lock().unwrap().clone() {
-            return Ok(ModelBinding::new(
+            return Ok(vec![ModelBinding::new(
                 f,
                 owlagent::model::EgressPolicy::LocalOnly,
-            ));
+            )]);
         }
-        let name = m["model"]
-            .as_str()
-            .or_else(|| m["model_id"].as_str())
-            .ok_or_else(invalid)?;
-        let auth = &m["auth"];
-        let kind = auth["kind"].as_str().unwrap_or("api_key");
+        let (id, name, preset) = root.route(spec).map_err(|_| invalid())?;
+        let config = &root.providers[id];
         let limits = TransportLimits::default();
-        if kind != "api_key" {
-            let sub = self.subscription(kind, auth)?;
-            return match kind {
-                CODEX | CHATGPT => sub
-                    .responses(name, limits)
-                    .map(OpenAiResponses::into_binding),
-                COPILOT | GROK => sub
-                    .chat_completions(name, limits)
-                    .map(OpenAiChatCompletions::into_binding),
-                GOOGLE => sub
-                    .interactions(name, limits)
-                    .map(owlagent::model::adapters::google::GoogleAiPlan::into_binding),
-                _ => return Err(invalid()),
-            }
-            .map_err(|_| invalid());
+        if let Some((kind, pool)) = pool(config) {
+            let candidates = self.subscriptions(id, kind, pool, Some(thread));
+            require(!candidates.is_empty(), Code::SERVICE_UNAVAILABLE)?;
+            let scope = PoolScope {
+                provider: id.into(),
+                thread: thread.clone(),
+                strategy: pool.strategy,
+                cooldown_seconds: pool.cooldown_seconds,
+            };
+            return candidates
+                .into_iter()
+                .map(|(account, sub)| {
+                    let binding = match kind {
+                        CODEX | CHATGPT => sub
+                            .responses(name, limits)
+                            .map(OpenAiResponses::into_binding),
+                        COPILOT | GROK => sub
+                            .chat_completions(name, limits)
+                            .map(OpenAiChatCompletions::into_binding),
+                        GOOGLE => sub
+                            .interactions(name, limits)
+                            .map(owlagent::model::adapters::google::GoogleAiPlan::into_binding),
+                        _ => return Err(invalid()),
+                    }
+                    .map_err(|_| invalid())?;
+                    self.scheduler
+                        .bind(&binding, scope.clone(), account, preset)
+                })
+                .collect();
         }
-        Self::static_model(m, name, &self.api_key(auth)?, limits)
+        let (provider, config) = api_provider(config).ok_or_else(invalid)?;
+        self.static_model(
+            id,
+            provider,
+            config,
+            preset,
+            name,
+            &self.api_key(id, provider, config)?,
+        )
+        .map(|binding| vec![binding])
     }
     fn static_model(
-        m: &Value,
+        &self,
+        id: &str,
+        provider: ApiProvider,
+        config: &ApiProviderConfig,
+        preset: Option<&ModelPreset>,
         name: &str,
         key: &str,
-        limits: TransportLimits,
     ) -> Result<ModelBinding<'static>> {
-        let policy = policy(m);
-        let base = m["base_url"].as_str();
-        let provider = provider(m)?;
-        let (family, dialect, url) = match provider {
-            ApiProvider::Anthropic => (
-                "anthropic",
-                "anthropic-messages",
-                base.unwrap_or("https://api.anthropic.com").to_owned(),
-            ),
-            ApiProvider::Google => (
-                "google",
-                "google-gla",
-                base.unwrap_or("https://generativelanguage.googleapis.com")
-                    .to_owned(),
-            ),
-            _ => {
-                let root = base
-                    .unwrap_or(if provider == ApiProvider::OpenRouter {
-                        "https://openrouter.ai/api/v1"
-                    } else {
-                        "https://api.openai.com/v1"
-                    })
-                    .trim_end_matches('/');
-                if m["api"] == "responses" {
-                    ("openai", "responses", format!("{root}/responses"))
-                } else {
-                    ("openai", "chat", format!("{root}/chat/completions"))
-                }
-            }
+        let policy = policy(config);
+        let limits = TransportLimits::default();
+        let base = config.base_url.as_deref();
+        let origin = static_origin(id, name, provider, config);
+        let dialect = origin.api_family.clone();
+        let url = origin.endpoint_or_deployment.clone();
+
+        let metadata_family = match provider {
+            ApiProvider::OpenRouter => "openrouter",
+            ApiProvider::OpenAiCompatible => "openai_compatible",
+            ApiProvider::Anthropic => "anthropic",
+            ApiProvider::Google => "google",
+            ApiProvider::OpenAi => "openai",
         };
-        let profile = static_profile(name, family, dialect, &url);
-        let auth = Arc::new(
-            match provider {
-                ApiProvider::Google => StaticApiKey::header("x-goog-api-key", key),
-                ApiProvider::Anthropic => StaticApiKey::header("x-api-key", key),
-                _ => StaticApiKey::new(key),
-            }
-            .map_err(|_| invalid())?,
-        );
+        let mut profile = metadata::enrich(static_profile(origin), metadata_family, preset);
+        profile.route.scope = metadata_family.into();
+        let auth = Arc::new(self.model_headers(id, provider, config, key)?);
         match provider {
             ApiProvider::Anthropic => AnthropicMessages::bind(
                 profile,
@@ -351,7 +619,10 @@ impl CredentialRegistry {
             _ if dialect == "responses" => OpenAiResponses::bind(
                 profile,
                 &url,
-                ResponsesOptions::default(),
+                ResponsesOptions {
+                    affinity_header: config.session_affinity_header.clone(),
+                    ..Default::default()
+                },
                 &policy,
                 limits,
                 auth,
@@ -369,28 +640,202 @@ impl CredentialRegistry {
         }
         .map_err(|_| invalid())
     }
+
+    fn model_headers(
+        &self,
+        id: &str,
+        provider: ApiProvider,
+        config: &ApiProviderConfig,
+        key: &str,
+    ) -> Result<StaticHeaders> {
+        require(
+            !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
+        let (name, value) = match provider {
+            ApiProvider::Google => ("x-goog-api-key", key.to_owned()),
+            ApiProvider::Anthropic => ("x-api-key", key.to_owned()),
+            _ => ("authorization", format!("Bearer {key}")),
+        };
+        let mut headers = BTreeMap::from([(name.to_owned(), value)]);
+        for (name, value) in &config.extra_headers {
+            let name = name.to_ascii_lowercase();
+            require(
+                !matches!(
+                    name.as_str(),
+                    "authorization" | "x-api-key" | "x-goog-api-key"
+                ) && !headers.contains_key(&name),
+                Code::UNPROCESSABLE_ENTITY,
+            )?;
+            let value = match value {
+                ValueSource::Literal(value) => value.clone(),
+                ValueSource::Secret(reference) => self.secret(reference)?,
+            };
+            headers.insert(name, value);
+        }
+        Ok(StaticHeaders {
+            account: id.to_owned(),
+            headers,
+        })
+    }
 }
-fn static_profile(name: &str, family: &str, dialect: &str, url: &str) -> ModelProfile {
+
+struct StaticHeaders {
+    account: String,
+    headers: BTreeMap<String, String>,
+}
+impl AuthSource for StaticHeaders {
+    fn is_network_free(&self) -> bool {
+        true
+    }
+
+    fn headers<'a>(
+        &'a self,
+        target: &'a AuthorizedTarget,
+        _: owlagent::model::CancellationToken,
+    ) -> owlagent::model::ModelFuture<'a, Result<ScopedHeaders, owlagent::core::SafeFailure>> {
+        Box::pin(async move {
+            ScopedHeaders::for_target(target, &self.headers, self.account.clone(), "bound".into())
+        })
+    }
+}
+
+fn static_origin(
+    id: &str,
+    name: &str,
+    provider: ApiProvider,
+    config: &ApiProviderConfig,
+) -> ProviderOrigin {
+    let base = config.base_url.as_deref();
+    let (family, dialect, url) = match provider {
+        ApiProvider::Anthropic => (
+            "anthropic",
+            "anthropic-messages",
+            base.unwrap_or("https://api.anthropic.com").to_owned(),
+        ),
+        ApiProvider::Google => (
+            "google",
+            "google-gla",
+            base.unwrap_or("https://generativelanguage.googleapis.com")
+                .to_owned(),
+        ),
+        _ => {
+            let root = base
+                .unwrap_or(if provider == ApiProvider::OpenRouter {
+                    "https://openrouter.ai/api/v1"
+                } else {
+                    "https://api.openai.com/v1"
+                })
+                .trim_end_matches('/');
+            if config.api == Some(OpenAiApiDialect::Responses) {
+                ("openai", "responses", format!("{root}/responses"))
+            } else {
+                ("openai", "chat", format!("{root}/chat/completions"))
+            }
+        }
+    };
+    ProviderOrigin {
+        adapter: family.into(),
+        api_family: dialect.into(),
+        endpoint_or_deployment: url,
+        account: Some(id.into()),
+        model: Some(name.into()),
+        session: None,
+    }
+}
+
+pub(crate) fn pricing_route(
+    id: &str,
+    name: &str,
+    config: &ProviderConfig,
+    subject: &impl Fn(&str, &str) -> Option<String>,
+) -> (&'static str, Option<Vec<ProviderOrigin>>) {
+    if let Some((kind, api)) = api_provider(config) {
+        let origin = static_origin(id, name, kind, api);
+        let adapter = match kind {
+            ApiProvider::Anthropic => "anthropic",
+            ApiProvider::Google => "google",
+            _ => "openai",
+        };
+        return (adapter, Some(vec![origin]));
+    }
+    let (adapter, family, endpoint, model, accounts) = match config {
+        ProviderConfig::Codex(pool) => (
+            "openai",
+            "codex",
+            "https://chatgpt.com/backend-api/codex/responses",
+            name,
+            &pool.accounts,
+        ),
+        ProviderConfig::Chatgpt(pool) => (
+            "openai",
+            "chatgpt",
+            "https://api.openai.com/v1/responses",
+            name,
+            &pool.accounts,
+        ),
+        ProviderConfig::Copilot(pool) => (
+            "openai",
+            "copilot",
+            "https://api.githubcopilot.com/chat/completions",
+            name,
+            &pool.accounts,
+        ),
+        ProviderConfig::Grok(pool) => (
+            "openai",
+            "grok",
+            "https://api.x.ai/v1/chat/completions",
+            name,
+            &pool.accounts,
+        ),
+        ProviderConfig::GoogleAiPlan(pool) => (
+            "google",
+            "google-ai-plan",
+            "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
+            if name == "gemini-flash-lite-latest" {
+                "gemini-3.5-flash-lite"
+            } else {
+                name
+            },
+            &pool.accounts,
+        ),
+        _ => unreachable!("only subscription providers remain"),
+    };
+    let kind = pool(config).expect("subscription provider").0;
+    let origins = (!accounts.is_empty()).then(|| {
+        accounts
+            .iter()
+            .filter_map(|id| subject(kind, id))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|account| ProviderOrigin {
+                adapter: adapter.into(),
+                api_family: family.into(),
+                endpoint_or_deployment: endpoint.into(),
+                account: Some(account),
+                model: Some(model.into()),
+                session: None,
+            })
+            .collect()
+    });
+    (adapter, origins)
+}
+
+fn static_profile(origin: ProviderOrigin) -> ModelProfile {
+    let openai = origin.adapter == "openai";
     ModelProfile {
         route: ModelRoute {
-            scope: family.into(),
-            dialect: dialect.into(),
-            model_id: name.into(),
-            origin: ProviderOrigin {
-                adapter: family.into(),
-                api_family: dialect.into(),
-                endpoint_or_deployment: url.into(),
-                account: Some("static".into()),
-                model: Some(name.into()),
-                session: None,
-            },
+            scope: origin.adapter.clone(),
+            dialect: origin.api_family.clone(),
+            model_id: origin.model.clone().expect("static origin has a model"),
+            origin,
         },
         capabilities: ModelCapabilities {
             http: Support::Yes,
             function_tools: Support::Yes,
             native_json_schema: Support::Yes,
             instruction_roles: Some(
-                [if family == "openai" {
+                [if openai {
                     "developer".into()
                 } else {
                     "system".into()
@@ -401,21 +846,34 @@ fn static_profile(name: &str, family: &str, dialect: &str, url: &str) -> ModelPr
         },
     }
 }
-fn provider(m: &Value) -> Result<ApiProvider> {
-    match m["provider"].as_str() {
-        Some("openai") => Ok(ApiProvider::OpenAi),
-        Some("openai_compatible") => Ok(ApiProvider::OpenAiCompatible),
-        Some("anthropic") => Ok(ApiProvider::Anthropic),
-        Some("google") => Ok(ApiProvider::Google),
-        Some("openrouter") => Ok(ApiProvider::OpenRouter),
-        _ => Err(invalid()),
-    }
+fn api_provider(config: &ProviderConfig) -> Option<(ApiProvider, &ApiProviderConfig)> {
+    use ProviderConfig as C;
+    Some(match config {
+        C::Openai(c) => (ApiProvider::OpenAi, c),
+        C::OpenaiCompatible(c) => (ApiProvider::OpenAiCompatible, c),
+        C::Anthropic(c) => (ApiProvider::Anthropic, c),
+        C::Google(c) => (ApiProvider::Google, c),
+        C::Openrouter(c) => (ApiProvider::OpenRouter, c),
+        _ => return None,
+    })
 }
-fn policy(m: &Value) -> EndpointPolicy {
-    let local = m["allow_loopback"] == true;
+
+fn pool(config: &ProviderConfig) -> Option<(&'static str, &SubscriptionPoolConfig)> {
+    use ProviderConfig as C;
+    Some(match config {
+        C::Codex(c) => (CODEX, c),
+        C::Chatgpt(c) => (CHATGPT, c),
+        C::Copilot(c) => (COPILOT, c),
+        C::Grok(c) => (GROK, c),
+        C::GoogleAiPlan(c) => (GOOGLE, c),
+        _ => return None,
+    })
+}
+
+fn policy(config: &ApiProviderConfig) -> EndpointPolicy {
     EndpointPolicy {
-        allow_loopback_cleartext: local,
-        private_network_access: if local {
+        allow_loopback_cleartext: config.allow_loopback,
+        private_network_access: if config.allow_loopback {
             PrivateNetworkAccess::AllowLocal
         } else {
             PrivateNetworkAccess::Deny
@@ -423,12 +881,29 @@ fn policy(m: &Value) -> EndpointPolicy {
         ..Default::default()
     }
 }
-async fn accounts(State(app): State<Shared>) -> Json<Value> {
-    let f = app.credentials.files.lock().unwrap();
-    let accounts = f.accounts.iter().map(|(id,(account,_))| {
-        json!({"account_id":id, "provider":f.index.accounts[id], "status":account.status()})
-    }).collect::<Vec<_>>();
-    Json(json!({"accounts":accounts, "keys":f.keys.keys.keys().collect::<Vec<_>>()}))
+async fn accounts(State(app): State<Shared>) -> Json<Accounts> {
+    let files = app.credentials.files.lock().unwrap();
+    Json(Accounts {
+        accounts: files
+            .index
+            .accounts
+            .values()
+            .map(|meta| app.credentials.account_view(meta))
+            .collect(),
+        keys: files.keys.keys.keys().cloned().collect(),
+    })
+}
+
+async fn patch_account(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(input): Json<AccountPatch>,
+) -> ApiResult<Json<PublicAccount>> {
+    Ok(Json(
+        tokio::task::spawn_blocking(move || app.credentials.patch_account(&id, input))
+            .await
+            .context("account")??,
+    ))
 }
 async fn key_status(State(app): State<Shared>, Path(key): Path<String>) -> Json<Value> {
     Json(json!({"configured":app.credentials.key(&key).is_ok()}))
@@ -453,15 +928,10 @@ async fn logout(
     State(app): State<Shared>,
     Path((provider, id)): Path<(String, String)>,
 ) -> ApiResult<Code> {
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let c = &app.credentials;
-        let mut f = c.files.lock().unwrap();
-        let mut idx = f.index.clone();
-        require(idx.accounts.remove(&id) == Some(provider), Code::NOT_FOUND)?;
-        store::write(&c.root.join("oauth_accounts.json"), &idx)?;
-        f.index = idx;
-        let (a, _) = f.accounts.remove(&id).context("account")?;
-        a.logout()
+    tokio::task::spawn_blocking(move || {
+        let provider =
+            SubscriptionKind::from_name(&provider).ok_or_else(|| fail(Code::NOT_FOUND))?;
+        app.credentials.logout(provider, &id)
     })
     .await
     .context("logout")??;
@@ -477,33 +947,43 @@ async fn discover(
     catalog(&app, q, false).await
 }
 async fn catalog(app: &Shared, query: ModelRequest, probe: bool) -> ApiResult<Json<Value>> {
-    let tree = app.config.borrow().tree.clone();
-    let model = tree
-        .get(&format!("models/{}", query.model_id))
+    let snapshot = app.config.borrow().resolved.clone();
+    let root = &snapshot.root;
+    let id = match (&query.provider_id, &query.model_spec) {
+        (Some(provider), None) => provider.as_str(),
+        (None, Some(model)) => root.route(model).map_err(|_| fail(Code::NOT_FOUND))?.0,
+        _ => return Err(fail(Code::BAD_REQUEST).into()),
+    };
+    let config = root
+        .providers
+        .get(id)
         .ok_or_else(|| fail(Code::NOT_FOUND))?;
-    let auth = &model["auth"];
-    let kind = auth["kind"].as_str().unwrap_or("api_key");
     let registry = &app.credentials;
-    let models = match kind {
-        CHATGPT => chatgpt::discover_chatgpt_models(&registry.subscription(kind, auth)?).await,
-        COPILOT => copilot::discover_copilot_models(&registry.subscription(kind, auth)?).await,
-        "api_key" => {
-            let policy = policy(model);
+    let models = match pool(config) {
+        Some((CHATGPT, pool)) => {
+            chatgpt::discover_chatgpt_models(&registry.subscription(id, CHATGPT, pool)?).await
+        }
+        Some((COPILOT, pool)) => {
+            copilot::discover_copilot_models(&registry.subscription(id, COPILOT, pool)?).await
+        }
+        Some(_) => return Err(invalid().into()),
+        None => {
+            let (provider, config) = api_provider(config).ok_or_else(invalid)?;
+            let policy = policy(config);
             let opts = ProbeOptions {
-                base_url: model["base_url"].as_str().map(str::to_owned),
+                base_url: config.base_url.clone(),
                 allow_loopback_cleartext: policy.allow_loopback_cleartext,
                 private_network_access: policy.private_network_access,
             };
-            let key = registry.api_key(auth)?;
+            let key = registry.api_key(id, provider, config)?;
             if probe {
-                probe_connection(provider(model)?, &key, &opts)
+                probe_connection(provider, &key, &opts)
                     .await
                     .map(|()| vec![])
             } else {
-                discover_models(provider(model)?, &key, &opts).await
+                discover_models(provider, &key, &opts).await
             }
         }
-        _ => return Err(invalid().into()),
     }
     .map_err(|_| fail(Code::BAD_GATEWAY))?;
     Ok(Json(if probe {
@@ -511,4 +991,136 @@ async fn catalog(app: &Shared, query: ModelRequest, probe: bool) -> ApiResult<Js
     } else {
         json!({"models":models.into_iter().map(|model|json!({"id":model.id,"display_name":model.display_name})).collect::<Vec<_>>()})
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owlagent_protocol::AccountHealth;
+    use time::OffsetDateTime;
+
+    #[test]
+    fn logout_and_login_do_not_reuse_a_live_health_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = CredentialRegistry::open(dir.path()).unwrap();
+        let provider = SubscriptionKind::Copilot;
+        let login = || {
+            let id = registry.fixture_copilot("alice").unwrap();
+            registry.files.lock().unwrap().index.accounts[&id].clone()
+        };
+        let old = login();
+        registry.scheduler.reauthenticate(&old);
+        let now = OffsetDateTime::now_utc();
+        assert_eq!(
+            registry.scheduler.health(&old, now).0,
+            AccountHealth::ReauthRequired
+        );
+        registry.logout(provider, &old.account_id).unwrap();
+        let replacement = login();
+        assert_eq!(replacement.account_id, old.account_id);
+        assert!(replacement.login_revision > old.login_revision);
+        registry.scheduler.reauthenticate(&old);
+        assert_eq!(
+            registry.scheduler.health(&replacement, now).0,
+            AccountHealth::Healthy
+        );
+        assert_eq!(
+            registry
+                .subscriptions("copilot", COPILOT, &SubscriptionPoolConfig::default(), None)
+                .len(),
+            1
+        );
+        registry.scheduler.reauthenticate(&replacement);
+        assert_eq!(
+            registry.scheduler.health(&replacement, now).0,
+            AccountHealth::ReauthRequired
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_gateway_providers_keep_distinct_account_origins_and_price_cards() {
+    use owlagent::core::{CostCatalog, ModelCostInput, ModelCostQuote, PriceContext, Usage};
+    let provider = json!({"kind":"openai_compatible", "api":"responses", "base_url":"https://example.invalid/v1"});
+    let rule = |id, rate| {
+        json!({"matcher":{"provider":id,"model":"gpt-5"},
+        "effective_from":"2025-01-01T00:00:00Z", "tiers":[{"bands":[{
+            "rule_id":id,"max_input_tokens":null,"unit_divisor":1_000_000,
+            "tariffs":{"input":{"rate":rate},"output":"included","cache_read":"included","cache_write":"included",
+            "input_audio":"included","input_other":"included","reasoning":"included","output_audio":"included","output_other":"included"}
+        }]}]})
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let registry = CredentialRegistry::open(dir.path()).unwrap();
+    let mut accounts = registry.accounts_changed.subscribe();
+    let account_id = registry.fixture_copilot("fixture-subject").unwrap();
+    assert!(accounts.has_changed().unwrap());
+    accounts.borrow_and_update();
+    let root: RootConfig = serde_json::from_value(json!({"providers":{
+        "gateway-a": provider, "gateway-b": provider,
+        "copilot":{"kind":"copilot","accounts":[account_id]}
+    },"pricing":{"overrides":{
+        "gateway-a/gpt-5":[rule("gateway-a","1")],"gateway-b/gpt-5":[rule("gateway-b","2")],
+        "copilot/gpt-5":[rule("copilot","3")]
+    }}}))
+    .unwrap();
+    let origin = |id: &str| {
+        registry
+            .save_key(id.into(), Some(format!("fixture-{id}")))
+            .unwrap();
+        registry
+            .model(
+                &root,
+                &format!("{id}/gpt-5"),
+                &ThreadId::new("owner-thread"),
+            )
+            .unwrap()[0]
+            .adapter()
+            .profile()
+            .route
+            .origin
+            .clone()
+    };
+    let a = origin("gateway-a");
+    let b = origin("gateway-b");
+    assert_eq!(a.endpoint_or_deployment, b.endpoint_or_deployment);
+    assert_eq!(a.account.as_deref(), Some("gateway-a"));
+    assert_eq!(b.account.as_deref(), Some("gateway-b"));
+    assert!(!a.is_compatible_with(&b));
+    let catalog = owlagent::prices::bundled().with_overlay(registry.price_overlay(&root).unwrap());
+    let served = origin("copilot");
+    assert_eq!(served.account.as_deref(), Some("fixture-subject"));
+    assert_ne!(served.account.as_deref(), Some(account_id.as_str()));
+    let time = time::OffsetDateTime::now_utc();
+    let input = |origin: ProviderOrigin| ModelCostInput {
+        selected_model_id: None,
+        provider: origin.adapter.clone(),
+        model: "gpt-5".into(),
+        origin,
+        request_start: time,
+        response_at: time,
+        usage: Usage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(0),
+            ..Usage::default()
+        },
+        price_context: PriceContext::default(),
+    };
+    for (route, expected) in [(a, "1"), (b, "2"), (served.clone(), "3")] {
+        let quote = catalog.evaluate(&input(route));
+        assert!(
+            matches!(quote, ModelCostQuote::Applied { amount, .. } if amount.to_string() == expected),
+            "{quote:?}"
+        );
+    }
+    registry
+        .logout(SubscriptionKind::Copilot, &account_id)
+        .unwrap();
+    assert!(accounts.has_changed().unwrap());
+    let catalog = owlagent::prices::bundled().with_overlay(registry.price_overlay(&root).unwrap());
+    assert!(!matches!(
+        catalog.evaluate(&input(served)),
+        ModelCostQuote::Applied { .. }
+    ));
 }

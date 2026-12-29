@@ -451,8 +451,12 @@ fn immediate_http_results_and_late_context_responses_respect_focus() {
     assert_eq!(app.model(), "configured");
     app.index
         .selectors
-        .model_names
-        .insert("configured".into(), "actual-model".into());
+        .model_presets
+        .push(owlagent_protocol::ModelPresetSummary {
+            id: "configured".into(),
+            name: "actual-model".into(),
+            route: "openai/actual-model".into(),
+        });
     assert_eq!(app.model(), "actual-model");
     app.reduce(Action::Sent("one".into(), Some(run("one", "running"))))
         .unwrap();
@@ -569,4 +573,70 @@ fn inline_completion_releases_global_shortcuts() {
         app.picker.as_ref().map(|p| p.kind),
         Some(Kind::Threads)
     ));
+}
+
+#[test]
+fn mcp_elicitation_keeps_the_ordinary_draft_and_submits_the_exact_request() {
+    let mut app = sample();
+    app.reduce(Action::Paste("Existing draft".into())).unwrap();
+    app.reduce(Action::Frame(Frame::ApprovalState {
+        channel: "focus".into(), run_id: "run-one".into(), status: "running".into(),
+        latest_cut_id: None, approval_revision: 0, pending_approvals: vec![],
+        pending_interactions: vec![json!({"interaction_id":"interaction-original","message":"Choose a region","server_id":"fixture","prompt":{"kind":"form","schema":{"type":"object","properties":{"region":{"type":"string"}}}}})],
+    })).unwrap();
+    assert!(
+        app.reduce(Action::Key(KeyEvent::new(Key::Enter, Mod::NONE)))
+            .unwrap()
+            .is_empty()
+    );
+    app.reduce(Action::Paste(r#"{"region":"west"}"#.into()))
+        .unwrap();
+    let effects = app
+        .reduce(Action::Key(KeyEvent::new(Key::Enter, Mod::NONE)))
+        .unwrap();
+    let [Effect::Respond(thread, interaction, response)] = effects.as_slice() else {
+        panic!("Expected MCP response");
+    };
+    assert_eq!(thread, "one");
+    assert_eq!(interaction, "interaction-original");
+    assert_eq!(response.content, Some(json!({"region":"west"})));
+    assert_eq!(app.view.composer.text(), "Existing draft");
+}
+
+#[test]
+fn question_and_acp_permission_docks_render_and_submit_distinct_decisions() {
+    let mut app = sample();
+    app.reduce(Action::Paste("preserve my draft".into()))
+        .unwrap();
+    let state = |request, revision| {
+        Action::Frame(Frame::ApprovalState {
+            channel: "focus".into(),
+            run_id: "run-one".into(),
+            status: "waiting_approval".into(),
+            latest_cut_id: Some("cut".into()),
+            approval_revision: revision,
+            pending_approvals: vec![request],
+            pending_interactions: vec![],
+        })
+    };
+    app.reduce(state(json!({"kind":{"external_result":{"arguments":{
+        "question":"Choose a color", "options":["Blue","Green"], "min_selections":1, "max_selections":1
+    }}},"request_id":"question","target":"ask_user_question"}), 7)).unwrap();
+    let grid = screen(&mut app, 95, 25);
+    assert!(grid.contains("Choose a color") && grid.contains("2 Green"));
+    assert!(!grid.contains("Approve"));
+    assert!(app.reduce(key('2')).unwrap().is_empty());
+    let decisions = app.reduce(Action::Key(Key::Enter.into())).unwrap();
+    assert!(
+        matches!(&decisions[..], [Effect::Decide(run, Decision::Answer(value))] if run.approval_revision == 7 && *value == json!({"choices":["Green"]}))
+    );
+    assert_eq!(app.view.composer.text(), "preserve my draft");
+    app.view.composer.take();
+    app.reduce(state(json!({"kind":"acp_permission","request_id":"peer","target":"peer tool",
+        "title":"Read the workspace?","options":[{"id":"allow","name":"Allow always","kind":"allow_always"}]}), 8)).unwrap();
+    let grid = screen(&mut app, 95, 25);
+    assert!(grid.contains("Read the workspace?") && grid.contains("Allow always"));
+    assert!(
+        matches!(&app.reduce(key('y')).unwrap()[..], [Effect::Decide(run, Decision::Approve)] if run.approval_revision == 8)
+    );
 }

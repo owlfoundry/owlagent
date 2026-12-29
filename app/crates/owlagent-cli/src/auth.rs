@@ -2,7 +2,7 @@ use super::print_json;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Subcommand, ValueEnum};
 use owlagent_client::Client;
-use owlagent_protocol::{Callback, KeyInput, Login};
+use owlagent_protocol::{AccountPatch, Callback, KeyInput, Login, LoginChallenge};
 use std::{
     io::{self, IsTerminal},
     time::Duration,
@@ -12,11 +12,21 @@ use tokio::time::{sleep, timeout};
 #[derive(Subcommand)]
 pub enum Auth {
     List,
+    Pause {
+        account: String,
+    },
+    Resume {
+        account: String,
+    },
+    /// Copy credentials from the CLI file on the Daemon host once.
+    Import {
+        provider: ImportProvider,
+    },
     Login {
         provider: Provider,
         #[arg(long, value_enum)]
         flow: Option<Flow>,
-        #[arg(long)]
+        #[arg(long, required_if_eq_any([("provider", "google-ai-plan"), ("provider", "google_ai_plan"), ("provider", "google")]))]
         client_id: Option<String>,
         /// Name of a stored OAuth client secret (Google AI Plan).
         #[arg(long)]
@@ -52,6 +62,11 @@ pub enum Provider {
     Grok,
     #[value(alias = "google_ai_plan", alias = "google")]
     GoogleAiPlan,
+}
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ImportProvider {
+    Codex,
+    Grok,
 }
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Flow {
@@ -93,6 +108,28 @@ fn secret(prompt: &str) -> Result<String> {
 pub async fn execute(client: &Client, auth: Auth, remote: bool) -> Result<()> {
     match auth {
         Auth::List => print_json(&client.accounts().await?),
+        Auth::Import { provider } => print_json(
+            &client
+                .import_account(match provider {
+                    ImportProvider::Codex => "codex",
+                    ImportProvider::Grok => "grok",
+                })
+                .await?,
+        ),
+        Auth::Pause { ref account } | Auth::Resume { ref account } => {
+            let enabled = matches!(auth, Auth::Resume { .. });
+            print_json(
+                &client
+                    .patch_account(
+                        account,
+                        AccountPatch {
+                            label: None,
+                            enabled: Some(enabled),
+                        },
+                    )
+                    .await?,
+            )
+        }
         Auth::Key(Key::List) => print_json(&client.keys().await?),
         Auth::Key(Key::Delete { name }) => client.delete_key(&name).await,
         Auth::Key(Key::Set { name }) => {
@@ -113,10 +150,6 @@ pub async fn execute(client: &Client, auth: Auth, remote: bool) -> Result<()> {
             client_secret_ref,
         } => {
             let flow = flow.unwrap_or_else(|| provider.flow(remote));
-            ensure!(
-                !matches!(provider, Provider::GoogleAiPlan | Provider::Grok) || client_id.is_some(),
-                "specify --client-id"
-            );
             ensure!(
                 !matches!(provider, Provider::GoogleAiPlan) || client_secret_ref.is_some(),
                 "specify --client-secret-ref"
@@ -144,37 +177,82 @@ pub async fn execute(client: &Client, auth: Auth, remote: bool) -> Result<()> {
                     },
                 )
                 .await?;
-            let url = start
-                .authorization_url
-                .or(start.verification_uri_complete)
-                .or(start.verification_uri)
-                .context("missing sign-in URL")?;
-            eprintln!("Open {url}");
-            if let Some(code) = start.user_code {
-                eprintln!("Code: {code}");
-            }
-            if flow == "paste" {
-                client
-                    .login_callback(
-                        &start.session_id,
-                        &Callback {
-                            url: secret("Paste the redirect URL: ")?,
-                        },
-                    )
-                    .await?;
-            }
-            timeout(Duration::from_secs(start.expires_in), async {
-                loop {
-                    let status = client.login_status(&start.session_id).await?;
-                    match status.status.as_str() {
-                        "complete" => return print_json(&status),
-                        "pending" => sleep(Duration::from_secs(1)).await,
-                        _ => bail!("sign-in failed"),
-                    }
-                }
-            })
-            .await
-            .context("sign-in expired")?
+            complete_login(client, start, flow == "paste").await
         }
+    }
+}
+
+pub async fn complete_login(client: &Client, start: LoginChallenge, paste: bool) -> Result<()> {
+    let url = start
+        .authorization_url
+        .or(start.verification_uri_complete)
+        .or(start.verification_uri)
+        .context("missing sign-in URL")?;
+    eprintln!("Open {url}");
+    if let Some(code) = start.user_code {
+        eprintln!("Code: {code}");
+    }
+    if paste {
+        client
+            .login_callback(
+                &start.session_id,
+                &Callback {
+                    url: secret("Paste the redirect URL: ")?,
+                },
+            )
+            .await?;
+    }
+    timeout(Duration::from_secs(start.expires_in), async {
+        loop {
+            let status = client.login_status(&start.session_id).await?;
+            match status.status.as_str() {
+                "complete" => return print_json(&status),
+                "pending" => sleep(Duration::from_secs(1)).await,
+                _ => bail!("sign-in failed"),
+            }
+        }
+    })
+    .await
+    .context("sign-in expired")?
+}
+
+#[cfg(test)]
+#[test]
+fn grok_login_parses_without_an_oauth_client_override() {
+    use clap::Parser as _;
+    let cli = crate::Cli::try_parse_from(["owlagent", "auth", "login", "grok"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(crate::Command::Auth(Auth::Login {
+            provider: Provider::Grok,
+            client_id: None,
+            ..
+        }))
+    ));
+    for name in ["google-ai-plan", "google_ai_plan", "google"] {
+        assert!(
+            crate::Cli::try_parse_from([
+                "owlagent",
+                "auth",
+                "login",
+                name,
+                "--client-secret-ref",
+                "fixture"
+            ])
+            .is_err()
+        );
+        assert!(
+            crate::Cli::try_parse_from([
+                "owlagent",
+                "auth",
+                "login",
+                name,
+                "--client-id",
+                "fixture",
+                "--client-secret-ref",
+                "fixture"
+            ])
+            .is_ok()
+        );
     }
 }

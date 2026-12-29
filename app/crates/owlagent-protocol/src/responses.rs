@@ -1,5 +1,5 @@
 //! Typed envelopes around SDK-owned items and provider-specific challenges.
-use super::Project;
+use super::{AgentRuntime, McpServer, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -9,18 +9,47 @@ pub struct Selectors {
     pub default_model_id: Option<String>,
     #[serde(default)]
     pub default_environment_profile_id: Option<String>,
-    #[serde(default)]
-    pub agent_models: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    pub model_names: std::collections::BTreeMap<String, String>,
     pub projects: Vec<Project>,
-    pub agents: Vec<String>,
-    pub models: Vec<String>,
-    pub mcp: Vec<String>,
+    pub agents: Vec<AgentSummary>,
+    pub providers: Vec<ProviderSummary>,
+    pub model_presets: Vec<ModelPresetSummary>,
+    pub mcp_servers: Vec<McpServer>,
     pub devices: Vec<String>,
-    pub subscription_groups: Vec<String>,
     pub environment_profiles: Vec<String>,
     pub browsers: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AgentSummary {
+    pub id: String,
+    pub name: String,
+    pub runtime: AgentRuntime,
+    pub default_model: Option<String>,
+    pub preset: Option<super::AcpPreset>,
+}
+
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProviderSummary {
+    pub id: String,
+    pub ready: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ModelPresetSummary {
+    pub id: String,
+    pub name: String,
+    pub route: String,
+}
+
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ModelDiscovery {
+    pub models: Vec<DiscoveredModel>,
+}
+
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub display_name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,29 +80,96 @@ pub struct DisplayPage {
     pub content_bindings: Vec<Value>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct SteeringReceipt {
-    pub input: Value,
-    pub submission_id: String,
-    pub mode: String,
-    pub action: String,
-    pub position: u64,
+/// Native admission and ACP wire acknowledgment carry different evidence.
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum SteeringReceipt {
+    Native {
+        input: Value,
+        submission_id: String,
+        mode: String,
+        action: String,
+        position: u64,
+    },
+    Acp {
+        submission_id: String,
+        acp_acknowledgement: Value,
+    },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionKind {
+    Codex,
+    Chatgpt,
+    Copilot,
+    Grok,
+    GoogleAiPlan,
+}
+
+impl SubscriptionKind {
+    #[must_use]
+    pub const fn storage_kind(self) -> &'static str {
+        match self {
+            Self::Codex => "codex_subscription",
+            Self::Chatgpt => "chatgpt_subscription",
+            Self::Copilot => "copilot_subscription",
+            Self::Grok => "grok_subscription",
+            Self::GoogleAiPlan => "google_ai_plan",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "codex" | "codex_subscription" => Self::Codex,
+            "chatgpt" | "chatgpt_subscription" => Self::Chatgpt,
+            "copilot" | "copilot_subscription" => Self::Copilot,
+            "grok" | "grok_subscription" => Self::Grok,
+            "google_ai_plan" => Self::GoogleAiPlan,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountOrigin {
+    #[default]
+    Native,
+    ImportedCli,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountHealth {
+    Healthy,
+    Cooldown,
+    ReauthRequired,
+    Disabled,
+}
+
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Account {
     pub account_id: String,
-    pub provider: String,
-    pub status: String,
+    pub provider: SubscriptionKind,
+    pub subject: String,
+    pub label: String,
+    pub enabled: bool,
+    pub source: AccountOrigin,
+    pub health: AccountHealth,
+    pub cooldown_until: Option<String>,
+    pub login_revision: u64,
+    pub updated_at: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Accounts {
     pub accounts: Vec<Account>,
     pub keys: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LoginChallenge {
     pub session_id: String,
     pub expires_in: u64,
@@ -83,10 +179,11 @@ pub struct LoginChallenge {
     pub verification_uri_complete: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LoginStatus {
     pub status: String,
     pub account_id: Option<String>,
+    pub mcp_server_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

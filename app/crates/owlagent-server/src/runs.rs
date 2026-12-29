@@ -1,10 +1,11 @@
 //! The supervisor owns the stream, not the request or any attached surface.
 use crate::{
+    acp,
     checkpoint::{self, Owner},
     display::Projection,
     drafts,
     http::{ApiResult, Shared, fail, require},
-    now,
+    mcp, now, subagents,
     threads::{self, new_id},
 };
 use anyhow::{Context, Result, ensure};
@@ -19,30 +20,41 @@ use owlagent::{
     Agent, CheckpointBinding, Content, EnvironmentCapability, HistoryScope, LineageId,
     ModelBinding, RunAuthority, RunBindings, RunEvent, RunId, RunIdentity, RunInput, RunOverrides,
     RunResult, RunResultView, RunStream, ThreadId, WorkingStateCapability,
-    core::{BytesValue, CutId, MediaSource, SubmissionId},
+    core::{BytesValue, CutId, MediaSource, Message, PrivateNetworkAccess, SubmissionId},
     harness::{
+        browser::BrowserTool,
         capability::{
             browser::BrowserCapability,
+            builtin::{
+                DetectLoopsCapability, FileContextCapability, HandoffCapability,
+                RuntimeContextCapability, SkillsCapability, ToolDiscoveryCapability,
+                WorkspaceOutlineCapability,
+            },
             codeact::{CodeActCapability, CodeActRunner},
+            file_memory::FileMemoryCapability,
         },
         checkpoint::{
             BoundaryKind, CheckpointCandidate, CheckpointCompatibility, PublicationSelection,
             RestoreRequest,
         },
-        run::{CheckpointBlobs, HostConfiguration},
+        environment::Action,
+        run::{CheckpointBlobs, HostConfiguration, ModelRequirements},
         steering::{HandoffMode, SteeringAdmission, SteeringHandle, SteeringOptions},
+        subagents::acp::{PromptControls, StopReason},
         tools::{
             ApprovalDecision, DeferredFeedback, DeferredRequestKind, DeferredToolEntry,
-            DeferredToolResume, ExternalResult, PermissionMode, ThreadOrdering, ToolPermissions,
+            DeferredToolResume, ExternalResult, ThreadOrdering, ToolPermissions,
             UserInteractionCapability,
         },
     },
 };
-use owlagent_protocol::{Approval, ConfigPatch, Decision, Run, StartRun, Steer, SteerMode, Thread};
+use owlagent_protocol::{
+    AgentRuntime, Approval, ConfigPatch, Decision, Run, StartRun, Steer, SteerMode, Thread,
+};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
@@ -63,9 +75,19 @@ pub struct RunSupervisor {
 #[derive(Clone)]
 struct Live {
     run: String,
-    steering: SteeringHandle,
-    steering_text: crate::display::SteeringText,
+    control: LiveControl,
     cancel: CancellationToken,
+}
+#[derive(Clone)]
+enum LiveControl {
+    Native {
+        steering: SteeringHandle,
+        text: crate::display::SteeringText,
+    },
+    Acp {
+        steering: acp::Steer,
+        approval: Arc<acp::AcpApprovalBroker>,
+    },
 }
 impl RunSupervisor {
     pub fn count(&self) -> u32 {
@@ -191,6 +213,7 @@ async fn start(
         approval: None,
         model: start.run_model_id,
         draft: start.consume_draft_revision,
+        ..Offer::default()
     };
     Ok((Code::ACCEPTED, Json(spawn(app, id, plan).await?)))
 }
@@ -199,6 +222,18 @@ async fn approve(
     Path((id, run)): Path<(String, String)>,
     Json(a): Json<Approval>,
 ) -> ApiResult<Json<Run>> {
+    if let Some(Live {
+        control: LiveControl::Acp { approval, .. },
+        ..
+    }) = app.runs.active(&id, &run)
+    {
+        return Ok(Json(
+            app.tasks
+                .spawn(async move { approval.respond(a).await })
+                .await
+                .context("ACP approval")??,
+        ));
+    }
     let plan = Offer {
         recovery: None,
         prompt: None,
@@ -206,9 +241,29 @@ async fn approve(
         approval: Some((run, a)),
         model: None,
         draft: None,
+        ..Offer::default()
     };
     Ok(Json(spawn(app, id, plan).await?))
 }
+
+pub fn start_child(
+    app: Shared,
+    child: subagents::Admission,
+    snapshot: crate::config::Config,
+    prompt: RunInput,
+) -> owlagent::BoxFuture<'static, Result<Run>> {
+    Box::pin(spawn(
+        app,
+        child.thread.thread_id.clone(),
+        Offer {
+            child: Some(child),
+            snapshot: Some(snapshot),
+            prompt: Some(prompt),
+            ..Offer::default()
+        },
+    ))
+}
+
 #[derive(Default)]
 struct Offer {
     recovery: Option<String>,
@@ -217,8 +272,11 @@ struct Offer {
     approval: Option<(String, Approval)>,
     model: Option<String>,
     draft: Option<u64>,
+    child: Option<subagents::Admission>,
+    snapshot: Option<crate::config::Config>,
 }
 struct Prepared {
+    snapshot: crate::config::Config,
     thread: Thread,
     selection: PublicationSelection,
     cut: Option<Arc<CheckpointCandidate>>,
@@ -226,7 +284,13 @@ struct Prepared {
     approval: Option<(String, u64)>,
     expected_composition: Option<String>,
     closing: bool,
+    limits: Option<owlagent::harness::subagents::PlanLimits>,
+    rebind_bytes: Option<Vec<u8>>,
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "prepare an immutable writer offer in one database snapshot"
+)]
 async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
     let prev = offer.approval.as_ref().map(|(run, a)| {
         (
@@ -236,6 +300,43 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
         )
     });
     let root = app.root.clone();
+    let snapshot = offer
+        .snapshot
+        .clone()
+        .unwrap_or_else(|| app.config.borrow().clone());
+    if let Some(admission) = offer.child.as_ref()
+        && admission.predecessor.is_none()
+    {
+        return Ok(Prepared {
+            snapshot,
+            thread: admission.thread.clone(),
+            selection: PublicationSelection {
+                scope: HistoryScope {
+                    thread_id: ThreadId::new(&id),
+                    lineage_id: LineageId::new(new_id("lineage")),
+                },
+                writer_run: RunId::new(new_id("run")),
+                predecessor_cut_id: None,
+                base_revision: 0,
+                writer_epoch: 1,
+            },
+            cut: None,
+            model: None,
+            approval: None,
+            expected_composition: None,
+            closing: false,
+            limits: Some(admission.limits.clone()),
+            rebind_bytes: None,
+        });
+    }
+    let resumed = offer
+        .child
+        .as_ref()
+        .and_then(|admission| admission.predecessor.clone());
+    let child_limits = offer
+        .child
+        .as_ref()
+        .map(|admission| admission.limits.clone());
     let recovery = offer.recovery.clone();
     let closing = matches!(
         offer.approval.as_ref().map(|(_, a)| &a.decision),
@@ -253,7 +354,27 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             let cut = digest.map(|d| checkpoint::load(&root, &d)).transpose()?;
+            if let Some(previous) = &resumed {
+                require(
+                    thread.selected_cut_id.as_deref() == Some(previous.cut.as_str()),
+                    Code::CONFLICT,
+                )?;
+            }
+            let (snapshot, limits) = if let Some(limits) = child_limits {
+                (snapshot, Some(limits))
+            } else if let Some((limits, generation)) = subagents::options(conn, &id)? {
+                require(prev.is_some() || recovery.is_some(), Code::CONFLICT)?;
+                let captured = if snapshot.status.generation.as_deref() == Some(&generation) {
+                    snapshot
+                } else {
+                    crate::config::generation(&root, &generation)?
+                };
+                (captured, Some(limits))
+            } else {
+                (snapshot, None)
+            };
             let approval = if let Some((old, expected, revision)) = prev {
+                let expected = expected.ok_or_else(|| fail(Code::CONFLICT))?;
                 require(
                     thread.selected_cut_id.as_ref() == Some(&expected),
                     Code::CONFLICT,
@@ -299,6 +420,7 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
                 writer_epoch: thread.writer_epoch + 1,
             };
             Ok(Prepared {
+                snapshot,
                 thread,
                 selection,
                 cut,
@@ -306,34 +428,17 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
                 approval,
                 expected_composition,
                 closing,
+                limits,
+                rebind_bytes: None,
             })
         })
         .await?;
     if let Some(patch) = &offer.patch {
-        preview_patch(&mut p.thread, patch)?;
+        p.thread.config = threads::preview_config(&p.snapshot.resolved.root, &p.thread, patch)?;
     }
     Ok(p)
 }
 
-fn preview_patch(t: &mut Thread, patch: &ConfigPatch) -> Result<()> {
-    require(
-        u64::try_from(t.config_version).ok() == Some(patch.expected_config_version),
-        Code::CONFLICT,
-    )?;
-    if let Some(v) = &patch.agent_id {
-        t.config.agent_id.clone_from(v);
-    }
-    if let Some(v) = &patch.default_model_id {
-        t.config.default_model_id = Some(v.clone());
-    }
-    if let Some(v) = &patch.environment_profile_id {
-        t.config.environment_profile_id.clone_from(v);
-    }
-    if let Some(v) = &patch.browser_bindings {
-        t.config.browser_bindings.clone_from(v);
-    }
-    Ok(())
-}
 fn restore(cut: Arc<CheckpointCandidate>, offer: &mut Offer, run: &str) -> Result<RestoreRequest> {
     let mut request = RestoreRequest::new(cut);
     request.input = offer.prompt.take();
@@ -393,28 +498,22 @@ struct Bound {
     composition: String,
     cancel: CancellationToken,
 }
-fn permissions(a: &Value) -> Result<ToolPermissions> {
-    let mut permissions = ToolPermissions::default();
-    if let Some(rules) = a["tool_permissions"].as_object() {
-        for (name, v) in rules {
-            permissions.rules.insert(
-                name.clone(),
-                match v.as_str() {
-                    Some("ask") => PermissionMode::Ask,
-                    Some("allow") => PermissionMode::Allow,
-                    Some("deny") => PermissionMode::Deny,
-                    _ => return Err(fail(Code::UNPROCESSABLE_ENTITY)),
-                },
-            );
-        }
+pub(crate) fn permissions(agent: &crate::config::AgentConfig) -> ToolPermissions {
+    ToolPermissions {
+        rules: agent
+            .tool_permissions
+            .iter()
+            .map(|(id, mode)| (id.clone(), (*mode).into()))
+            .collect(),
+        ..Default::default()
     }
-    Ok(permissions)
 }
 fn host(
     app: &Shared,
     p: &Prepared,
     binding: ModelBinding<'static>,
     compatibility: CheckpointCompatibility,
+    network: Option<PrivateNetworkAccess>,
     composition: &str,
 ) -> (RunBindings<'static>, CancellationToken) {
     let cancel = CancellationToken::new();
@@ -447,6 +546,7 @@ fn host(
     let bindings = RunBindings::new(identity, binding, authority, cancel.clone())
         .replace_host_configuration(HostConfiguration {
             deferred_tools_supported: true,
+            limits: subagents::run_limits(p.limits.as_ref(), network),
             checkpoint_blobs: CheckpointBlobs::RequireStore,
             required_boundaries: [
                 BoundaryKind::ReadyForModel,
@@ -469,47 +569,182 @@ fn host(
         .with_restore_authority(owner);
     (bindings, cancel)
 }
-fn check_profile(p: &Prepared, binding: &ModelBinding<'_>) -> Result<CheckpointCompatibility> {
-    let conf = &p.thread.config;
+pub(crate) fn model_settings(
+    root: &crate::config::RootConfig,
+    reference: &str,
+    binding: &ModelBinding<'_>,
+) -> owlagent::harness::run::ModelSettingsPatch {
+    use owlagent::{harness::run::ModelSettingsPatch, model::Support};
+    let Some(preset) = root.models.get(reference) else {
+        return ModelSettingsPatch::default();
+    };
+    let profile = binding.adapter().profile();
+    let native_thinking = profile.capabilities.thinking_control == Support::Yes;
+    ModelSettingsPatch {
+        reasoning: (!native_thinking)
+            .then(|| preset.thinking.clone())
+            .flatten(),
+        thinking: native_thinking.then(|| preset.thinking.clone()).flatten(),
+        max_output_tokens: preset.max_output_tokens,
+        ..ModelSettingsPatch::default()
+    }
+}
+
+fn select_profile(
+    prepared: &mut Prepared,
+    binding: &ModelBinding<'_>,
+) -> Result<CheckpointCompatibility> {
     let compatibility = CheckpointCompatibility {
-        definition: format!("app-v1:{}", conf.agent_id),
+        definition: format!("app-v1:{}", prepared.thread.config.agent_id),
         output: "text-v1".into(),
     };
-    if let Some(cut) = &p.cut {
-        require(
-            cut.state().compatibility.as_ref() == Some(&compatibility)
-                && &cut.state().model_profile == binding.adapter().profile(),
-            Code::CONFLICT,
-        )?;
+    let Some(cut) = &prepared.cut else {
+        return Ok(compatibility);
+    };
+    let previous = cut.state();
+    let next = binding.adapter().profile();
+    if previous.compatibility.as_ref() == Some(&compatibility) && &previous.model_profile == next {
+        return Ok(compatibility);
     }
+    require(
+        prepared.approval.is_none()
+            && prepared.expected_composition.is_none()
+            && previous.deferred.is_none()
+            && previous.history_evidence.is_none()
+            && previous.unresolved_primary.is_none(),
+        Code::CONFLICT,
+    )?;
+    // The SDK keeps pending native output private, but exposes it in its v1 checkpoint format.
+    let wire = serde_json::to_value(previous)?;
+    require(
+        wire["version"] == 1 && wire["pending_native"].is_null(),
+        Code::CONFLICT,
+    )?;
+    let mut state = previous.clone();
+    if !previous
+        .model_profile
+        .route
+        .origin
+        .is_compatible_with(&next.route.origin)
+    {
+        for message in &mut state.history.messages {
+            if let Message::Response(response) = message {
+                response.provider_response_id = None;
+            }
+        }
+    }
+    state.model_profile = next.clone();
+    state.compatibility = Some(compatibility.clone());
+    let mut selection = prepared.selection.clone();
+    selection.writer_run = RunId::new(new_id("rebind"));
+    let rebound = CheckpointCandidate::new(
+        CutId::new(new_id("cut")),
+        &selection,
+        1,
+        0,
+        state,
+        cut.incorporated_inputs().to_vec(),
+    )
+    .map_err(|_| fail(Code::CONFLICT))?;
+    // A rebind only changes model/agent compatibility and replay identifiers.
+    // The existing selected pin still owns the identical transitive blob set.
+    ensure!(
+        rebound.refs() == cut.refs(),
+        "rebind changed checkpoint references"
+    );
+    prepared.rebind_bytes = Some(serde_json::to_vec(&rebound)?);
+    prepared.selection.predecessor_cut_id = Some(rebound.cut_id().clone());
+    prepared.selection.writer_epoch += 1;
+    prepared.selection.base_revision += 1;
+    prepared.cut = Some(Arc::new(rebound));
     Ok(compatibility)
 }
-async fn bind(app: &Shared, p: &Prepared, offer: &mut Offer) -> Result<Bound> {
-    let snapshot = app.config.borrow().clone();
-    let tree = &snapshot.tree;
+
+fn select_models(app: &Shared, p: &Prepared, model: &str) -> Result<Vec<ModelBinding<'static>>> {
+    let continuation = p.approval.is_some() || p.expected_composition.is_some();
+    let retained = p
+        .cut
+        .as_ref()
+        .filter(|_| continuation)
+        .map(|cut| cut.state());
+    if p.closing {
+        let state = retained.ok_or_else(|| fail(Code::CONFLICT))?;
+        return Ok(vec![crate::credentials::unavailable_model(
+            state.model_profile.clone(),
+        )]);
+    }
+    let mut models = app.credentials.model(
+        &p.snapshot.resolved.root,
+        model,
+        &p.selection.scope.thread_id,
+    )?;
+    if let Some(state) = retained {
+        let profile = &state.model_profile;
+        if let Some(index) = models
+            .iter()
+            .position(|binding| binding.adapter().profile() == profile)
+        {
+            models[..=index].rotate_right(1);
+        } else {
+            // A foreground continuation keeps its selected cut and original projection. A local
+            // pre-dispatch refusal can pass control to an authorized account in the same pool.
+            // Existing provider evidence is never replayed with a replacement account.
+            require(
+                state.unresolved_primary.is_none() && profile.route.origin.account.is_some(),
+                Code::CONFLICT,
+            )?;
+            models.retain(|binding| {
+                let mut candidate = binding.adapter().profile().clone();
+                candidate.route.origin.account.is_some() && {
+                    candidate
+                        .route
+                        .origin
+                        .account
+                        .clone_from(&profile.route.origin.account);
+                    &candidate == profile
+                }
+            });
+            require(!models.is_empty(), Code::CONFLICT)?;
+            models.insert(0, crate::credentials::unavailable_model(profile.clone()));
+        }
+    }
+    Ok(models)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "assemble the SDK definition and its matching typed Host bindings in order"
+)]
+async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound> {
+    let snapshot = p.snapshot.clone();
+    let root = &snapshot.resolved.root;
     let generation = &snapshot.status.generation;
-    let conf = &p.thread.config;
-    let agent = tree.get(&format!("agents/{}", conf.agent_id));
+    let conf = p.thread.config.clone();
+    let agent = root
+        .agents
+        .get(&conf.agent_id)
+        .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
     require(
-        agent.is_some() || conf.agent_id == "default",
+        agent.runtime() == crate::config::AgentRuntime::Native,
         Code::UNPROCESSABLE_ENTITY,
     )?;
-    let a = agent.unwrap_or(&Value::Null);
+    let inherited_model = p.model.clone();
     let model_id = offer
         .model
         .as_deref()
-        .or(p.model.as_deref())
+        .or(inherited_model.as_deref())
         .or(conf.default_model_id.as_deref())
         .unwrap_or_else(|| snapshot.default_model(&conf.agent_id));
-    let model = tree
-        .get(&format!("models/{model_id}"))
-        .unwrap_or(&Value::Null);
-    let raw = serde_json::to_vec(
-        &json!({"generation":generation,"config":conf,"project_id":p.thread.project_id,"model_id":model_id}),
-    )?;
-    let root = app.root.clone();
+    let mcp = mcp::selected(app, &snapshot, &p.thread, agent).await?;
+    let mcp_config: BTreeMap<_, _> = mcp.iter().map(mcp::Selected::revision).collect();
+    let mut composition = json!({"generation":generation,"config":conf,"project_id":p.thread.project_id,"model_id":model_id});
+    if !mcp_config.is_empty() {
+        composition["mcp"] = json!(mcp_config);
+    }
+    let raw = serde_json::to_vec(&composition)?;
+    let data_root = app.root.clone();
     let composition =
-        tokio::task::spawn_blocking(move || checkpoint::store(&root, "compositions", &raw))
+        tokio::task::spawn_blocking(move || checkpoint::store(&data_root, "compositions", &raw))
             .await??;
     require(
         p.expected_composition
@@ -521,33 +756,339 @@ async fn bind(app: &Shared, p: &Prepared, offer: &mut Offer) -> Result<Bound> {
         .envd
         .mounts(app.db.clone(), &snapshot, &p.thread)
         .await?;
-    let binding: ModelBinding<'static> =
-        app.credentials.model(model, &p.selection.scope.thread_id)?;
-    let compatibility = check_profile(p, &binding)?;
-    let (mut bindings, cancel) = host(app, p, binding, compatibility, &composition);
+    let file_memory = crate::native::file_memory(
+        &app.root,
+        p.thread.project_id.as_deref(),
+        &snapshot.resolved.root.capabilities,
+        agent,
+    )
+    .await?;
+    let mut context = crate::native::request_context(
+        &snapshot.resolved,
+        agent,
+        snapshot.resolved.root.models.get(model_id),
+    )?;
+    context.environment_skills = crate::native::project_skills(&snapshot, &p.thread, agent).await?;
+    let record_memory = crate::native::record_memory(
+        app,
+        &snapshot.resolved.root.capabilities,
+        agent,
+        p.thread.project_id.as_deref(),
+    )?;
+    let capabilities = &root.capabilities;
+    let patch = agent.capabilities.as_ref();
+    let catalog = if patch
+        .and_then(|p| p.media)
+        .unwrap_or(capabilities.media.enabled)
+    {
+        Some(
+            app.objects
+                .get(&app.root, p.selection.scope.thread_id.as_str())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let mut models = select_models(app, p, model_id)?.into_iter();
+    let binding = models
+        .next()
+        .ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
+    let settings = model_settings(&snapshot.resolved.root, model_id, &binding);
+    let upstream_model = binding.adapter().profile().route.model_id.clone();
+    let image_generation = binding
+        .adapter()
+        .profile()
+        .capabilities
+        .native_tool_kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.contains("image_generation"));
+    let compaction = patch
+        .and_then(|p| p.compaction)
+        .unwrap_or(capabilities.compaction.enabled);
+    let compaction_target = if compaction && !p.closing {
+        capabilities
+            .compaction
+            .model
+            .as_ref()
+            .map(|reference| {
+                app.credentials
+                    .model(root, reference, &p.selection.scope.thread_id)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))
+            })
+            .transpose()?
+            .or_else(|| Some(binding.clone()))
+    } else {
+        None
+    };
+    let compatibility = select_profile(p, &binding)?;
+    let effective_network = subagents::run_limits(p.limits.as_ref(), agent.private_network_access)
+        .private_network_access;
+    let (mut bindings, cancel) = host(
+        app,
+        p,
+        binding,
+        compatibility,
+        effective_network,
+        &composition,
+    );
+    let allowed_overrides = models
+        .as_slice()
+        .iter()
+        .map(ModelBinding::default_selector)
+        .collect();
+    for fallback in models {
+        bindings = bindings.with_fallback_model(fallback);
+    }
     let s = &p.selection;
+    bindings = bindings
+        .with_generation_admission(Arc::new(crate::native_usage::Admission {
+            db: app.db.clone(),
+            tasks: app.tasks.clone(),
+            writer: s.writer_run.clone(),
+            cancel: cancel.clone(),
+        }))
+        .with_usage_delta_reporter(Arc::new(crate::native_usage::UsageReporter(app.db.clone())));
+    if let Some(target) = compaction_target {
+        use owlagent::harness::run::{CompactionBinding, CompactionOperator, CompactionTarget};
+        let timeout = std::time::Duration::from_secs(45);
+        bindings = bindings.with_compaction(CompactionBinding {
+            summary_timeout: Some(timeout),
+            ..Default::default()
+        });
+        if capabilities.compaction.background {
+            bindings = bindings.with_compaction_operator(CompactionOperator::new(
+                CompactionTarget::new(target),
+                timeout,
+            ));
+        } else if capabilities.compaction.model.is_some() {
+            // A separate SDK compaction target is used only by the background operator.
+            return Err(fail(Code::UNPROCESSABLE_ENTITY));
+        }
+    }
     let mut builder = Agent::builder(&conf.agent_id)
-        .unpriced()
-        .instructions(a["instructions"].as_str().unwrap_or(""))
-        .capability(WorkingStateCapability)
-        .capability(UserInteractionCapability::default());
+        .pricing(Arc::new(app.prices.handle()) as Arc<dyn owlagent::core::CostCatalogSource>)
+        .model_settings(settings)
+        .model_requirements(ModelRequirements {
+            allowed_overrides,
+            ..Default::default()
+        })
+        .instructions(&agent.instructions);
+    macro_rules! enable {
+        ($field:ident, $capability:expr) => {
+            if patch.and_then(|p| p.$field).unwrap_or(capabilities.$field) {
+                builder = builder.capability($capability);
+            }
+        };
+    }
+    enable!(working_state, WorkingStateCapability);
+    enable!(user_interaction, UserInteractionCapability::default());
+    enable!(handoff, HandoffCapability::default());
+    if patch
+        .and_then(|patch| patch.runtime_context)
+        .unwrap_or(capabilities.runtime_context)
+    {
+        let runtime = RuntimeContextCapability::default();
+        bindings = bindings.with_capability_input(
+            &runtime,
+            BTreeMap::from([
+                ("thread_id".into(), s.scope.thread_id.as_str().into()),
+                ("model".into(), upstream_model),
+            ]),
+        );
+        builder = builder.capability(runtime);
+    }
+    enable!(detect_loops, DetectLoopsCapability::default());
+    enable!(skills, SkillsCapability::default());
+    if let Some(mounts) = file_memory {
+        let memory = FileMemoryCapability::default();
+        bindings = bindings.with_capability_input(&memory, mounts);
+        builder = builder.capability(memory);
+    }
+    if let Some(mounts) = record_memory {
+        let memory =
+            owlagent::harness::capability::record_memory::RecordMemoryCapability::default();
+        bindings = bindings.with_capability_input(&memory, mounts);
+        builder = builder.capability(memory);
+    }
+    if patch
+        .and_then(|p| p.web)
+        .unwrap_or(capabilities.web.enabled)
+    {
+        let web = owlagent::WebCapability;
+        bindings = bindings.with_capability_input(
+            &web,
+            crate::native_web::ServerWebProvider::bind(app, capabilities.web.search.as_ref())?,
+        );
+        builder = builder.capability(web);
+        for tool in [
+            "web_search",
+            "web_search_preview",
+            "google_search",
+            "url_context",
+        ] {
+            if crate::native::allows_tool(agent, tool) {
+                bindings = bindings.allow_native_tool(tool);
+            }
+        }
+    }
+    if let Some(catalog) = catalog {
+        use owlagent::harness::capability::media::{
+            FileMediaReader, FileUnderstanding, MediaKind, MediaProjection, MediaUrlCapability,
+        };
+        let documents = owlagent::harness::capability::DocumentsCapability::default();
+        bindings = bindings
+            .with_capability_input(&documents, Arc::new(crate::native_documents::Converter));
+        builder = builder.capability(documents);
+        let objects = owlagent::harness::capability::ObjectStoreCapability::default();
+        bindings = bindings
+            .with_object_store(objects.owner().clone(), catalog.clone())
+            .with_native_image_saver(Arc::new(crate::native_objects::ImageSaver {
+                app: app.clone(),
+                catalog,
+                thread: s.scope.thread_id.as_str().into(),
+                writer_run: s.writer_run.as_str().into(),
+            }))
+            .with_media_url_fetcher(Arc::new(crate::native_web::DirectMediaFetcher));
+        builder = builder
+            .capability(objects)
+            .capability(MediaUrlCapability::default());
+        if image_generation && crate::native::allows_tool(agent, "image_generation") {
+            builder =
+                builder.capability(owlagent::harness::capability::NativeImageGenerationCapability);
+            bindings = bindings.allow_native_tool("image_generation");
+        }
+        if let Some(reference) = capabilities.media.understanding_model.as_deref() {
+            let readers =
+                app.credentials
+                    .model(&snapshot.resolved.root, reference, &s.scope.thread_id)?;
+            if let Some(reader) = readers.into_iter().next() {
+                let route = reader.adapter().profile().route.clone();
+                let history = s.scope.clone();
+                let writer = s.writer_run.clone();
+                let revision = format!("media-reader:{composition}:{reference}");
+                let authorize: Arc<owlagent::harness::capability::media::MediaDisclosure> =
+                    Arc::new(move |identity, request| {
+                        (identity.principal == "owner"
+                            && identity.history == history
+                            && identity.run_id == writer
+                            && *request.route == route)
+                            .then(|| revision.clone())
+                    });
+                bindings = bindings.with_media_projection(MediaProjection {
+                    file_understanding: Some(FileUnderstanding::default()),
+                    ..Default::default()
+                });
+                for kind in [
+                    MediaKind::Image,
+                    MediaKind::Document,
+                    MediaKind::Audio,
+                    MediaKind::Video,
+                ] {
+                    bindings = bindings.with_file_media_understanding(
+                        kind,
+                        FileMediaReader {
+                            model: reader.clone(),
+                            authorize: authorize.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    bindings = bindings.with_request_context(context);
+    let shell_review = &snapshot.resolved.root.security.shell_review;
+    let has_environment = mounts.is_some();
+    let borrowed_mount = mounts
+        .as_ref()
+        .and_then(|catalog| catalog.mount_id("workspace"));
     if let Some(mounts) = mounts {
-        builder = builder.capability(EnvironmentCapability::default());
+        let mut environment =
+            EnvironmentCapability::default().with_codeact_actions(Action::ALL.iter().copied());
+        if shell_review.enabled {
+            environment =
+                environment.with_shell_review_projection(crate::native_review::projection);
+        }
+        builder = builder.capability(environment);
+        enable!(file_context, FileContextCapability::default());
+        enable!(workspace_outline, WorkspaceOutlineCapability::default());
         bindings = bindings.with_mounts(mounts);
     }
     if !conf.browser_bindings.is_empty() {
-        builder = builder.capability(BrowserCapability::default());
+        builder =
+            builder.capability(BrowserCapability::default().with_codeact_tools(BrowserTool::ALL));
         bindings = bindings.with_browsers(app.browsers.catalog(&conf.browser_bindings)?);
     }
-    if a["codeact"] == true {
-        builder = builder.capability(CodeActCapability::new([
-            CodeActRunner::Inline,
-            CodeActRunner::Program,
-        ]));
+    if patch
+        .and_then(|patch| patch.codeact)
+        .unwrap_or(capabilities.codeact)
+    {
+        let runners = if has_environment {
+            &[CodeActRunner::Inline, CodeActRunner::Program][..]
+        } else {
+            &[CodeActRunner::Inline][..]
+        };
+        builder = builder.capability(CodeActCapability::new(runners.iter().copied()));
         bindings = bindings.with_codeact_runtime(app.workers.clone());
     }
+    let mut permissions = permissions(agent);
+    if shell_review.enabled && has_environment {
+        builder = builder.tool_review_policy(crate::native_review::enforce(
+            &mut permissions,
+            shell_review.threshold,
+        ));
+        bindings = crate::native_review::bind(
+            app,
+            &snapshot.resolved.root,
+            &s.scope.thread_id,
+            bindings,
+            effective_network,
+            cancel.clone(),
+        )?;
+    }
+    let mut groups = BTreeMap::new();
+    for server in mcp {
+        let (capability, input) = server.binding(
+            app,
+            RunIdentity {
+                history: s.scope.clone(),
+                run_id: s.writer_run.clone(),
+                principal: "owner".into(),
+            },
+            effective_network.unwrap_or_default(),
+        )?;
+        bindings = bindings.with_capability_input(&capability, input);
+        builder = builder.capability(capability);
+        groups.extend(server.group());
+        server.apply_tool_permissions(&mut permissions, agent);
+    }
+    if !groups.is_empty() {
+        builder = builder
+            .capability(ToolDiscoveryCapability::default())
+            .tool_layer(mcp::McpGroupingLayer(groups));
+    }
+    if let Some(tools) = &agent.tools {
+        builder = builder.tool_layer(crate::native::ToolAllowlist(tools.clone()));
+    }
+    let (subagents, inline) = subagents::roster(
+        app,
+        &snapshot,
+        &conf.agent_id,
+        model_id,
+        &s.scope.thread_id,
+        borrowed_mount,
+    )?;
+    if !subagents.roster.is_empty() {
+        for edge in subagents.roster.values() {
+            builder = builder.subagent_edge(edge.clone());
+        }
+        bindings = bindings
+            .with_inline_host(Arc::new(inline))
+            .with_subagent_operator(Arc::new(subagents));
+    }
     let agent = builder
-        .tool_permissions(permissions(a)?)
+        .tool_permissions(permissions)
         .build()
         .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
     let opts = RunOverrides {
@@ -589,16 +1130,19 @@ fn input_text(input: &RunInput) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
-    let prepared = prepare(&app, id.clone(), &offer).await?;
+    let mut prepared = prepare(&app, id.clone(), &offer).await?;
     let initial = offer.prompt.as_ref().and_then(input_text);
     let excerpt = initial
         .as_ref()
         .map(|text| text.chars().take(240).collect());
+    if prepared.thread.config.agent_runtime == AgentRuntime::Acp {
+        return admit_acp(app, id, prepared, offer, initial, excerpt).await;
+    }
     let Bound {
         stream,
         composition,
         cancel,
-    } = bind(&app, &prepared, &mut offer).await?;
+    } = bind(&app, &mut prepared, &mut offer).await?;
     let s = &prepared.selection;
     let run = s.writer_run.as_str().to_owned();
     let old = prepared.approval.as_ref().map(|a| a.0.clone());
@@ -606,22 +1150,17 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     let projection = Projection::new(&app, &s.scope, &s.writer_run, previous, initial).await?;
     let live = Live {
         run: run.clone(),
-        steering: stream.steering(),
-        steering_text: projection.steering.clone(),
+        control: LiveControl::Native {
+            steering: stream.steering(),
+            text: projection.steering.clone(),
+        },
         cancel: cancel.clone(),
     };
     if let Err(e) = reserve(&app, prepared, live, offer, composition, excerpt).await {
         app.runs.remove(&id, &run);
         return Err(e);
     }
-    app.hub.invalidate("run", &id);
-    // Focus owns the active slot even before the first model response.
-    app.hub.focus(
-        &id,
-        json!({"op":"focus.approval_state", "run_id":run,
-            "status":"running", "latest_cut_id":null, "approval_revision":0,
-            "pending_approvals":[], "pending_interactions":[]}),
-    );
+    announce(&app, &id).await;
     let key = id.clone();
     let rid = run.clone();
     let state = app.clone();
@@ -635,13 +1174,142 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
             state.runs.remove(&key, &rid);
         }
     });
-    Ok(Run {
+    Ok(running(id, run))
+}
+
+async fn admit_acp(
+    app: Shared,
+    id: String,
+    prepared: Prepared,
+    mut offer: Offer,
+    initial: Option<String>,
+    excerpt: Option<String>,
+) -> Result<Run> {
+    require(
+        prepared.cut.is_none()
+            && offer.approval.is_none()
+            && offer.recovery.is_none()
+            && offer.model.is_none(),
+        Code::CONFLICT,
+    )?;
+    let _guard = app.acp.lock(&id).await;
+    let plan = acp::Plan::prepare(&app, &prepared.snapshot, &prepared.thread).await?;
+    let content = acp::content(offer.prompt.take().ok_or_else(|| fail(Code::BAD_REQUEST))?)?;
+    let raw = serde_json::to_vec(
+        &json!({"runtime":"acp", "generation":prepared.snapshot.status.generation,
+        "config":prepared.thread.config,"project_id":prepared.thread.project_id}),
+    )?;
+    let root = app.root.clone();
+    let composition =
+        tokio::task::spawn_blocking(move || checkpoint::store(&root, "compositions", &raw))
+            .await??;
+    let cancel = CancellationToken::new();
+    let s = &prepared.selection;
+    let run = s.writer_run.as_str().to_owned();
+    let broker = Arc::new(acp::AcpApprovalBroker::new(
+        &app,
+        id.clone(),
+        run.clone(),
+        s.writer_epoch,
+        cancel.clone(),
+    ));
+    let (controls, peer_steering) = PromptControls::new(cancel.clone());
+    let (steering, steering_offers) = acp::Steer::channel(peer_steering);
+    let turn = acp::Turn {
+        plan,
+        scope: s.scope.clone(),
+        run: s.writer_run.clone(),
+        epoch: s.writer_epoch,
+        content,
+        initial,
+        controls,
+        steering: steering_offers,
+        broker: broker.clone(),
+        cancel: cancel.clone(),
+        child_limits: prepared.limits.clone(),
+    };
+    let live = Live {
+        run: run.clone(),
+        control: LiveControl::Acp {
+            steering,
+            approval: broker,
+        },
+        cancel,
+    };
+    if let Err(e) = reserve(&app, prepared, live, offer, composition, excerpt).await {
+        app.runs.remove(&id, &run);
+        return Err(e);
+    }
+    announce(&app, &id).await;
+    let state = app.clone();
+    let key = id.clone();
+    let rid = run.clone();
+    app.tasks.spawn(async move {
+        let result = turn.drive(&state).await;
+        let terminal = match result {
+            Ok((StopReason::EndTurn, reply)) => Terminal {
+                reply: (!reply.is_empty()).then_some(reply),
+                ..Terminal::new("completed")
+            },
+            Ok((StopReason::Cancelled, _)) => Terminal::new("cancelled"),
+            Ok((StopReason::MaxTokens, _)) => Terminal::failure("acp_max_tokens"),
+            Ok((StopReason::MaxTurnRequests, _)) => Terminal::failure("acp_max_turn_requests"),
+            Ok((StopReason::Refusal, _)) => Terminal::failure("acp_refusal"),
+            Err(e) if e.downcast_ref::<acp::SetupStop>() == Some(&acp::SetupStop::Cancelled) => {
+                Terminal::new("cancelled")
+            }
+            Err(e) if e.downcast_ref::<acp::SetupStop>() == Some(&acp::SetupStop::Deadline) => {
+                Terminal::failure("acp_deadline")
+            }
+            Err(e) => Terminal::failure(
+                if e.downcast_ref::<owlagent::harness::subagents::acp::AcpError>()
+                    == Some(&owlagent::harness::subagents::acp::AcpError::Unknown)
+                {
+                    "acp_outcome_unknown"
+                } else {
+                    "acp_unavailable"
+                },
+            ),
+        };
+        if settle(&state, key.clone(), rid.clone(), None, terminal)
+            .await
+            .is_err()
+        {
+            state.runs.remove(&key, &rid);
+        }
+    });
+    Ok(running(id, run))
+}
+
+async fn announce(app: &Shared, id: &str) {
+    let id = id.to_owned();
+    let hub = app.hub.clone();
+    // Serialize the new focus state with retained interactions published by other Runs.
+    let _ = app
+        .db
+        .publish(
+            move |db| {
+                let frame = crate::mcp::interactions::focus(db, &id)?;
+                Ok((id, frame))
+            },
+            move |(id, frame)| {
+                hub.invalidate("run", id);
+                if let Some(frame) = frame {
+                    hub.focus(id, frame.clone());
+                }
+            },
+        )
+        .await;
+}
+
+fn running(id: String, run: String) -> Run {
+    Run {
         thread_id: id,
         run_id: run,
         status: "running".into(),
         latest_cut_id: None,
         approval_revision: 0,
-    })
+    }
 }
 
 fn reserve_segment(
@@ -697,6 +1365,15 @@ async fn reserve(
     composition: String,
     excerpt: Option<String>,
 ) -> Result<()> {
+    let rebind_digest = if let Some(bytes) = prepared.rebind_bytes {
+        let root = app.root.clone();
+        Some(
+            tokio::task::spawn_blocking(move || checkpoint::store(&root, "checkpoints", &bytes))
+                .await??,
+        )
+    } else {
+        None
+    };
     let s = prepared.selection;
     let instance = app.status.instance_id.clone();
     let hub = app.hub.clone();
@@ -708,25 +1385,38 @@ async fn reserve(
         None
     };
     let supervisor = app.clone();
+    let root = app.root.clone();
     app.db
         .publish(
             move |tx| {
                 let run = s.writer_run.as_str();
                 let id = s.scope.thread_id.as_str();
                 let now = now()?;
+                if let Some(child) = &offer.child {
+                    child.reserve_thread(tx, &s, &now)?;
+                }
+                let continuation = approval.is_some() || offer.recovery.is_some();
                 let segment = reserve_segment(tx, id, approval, offer.recovery, &now)?;
                 let current = threads::find(tx, id)?;
                 require(
-                    current.writer_epoch + 1 == s.writer_epoch
+                    current.writer_epoch == prepared.thread.writer_epoch
                         && current.config_version == rev
-                        && current.selected_cut_id.as_deref()
-                            == s.predecessor_cut_id.as_ref().map(CutId::as_str),
+                        && current.selected_cut_id == prepared.thread.selected_cut_id,
                     Code::CONFLICT,
                 )?;
                 if let Some(patch) = offer.patch {
-                    threads::patch_config(tx, id, patch)?;
+                    acp::preserve_association(tx, &root, &prepared.snapshot, &current, &prepared.thread.config)?;
+                    threads::patch_config(tx, id, patch.expected_config_version, &prepared.thread.config)?;
                 }
                 let draft = drafts::consume(tx, id, offer.draft)?;
+                if let Some(digest) = rebind_digest {
+                    let cut = prepared.cut.as_ref().context("rebind cut")?;
+                    checkpoint::receipt_insert(tx, cut, &digest, s.base_revision)?;
+                    tx.execute(
+                        "UPDATE threads SET selected_cut_id=?, selected_checkpoint_digest=?, base_revision=? WHERE thread_id=?",
+                        params![cut.cut_id().as_str(), digest, s.base_revision, id],
+                    )?;
+                }
                 tx.execute(
                     "UPDATE threads
                      SET writer_epoch=?1, touched_at=?2, activity_at=?2,
@@ -746,10 +1436,15 @@ async fn reserve(
                         instance,
                         s.writer_epoch,
                         composition,
-                        current.selected_cut_id,
+                        s.predecessor_cut_id.as_ref().map(CutId::as_str),
                         now
                     ],
                 )?;
+                if let Some(child) = &offer.child {
+                    child.reserve_execution(tx, run, &now)?;
+                } else if continuation {
+                    subagents::continue_execution(tx, id, run)?;
+                }
                 let mut map = supervisor.runs.live.lock().unwrap();
                 require(
                     !supervisor.stop.is_cancelled() && !map.contains_key(id),
@@ -814,7 +1509,7 @@ async fn finish(
         );
         match result.view() {
             RunResultView::Completed(text) => {
-                reply = text.map(|v| v.chars().take(240).collect::<String>());
+                reply = text.map(|v| v.chars().take(8_192).collect::<String>());
                 "completed"
             }
             RunResultView::Deferred(d) => {
@@ -833,6 +1528,62 @@ async fn finish(
         error = Some(json!({"code":"stream_truncated"}).to_string());
         "failed"
     };
+    settle(
+        app,
+        id,
+        run,
+        old,
+        Terminal {
+            status,
+            approvals,
+            usage,
+            reply,
+            error,
+        },
+    )
+    .await
+}
+
+struct Terminal {
+    status: &'static str,
+    approvals: Value,
+    usage: Option<String>,
+    reply: Option<String>,
+    error: Option<String>,
+}
+
+impl Terminal {
+    fn new(status: &'static str) -> Self {
+        Self {
+            status,
+            approvals: json!([]),
+            usage: None,
+            reply: None,
+            error: None,
+        }
+    }
+    fn failure(code: &str) -> Self {
+        Self {
+            error: Some(json!({"code":code}).to_string()),
+            ..Self::new("failed")
+        }
+    }
+}
+
+async fn settle(
+    app: &Shared,
+    id: String,
+    run: String,
+    old: Option<String>,
+    terminal: Terminal,
+) -> Result<()> {
+    let Terminal {
+        status,
+        approvals,
+        usage,
+        reply,
+        error,
+    } = terminal;
     let state = app.clone();
     let waiting = status == "waiting_approval";
     app.db
@@ -841,9 +1592,9 @@ async fn finish(
                 let timestamp = now()?;
                 let n = tx.execute(
                     "UPDATE runs
-                     SET status=?1, approval_revision=?2, pending_approvals_json=?3, ended_at=?4,
+                     SET status=?1, approval_revision=approval_revision+?2, pending_approvals_json=?3, ended_at=?4,
                      usage_summary_json=?5, safe_failure_json=?6
-                     WHERE run_id=?7 AND ended_at IS NULL",
+                     WHERE run_id=?7 AND ended_at IS NULL AND thread_id=?8",
                     params![
                         status,
                         waiting,
@@ -851,12 +1602,14 @@ async fn finish(
                         (!waiting).then_some(&timestamp),
                         usage,
                         error,
-                        run
+                        run,
+                        id
                     ],
                 )?;
                 ensure!(n == 1, "stale completion");
+                tx.execute("DELETE FROM pending_interactions WHERE run_id=? AND execution_id IS NULL", [&run])?;
                 if let Some(old) = old {
-                    tx.execute(
+                    let reopened = tx.execute(
                         "UPDATE runs
                          SET ended_at=NULL
                          WHERE run_id=? AND status='waiting_approval' AND latest_cut_id=(SELECT
@@ -865,7 +1618,14 @@ async fn finish(
                          WHERE thread_id=?)",
                         params![old, id],
                     )?;
+                    if reopened == 1 {
+                        subagents::continue_execution(tx, &id, &old)?;
+                    }
                 }
+                if let Some(answer) = &reply {
+                    tx.execute("UPDATE subagent_executions SET answer_excerpt=? WHERE child_run_id=?", params![answer,run])?;
+                }
+                let excerpt = reply.map(|text| text.chars().take(240).collect::<String>());
                 tx.execute(
                     "UPDATE threads
                      SET latest_reply_excerpt=coalesce(?1, latest_reply_excerpt), reply_kind=CASE
@@ -873,28 +1633,30 @@ async fn finish(
                      completion_version=completion_version+1, last_completed_run_id=?2,
                      activity_at=?3, touched_at=?3
                      WHERE thread_id=?4",
-                    params![reply, run, timestamp, id],
+                    params![excerpt, run, timestamp, id],
                 )?;
                 tx.execute(
                     "UPDATE restart_handoffs SET state='consumed' WHERE batch_id=?",
                     [&run],
                 )?;
-                let latest: Option<String> = tx.query_row(
-                    "SELECT latest_cut_id FROM runs WHERE run_id=?",
+                let (latest, revision): (Option<String>, u64) = tx.query_row(
+                    "SELECT latest_cut_id,approval_revision FROM runs WHERE run_id=?",
                     [&run],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?,r.get(1)?)),
                 )?;
-                Ok((id, run, approvals, latest))
+                let interactions = crate::mcp::interactions::pending(tx, &id)?;
+                Ok((id, run, approvals, latest, revision, interactions))
             },
-            move |(id, run, approvals, latest)| {
+            move |(id, run, approvals, latest, revision, interactions)| {
                 state.runs.remove(id, run);
+                state.interactions.clear_run(run);
                 state.hub.invalidate("run", id);
                 state.hub.focus(
                     id,
                     json!({
                         "op":"focus.approval_state", "run_id":run, "latest_cut_id":latest,
-                        "approval_revision":u64::from(waiting), "pending_approvals":approvals,
-                        "pending_interactions":[], "status":status
+                        "approval_revision":revision, "pending_approvals":approvals,
+                        "pending_interactions":interactions, "status":status
                     }),
                 );
             },
@@ -902,7 +1664,7 @@ async fn finish(
         .await?;
     Ok(())
 }
-async fn cancel(
+pub(crate) async fn cancel(
     State(app): State<Shared>,
     Path((id, run)): Path<(String, String)>,
 ) -> ApiResult<Code> {
@@ -944,7 +1706,13 @@ async fn cancel(
     .await?;
     Ok(Code::ACCEPTED)
 }
-async fn steer(
+pub fn native_steering(app: &Shared, id: &str, run: &str) -> bool {
+    app.runs
+        .active(id, run)
+        .is_some_and(|live| matches!(live.control, LiveControl::Native { .. }))
+}
+
+pub(crate) async fn steer(
     State(app): State<Shared>,
     Path((id, run)): Path<(String, String)>,
     Json(s): Json<Steer>,
@@ -969,6 +1737,13 @@ async fn accept_steering(
     submission: &str,
     mode: SteerMode,
 ) -> Result<Value> {
+    let LiveControl::Native {
+        steering,
+        text: steering_text,
+    } = live.control
+    else {
+        unreachable!("ACP commits its own receipt before projecting the accepted text");
+    };
     let text = input_text(&prompt);
     let offer = SteeringAdmission {
         input: prompt,
@@ -978,8 +1753,7 @@ async fn accept_steering(
             SteerMode::Queued => HandoffMode::Queued,
         },
     };
-    let receipt = live
-        .steering
+    let receipt = steering
         .submit(
             offer,
             SteeringOptions {
@@ -988,7 +1762,7 @@ async fn accept_steering(
             },
             |record| {
                 if let Some(text) = text {
-                    live.steering_text
+                    steering_text
                         .lock()
                         .unwrap()
                         .insert(record.receipt.position, text);
@@ -1008,6 +1782,10 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
     let tid = id.clone();
     let submission = s.submission_id.clone();
     let revision = s.consume_draft_revision;
+    let control = app.runs.active(&id, &run);
+    let is_acp = control
+        .as_ref()
+        .is_some_and(|live| matches!(live.control, LiveControl::Acp { .. }));
     let saved = app
         .db
         .write(move |tx| {
@@ -1024,6 +1802,9 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
                 if let Some(raw) = receipt {
                     return Ok(Some(serde_json::from_str(&raw)?));
                 }
+                // ACP does not accept our idempotency key. A missing receipt
+                // cannot authorize repeating an offer to that peer.
+                require(!is_acp, Code::CONFLICT)?;
             }
             if let Some(rev) = revision {
                 let current = tx
@@ -1051,11 +1832,30 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
     if let Some(saved) = saved {
         return Ok(saved);
     }
-    let live = app
-        .runs
-        .active(&id, &run)
-        .ok_or_else(|| fail(Code::CONFLICT))?;
+    let live = control.ok_or_else(|| fail(Code::CONFLICT))?;
+    if let LiveControl::Acp { steering, .. } = live.control {
+        require(
+            matches!(s.mode, SteerMode::BestEffortPreempt),
+            Code::CONFLICT,
+        )?;
+        let text = input_text(&prompt);
+        return steering
+            .send(acp::content(prompt)?, text, s.submission_id, revision)
+            .await;
+    }
     let value = accept_steering(live, prompt, &s.submission_id, s.mode).await?;
+    persist_steering(app, id, run, s.submission_id, revision, &value).await?;
+    Ok(value)
+}
+
+pub(crate) async fn persist_steering(
+    app: &Shared,
+    id: String,
+    run: String,
+    submission: String,
+    revision: Option<u64>,
+    value: &Value,
+) -> Result<()> {
     let raw = value.to_string();
     let hub = app.hub.clone();
     app.db
@@ -1065,7 +1865,7 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
                     "UPDATE steering_submissions
                      SET receipt_json=?
                      WHERE run_id=? AND submission_id=?",
-                    params![raw, run, s.submission_id],
+                    params![raw, run, submission],
                 )?;
                 drafts::consume(tx, &id, revision)
             },
@@ -1075,8 +1875,8 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
                 }
             },
         )
-        .await?;
-    Ok(value)
+        .await
+        .map(|_| ())
 }
 
 fn recover_steering(tx: &rusqlite::Transaction<'_>, root: &std::path::Path) -> Result<()> {
@@ -1130,10 +1930,14 @@ pub async fn recover(app: &Shared) -> Result<()> {
     let root = app.root.clone();
     let batches = app.db.write(move |tx| {
         recover_steering(tx, &root)?;
+        tx.execute("UPDATE generation_admissions SET state='uncertain' WHERE state IN ('admitted','held')", [])?;
+        tx.execute("DELETE FROM pending_interactions", [])?;
         tx.execute("UPDATE envd_sessions SET status='detached' WHERE status='active'", [])?;
         tx.execute(
-            "UPDATE runs SET status='failed', ended_at=?
-             WHERE ended_at IS NULL AND status IN ('running', 'preparing')",
+            "UPDATE runs SET status='failed', ended_at=?, pending_approvals_json=NULL,
+             safe_failure_json=json_object('code','daemon_restarted')
+             WHERE ended_at IS NULL AND (status IN ('running', 'preparing') OR
+                (status='waiting_approval' AND latest_cut_id IS NULL))",
             [now()?],
         )?;
         tx.execute(
@@ -1141,6 +1945,9 @@ pub async fn recover(app: &Shared) -> Result<()> {
              AND latest_cut_id=(SELECT selected_cut_id FROM threads WHERE thread_id=runs.thread_id)",
             [],
         )?;
+        tx.execute("UPDATE subagent_executions AS e SET child_run_id=r.run_id FROM runs AS r
+            WHERE r.parent_execution_id=e.execution_id AND r.thread_id=e.child_thread_id
+            AND r.status='waiting_approval' AND r.ended_at IS NULL", [])?;
         recover_waiting(tx, &root)?;
         tx.execute("UPDATE restart_handoffs SET state='ready' WHERE state='watching'", [])?;
         let mut q = tx.prepare(

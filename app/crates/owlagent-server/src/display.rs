@@ -47,6 +47,10 @@ pub struct Projection {
     initial: Option<String>,
     pub steering: SteeringText,
     observer: AguiObserver,
+    sink: DisplaySink,
+}
+
+pub struct DisplaySink {
     fold: DisplayFold,
     thread: String,
     run: String,
@@ -80,31 +84,17 @@ impl Projection {
         };
         let observer = AguiObserver::run_tree(scope.thread_id.clone(), run.clone())
             .with_prior_calls(calls.values().map(|(v, _)| v.clone()))?;
-        let fold = DisplayFold::new(DisplayIdentity {
-            thread: scope.thread_id.clone(),
-            run: run.clone(),
-            producer_incarnation: app.status.instance_id.clone(),
-            audience: "owner".into(),
-            processor_version: "1".into(),
-            retention_version: "1".into(),
-        });
+        let mut sink = DisplaySink::new(app, scope, run);
+        sink.calls = calls;
         Ok(Self {
             initial,
             steering: SteeringText::default(),
-            thread: scope.thread_id.as_str().into(),
-            run: run.as_str().into(),
             observer,
-            fold,
-            calls,
-            position: 0,
-            pages: vec![],
+            sink,
         })
     }
     pub fn reset(&self, app: &Shared) {
-        app.hub.focus(
-            &self.thread,
-            json!({"op":"focus.reset","reason":"projection_unavailable"}),
-        );
+        self.sink.reset(app);
     }
     pub fn finish(&mut self) -> Result<()> {
         self.observer.finish()?;
@@ -124,13 +114,61 @@ impl Projection {
         }
     }
     pub async fn observe(&mut self, app: &Shared, event: &mut RunEvent<String>) -> Result<()> {
-        let mut batch = self.observer.observe(event)?;
-        if let Some(text) = self.user_input(event) {
-            append_user(&mut batch.durable, &self.run, &text, self.position);
+        let batch = self.observer.observe(event)?;
+        let text = self.user_input(event);
+        self.sink
+            .write(
+                app,
+                batch.durable,
+                &batch.associations,
+                batch.transient,
+                text.as_deref(),
+            )
+            .await
+    }
+}
+
+impl DisplaySink {
+    pub fn new(app: &Shared, scope: &HistoryScope, run: &RunId) -> Self {
+        let fold = DisplayFold::new(DisplayIdentity {
+            thread: scope.thread_id.clone(),
+            run: run.clone(),
+            producer_incarnation: app.status.instance_id.clone(),
+            audience: "owner".into(),
+            processor_version: "1".into(),
+            retention_version: "1".into(),
+        });
+        Self {
+            thread: scope.thread_id.as_str().into(),
+            run: run.as_str().into(),
+            fold,
+            calls: Calls::new(),
+            position: 0,
+            pages: vec![],
+        }
+    }
+
+    pub fn reset(&self, app: &Shared) {
+        app.hub.focus(
+            &self.thread,
+            json!({"op":"focus.reset","reason":"projection_unavailable"}),
+        );
+    }
+
+    pub async fn write(
+        &mut self,
+        app: &Shared,
+        mut durable: Vec<Event>,
+        associations: &[CallAssociation],
+        transient: Vec<Event>,
+        user_input: Option<&str>,
+    ) -> Result<()> {
+        if let Some(text) = user_input {
+            append_user(&mut durable, &self.run, text, self.position);
         }
         let from = self.position;
         let mut updates = vec![];
-        for mut event in batch.durable {
+        for mut event in durable {
             // Make AG-UI's implicit assistant role explicit for wire consumers.
             if let Event::TextMessageStart { role, .. } = &mut event {
                 role.get_or_insert(TextMessageRole::Assistant);
@@ -142,8 +180,7 @@ impl Projection {
                     tool_call_name,
                     ..
                 } => {
-                    if let Some(call) = batch
-                        .associations
+                    if let Some(call) = associations
                         .iter()
                         .find(|c| &c.tool_call_id == tool_call_id)
                     {
@@ -178,7 +215,7 @@ impl Projection {
         if !updates.is_empty() {
             self.persist(app, from, updates).await?;
         }
-        for event in batch.transient {
+        for event in transient {
             let o = self.fold.apply(
                 FramePosition::Transient,
                 event,

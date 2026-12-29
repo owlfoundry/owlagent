@@ -93,6 +93,9 @@ impl Server {
         timeout(LIMIT, self.task).await.unwrap().unwrap().unwrap();
     }
     async fn focus(&self, id: &str) -> Socket {
+        self.focus_snapshot(id).await.0
+    }
+    async fn focus_snapshot(&self, id: &str) -> (Socket, Value) {
         let mut ws = self.ws("realtime/ws").await;
         send(
             &mut ws,
@@ -108,7 +111,7 @@ impl Server {
         let head = until(&mut ws, "focus.snapshot").await;
         assert_eq!(head["thread"]["thread_id"], id);
         until(&mut ws, "focus.ready").await;
-        ws
+        (ws, head)
     }
 }
 async fn response(req: RequestBuilder) -> Response {
@@ -235,7 +238,12 @@ async fn live_segment(ws: &mut RealtimeSession, status: &str) -> (Vec<Value>, Va
                 cleared = true;
             }
             Frame::ApprovalState { status: actual, .. } => {
-                assert_eq!(actual, status);
+                assert_eq!(
+                    actual,
+                    status,
+                    "terminal frame {}; display events {frames:?}",
+                    json!(frame)
+                );
                 assert!(cleared);
                 assert_ne!(replica.items(), []);
                 return (frames, json!(frame), json!(replica.items()));
@@ -437,6 +445,8 @@ async fn replay(server: &Server, id: &str, frames: &[Value], second: &[Value]) {
     );
 }
 mod accounts;
+#[cfg(unix)]
+mod acp;
 impl Server {
     async fn summary(&self) -> Socket {
         let mut ws = self.ws("realtime/ws").await;
@@ -523,6 +533,9 @@ async fn cookie_upgrade_requires_origin_and_never_accepts_query_secrets() {
     server.stop().await;
 }
 mod devices;
+mod mcp;
+mod rebind;
+mod subagents;
 
 #[tokio::test]
 async fn restart_before_claim_reopens_the_slot_and_cancel_preserves_history() {
@@ -686,29 +699,99 @@ async fn local_restart_rediscovers_the_endpoint_for_ws_and_http_clones() {
 async fn selectors_resolve_default_and_per_agent_models() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    fs::create_dir(root.join("models")).unwrap();
     fs::create_dir(root.join("agents")).unwrap();
-    fs::write(root.join("owlagent.yaml"), "defaults:\n  model: main\n").unwrap();
-    fs::write(root.join("models/main.yaml"), "model: primary-model\n").unwrap();
-    fs::write(
-        root.join("models/other.yaml"),
-        "model_id: secondary-model\n",
-    )
-    .unwrap();
-    fs::write(root.join("agents/alternate.yaml"), "model_id: other\n").unwrap();
+    fs::write(root.join("owlagent.yaml"), "defaults:\n  model: main\nmodels:\n  main: {route: openai/primary-model, display_name: primary-model}\n  other: {route: openai/secondary-model, display_name: secondary-model}\n").unwrap();
+    fs::write(root.join("agents/alternate.yaml"), "model: other\n").unwrap();
     let server = Server::start(root, CredentialRegistry::open).await;
     let client = AppClient::remote(&server.file.url, server.file.api_key.clone())
         .await
         .unwrap();
     let selectors = client.selectors().await.unwrap();
     assert_eq!(selectors.default_model_id.as_deref(), Some("main"));
-    assert_eq!(selectors.model_names["main"], "primary-model");
-    assert_eq!(selectors.agent_models["alternate"], "other");
-    assert_eq!(selectors.model_names["other"], "secondary-model");
+    assert_eq!(
+        selectors
+            .model_presets
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["primary-model", "secondary-model"]
+    );
+    let alternate = selectors
+        .agents
+        .iter()
+        .find(|a| a.id == "alternate")
+        .unwrap();
+    assert_eq!(alternate.default_model.as_deref(), Some("other"));
     let thread = data(server.post("threads", &json!({}))).await;
     assert_eq!(
         thread["config"]["environment_profile_id"],
         json!(selectors.default_environment_profile_id)
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn daemon_shutdown_closes_an_open_focus_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let mut focus = server.focus(thread["thread_id"].as_str().unwrap()).await;
+    // Do not close or drain the client until the daemon has stopped.
+    server.stop().await;
+    let message = timeout(LIMIT, focus.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(message, Message::Close(Some(frame)) if u16::from(frame.code) == 1012));
+}
+
+#[tokio::test]
+async fn async_question_can_only_be_answered_by_its_thread_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let ask = turn(
+        PartKind::FunctionCall {
+            name: "ask_user_question_async".into(),
+            provider_call_id: None,
+        },
+        PartValue::Arguments(
+            json!({"question":"Choose a color", "options":["Blue", "Green"]}).to_string(),
+        ),
+        FinishReason::ToolRequest,
+    );
+    let provider = Arc::new(ScriptedModel::from_steps([ask, done()]));
+    let server = Server::start(dir.path(), move |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(provider);
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let owner = thread["thread_id"].as_str().unwrap();
+    let other = data(server.post("threads", &json!({}))).await;
+    let other = other["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(owner).await;
+    data(server.post(
+        &format!("threads/{owner}/runs"),
+        &json!({"parts":["Ask about the color"]}),
+    ))
+    .await;
+    segment(&mut focus, "completed").await;
+    let listed = data(server.get(&format!("threads/{owner}/executions"))).await;
+    let execution = listed[0]["execution"].as_str().unwrap().to_owned();
+    drop(focus);
+    server.stop().await;
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let path = |thread: &str| format!("threads/{thread}/executions/{execution}/respond");
+    for (thread, choice) in [(other, "Blue"), (owner, "Red")] {
+        let response = server
+            .post(&path(thread), &json!({"choices":[choice]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    }
+    let response = data(server.post(&path(owner), &json!({"choices":[" Blue "]}))).await;
+    assert_eq!(response["status"], "succeeded");
     server.stop().await;
 }

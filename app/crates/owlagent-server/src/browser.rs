@@ -231,7 +231,7 @@ async fn config(State(app): State<Shared>) -> ApiResult<Json<Value>> {
         .await?;
     let c = app.config.borrow();
     Ok(Json(
-        json!({"thread_id":"thread_computer","cut_id":cut,"writer_epoch":epoch,"model_id":c.tree.get("root").map(|v|&v["computer"]["model"])}),
+        json!({"thread_id":"thread_computer","cut_id":cut,"writer_epoch":epoch,"model_id":c.resolved.root.computer.as_ref().and_then(|v| v.model.as_ref())}),
     ))
 }
 async fn save(

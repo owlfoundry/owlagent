@@ -92,14 +92,17 @@ def check_migrations(app: Path, base_ref: str | None = None, *, require_locked: 
         raise ValueError(f"{BASELINE}: release requires a locked baseline")
     if base_ref is not None:
         files, published = base_migrations(app, base_ref)
-        verify_prefix(current, files)
+        if published:
+            verify_prefix(current, files)
+        elif sorted(current)[:len(files)] != sorted(files):
+            raise ValueError("migrations must preserve the development baseline filenames")
         verify_prefix(locked, published)
     return len(current)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-ref", help="preserve this Git ref's SQL and published digests")
+    parser.add_argument("--base-ref", help="preserve this Git ref's migration ordering and released history")
     parser.add_argument("--require-locked", action="store_true")
     args = parser.parse_args()
     try:

@@ -1,8 +1,10 @@
-use owlagent::harness::environment::direct_local::{ProtectedFilesGuard, protect_local_files};
+use owlagent::harness::environment::direct_local::{
+    ProtectedFilesGuard, protect_local_dirs, protect_local_files,
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use uuid::Uuid;
 
@@ -74,35 +76,58 @@ pub fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            collect_files(&entry.path(), files)?;
-        } else {
-            files.push(entry.path());
-        }
-    }
-    Ok(())
-}
-
-pub fn protect(root: &Path) -> io::Result<ProtectedFilesGuard> {
-    let mut files: Vec<_> = [
+pub fn protect(root: &Path) -> io::Result<[ProtectedFilesGuard; 2]> {
+    let files = [
         "state.db",
         "state.db-wal",
         "state.db-shm",
         "state.db-journal",
         "runtime.json",
-        "auth/api_keys.json",
-        "auth/oauth_accounts.json",
     ]
-    .iter()
-    .map(|p| root.join(p))
-    .collect();
-    for dir in ["auth", "blobs"] {
-        let dir = root.join(dir);
-        private_dir(&dir)?;
-        collect_files(&dir, &mut files)?;
+    .map(|name| root.join(name));
+    let dirs = ["auth", "blobs", "memory", "objects", "cas", "threads"].map(|name| root.join(name));
+    for dir in &dirs {
+        private_dir(dir)?;
     }
-    Ok(protect_local_files(files))
+    Ok([protect_local_files(files), protect_local_dirs(dirs)])
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn direct_local_does_not_read_later_thread_uploads() {
+    use owlagent::harness::environment::{
+        EnvironmentConnector, EnvironmentError, FileOperation, FileRequest,
+        direct_local::LocalEnvironmentSource,
+    };
+    use tokio_util::sync::CancellationToken;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let execution = Box::new(LocalEnvironmentSource::new(root, root, None).unwrap())
+        .open(CancellationToken::new())
+        .await
+        .unwrap();
+    let _protected = protect(dir.path()).unwrap();
+    let relative = "threads/another-thread/attachments/input.txt";
+    let stored = dir.path().join(relative);
+    fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    publish(&stored, b"owner upload").unwrap();
+    fs::write(dir.path().join("ordinary.txt"), "workspace file").unwrap();
+    let read = |path: &str| {
+        execution.files(
+            FileRequest {
+                path: dir.path().join(path).to_str().unwrap().into(),
+                operation: FileOperation::Read {
+                    offset: 0,
+                    limit: 64,
+                },
+            },
+            CancellationToken::new(),
+        )
+    };
+    assert!(read("ordinary.txt").await.is_ok());
+    assert!(matches!(
+        read(relative).await,
+        Err(EnvironmentError::Denied)
+    ));
+    assert_eq!(fs::read(stored).unwrap(), b"owner upload");
 }

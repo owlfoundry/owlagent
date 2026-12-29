@@ -1,12 +1,16 @@
 # TUI, WebUI and Desktop seams
 
-All surfaces attach through the [application protocol](04-http-ws-and-multi-surface-sync.md). Multiple clients can observe the same Thread, submit steering and compete for a revision-fenced approval. The TUI never subscribes to shared draft state. The embedded WebUI removes the login fragment immediately and exchanges its key for an HTTP-only session. Cache hashed assets immutably; revalidate the HTML shell.
+All surfaces attach through the [application protocol](04-http-ws-and-multi-surface-sync.md). Multiple clients can observe the same Thread, submit steering and compete for a revision-fenced approval. The TUI never subscribes to shared draft state. The approval dock displays ACP permission labels and Native question choices. A blocking Native question uses a separate answer editor, preserving the unsent prompt. The embedded WebUI removes the login fragment immediately and exchanges its key for an HTTP-only session. Cache hashed assets immutably; revalidate the HTML shell.
 
 ## Terminal attachment
 
 `owlagent` opens an alternate screen when both stdin and stdout are terminals. `--project` selects a Project, `--thread` attaches to a Thread and `--remote` selects a server origin. Local startup resolves the current directory when neither selector is supplied. Without a terminal, the bare command prints help.
 
 `owlagent run <prompt>` (alias `exec`) attaches before admission, streams only root assistant text to stdout and tool names to stderr, and exits on the observed Run outcome. `Ctrl+C` requests cancellation once; a second interrupt exits immediately. `--json` writes newline-delimited admission and observation records. A waiting approval exits with the Thread ID for interactive attachment. `auth key set <ref>` reads one secret from stdin or a hidden prompt. `auth login` supports device codes, browser loopback and pasted redirects according to the [provider contract](03-oauth-and-credential-stores.md). `webui` prints a private local fragment URL.
+
+Use `config validate` to check local configuration, `agents list` and `agents probe <id>` to inspect the Agent catalog and ACP peer options, and `mcp list`, `mcp probe <id>`, `mcp login <id>` or `mcp trust <project-id> <server-id>` to manage MCP. `auth list`, `auth import <codex|grok>`, `auth pause <account>` and `auth resume <account>` manage pool membership and health separately from login and logout.
+
+`/model` offers Native presets and accepts a direct `<provider>/<model>` selection. On an ACP Thread it shows the peer's available options instead. `/agent` shows Native and ACP entries and applies the Thread configuration fence. `/mcp` lists configured and Project-local servers and offers trust for the observed `.mcp.json` digest. Native or ACP approvals and live MCP interactions appear in the focused Thread; an MCP task prompt can stay visible after the originating Run completes.
 
 The terminal subscribes to summary before reading the index. A focus switch fences queued frames from the previous subscription. While a conversation window loads, the terminal queues durable patches and applies only positions beyond the returned watermark. On a position gap the terminal reattaches and reads a new window. On a local reconnect it verifies the current runtime file before switching the socket and HTTP endpoint together. Each Thread retains its own local composer. Leaving the terminal preserves the daemon and its Runs.
 

@@ -26,6 +26,85 @@ CREATE INDEX idx_runs_thread ON runs(thread_id, started_at DESC);
 
 CREATE UNIQUE INDEX active_segment ON runs(thread_id) WHERE ended_at IS NULL;
 
+CREATE TABLE subagent_executions (
+    execution_id TEXT PRIMARY KEY,
+    parent_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    parent_lineage_id TEXT NOT NULL,
+    parent_run_id TEXT NOT NULL,
+    call_key_json TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (operation IN ('delegate', 'resume')),
+    operands_json TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    limits_json TEXT NOT NULL,
+    child_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    admitted_run_id TEXT NOT NULL,
+    child_run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    resumed_from TEXT REFERENCES subagent_executions(execution_id) ON DELETE SET NULL,
+    answer_excerpt TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(parent_lineage_id, call_key_json, operation)
+);
+
+CREATE INDEX subagent_owner_page ON subagent_executions(parent_thread_id, execution_id);
+CREATE INDEX subagent_child ON subagent_executions(child_thread_id);
+
+CREATE TABLE inline_subagent_claims (
+    parent_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    parent_lineage_id TEXT NOT NULL,
+    call_key_json TEXT NOT NULL,
+    previous_cut_id TEXT,
+    PRIMARY KEY (parent_lineage_id, call_key_json),
+    UNIQUE (parent_lineage_id, previous_cut_id)
+);
+
+CREATE TABLE acp_sessions (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    config_digest TEXT NOT NULL,
+    peer_session_id TEXT NOT NULL,
+    options_json TEXT NOT NULL DEFAULT '{}',
+    delivered_context_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE pending_interactions (
+    interaction_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    scope_digest TEXT NOT NULL,
+    execution_id TEXT,
+    metadata_json TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX pending_interactions_by_thread ON pending_interactions(thread_id, run_id, scope_digest);
+
+CREATE TABLE native_image_publications (
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    publication_key TEXT NOT NULL,
+    object_uri TEXT,
+    PRIMARY KEY (thread_id, publication_key)
+);
+
+CREATE TABLE generation_admissions (
+    call_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    binding_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('admitted','held','released','settled','suspended','uncertain')),
+    evidence_json TEXT
+);
+CREATE INDEX generation_admissions_by_run ON generation_admissions(run_id);
+
+CREATE TABLE usage_delta_receipts (
+    usage_id TEXT NOT NULL,
+    after_sequence INTEGER NOT NULL,
+    through_sequence INTEGER NOT NULL CHECK (through_sequence > after_sequence),
+    writer_run TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    digest TEXT NOT NULL,
+    records_json TEXT NOT NULL,
+    PRIMARY KEY (usage_id, after_sequence, through_sequence)
+);
+
 CREATE TABLE publication_receipts (
     cut_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,

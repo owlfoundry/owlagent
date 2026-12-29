@@ -39,14 +39,23 @@ CREATE TABLE thread_configs (
     thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
     config_version INTEGER NOT NULL DEFAULT 1,
     project_id TEXT,
-    agent_source_kind TEXT NOT NULL CHECK (agent_source_kind IN ('native', 'acp', 'markdown', 'dynamic')),
+    agent_runtime TEXT NOT NULL DEFAULT 'native' CHECK (agent_runtime IN ('native', 'acp')),
     agent_id TEXT NOT NULL,
     default_model_id TEXT,
     environment_profile_id TEXT NOT NULL,
     working_directory_mode TEXT NOT NULL DEFAULT 'project' CHECK (working_directory_mode IN ('project', 'custom')),
     mounts_json TEXT NOT NULL DEFAULT '[]',
-    mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+    mcp_servers_json TEXT,
+    acp_options_json TEXT NOT NULL DEFAULT '{}',
     browser_bindings_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE project_mcp_trust (
+    project_id TEXT NOT NULL,
+    server_id TEXT NOT NULL,
+    config_sha256 TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, server_id)
 );
 
 CREATE TABLE attachments (

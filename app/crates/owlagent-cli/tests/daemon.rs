@@ -20,6 +20,11 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn cli_test<F: Future<Output = ()> + Send + 'static>(case: impl FnOnce(PathBuf) -> F) {
     let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("owlagent.yaml"),
+        "pricing: {auto_refresh: false}\n",
+    )
+    .unwrap();
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     let result = runtime.block_on(async {
         let result = tokio::spawn(case(tmp.path().to_owned())).await;
