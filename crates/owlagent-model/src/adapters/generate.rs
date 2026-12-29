@@ -17,7 +17,7 @@ use super::{
     endpoint::{BoundEndpoint, IoScope, append_sse_query},
     http::{
         ReadFailure, SseConnection, SseOperation, SseResponse, after_send, bearer_token,
-        before_send, extract_http_cause,
+        before_send,
     },
     replay::{ReplayAttempt, establish_once},
     sse::SseReader,
@@ -203,20 +203,26 @@ impl HttpModel {
                         super::google::burst_rejection(response, attempt, &mut decoder).await,
                     );
                 }
-                let (body, cause) = response
-                    .read(attempt, |body, _| extract_http_cause(status, body))
+                let (body, (cause, account_refused)) = response
+                    .read_refusal(attempt, &self.profile.route.origin.api_family)
                     .await?;
-                return Err(rejected(status, body.as_ref(), &mut decoder, cause));
+                return Err(rejected(
+                    status,
+                    body.as_ref(),
+                    &mut decoder,
+                    cause,
+                    account_refused,
+                ));
             }
             #[cfg(feature = "oauth")]
             SseResponse::Unauthorized(error) => {
-                return Err(error.into_error(attempt, |body| {
-                    let status = StatusCode::UNAUTHORIZED;
+                return Err(error.into_error(attempt, |body, cause| {
                     rejected(
-                        status,
+                        StatusCode::UNAUTHORIZED,
                         body.as_ref(),
                         &mut decoder,
-                        extract_http_cause(status, body.as_ref()),
+                        cause,
+                        false,
                     )
                 }));
             }
@@ -269,11 +275,10 @@ pub(super) fn rejected(
     body: Option<&Value>,
     decoder: &mut impl Decoder,
     cause: PrimaryFailureCause,
+    account_refused: bool,
 ) -> DispatchError {
     let mut events = Events::new();
-    if let Some(body) = body {
-        let _ = decoder.evidence(body, &mut events);
-    }
+    let evidence_valid = body.is_none_or(|body| decoder.evidence(body, &mut events).is_ok());
     let code = if matches!(
         status,
         StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
@@ -282,6 +287,9 @@ pub(super) fn rejected(
     } else {
         "provider_http_rejected"
     };
+    if account_refused && evidence_valid && events.is_empty() {
+        return before_send(protocol(code)).with_cause(cause);
+    }
     observed_error(
         ReadFailure {
             failure: protocol(code),

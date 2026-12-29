@@ -547,6 +547,23 @@ impl HttpRejection {
         self.response.headers()
     }
 
+    pub(super) async fn read_refusal(
+        self,
+        attempt: &ReplayAttempt,
+        family: &str,
+    ) -> Result<(Option<Value>, (PrimaryFailureCause, bool)), DispatchError> {
+        let status = self.status();
+        let streaming = self.is_sse();
+        self.read(attempt, |body, bytes| {
+            let cause = extract_http_cause(status, body);
+            (
+                cause,
+                !streaming && account_refusal_envelope(family, cause, body, bytes),
+            )
+        })
+        .await
+    }
+
     /// Inspect the original envelope for rejection proofs; return only scrubbed evidence.
     pub(super) async fn read<T>(
         self,
@@ -627,6 +644,51 @@ async fn read_error(
     Ok(body.freeze())
 }
 
+pub(super) fn account_refusal_envelope(
+    family: &str,
+    cause: PrimaryFailureCause,
+    body: Option<&Value>,
+    bytes: &[u8],
+) -> bool {
+    crate::recovery::is_subscription_family(family)
+        && cause.is_account_refusal()
+        && body.and_then(Value::as_object).is_some_and(|body| {
+            body.get("error").is_some_and(Value::is_object)
+                && body
+                    .iter()
+                    .all(|(key, value)| key == "error" || (key == "type" && value == "error"))
+        })
+        && non_consumption_envelope(bytes)
+}
+
+fn generation_field(key: &str) -> bool {
+    matches!(
+        key,
+        "id" | "response_id"
+            | "response"
+            | "usage"
+            | "output"
+            | "output_index"
+            | "item"
+            | "item_id"
+            | "choices"
+            | "native_effects"
+            | "tool_calls"
+            | "responseId"
+            | "usageMetadata"
+            | "modelVersion"
+            | "candidates"
+            | "promptFeedback"
+            | "interaction"
+            | "steps"
+            | "delta"
+            | "event_type"
+            | "content_block"
+            | "tool_use_id"
+            | "stop_reason"
+    )
+}
+
 /// A non-consumption proof must be a complete object without ambiguous keys or evidence.
 pub(super) fn non_consumption_envelope(bytes: &[u8]) -> bool {
     #[derive(Default)]
@@ -656,27 +718,7 @@ pub(super) fn non_consumption_envelope(bytes: &[u8]) -> bool {
             }
             let mut keys = BTreeSet::new();
             while let Some(key) = map.next_key::<String>()? {
-                if matches!(
-                    key.as_str(),
-                    "id" | "response_id"
-                        | "response"
-                        | "usage"
-                        | "output"
-                        | "output_index"
-                        | "item"
-                        | "item_id"
-                        | "choices"
-                        | "native_effects"
-                        | "tool_calls"
-                        | "responseId"
-                        | "usageMetadata"
-                        | "modelVersion"
-                        | "candidates"
-                        | "promptFeedback"
-                        | "content_block"
-                        | "tool_use_id"
-                        | "stop_reason"
-                ) {
+                if generation_field(&key) {
                     return Err(de::Error::custom("consumption evidence in error envelope"));
                 }
                 let message = key == "message";

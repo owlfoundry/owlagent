@@ -5,20 +5,22 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    DispatchDisposition, DispatchError,
+    DispatchDisposition, DispatchError, PrimaryFailureCause,
     oauth::{OAuthError, RecoveryTicket},
 };
 
 use super::{
     google::VERTEX_DIALECT,
-    http::{HttpRejection, non_consumption_envelope},
+    http::{HttpRejection, account_refusal_envelope, extract_http_cause, non_consumption_envelope},
     replay::ReplayAttempt,
 };
 
 /// One bounded OAuth API rejection. It never becomes a stream frame or public error body.
 pub(super) struct Unauthorized {
     body: Option<Value>,
+    cause: PrimaryFailureCause,
     invalid_token: bool,
+    account_refused: bool,
     replayable_body: bool,
     ticket: RecoveryTicket,
 }
@@ -32,16 +34,28 @@ impl Unauthorized {
         dialect: &str,
     ) -> Result<Box<Self>, DispatchError> {
         let challenged = invalid_token_challenge(response.headers());
-        let (body, invalid_token) = response
+        let status = response.status();
+        let streaming = response.is_sse();
+        let (body, (cause, invalid_token, account_refused)) = response
             .read(attempt, |body, bytes| {
-                challenged
+                let cause = extract_http_cause(status, body);
+                let invalid_token = challenged
+                    && cause.is_account_refusal()
                     && (bytes.is_empty()
-                        || body.is_some_and(|value| authentication_envelope(value, bytes, dialect)))
+                        || body
+                            .is_some_and(|value| authentication_envelope(value, bytes, dialect)));
+                (
+                    cause,
+                    invalid_token,
+                    !streaming && account_refusal_envelope(dialect, cause, body, bytes),
+                )
             })
             .await?;
         Ok(Box::new(Self {
             body: if invalid_token { None } else { body },
+            cause,
             invalid_token,
+            account_refused,
             replayable_body,
             ticket,
         }))
@@ -50,12 +64,12 @@ impl Unauthorized {
     pub(super) fn into_error(
         self,
         attempt: &ReplayAttempt,
-        rejected: impl FnOnce(Option<Value>) -> DispatchError,
+        rejected: impl FnOnce(Option<Value>, PrimaryFailureCause) -> DispatchError,
     ) -> DispatchError {
         if self.invalid_token {
             self.ticket.note_rejection();
             let mut error = DispatchError {
-                cause: None,
+                cause: Some(self.cause),
                 failure: Box::new(OAuthError::Reauthenticate.into()),
                 disposition: DispatchDisposition::NeverStarted,
             };
@@ -65,7 +79,11 @@ impl Unauthorized {
             }
             return error;
         }
-        rejected(self.body)
+        let mut error = rejected(self.body, self.cause);
+        if self.account_refused && matches!(error.disposition, DispatchDisposition::Uncertain) {
+            error.disposition = DispatchDisposition::NeverStarted;
+        }
+        error
     }
 }
 

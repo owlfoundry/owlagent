@@ -449,6 +449,14 @@ impl McpHost for TaskHost {
     fn interactions(&self) -> Option<&dyn InteractionHost> {
         Some(self)
     }
+    #[cfg(feature = "codeact")]
+    fn tool_policy(&self, binding: &McpIdentity, _: &str) -> McpToolPolicy {
+        let mut policy = McpToolPolicy::default();
+        if binding.source == "inline" {
+            policy.codeact = crate::tools::CodeActToolPolicy::Inline;
+        }
+        policy
+    }
 }
 
 impl InteractionHost for TaskHost {
@@ -688,6 +696,67 @@ async fn task_server(listener: TcpListener, cancel: CancellationToken) -> Vec<St
             return wire;
         }
     }
+}
+
+#[cfg(feature = "codeact")]
+#[tokio::test]
+async fn mcp_codeact_requires_explicit_inline_policy_and_no_release() {
+    use crate::tools::CodeActToolPolicy::{Excluded, Inline};
+
+    let port = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = Arc::new(TaskHost {
+        endpoint: endpoint(&port),
+        offers: Mutex::new(vec![]),
+        cancel: CancellationToken::new(),
+        block_replace: false,
+    });
+    let remote = tokio::spawn(task_server(port, host.cancel.clone()));
+    let run = RunIdentity {
+        history: HistoryScope {
+            thread_id: ThreadId::new("thread"),
+            lineage_id: LineageId::new("lineage"),
+        },
+        run_id: RunId::new("run"),
+        principal: "principal".into(),
+    };
+    let cancel = CancellationToken::new();
+    for (source, release, policy, eligible) in [
+        ("default", None, Excluded, false),
+        ("inline", None, Inline, true),
+        ("inline", Some(Duration::from_secs(1)), Inline, false),
+    ] {
+        let server = Arc::new(
+            Server::connect(
+                host.clone(),
+                run.clone(),
+                source,
+                McpLimits::default(),
+                None,
+                PrivateNetworkAccess::AllowLocal,
+                None,
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let tools = catalog::BoundedPrefixToolset {
+            prefix: &catalog::ToolPrefix::new("fixture").unwrap(),
+            respect: true,
+            release,
+            grants: &BTreeSet::new(),
+            objects: false,
+        }
+        .discover(&server, &mut BTreeMap::new(), None, &cancel)
+        .await
+        .unwrap();
+        let [tool] = tools.0.as_slice() else {
+            panic!("expected one tool")
+        };
+        assert_eq!(tool.declaration.codeact, policy);
+        assert_eq!(tool.codeact_eligible(), eligible);
+    }
+    remote.abort();
 }
 
 #[tokio::test]

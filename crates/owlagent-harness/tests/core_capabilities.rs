@@ -743,6 +743,78 @@ async fn native_web_selection_tracks_the_serving_route_after_rejection() {
 }
 
 #[tokio::test]
+async fn subscription_fallback_uses_the_next_account_only_before_dispatch() {
+    use owlagent_harness::run::{EgressPolicy, ModelBinding, ModelRequirements};
+    use owlagent_model::{
+        DispatchDisposition, DispatchError, PrimaryFailureCause, PrimaryFailureKind, testing::Turn,
+    };
+
+    for (family, cause, dispatch, eligible) in [
+        (
+            "codex",
+            PrimaryFailureCause::http(401, PrimaryFailureKind::Auth),
+            DispatchDisposition::NeverStarted,
+            true,
+        ),
+        (
+            "codex",
+            PrimaryFailureCause::http(429, PrimaryFailureKind::Quota),
+            DispatchDisposition::NeverStarted,
+            true,
+        ),
+        (
+            "codex",
+            PrimaryFailureCause::http(429, PrimaryFailureKind::Quota),
+            DispatchDisposition::Uncertain,
+            false,
+        ),
+        (
+            "vertex-ai",
+            PrimaryFailureCause::http(401, PrimaryFailureKind::Auth),
+            DispatchDisposition::NeverStarted,
+            false,
+        ),
+    ] {
+        let mut primary = fixture_profile();
+        primary.route.origin.api_family = family.into();
+        primary.route.origin.account = Some("primary".into());
+        let mut backup = primary.clone();
+        backup.route.origin.account = Some("backup".into());
+        let first = Arc::new(
+            ScriptedModel::new([Turn::Reject(
+                DispatchError::new(
+                    SafeFailure::new(
+                        ErrorKind::ModelOrTransport,
+                        "account_refused",
+                        "Account refused",
+                    ),
+                    dispatch,
+                )
+                .with_cause(cause),
+            )])
+            .with_profile(primary),
+        );
+        let serving = Arc::new(ScriptedModel::from_steps([done()]).with_profile(backup));
+        let fallback = ModelBinding::new(serving.clone(), EgressPolicy::LocalOnly);
+        let agent = builder()
+            .model_requirements(ModelRequirements {
+                allowed_overrides: [fallback.default_selector()].into(),
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let bindings = host(&first).bindings().0.with_fallback_model(fallback);
+        let result = Box::pin(agent.run("start").host(bindings)).await.unwrap();
+        assert_eq!(
+            result.outcome.disposition() == &RunDisposition::Completed,
+            eligible
+        );
+        assert_eq!(first.received().len(), 1);
+        assert_eq!(serving.received().len(), usize::from(eligible));
+    }
+}
+
+#[tokio::test]
 async fn web_name_collision_is_rejected_before_generation() {
     let agent = builder()
         .capability(WebCapability)

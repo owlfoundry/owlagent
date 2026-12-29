@@ -56,8 +56,8 @@ A resolver rejection or invalid return ends resolution without catalog fallback.
 an explicit route with its own destination and credential authority.
 
 Record the requested ID, actual provider and Model, and effective profile. `FallbackPolicy` proposes
-the next eligible Host-authorized route in driver order only on an availability failure before
-stream exposure, with evidence that the failed route did not begin generation. Recheck tools,
+the next eligible Host-authorized route in driver order on availability failure or a subscription's
+HTTP 401 Auth or 429 Quota refusal, with evidence before stream exposure that generation did not begin. Recheck tools,
 output, origin, disclosure and spend on a fresh projection. Admission or authorization denial,
 invalid input, cancellation and possible dispatch without conclusive evidence stop fallback.
 Driver recovery retains the selected route unless the Host authorizes a new routing decision.

@@ -4,11 +4,16 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-static REGISTRATIONS: RwLock<Vec<Arc<[PathBuf]>>> = RwLock::new(Vec::new());
+static REGISTRATIONS: RwLock<Vec<Arc<Registration>>> = RwLock::new(Vec::new());
+
+enum Registration {
+    Files(Vec<PathBuf>),
+    Directories(Vec<PathBuf>),
+}
 
 /// One independent registration. Drop it only after closing the owner's native handles.
-#[must_use = "dropping the guard immediately unregisters its files"]
-pub struct ProtectedFilesGuard(Arc<[PathBuf]>);
+#[must_use = "dropping the guard immediately unregisters its paths"]
+pub struct ProtectedFilesGuard(Arc<Registration>);
 
 impl Drop for ProtectedFilesGuard {
     fn drop(&mut self) {
@@ -24,12 +29,41 @@ impl Drop for ProtectedFilesGuard {
 /// even closing a read-only descriptor for a hard link can release the process's record locks.
 /// Other platforms match canonical paths. This does not restrict writes or shell commands.
 pub fn protect_local_files(paths: impl IntoIterator<Item = PathBuf>) -> ProtectedFilesGuard {
-    let paths: Arc<[_]> = paths.into_iter().map(resolve).collect();
+    register(Registration::Files(
+        paths.into_iter().map(resolve).collect(),
+    ))
+}
+
+/// Protect native directory trees from content reads by every Direct Local mount in this process.
+/// Matches resolved paths, including files created later and symlinks into a protected tree.
+/// This does not restrict metadata, writes or shell commands, or track hard links outside the tree.
+pub fn protect_local_dirs(paths: impl IntoIterator<Item = PathBuf>) -> ProtectedFilesGuard {
+    register(Registration::Directories(
+        paths.into_iter().map(resolve_tree).collect(),
+    ))
+}
+
+fn register(registration: Registration) -> ProtectedFilesGuard {
+    let registration = Arc::new(registration);
     REGISTRATIONS
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(paths.clone());
-    ProtectedFilesGuard(paths)
+        .push(registration.clone());
+    ProtectedFilesGuard(registration)
+}
+
+fn resolve_tree(path: PathBuf) -> PathBuf {
+    // Resolve the closest existing ancestor even when several directories are not yet created.
+    for ancestor in path.ancestors() {
+        if let Ok(resolved) = fs::canonicalize(if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        }) {
+            return resolved.join(path.strip_prefix(ancestor).expect("ancestor is a prefix"));
+        }
+    }
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 fn resolve(path: PathBuf) -> PathBuf {
@@ -52,10 +86,19 @@ pub(super) fn read_permit(path: &Path, metadata: &Metadata) -> Option<impl Drop>
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !registrations.is_empty() {
         let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        for registered in registrations.iter().flat_map(|paths| paths.iter()) {
-            if registered == &resolved || same_file(registered, &resolved, metadata) {
-                return None;
-            }
+        if registrations
+            .iter()
+            .any(|registered| match registered.as_ref() {
+                Registration::Files(paths) => paths
+                    .iter()
+                    .any(|file| file == &resolved || same_file(file, &resolved, metadata)),
+                Registration::Directories(paths) => paths.iter().any(|dir| {
+                    resolved.starts_with(dir)
+                        || fs::canonicalize(dir).is_ok_and(|dir| resolved.starts_with(dir))
+                }),
+            })
+        {
+            return None;
         }
     }
     Some(registrations)

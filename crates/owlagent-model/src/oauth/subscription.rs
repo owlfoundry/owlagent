@@ -20,7 +20,7 @@ use owlagent_core::SafeFailure;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -365,7 +365,25 @@ impl Subscription {
         let policy = self.client.policy();
         let mut profile = env_profile(model, adapter, self.family(), url.as_str());
         profile.route.origin.account = Some(self.owner.scope().account.clone());
-        profile.capabilities.reasoning_control = Support::Yes;
+        let caps = &mut profile.capabilities;
+        caps.media_bytes = Support::Yes;
+        let mut images =
+            BTreeSet::from(["image/png".into(), "image/jpeg".into(), "image/webp".into()]);
+        if self.family() != "grok" {
+            images.insert("image/gif".into());
+        }
+        caps.image_mime = Some(images);
+        if matches!(self.family(), "codex" | "chatgpt" | "google-ai-plan") {
+            caps.document_mime = Some(["application/pdf".into()].into());
+        }
+        caps.parallel_tools = Support::Yes;
+        caps.tool_choice = Support::Yes;
+        if self.family() == "google-ai-plan" {
+            caps.reasoning_control = Support::No;
+            caps.thinking_control = Support::Yes;
+        } else {
+            caps.reasoning_control = Support::Yes;
+        }
         let target = OAuthTarget::new(
             profile.route.origin.clone(),
             url.as_str(),

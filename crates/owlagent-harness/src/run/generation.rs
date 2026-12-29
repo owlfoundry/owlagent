@@ -523,27 +523,27 @@ impl RunDriver {
                     )
                 {
                     use owlagent_model::{FallbackPolicy, RecoveryPolicy, SelfHealingPolicy};
-                    self.primary_work.proposal =
-                        if error.rejection == Some(owlagent_model::Rejection::Availability) {
-                            let routes = run
-                                .fallbacks
-                                .iter()
-                                .map(|m| m.profile.route.clone())
-                                .collect::<Vec<_>>();
-                            FallbackPolicy.propose(adapter, &original, &error, &routes)
-                        } else if matches!(
-                            reason,
-                            NewGenerationReason::Trim | NewGenerationReason::ExactRepair
-                        ) {
-                            None
-                        } else {
+                    let routes = run
+                        .fallbacks
+                        .iter()
+                        .map(|m| m.profile.route.clone())
+                        .collect::<Vec<_>>();
+                    self.primary_work.proposal = FallbackPolicy
+                        .propose(adapter, &original, &error, &routes)
+                        .or_else(|| {
+                            if matches!(
+                                reason,
+                                NewGenerationReason::Trim | NewGenerationReason::ExactRepair
+                            ) {
+                                return None;
+                            }
                             SelfHealingPolicy.propose(
                                 adapter,
                                 &original,
                                 &error,
                                 std::slice::from_ref(&model.profile.route),
                             )
-                        };
+                        });
                 }
                 let had_evidence = error.evidence.is_some();
                 let evidence = error.evidence.as_deref();

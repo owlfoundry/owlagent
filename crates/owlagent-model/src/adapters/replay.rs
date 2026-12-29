@@ -49,7 +49,14 @@ impl ReplayAttempt {
                 .run(ticket.recover(&endpoint.target, dispatch.cancel.clone()))
                 .await
                 .map_err(before_send)?
-                .map_err(before_send);
+                .map_err(|failure| {
+                    // This ticket came from a verified HTTP 401. Preserve that refusal
+                    // if reauthorization conclusively needs a new login before any resend.
+                    let cause = (failure.code == "oauth_reauthenticate").then_some(
+                        crate::PrimaryFailureCause::http(401, crate::PrimaryFailureKind::Auth),
+                    );
+                    before_send(failure).with_cause(cause)
+                });
         }
         authorize_headers(endpoint, dispatch, auth, &self.io).await
     }

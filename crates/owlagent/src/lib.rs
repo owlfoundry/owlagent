@@ -91,7 +91,9 @@ pub use owlagent_harness::{
         Environment, EnvironmentBinding, EnvironmentCapability, EnvironmentFileRef,
         EnvironmentMount, EnvironmentSource, FilesystemScope, MountCatalog, MountId, ReadScope,
         Selector,
-        direct_local::{LocalEnvironmentSource, ProtectedFilesGuard, protect_local_files},
+        direct_local::{
+            LocalEnvironmentSource, ProtectedFilesGuard, protect_local_dirs, protect_local_files,
+        },
     },
     tools::{
         BlobBackedExecutionRecordStore, BoundToolset, DefinitionAuthority, ExecutionAction,

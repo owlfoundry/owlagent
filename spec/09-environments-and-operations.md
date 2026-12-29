@@ -242,6 +242,7 @@ A Host calls `protect_local_files` before opening database files and keeps the r
 until its native handles close. Each guard independently registers exact paths across all Direct
 Local mounts in the process, including existing mounts and sidecars created later. Checks match
 resolved names and, on Unix, current device and inode pairs to cover hard links.
+`protect_local_dirs` registers resolved directory trees, including late-created paths and symlinks into them.
 
 Explicit content reads, including streams, single-file search, patches and copy sources, return
 `EnvironmentError::Denied` before opening a protected file. Recursive search skips it. Metadata

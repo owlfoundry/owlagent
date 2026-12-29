@@ -139,6 +139,8 @@ pub struct McpToolPolicy {
     pub read_only_redirects: bool,
     pub grant: Option<String>,
     pub object_fields: Vec<String>,
+    #[cfg(feature = "codeact")]
+    pub codeact: crate::tools::CodeActToolPolicy,
 }
 
 pub enum McpUse<'a> {

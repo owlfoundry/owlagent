@@ -146,6 +146,10 @@ impl super::registration::RegisteredTool {
     }
     #[cfg(feature = "codeact")]
     pub(crate) fn codeact_eligible(&self) -> bool {
+        #[cfg(feature = "mcp")]
+        let inline_mcp = self.mcp().is_some() && self.declaration.release_after.is_none();
+        #[cfg(not(feature = "mcp"))]
+        let inline_mcp = false;
         self.declaration.codeact == crate::capability::codeact::CodeActToolPolicy::Inline
             && !self.declaration.defer
             && self.dependencies.is_none()
@@ -154,7 +158,8 @@ impl super::registration::RegisteredTool {
                 || self.environment_action().is_some()
                 || self.accessibility_facet().is_some()
                 || self.is_browser()
-                || self.is_live_overlay())
+                || self.is_live_overlay()
+                || inline_mcp)
     }
     pub(crate) fn is_browser(&self) -> bool {
         match self.transport() {
