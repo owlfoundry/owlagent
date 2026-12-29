@@ -7,7 +7,7 @@ use anyhow::Result;
 use crossterm::event::{KeyCode as Key, KeyEvent, KeyModifiers as Mod};
 use owlagent_protocol::{
     AcpOptionValue, AgentRuntime, Decision, DisplayWindow, Frame, InteractionAction,
-    InteractionResponse, McpServer, McpTrust, Position, Run, Selectors, Thread,
+    InteractionResponse, McpServer, McpTrust, Position, Run, Selectors, SideEvent, Thread,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -17,6 +17,7 @@ pub struct Index {
     pub threads: Vec<Thread>,
     pub runs: HashMap<String, Run>,
     pub selectors: Selectors,
+    pub unread_inbox: u64,
 }
 #[derive(Default)]
 pub struct View {
@@ -77,6 +78,8 @@ pub struct AppState {
     cache: HashMap<String, View>,
     pub generation: u64,
     pub picker: Option<Picker>,
+    pub side: Option<SidePane>,
+    next_side: u64,
     mcp_servers: Vec<McpServer>,
     pub sidebar: Sidebar,
     pub remote: bool,
@@ -86,6 +89,13 @@ pub struct AppState {
     pub quit_armed: bool,
     pub viewport: Viewport,
 }
+pub struct SidePane {
+    pub request: u64,
+    pub question: String,
+    pub answer: String,
+    pub status: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Sidebar {
     pub hidden: bool,
@@ -134,6 +144,7 @@ pub enum Action {
     Context(u64, u64, Option<u64>),
     Rejected(String, String, String),
     Toast(String),
+    Side(u64, SideEvent),
 }
 pub enum Effect {
     Quit,
@@ -158,6 +169,8 @@ pub enum Effect {
     Cancel(Run),
     Decide(Run, Decision),
     Respond(String, String, InteractionResponse),
+    Side(String, u64, String),
+    Retry(String, String),
 }
 impl AppState {
     pub fn model(&self) -> &str {
@@ -255,6 +268,21 @@ impl AppState {
                 self.quit_armed = false;
             }
             Action::Toast(text) => self.toast = Some(text),
+            Action::Side(request, event) => {
+                if let Some(pane) = self.side.as_mut().filter(|pane| pane.request == request) {
+                    match event {
+                        SideEvent::Text { delta } => {
+                            let room = 128_000usize.saturating_sub(pane.answer.len());
+                            pane.answer.push_str(
+                                &delta[..delta.floor_char_boundary(room.min(delta.len()))],
+                            );
+                        }
+                        SideEvent::Done => pane.status = Some(String::new()),
+                        SideEvent::Cancelled => pane.status = Some("Cancelled".into()),
+                        SideEvent::Failed { message } => pane.status = Some(message),
+                    }
+                }
+            }
             Action::Frame(frame) => self.frame(frame, &mut effects)?,
             Action::Index(index) => self.update_index(index, &mut effects),
             Action::LoadFailed(g, message) if g == self.generation => {
@@ -494,6 +522,7 @@ impl AppState {
                         status,
                         latest_cut_id,
                         approval_revision,
+                        goal: None,
                     };
                     self.index.runs.insert(id, run.clone());
                     self.view
@@ -537,6 +566,7 @@ impl AppState {
         }
         self.sidebar.offset = None;
         self.current = target;
+        self.side = None;
         self.generation += 1;
         self.picker = None;
         out.push(Effect::Focus(self.id().map(str::to_owned)));
@@ -623,7 +653,56 @@ impl AppState {
             ));
         }
     }
+    fn side_key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) -> bool {
+        let ctrl = key.modifiers.contains(Mod::CONTROL);
+        if let Some(pane) = &self.side {
+            if key.code == Key::Esc {
+                self.side = None;
+                return true;
+            }
+            if ctrl && key.code == Key::Char('y') {
+                if !pane.answer.is_empty() {
+                    out.push(Effect::Copy(pane.answer.clone(), "Copied side reply"));
+                }
+                return true;
+            }
+        }
+        if key.code == Key::Enter
+            && key.modifiers.is_empty()
+            && self.picker.as_ref().is_none_or(|p| p.inline)
+            && let Some((command, question)) = self
+                .view
+                .composer
+                .text()
+                .trim()
+                .split_once(char::is_whitespace)
+            && command == "/btw"
+            && !question.trim().is_empty()
+        {
+            let Some(id) = self.id().map(str::to_owned) else {
+                self.toast = Some("Open a Thread before asking a side question".into());
+                return true;
+            };
+            let question = question.trim().to_owned();
+            self.view.composer.take();
+            self.picker = None;
+            self.next_side += 1;
+            self.side = Some(SidePane {
+                request: self.next_side,
+                question: question.clone(),
+                answer: String::new(),
+                status: None,
+            });
+            out.push(Effect::Side(id, self.next_side, question));
+            return true;
+        }
+        false
+    }
+
     fn key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) {
+        if self.side_key(key, out) {
+            return;
+        }
         let ctrl = key.modifiers.contains(Mod::CONTROL);
         if self.picker.as_ref().is_some_and(|p| !p.inline) {
             if ctrl && key.code == Key::Char('c') {
@@ -1052,6 +1131,20 @@ impl AppState {
                     }
                     "agent" => self.open(Kind::Agents, false, out),
                     "mcp" => self.open(Kind::Mcp, false, out),
+                    "btw" => {
+                        self.picker = None;
+                        self.view.composer.take();
+                        self.view.composer.insert("/btw ");
+                    }
+                    "retry" => {
+                        if let Some(thread) = &self.current
+                            && let Some(run) = &thread.retryable_run_id
+                        {
+                            out.push(Effect::Retry(thread.thread_id.clone(), run.clone()));
+                        } else {
+                            self.toast = Some("No pre-dispatch prompt to retry".into());
+                        }
+                    }
                     "env" => self.open(Kind::Environments, false, out),
                     "auth" => self.open(Kind::Accounts, false, out),
                     "fork" | "clear" => {

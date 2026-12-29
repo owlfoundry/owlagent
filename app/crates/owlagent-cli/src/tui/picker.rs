@@ -31,6 +31,8 @@ impl Kind {
 }
 pub const COMMANDS: &[(&str, &str)] = &[
     ("new", "New thread"),
+    ("btw", "Ask a side question"),
+    ("retry", "Retry the last undispatched prompt"),
     ("threads", "Switch thread"),
     ("projects", "Switch project"),
     ("model", "Choose model"),

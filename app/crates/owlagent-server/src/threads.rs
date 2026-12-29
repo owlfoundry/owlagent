@@ -4,6 +4,7 @@ use crate::{
     files,
     http::{ApiError, ApiResult, Shared, fail, require},
     now,
+    thread_bus::{self, Source},
 };
 use anyhow::{Context, Result};
 use axum::{
@@ -14,8 +15,8 @@ use axum::{
     routing::{get, patch, post},
 };
 use owlagent_protocol::{
-    AgentRuntime, Attachment, ConfigPatch, CreateThread, HeadFence, Lookup, MetadataPatch, Thread,
-    ThreadConfig,
+    AgentRuntime, Attachment, ConfigPatch, CoordinationPatch, CreateThread, HeadFence, Lookup,
+    MetadataPatch, Thread, ThreadConfig, ThreadRole,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -25,7 +26,10 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/threads", get(list).post(create))
         .route("/threads/lookup", post(lookup))
-        .route("/threads/{id}", get(get_one).delete(remove))
+        .route(
+            "/threads/{id}",
+            get(get_one).patch(coordination).delete(remove),
+        )
         .route("/threads/{id}/metadata", patch(metadata))
         .route("/threads/{id}/config", patch(config))
         .route("/threads/{id}/clear-context", post(clear))
@@ -39,13 +43,20 @@ pub fn routes() -> Router<Shared> {
 pub fn new_id(kind: &str) -> String {
     format!("{kind}_{}", Uuid::new_v4().simple())
 }
-const SELECT: &str = "SELECT thread_id, title, project_id, metadata_version, config_version,
+pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_version, config_version,
     created_at, archived, starred, selected_cut_id, writer_epoch, agent_id,
     default_model_id, environment_profile_id, browser_bindings_json,
     touched_at, latest_input_excerpt, latest_reply_excerpt, agent_runtime, mcp_servers_json,
-    acp_options_json FROM threads JOIN
+    acp_options_json, role, coordinator_thread_id, auto_followup, history_revision,
+    (SELECT count(*) FROM thread_mailbox WHERE to_thread_id=threads.thread_id AND delivered_at IS NULL),
+    (SELECT CASE WHEN r.status IN ('failed','cancelled') AND r.dispatched=0 AND r.input_json IS NOT NULL
+           AND r.predecessor_cut_id IS threads.selected_cut_id AND r.writer_epoch=threads.writer_epoch
+           AND coalesce(json_extract(r.safe_failure_json,'$.code'), '') NOT IN ('configuration', 'invalid_configuration')
+           THEN r.run_id END FROM runs r WHERE r.thread_id=threads.thread_id ORDER BY r.rowid DESC LIMIT 1),
+    (SELECT goal_json FROM runs r WHERE r.thread_id=threads.thread_id ORDER BY r.rowid DESC LIMIT 1)
+    FROM threads JOIN
     thread_configs USING(thread_id)";
-fn json_field<T: DeserializeOwned>(
+pub(crate) fn json_field<T: DeserializeOwned>(
     r: &rusqlite::Row,
     index: usize,
     default: &str,
@@ -63,7 +74,7 @@ const fn runtime_name(runtime: AgentRuntime) -> &'static str {
     }
 }
 
-fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
+pub(crate) fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
     Ok(Thread {
         thread_id: r.get(0)?,
         title: r.get(1)?,
@@ -91,6 +102,18 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         touched_at: r.get(14)?,
         latest_input_excerpt: r.get(15)?,
         latest_reply_excerpt: r.get(16)?,
+        role: match r.get::<_, String>(20)?.as_str() {
+            "coordinator" => ThreadRole::Coordinator,
+            "worker" => ThreadRole::Worker,
+            "async_child" => ThreadRole::AsyncChild,
+            _ => ThreadRole::Ordinary,
+        },
+        coordinator_thread_id: r.get(21)?,
+        auto_followup: r.get(22)?,
+        history_revision: r.get(23)?,
+        pending_mailbox_count: r.get(24)?,
+        retryable_run_id: r.get(25)?,
+        goal: json_field(r, 26, "null")?,
     })
 }
 pub fn find(c: &Connection, id: &str) -> Result<Thread> {
@@ -220,49 +243,155 @@ async fn create(
     State(app): State<Shared>,
     Json(input): Json<CreateThread>,
 ) -> ApiResult<(Code, Json<Thread>)> {
+    let (thread, _) = create_root(&app, input, None).await?;
+    Ok((Code::CREATED, Json(thread)))
+}
+
+pub(crate) struct Spawn {
+    pub source: Source,
+    pub worker: bool,
+    pub agent: Option<String>,
+    pub task: Option<String>,
+}
+
+pub(crate) async fn create_root(
+    app: &Shared,
+    input: CreateThread,
+    spawn: Option<Spawn>,
+) -> Result<(Thread, Option<String>)> {
     let snapshot = app.config.borrow().resolved.clone();
-    let cfg = &snapshot.root;
-    let project_id = input.project_id.or_else(|| cfg.defaults.project.clone());
-    let project = project_id
-        .as_ref()
-        .map(|id| {
-            cfg.projects
-                .get(id)
-                .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))
-        })
-        .transpose()?;
-    let agent = project
-        .and_then(|p| p.agent.as_ref())
-        .unwrap_or(&cfg.defaults.agent)
-        .clone();
-    let runtime = runtime_name(cfg.agents[&agent].runtime());
-    let model = project.and_then(|p| p.model.clone());
-    let environment = project
-        .and_then(|p| p.environment_profile.as_ref())
-        .unwrap_or(&cfg.defaults.environment_profile)
-        .clone();
-    let t = app
+    let (thread, message) = app
         .db
         .write(move |tx| {
+            let cfg = &snapshot.root;
+            let project_id = if let Some(spawn) = &spawn {
+                let owner = spawn.source.authorize(tx)?;
+                require(
+                    owner.role == ThreadRole::Coordinator && !owner.archived,
+                    Code::FORBIDDEN,
+                )?;
+                Some(owner.project_id.ok_or_else(|| fail(Code::CONFLICT))?)
+            } else {
+                input.project_id.or_else(|| cfg.defaults.project.clone())
+            };
+            let project = project_id
+                .as_ref()
+                .map(|id| {
+                    cfg.projects
+                        .get(id)
+                        .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))
+                })
+                .transpose()?;
+            let agent = spawn
+                .as_ref()
+                .and_then(|spawn| spawn.agent.as_ref())
+                .or_else(|| project.and_then(|p| p.agent.as_ref()))
+                .unwrap_or(&cfg.defaults.agent);
+            let runtime = runtime_name(
+                cfg.agents
+                    .get(agent)
+                    .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?
+                    .runtime(),
+            );
+            let model = project.and_then(|p| p.model.clone());
+            let environment = project
+                .and_then(|p| p.environment_profile.as_ref())
+                .unwrap_or(&cfg.defaults.environment_profile);
             let id = new_id("thread");
+            let owner = spawn.as_ref().filter(|s| s.worker).map(|s| &s.source);
             tx.execute(
                 "INSERT INTO threads(thread_id, lineage_id, kind, title, created_at,
-                 updated_at, activity_at, touched_at)
-                 VALUES(?1, ?2, 'root', ?3, ?4, ?4, ?4, ?4)",
-                params![id, new_id("lineage"), input.title, now()?],
+             updated_at, activity_at, touched_at, role, coordinator_thread_id)
+             VALUES(?1, ?2, 'root', ?3, ?4, ?4, ?4, ?4, ?5, ?6)",
+                params![
+                    id,
+                    new_id("lineage"),
+                    input.title,
+                    now()?,
+                    if owner.is_some() {
+                        "worker"
+                    } else {
+                        "ordinary"
+                    },
+                    owner.map(|s| &s.thread)
+                ],
             )?;
             tx.execute(
                 "INSERT INTO thread_configs(thread_id, project_id, agent_runtime, agent_id,
-                 environment_profile_id, default_model_id)
-                 VALUES(?, ?, ?, ?, ?, ?)",
+             environment_profile_id, default_model_id) VALUES(?, ?, ?, ?, ?, ?)",
                 params![id, project_id, runtime, agent, environment, model],
+            )?;
+            // An independent chat's first prompt has neutral attribution.
+            let message = spawn
+                .as_ref()
+                .and_then(|s| s.task.as_deref())
+                .map(|task| thread_bus::insert(tx, &id, owner, "task", task))
+                .transpose()?;
+            Ok((find(tx, &id)?, message))
+        })
+        .await?;
+    app.hub.invalidate("thread", &thread.thread_id);
+    Ok((thread, message))
+}
+
+async fn coordination(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(patch): Json<CoordinationPatch>,
+) -> ApiResult<Json<Thread>> {
+    let _gate = app.thread_bus.lock(&id).await;
+    let thread = app
+        .db
+        .write(move |tx| {
+            require_root(tx, &id)?;
+            let thread = find(tx, &id)?;
+            if let Some(role) = patch.role {
+                require(
+                    matches!(role, ThreadRole::Ordinary | ThreadRole::Coordinator),
+                    Code::BAD_REQUEST,
+                )?;
+                require(
+                    matches!(thread.role, ThreadRole::Ordinary | ThreadRole::Coordinator),
+                    Code::CONFLICT,
+                )?;
+                if role != thread.role {
+                    idle(tx, &id)?;
+                    if role == ThreadRole::Coordinator {
+                        require(
+                            thread.project_id.is_some() && !thread.archived,
+                            Code::CONFLICT,
+                        )?;
+                    } else {
+                        require(!active_workers(tx, &id)?, Code::CONFLICT)?;
+                    }
+                }
+            }
+            tx.execute(
+                "UPDATE threads SET role=coalesce(?,role), auto_followup=coalesce(?,auto_followup),
+                    metadata_version=metadata_version+1, updated_at=? WHERE thread_id=?",
+                params![
+                    patch.role.map(ThreadRole::as_str),
+                    patch.auto_followup,
+                    now()?,
+                    id
+                ],
             )?;
             find(tx, &id)
         })
         .await?;
-    app.hub.invalidate("thread", &t.thread_id);
-    Ok((Code::CREATED, Json(t)))
+    app.hub.invalidate("thread", &thread.thread_id);
+    Ok(Json(thread))
 }
+
+pub(crate) fn active_workers(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM threads t JOIN runs r USING(thread_id)
+        WHERE t.coordinator_thread_id=? AND t.role='worker' AND r.ended_at IS NULL)",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
 async fn metadata(
     State(app): State<Shared>,
     Path(id): Path<String>,
@@ -429,7 +558,8 @@ async fn remove(
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             require(
                 tx.execute(
-                    "DELETE FROM threads WHERE thread_id=? AND metadata_version=? AND kind='root'",
+                    "DELETE FROM threads WHERE thread_id=?1 AND metadata_version=?2 AND kind='root'
+                    AND NOT EXISTS (SELECT 1 FROM threads w WHERE w.coordinator_thread_id=?1)",
                     params![key, v.expected_metadata_version],
                 )? == 1,
                 Code::CONFLICT,
@@ -475,7 +605,7 @@ async fn clear(
                 "UPDATE threads
                  SET selected_cut_id=NULL, selected_checkpoint_digest=NULL,
                  selected_state_pin_id=NULL, lineage_id=?, writer_epoch=writer_epoch+1,
-                 base_revision=0, updated_at=?
+                 base_revision=0, history_revision=history_revision+1, updated_at=?
                  WHERE thread_id=?",
                 params![new_id("lineage"), now()?, id],
             )?;

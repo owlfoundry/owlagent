@@ -34,6 +34,14 @@ The [migration directory](../crates/owlagent-server/migrations) groups the basel
 
 Private checkpoint payloads live under `blobs/` in the SDK state store. Objects, memory, Thread files and content-addressed snapshots have separate namespaces. Direct Local protects `auth/`, `blobs/`, `memory/`, `objects/`, `cas/` and `threads/` recursively, including later files. It also protects `state.db`, its WAL, SHM and journal names, and `runtime.json` as files. Shell execution remains a separate authority.
 
+### Collaboration state
+
+A root Thread has an `ordinary`, `coordinator`, or `worker` role. `async_child` is reserved for child executions. A Worker has one Coordinator owner. Worker ownership does not replace the Thread's Project or lineage. Configuration can enable Inbox reminders globally (`capabilities.inbox`) and override them per Agent.
+
+SQLite owns Thread roles, ownership, `auto_followup`, `history_revision`, resource links and Inbox items. Links describe a Host path or HTTP(S) URL without granting access. An Inbox tool call has one durable item per `(thread_id, run_id, tool_call_id)`; read state belongs to the item. SQLite also owns `thread_mailbox`, including sender and delivery Run IDs and delivery time. An undelivered item remains visible through the Thread's pending count. A consolidated admission claims its rows in the same transaction as Run creation. Native steering records delivery with the accepted steering receipt.
+
+A Run retains its authored input before dispatch. The daemon records `dispatched` immediately before its first provider or peer dispatch. The latest eligible failed or cancelled Run can be submitted again at the same Thread head. A Goal's objective, iteration, status and recovery audit flag live on the Run that owns them. Public Run IDs are also the durable references used by collaboration and recovery.
+
 ## Migration history
 
 Name each migration `YYYYMMDDHHMMSS_<snake_case>.sql` in UTC. `app/scripts/new_migration.py <name>` creates a new file after the current tip. Use LF line endings. The server build discovers the files, validates strictly increasing calendar timestamps and embeds the SQL and lowercase SHA-256 of the raw bytes. The migrator owns `schema_migrations(version, name, checksum, applied_at)`.

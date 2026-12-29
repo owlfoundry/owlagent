@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use owlagent_client::{Client, RealtimeSession};
 use owlagent_protocol::{
     AcpOptionValue, AcpOptionsUpdate, Approval, ConfigPatch, CreateThread, Frame, McpTrust,
-    McpTrustRequest,
+    McpTrustRequest, SideEvent,
 };
 use picker::{Entry, Kind};
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Position};
@@ -139,12 +139,17 @@ pub async fn launch(
 }
 
 async fn index(client: &Client) -> Result<Index> {
-    let (threads, runs, selectors) =
-        tokio::try_join!(client.threads(), client.active_runs(), client.selectors())?;
+    let (threads, runs, selectors, inbox) = tokio::try_join!(
+        client.threads(),
+        client.active_runs(),
+        client.selectors(),
+        client.inbox(Some(0))
+    )?;
     Ok(Index {
         threads,
         runs: runs.into_iter().map(|r| (r.thread_id.clone(), r)).collect(),
         selectors,
+        unread_inbox: inbox.unread_count,
     })
 }
 fn input(event: Event, app: &AppState) -> Option<Action> {
@@ -199,6 +204,7 @@ async fn run(
     let mut input_stream = EventStream::new();
     let mut reconnecting = ws.reconnecting();
     let mut jobs = JoinSet::<Result<Action>>::new();
+    let (side_send, mut side_receive) = tokio::sync::mpsc::channel(32);
     let mut refresh = None;
     let mut dirty = false;
     let mut expires = Instant::now();
@@ -213,6 +219,7 @@ async fn run(
                 let Some(action)=input(event,app)else{continue;};action
             }
             frame=ws.recv_terminal()=>Action::Frame(frame?),
+            Some((request,event))=side_receive.recv()=>Action::Side(request,event),
             Ok(())=reconnecting.changed()=>{
                 app.reconnecting = *reconnecting.borrow_and_update();
                 continue;
@@ -242,6 +249,22 @@ async fn run(
                 Effect::Copy(text, notice) => {
                     copy(&text)?;
                     app.toast = Some(notice.into());
+                }
+                Effect::Side(id, request, question) => {
+                    let client = client.clone();
+                    let send = side_send.clone();
+                    jobs.spawn(async move {
+                        if let Err(error) = side_turn(&client, &id, question, request, &send).await
+                        {
+                            return Ok(Action::Side(
+                                request,
+                                SideEvent::Failed {
+                                    message: error.to_string(),
+                                },
+                            ));
+                        }
+                        Ok(Action::Tick)
+                    });
                 }
                 Effect::Webui if app.remote => app.toast = Some("Local daemon only".into()),
                 _ => {
@@ -426,9 +449,35 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
             client.approve(&run, &approval).await?;
             Action::Toast("Resolved".into())
         }
+        Effect::Retry(id, old) => {
+            let run = client.retry_run(&id, &old).await?;
+            Action::Sent(id, Some(run))
+        }
         Effect::Webui => open_webui(&client).await?,
-        Effect::Quit | Effect::Copy(..) | Effect::Refresh | Effect::Focus(_) => unreachable!(),
+        Effect::Quit | Effect::Copy(..) | Effect::Refresh | Effect::Focus(_) | Effect::Side(..) => {
+            unreachable!()
+        }
     })
+}
+
+async fn side_turn(
+    client: &Client,
+    id: &str,
+    question: String,
+    request: u64,
+    send: &tokio::sync::mpsc::Sender<(u64, SideEvent)>,
+) -> Result<()> {
+    let stream = client.side(id, question).await?;
+    tokio::pin!(stream);
+    while let Some(event) = stream.next().await {
+        let event = event?;
+        let finished = !matches!(event, SideEvent::Text { .. });
+        send.send((request, event)).await?;
+        if finished {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("Side stream closed before it finished")
 }
 
 async fn open_webui(client: &Client) -> Result<Action> {

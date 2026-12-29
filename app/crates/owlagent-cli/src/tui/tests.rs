@@ -16,6 +16,7 @@ fn run(id: &str, status: &str) -> Run {
         status: status.into(),
         approval_revision: 7,
         latest_cut_id: Some("cut".into()),
+        goal: None,
     }
 }
 fn sample() -> AppState {
@@ -77,6 +78,8 @@ fn display(app: &mut AppState, prompt: &str) {
         .log
         .install(
             DisplayWindow {
+                history_revision: 0,
+                turns: vec![],
                 context_percent: Some(18),
                 before: None,
                 runs: vec![DisplayHead {
@@ -165,6 +168,21 @@ fn rendered_viewports() {
                 && expanded.contains("• Both")
                 && expanded.contains("four tests")
         );
+        app.index.unread_inbox = 3;
+        app.reduce(Action::Paste("/btw what changed?".into()))
+            .unwrap();
+        let effects = app.reduce(Action::Key(Key::Enter.into())).unwrap();
+        let [Effect::Side(_, request, _)] = effects.as_slice() else {
+            panic!("expected side prompt")
+        };
+        app.reduce(Action::Side(*request, owlagent_protocol::SideEvent::Text {
+            delta: "The client now resumes the daemon connection and fetches the current Thread state.".into(),
+        })).unwrap();
+        app.reduce(Action::Side(*request, owlagent_protocol::SideEvent::Done))
+            .unwrap();
+        let side = draw(&mut app, "Side chat · unread Inbox");
+        assert!(side.contains("Inbox 3") && side.contains("The client now resumes"));
+        app.reduce(Action::Key(Key::Esc.into())).unwrap();
         approval(&mut app);
         let dock = draw(&mut app, "Approval · another thread waiting");
         assert!(
@@ -265,6 +283,8 @@ fn display_cutover_ignores_overlap_and_applies_the_suffix_once() {
     app.reduce(Action::Loaded(
         app.generation,
         DisplayWindow {
+            history_revision: 0,
+            turns: vec![],
             context_percent: None,
             before: None,
             runs: vec![DisplayHead {
@@ -527,6 +547,8 @@ fn expanded_tool_output_is_bounded_and_footer_prioritizes_connection_state() {
         .log
         .install(
             DisplayWindow {
+                history_revision: 0,
+                turns: vec![],
                 context_percent: None,
                 before: None,
                 runs: vec![DisplayHead {
@@ -581,7 +603,8 @@ fn mcp_elicitation_keeps_the_ordinary_draft_and_submits_the_exact_request() {
     app.reduce(Action::Paste("Existing draft".into())).unwrap();
     app.reduce(Action::Frame(Frame::ApprovalState {
         channel: "focus".into(), run_id: "run-one".into(), status: "running".into(),
-        latest_cut_id: None, approval_revision: 0, pending_approvals: vec![],
+        latest_cut_id: None,
+        approval_revision: 0, pending_approvals: vec![],
         pending_interactions: vec![json!({"interaction_id":"interaction-original","message":"Choose a region","server_id":"fixture","prompt":{"kind":"form","schema":{"type":"object","properties":{"region":{"type":"string"}}}}})],
     })).unwrap();
     assert!(
@@ -639,4 +662,37 @@ fn question_and_acp_permission_docks_render_and_submit_distinct_decisions() {
     assert!(
         matches!(&app.reduce(key('y')).unwrap()[..], [Effect::Decide(run, Decision::Approve)] if run.approval_revision == 8)
     );
+}
+
+#[test]
+fn side_question_routes_separately_and_inbox_count_renders() {
+    let mut app = sample();
+    app.index.unread_inbox = 3;
+    assert!(screen(&mut app, 110, 28).contains("Inbox 3"));
+    app.reduce(Action::Paste("/btw what changed?".into()))
+        .unwrap();
+    let effects = app
+        .reduce(Action::Key(KeyEvent::new(Key::Enter, Mod::NONE)))
+        .unwrap();
+    let [Effect::Side(thread, request, question)] = effects.as_slice() else {
+        panic!("expected one side request")
+    };
+    assert_eq!(thread, "one");
+    assert_eq!(question, "what changed?");
+    app.reduce(Action::Side(
+        *request,
+        owlagent_protocol::SideEvent::Text {
+            delta: "Only the fixture".into(),
+        },
+    ))
+    .unwrap();
+    assert!(screen(&mut app, 110, 28).contains("Only the fixture"));
+    let copied = app
+        .reduce(Action::Key(KeyEvent::new(Key::Char('y'), Mod::CONTROL)))
+        .unwrap();
+    assert!(matches!(copied.as_slice(), [Effect::Copy(answer, _)] if answer == "Only the fixture"));
+    app.reduce(Action::Key(KeyEvent::new(Key::Esc, Mod::NONE)))
+        .unwrap();
+    assert!(app.side.is_none());
+    assert_eq!(app.view.composer.text(), "");
 }

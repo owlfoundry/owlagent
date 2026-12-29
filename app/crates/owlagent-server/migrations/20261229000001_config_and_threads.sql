@@ -12,6 +12,10 @@ CREATE TABLE threads (
     lineage_id TEXT NOT NULL,
     parent_thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('root', 'async_child', 'computer')),
+    role TEXT NOT NULL DEFAULT 'ordinary' CHECK (role IN ('ordinary', 'coordinator', 'worker', 'async_child')),
+    coordinator_thread_id TEXT REFERENCES threads(thread_id) ON DELETE SET NULL,
+    auto_followup INTEGER NOT NULL DEFAULT 1,
+    history_revision INTEGER NOT NULL DEFAULT 0,
     metadata_version INTEGER NOT NULL DEFAULT 1,
     title TEXT,
     archived INTEGER NOT NULL DEFAULT 0,
@@ -74,3 +78,30 @@ CREATE TABLE composer_drafts (
     unsent_since TEXT,
     updated_at TEXT NOT NULL
 );
+
+CREATE INDEX idx_threads_coordinator ON threads(coordinator_thread_id) WHERE coordinator_thread_id IS NOT NULL;
+
+CREATE TABLE thread_links (
+    link_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('worktree', 'url')),
+    target TEXT NOT NULL,
+    label TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (thread_id, kind, target)
+);
+
+CREATE TABLE inbox_items (
+    item_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    project_id TEXT,
+    run_id TEXT,
+    tool_call_id TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('result', 'milestone', 'needs_human')),
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    read_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (thread_id, run_id, tool_call_id)
+);
+CREATE INDEX idx_inbox_unread ON inbox_items(created_at DESC) WHERE read_at IS NULL;

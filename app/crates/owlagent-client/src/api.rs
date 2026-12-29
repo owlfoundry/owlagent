@@ -315,3 +315,113 @@ impl Client {
         Ok(url.into())
     }
 }
+
+#[allow(
+    clippy::missing_errors_doc,
+    reason = "uses the common request and decoding error contract"
+)]
+impl Client {
+    pub async fn coordination(
+        &self,
+        id: &str,
+        patch: &owlagent_protocol::CoordinationPatch,
+    ) -> Result<Thread> {
+        read(self.endpoint(Method::PATCH, &["threads", id])?.json(patch)).await
+    }
+    pub async fn drain_mailbox(&self, id: &str) -> Result<owlagent_protocol::MailboxDelivery> {
+        read(self.endpoint(Method::POST, &["threads", id, "mailbox", "drain"])?).await
+    }
+    pub async fn retry_run(&self, id: &str, run: &str) -> Result<Run> {
+        read(self.endpoint(Method::POST, &["threads", id, "runs", run, "retry"])?).await
+    }
+    pub async fn inbox(&self, limit: Option<u16>) -> Result<owlagent_protocol::Inbox> {
+        read(
+            self.endpoint(Method::GET, &["inbox"])?
+                .query(&[("limit", limit)]),
+        )
+        .await
+    }
+    pub async fn read_inbox_item(&self, item: &str) -> Result<()> {
+        submit(self.endpoint(Method::POST, &["inbox", item, "read"])?).await
+    }
+    pub async fn read_all_inbox(&self) -> Result<()> {
+        submit(self.endpoint(Method::POST, &["inbox", "read-all"])?).await
+    }
+    pub async fn post_inbox(
+        &self,
+        id: &str,
+        entry: &owlagent_protocol::PostInbox,
+    ) -> Result<owlagent_protocol::InboxItem> {
+        read(
+            self.endpoint(Method::POST, &["threads", id, "inbox"])?
+                .json(entry),
+        )
+        .await
+    }
+    pub async fn thread_links(&self, id: &str) -> Result<Vec<owlagent_protocol::ThreadLink>> {
+        read(self.endpoint(Method::GET, &["threads", id, "links"])?).await
+    }
+    pub async fn link_thread_resource(
+        &self,
+        id: &str,
+        resource: &owlagent_protocol::LinkResource,
+    ) -> Result<owlagent_protocol::ThreadLink> {
+        read(
+            self.endpoint(Method::POST, &["threads", id, "links"])?
+                .json(resource),
+        )
+        .await
+    }
+    pub async fn unlink_thread_resource(
+        &self,
+        id: &str,
+        resource: &owlagent_protocol::LinkResource,
+    ) -> Result<()> {
+        submit(
+            self.endpoint(Method::DELETE, &["threads", id, "links"])?
+                .json(resource),
+        )
+        .await
+    }
+    pub async fn cancel_side(&self, id: &str) -> Result<()> {
+        submit(self.endpoint(Method::POST, &["threads", id, "side", "cancel"])?).await
+    }
+    pub async fn delete_side(&self, id: &str) -> Result<()> {
+        submit(self.endpoint(Method::DELETE, &["threads", id, "side"])?).await
+    }
+    pub async fn side(
+        &self,
+        id: &str,
+        question: String,
+    ) -> Result<impl futures_util::Stream<Item = Result<owlagent_protocol::SideEvent>> + use<>>
+    {
+        use futures_util::StreamExt;
+        let body = self
+            .endpoint(Method::POST, &["threads", id, "side"])?
+            .timeout(std::time::Duration::from_mins(6))
+            .json(&owlagent_protocol::SidePrompt { question })
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes_stream();
+        Ok(futures_util::stream::try_unfold(
+            (Box::pin(body), Vec::<u8>::new()),
+            |(mut body, mut buffer)| async move {
+                loop {
+                    while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+                        let line: Vec<_> = buffer.drain(..=end).collect();
+                        if let Some(data) = line.strip_prefix(b"data:") {
+                            return Ok(Some((serde_json::from_slice(data)?, (body, buffer))));
+                        }
+                    }
+                    ensure!(buffer.len() <= 128 * 1024, "side event exceeds size bound");
+                    let Some(chunk) = body.next().await else {
+                        ensure!(buffer.is_empty(), "truncated side event");
+                        return Ok(None);
+                    };
+                    buffer.extend_from_slice(&chunk?);
+                }
+            },
+        ))
+    }
+}

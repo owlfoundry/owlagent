@@ -83,6 +83,7 @@ pub fn protect(root: &Path) -> io::Result<[ProtectedFilesGuard; 2]> {
         "state.db-shm",
         "state.db-journal",
         "runtime.json",
+        "planned-restart",
     ]
     .map(|name| root.join(name));
     let dirs = ["auth", "blobs", "memory", "objects", "cas", "threads"].map(|name| root.join(name));

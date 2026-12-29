@@ -52,7 +52,7 @@ pub struct DiscoveredModel {
     pub display_name: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DisplayHead {
     pub run_id: String,
     pub run_ordinal: u64,
@@ -63,14 +63,25 @@ pub struct DisplayHead {
     pub items: Vec<Value>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+pub struct TurnAnchor {
+    pub run_id: String,
+    pub ordinal: u64,
+    pub input_excerpt: String,
+}
+
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DisplayWindow {
+    #[serde(default)]
+    pub history_revision: u64,
+    #[serde(default)]
+    pub turns: Vec<TurnAnchor>,
     pub context_percent: Option<u64>,
     pub runs: Vec<DisplayHead>,
     pub before: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DisplayPage {
     pub page_index: usize,
     pub first_ordinal: u64,

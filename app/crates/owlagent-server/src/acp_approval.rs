@@ -227,7 +227,7 @@ impl AcpApprovalBroker {
                  AND approval_revision=? AND ended_at IS NULL",
                 params![run,thread,epoch,revision],
             )? == 1, Code::CONFLICT)?;
-            Ok(Run { run_id: run, thread_id: thread, approval_revision: revision, latest_cut_id: None, status: "running".into() })
+            Ok(Run { run_id: run, thread_id: thread, approval_revision: revision, latest_cut_id: None, goal: None, status: "running".into() })
         }, move |run| {
             hub.invalidate("run", &run.thread_id);
             hub.focus(&run.thread_id, json!({"op":"focus.approval_state","run_id":run.run_id, "status":run.status,

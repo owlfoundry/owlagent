@@ -6,7 +6,7 @@ mod auth;
 mod tui;
 mod turn;
 use owlagent_client::{Client, Local};
-use owlagent_protocol::CreateThread;
+use owlagent_protocol::{CoordinationPatch, CreateThread, ThreadRole};
 use owlagent_server::{Options, codeact::WorkerCommand};
 use std::{
     env,
@@ -46,6 +46,11 @@ enum Command {
         prompt: String,
         #[arg(long)]
         json: bool,
+        /// Start a Goal that continues on the daemon after this Run.
+        #[arg(long)]
+        goal: bool,
+        #[arg(long, requires = "goal")]
+        max_iterations: Option<u32>,
     },
     #[command(subcommand)]
     Auth(auth::Auth),
@@ -75,6 +80,8 @@ enum Command {
     Daemon(Daemon),
     #[command(subcommand)]
     Threads(Threads),
+    #[command(subcommand)]
+    Inbox(Inbox),
 }
 
 #[derive(Subcommand)]
@@ -127,7 +134,34 @@ enum Envd {
     Check,
 }
 #[derive(Subcommand)]
+enum Inbox {
+    List,
+    Read { item: String },
+    ReadAll,
+}
+
+#[derive(clap::ValueEnum, Clone)]
+enum Role {
+    Ordinary,
+    Coordinator,
+}
+
+#[derive(Subcommand)]
 enum Threads {
+    Drain {
+        id: String,
+    },
+    Retry {
+        id: String,
+        run_id: String,
+    },
+    Coordinate {
+        id: String,
+        #[arg(long)]
+        role: Option<Role>,
+        #[arg(long)]
+        auto_followup: Option<bool>,
+    },
     Delete {
         id: String,
     },
@@ -301,7 +335,46 @@ async fn dispatch(
         return tui::launch(client, thread, project, remote).await;
     };
     match command {
-        Command::Run { prompt, json } => turn::run(&client, thread, project, prompt, json).await?,
+        Command::Run {
+            prompt,
+            json,
+            goal,
+            max_iterations,
+        } => {
+            let mut input = turn::prompt(prompt);
+            input.mode = goal.then(|| "goal".into());
+            input.max_iterations = max_iterations;
+            turn::run(&client, thread, project, input, json).await?;
+        }
+        Command::Inbox(Inbox::List) => print_json(&client.inbox(None).await?)?,
+        Command::Inbox(Inbox::Read { item }) => client.read_inbox_item(&item).await?,
+        Command::Inbox(Inbox::ReadAll) => client.read_all_inbox().await?,
+        Command::Threads(Threads::Drain { id }) => print_json(&client.drain_mailbox(&id).await?)?,
+        Command::Threads(Threads::Retry { id, run_id }) => {
+            print_json(&client.retry_run(&id, &run_id).await?)?;
+        }
+        Command::Threads(Threads::Coordinate {
+            id,
+            role,
+            auto_followup,
+        }) => {
+            let role = role.map(|role| match role {
+                Role::Ordinary => ThreadRole::Ordinary,
+                Role::Coordinator => ThreadRole::Coordinator,
+            });
+            print_json(
+                &client
+                    .coordination(
+                        &id,
+                        &CoordinationPatch {
+                            role,
+                            auto_followup,
+                        },
+                    )
+                    .await?,
+            )?;
+        }
+
         Command::Auth(auth) => auth::execute(&client, auth, remote).await?,
         Command::Agents(Agents::List) => print_json(&client.selectors().await?.agents)?,
         Command::Agents(Agents::Probe { id }) => print_json(&client.probe_agent(&id).await?)?,
@@ -365,7 +438,7 @@ async fn dispatch(
             if client.status.bind_mode == owlagent_protocol::BindMode::Server {
                 bail!("foreground server restart is operator-owned")
             }
-            local.stop(&client).await?;
+            local.prepare_restart(&client).await?;
             println!(
                 "{}",
                 serde_json::to_string(&local.attach(true).await?.status)?

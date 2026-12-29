@@ -795,3 +795,5 @@ async fn async_question_can_only_be_answered_by_its_thread_after_restart() {
     assert_eq!(response["status"], "succeeded");
     server.stop().await;
 }
+
+mod coordination;

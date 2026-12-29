@@ -434,6 +434,7 @@ pub struct CapabilitiesConfig {
     pub codeact: bool,
     pub documents: bool,
     pub user_interaction: bool,
+    pub inbox: bool,
     pub detect_loops: bool,
 }
 
@@ -454,6 +455,7 @@ impl Default for CapabilitiesConfig {
             codeact: true,
             documents: true,
             user_interaction: true,
+            inbox: true,
             detect_loops: true,
         }
     }
@@ -476,6 +478,7 @@ pub struct AgentCapabilitiesPatch {
     pub codeact: Option<bool>,
     pub documents: Option<bool>,
     pub user_interaction: Option<bool>,
+    pub inbox: Option<bool>,
     pub detect_loops: Option<bool>,
 }
 

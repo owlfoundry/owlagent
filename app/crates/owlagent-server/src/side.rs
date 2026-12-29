@@ -1,0 +1,428 @@
+//! Disposable side turns; no Run admission, checkpoint publisher, or Host tools.
+use crate::{
+    acp, checkpoint,
+    config::Config,
+    display,
+    http::{ApiResult, Shared, fail, require},
+    runs, threads,
+};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode as Code,
+    response::sse::{Event, Sse},
+    routing::post,
+};
+use futures_util::{StreamExt, stream::Stream};
+use owlagent::{
+    Agent, Content, HistoryScope, LineageId, RunAuthority, RunBindings, RunEvent, RunId,
+    RunIdentity, RunInput, RunResultView, ThreadId,
+    core::{Message, RequestPart, ResponsePart},
+    harness::run::RunObservation,
+};
+use owlagent_protocol::{AgentRuntime, SideEvent, SidePrompt, Thread};
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{sync::mpsc, time::Instant};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+
+const IDLE: Duration = Duration::from_mins(30);
+const HISTORY_BYTES: usize = 16_384;
+const SIDE_TURNS: usize = 12;
+pub const SIDE_BOUNDARY: &str = "You are answering a private side question. Use saved conversation only as background. Answer briefly. Do not perform actions, use tools, modify files or continue the main task.";
+
+#[derive(Default)]
+pub struct SideSessionManager(Mutex<HashMap<String, Session>>);
+
+struct Session {
+    revision: u64,
+    config_version: i64,
+    generation: Option<String>,
+    last: Instant,
+    turns: Vec<(String, String)>,
+    peer: Option<acp::SidePeer>,
+    active: Option<Arc<CancellationToken>>,
+}
+
+struct Admission {
+    turns: Vec<(String, String)>,
+    peer: Option<acp::SidePeer>,
+    token: Arc<CancellationToken>,
+}
+
+impl SideSessionManager {
+    fn begin(
+        &self,
+        thread: &Thread,
+        snapshot: &Config,
+        stop: &CancellationToken,
+    ) -> Result<Admission> {
+        let mut sessions = self.0.lock().unwrap();
+        let now = Instant::now();
+        sessions.retain(|_, session| {
+            session.active.is_some() || now.duration_since(session.last) < IDLE
+        });
+        let key = &thread.thread_id;
+        let current = sessions.get(key);
+        require(current.is_none_or(|s| s.active.is_none()), Code::CONFLICT)?;
+        if current.is_some_and(|s| {
+            s.revision != thread.history_revision
+                || s.config_version != thread.config_version
+                || s.generation != snapshot.status.generation
+        }) {
+            sessions.remove(key);
+        }
+        let session = sessions.entry(key.clone()).or_insert_with(|| Session {
+            revision: thread.history_revision,
+            config_version: thread.config_version,
+            generation: snapshot.status.generation.clone(),
+            last: now,
+            turns: vec![],
+            peer: None,
+            active: None,
+        });
+        let cancel = Arc::new(stop.child_token());
+        session.active = Some(cancel.clone());
+        Ok(Admission {
+            turns: session.turns.clone(),
+            peer: session.peer.take(),
+            token: cancel,
+        })
+    }
+
+    fn finish(
+        &self,
+        id: &str,
+        token: &Arc<CancellationToken>,
+        turn: Option<(String, String)>,
+        peer: Option<acp::SidePeer>,
+    ) -> Option<Instant> {
+        let mut sessions = self.0.lock().unwrap();
+        let session = sessions.get_mut(id)?;
+        if !Arc::ptr_eq(session.active.as_ref()?, token) {
+            return None;
+        }
+        session.active = None;
+        session.last = Instant::now();
+        if let Some(turn) = turn {
+            session.turns.push(turn);
+            if session.turns.len() > SIDE_TURNS {
+                session.turns.remove(0);
+            }
+        }
+        session.peer = peer;
+        Some(session.last)
+    }
+
+    fn cancel(&self, id: &str, remove: bool) {
+        let mut sessions = self.0.lock().unwrap();
+        if let Some(cancel) = sessions.get(id).and_then(|entry| entry.active.as_ref()) {
+            cancel.cancel();
+        }
+        if remove {
+            sessions.remove(id);
+        }
+    }
+
+    fn expire(&self, id: &str, last: Instant) {
+        let mut sessions = self.0.lock().unwrap();
+        if sessions
+            .get(id)
+            .is_some_and(|s| s.active.is_none() && s.last == last)
+        {
+            sessions.remove(id);
+        }
+    }
+}
+
+pub fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/threads/{id}/side", post(ask).delete(drop_session))
+        .route("/threads/{id}/side/cancel", post(cancel))
+}
+
+async fn ask(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(prompt): Json<SidePrompt>,
+) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    require(
+        !prompt.question.trim().is_empty() && prompt.question.len() <= 8192,
+        Code::BAD_REQUEST,
+    )?;
+    let key = id.clone();
+    let thread = app
+        .db
+        .read(move |db| {
+            threads::require_root(db, &key)?;
+            threads::find(db, &key)
+        })
+        .await?;
+    let snapshot = app.config.borrow().clone();
+    let Admission { turns, peer, token } = app.side.begin(&thread, &snapshot, &app.stop)?;
+    let (send, receive) = mpsc::channel(32);
+    let state = app.clone();
+    app.tasks.spawn(async move {
+        let mut peer = peer;
+        let question = prompt.question;
+        let answer = tokio::select! {
+            biased;
+            () = token.cancelled() => None,
+            () = send.closed() => { token.cancel(); None },
+            result = drive(&state, &thread, &snapshot, &question, &turns, &mut peer, &token, &send) => Some(result),
+        };
+        let (event, turn) = match answer {
+            Some(Ok(answer)) => (SideEvent::Done, Some((question, answer))),
+            Some(Err(error)) => {
+                eprintln!("owlagent: side turn failed: {error}");
+                (SideEvent::Failed { message: "The side turn could not finish.".to_owned() }, None)
+            }
+            None => (SideEvent::Cancelled, None),
+        };
+        if turn.is_none() && let Some(peer) = peer.take() {
+            peer.close(&state).await;
+        }
+        let last = state.side.finish(&id, &token, turn, peer);
+        if let Some(last) = last {
+            let expiry = state.clone();
+            state.tasks.spawn(async move {
+                tokio::select! {
+                    () = expiry.stop.cancelled() => (),
+                    () = tokio::time::sleep_until(last + IDLE) => expiry.side.expire(&id, last),
+                }
+            });
+        }
+        let _ = send.send(event).await;
+    });
+    Ok(Sse::new(ReceiverStream::new(receive).map(|event| {
+        Ok(Event::default()
+            .json_data(event)
+            .expect("serialize side event"))
+    })))
+}
+
+async fn cancel(State(app): State<Shared>, Path(id): Path<String>) -> Code {
+    app.side.cancel(&id, false);
+    Code::NO_CONTENT
+}
+async fn drop_session(State(app): State<Shared>, Path(id): Path<String>) -> Code {
+    app.side.cancel(&id, true);
+    Code::NO_CONTENT
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "side streams have a separate cancellation, prompt, history and output owner"
+)]
+async fn drive(
+    app: &Shared,
+    thread: &Thread,
+    snapshot: &Config,
+    question: &str,
+    turns: &[(String, String)],
+    peer: &mut Option<acp::SidePeer>,
+    token: &CancellationToken,
+    send: &mpsc::Sender<SideEvent>,
+) -> Result<String> {
+    let mut context = if peer.is_none() {
+        let root = app.root.clone();
+        let id = thread.thread_id.clone();
+        let runtime = thread.config.agent_runtime;
+        app.db
+            .read(move |db| {
+                if runtime == AgentRuntime::Acp {
+                    display::saved_side_context(db, &root, &id)
+                } else {
+                    native_snapshot(db, &root, &id)
+                }
+            })
+            .await?
+    } else {
+        String::new()
+    };
+    if peer.is_none() {
+        for (q, a) in turns {
+            write!(
+                context,
+                "\nside_user: {}\nside_assistant: {}",
+                json!(q),
+                json!(a)
+            )?;
+        }
+    }
+    if context.len() > HISTORY_BYTES {
+        context.drain(..context.ceil_char_boundary(context.len() - HISTORY_BYTES));
+    }
+    if thread.config.agent_runtime == AgentRuntime::Acp {
+        if peer.is_none() {
+            let (opened, forked) =
+                acp::SidePeer::open(app, snapshot, thread, token, turns.is_empty()).await?;
+            *peer = Some(opened);
+            if forked {
+                context.clear();
+            }
+        }
+        let text = format!(
+            "{SIDE_BOUNDARY}\n<saved-conversation>\n{context}\n</saved-conversation>\nSide question: {question}"
+        );
+        return peer
+            .as_mut()
+            .expect("ACP side peer opened")
+            .prompt(text, token, send)
+            .await;
+    }
+    native(app, thread, snapshot, &context, question, token, send).await
+}
+
+fn native_snapshot(db: &rusqlite::Connection, root: &std::path::Path, id: &str) -> Result<String> {
+    let digest: Option<String> = db.query_row(
+        "SELECT selected_checkpoint_digest FROM threads WHERE thread_id=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    let Some(digest) = digest else {
+        return Ok(String::new());
+    };
+    let cut = checkpoint::load(root, &digest)?;
+    let mut lines = vec![];
+    let mut size = 0;
+    for msg in cut.state().history.messages.iter().rev() {
+        let (role, parts) = match msg {
+            Message::Request(request) => (
+                "user",
+                request
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        RequestPart::UserInput { content, .. } => Some(content.iter()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect::<Vec<_>>(),
+            ),
+            Message::Response(response) => (
+                "assistant",
+                response
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        ResponsePart::Content(content @ Content::Text(_)) => Some(content),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+        };
+        if parts.is_empty() {
+            continue;
+        }
+        let text: String = parts
+            .iter()
+            .filter_map(|part| match part {
+                Content::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .flat_map(str::chars)
+            .take(4096)
+            .collect();
+        if text.is_empty() {
+            continue;
+        }
+        let entry = format!("{role}: {}\n", json!(text));
+        size += entry.len();
+        if size > HISTORY_BYTES {
+            break;
+        }
+        lines.push(entry);
+    }
+    lines.reverse();
+    Ok(lines.concat())
+}
+
+async fn native(
+    app: &Shared,
+    thread: &Thread,
+    snapshot: &Config,
+    context: &str,
+    question: &str,
+    cancel: &CancellationToken,
+    send: &mpsc::Sender<SideEvent>,
+) -> Result<String> {
+    let mut events = native_stream(app, thread, snapshot, context, question, cancel)?;
+    while let Some(event) = events.next().await {
+        match event {
+            RunEvent::Observation {
+                observation: RunObservation::ModelTextDelta { text, .. },
+                ..
+            } => {
+                send.send(SideEvent::Text { delta: text }).await?;
+            }
+            RunEvent::Result(event) => {
+                let RunResultView::Completed(reply) = event.result.view() else {
+                    anyhow::bail!("side generation did not complete");
+                };
+                let answer: String = reply
+                    .into_iter()
+                    .flat_map(|s| s.chars())
+                    .take(8192)
+                    .collect();
+                ensure!(!answer.is_empty(), "side generation returned no text");
+                return Ok(answer);
+            }
+            RunEvent::Observation { .. } => (),
+        }
+    }
+    Err(fail(Code::BAD_GATEWAY))
+}
+
+fn native_stream(
+    app: &Shared,
+    thread: &Thread,
+    snapshot: &Config,
+    context: &str,
+    question: &str,
+    cancel: &CancellationToken,
+) -> Result<owlagent::RunStream<String>> {
+    let root = &snapshot.resolved.root;
+    let model = thread
+        .config
+        .default_model_id
+        .as_deref()
+        .unwrap_or_else(|| snapshot.default_model(&thread.config.agent_id));
+    let scope = HistoryScope {
+        thread_id: ThreadId::new(threads::new_id("side")),
+        lineage_id: LineageId::new(threads::new_id("lineage")),
+    };
+    let mut candidates = app
+        .credentials
+        .model(root, model, &ThreadId::new(&thread.thread_id))?
+        .into_iter();
+    let primary = candidates.next().context("no side model")?;
+    let settings = runs::model_settings(root, model, &primary);
+    let identity = RunIdentity {
+        history: scope,
+        run_id: RunId::new(threads::new_id("side")),
+        principal: "owner".into(),
+    };
+    let authority: Arc<RunAuthority> = Arc::new(|i, _| i.principal == "owner");
+    let mut bindings =
+        RunBindings::new(identity, primary, authority, cancel.clone()).with_driver_actions(false);
+    for candidate in candidates {
+        bindings = bindings.with_fallback_model(candidate);
+    }
+    let agent = Agent::builder("side")
+        .instructions(SIDE_BOUNDARY)
+        .model_settings(settings)
+        .build()?;
+    let input = RunInput::text(format!(
+        "<saved-conversation>\n{context}\n</saved-conversation>\nSide question: {question}"
+    ));
+    Ok(agent.run(input).host(bindings).stream())
+}

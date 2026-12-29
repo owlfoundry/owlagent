@@ -2,11 +2,13 @@
 mod acp;
 mod acp_approval;
 mod acp_bridge;
+mod acp_side_fork;
 mod browser;
 mod checkpoint;
 pub mod codeact;
 mod config;
 pub use config::validate_file as validate_configuration;
+mod collaboration;
 mod credentials;
 mod db;
 mod display;
@@ -14,7 +16,9 @@ mod drafts;
 mod envd;
 mod executions;
 mod files;
+mod goal;
 mod http;
+mod inbox;
 mod mcp;
 pub mod migrations;
 mod native;
@@ -25,10 +29,12 @@ mod native_usage;
 mod native_web;
 mod realtime;
 mod runs;
+mod side;
 mod sources;
 mod subagents;
 #[cfg(test)]
 mod tests;
+mod thread_bus;
 mod threads;
 
 use anyhow::{Result, ensure};
@@ -249,6 +255,8 @@ async fn listen(
         envd: envd::LocalEnvdManager::default(),
         browsers: browser::BrowserRegistry::default(),
         runs: runs::RunSupervisor::default(),
+        thread_bus: thread_bus::ThreadBus::default(),
+        side: side::SideSessionManager::default(),
         acp: acp::AcpSessionPool::default(),
         mcp: mcp::McpManager::default(),
         interactions: mcp::interactions::McpInteractionBroker::default(),
@@ -285,6 +293,12 @@ async fn listen(
     });
     let result = async {
         runs::recover(&app).await?;
+        let planned_restart = match std::fs::remove_file(app.root.join("planned-restart")) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
+        thread_bus::ThreadBus::recover(&app, planned_restart).await?;
         files::publish(&path, &serde_json::to_vec(&runtime)?)?;
         app.tasks.spawn(acp::AcpSessionPool::maintain(app.clone()));
         if let Some(tx) = ready {

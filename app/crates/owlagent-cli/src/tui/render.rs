@@ -8,7 +8,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Stylize},
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
@@ -167,9 +167,54 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
     footer(frame, app, row(body, area.height.saturating_sub(1)));
     if let Some(picker) = &app.picker {
         overlay(frame, picker, body, divider, &mut map);
+    } else if let Some(pane) = &app.side {
+        side_pane(frame, body, pane);
     }
     map
 }
+fn side_pane(frame: &mut Frame<'_>, body: Rect, pane: &super::state::SidePane) {
+    if body.height < 8 || body.width < 16 {
+        return;
+    }
+    let width = body.width.min(84);
+    let height = (body.height / 2).clamp(7, 18);
+    let area = Rect::new(
+        body.x + (body.width - width) / 2,
+        body.bottom() - height - 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+    let status = pane.status.as_deref().unwrap_or("Running…");
+    let hint = if status.is_empty() {
+        "Esc close · Ctrl+Y copy".to_owned()
+    } else {
+        format!("{status} · Esc close · Ctrl+Y copy")
+    };
+    let question = clip(&pane.question, usize::from(width.saturating_sub(4)));
+    let clean = |text: &str| {
+        text.chars()
+            .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
+            .collect::<String>()
+    };
+    let mut lines = vec![Line::from(clean(&question)).cyan(), Line::from("")];
+    lines.extend(
+        clean(&pane.answer)
+            .lines()
+            .map(|line| Line::raw(line.to_owned())),
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Side question ")
+        .title_bottom(Line::from(hint).dark_gray());
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn sidebar(frame: &mut Frame<'_>, app: &AppState, area: Rect, map: &mut Viewport) {
     map.sidebar_width = area.width;
     let col = Rect::new(2, 0, area.width.saturating_sub(4), area.height);
@@ -505,6 +550,9 @@ fn footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     }
     if waiting > 0 {
         right.push(format!("  ! {waiting}").yellow().bold());
+    }
+    if app.index.unread_inbox > 0 {
+        right.push(format!("  Inbox {}", app.index.unread_inbox).dark_gray());
     }
     let right = Line::from(right);
     let room = usize::from(area.width).saturating_sub(right.width() + 1);

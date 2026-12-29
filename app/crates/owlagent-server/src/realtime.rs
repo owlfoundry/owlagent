@@ -51,11 +51,16 @@ impl LiveThreadHub {
         self.global.subscribe()
     }
     pub fn invalidate(&self, kind: &str, id: &str) {
+        self.invalidate_with(kind, id, None);
+    }
+    pub fn invalidate_with(&self, kind: &str, id: &str, metadata: Option<Value>) {
         let mut s = self.summary.lock().unwrap();
         s.sequence += 1;
-        let frame = Arc::new(
-            json!({"op":"summary.invalidation","kind":kind,"id":id,"cursor":format!("{}:{}",self.instance,s.sequence)}),
-        );
+        let mut frame = json!({"op":"summary.invalidation","kind":kind,"id":id,"cursor":format!("{}:{}",self.instance,s.sequence)});
+        if let Some(metadata) = metadata {
+            frame["metadata"] = metadata;
+        }
+        let frame = Arc::new(frame);
         if s.recent.len() == 256 {
             s.recent.pop_front();
         }

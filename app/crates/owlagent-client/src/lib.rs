@@ -114,9 +114,14 @@ impl Client {
     /// # Errors
     /// Returns the request failure; a lost acknowledgement is not retried.
     pub async fn stop(&self) -> Result<()> {
+        self.request_shutdown(false).await
+    }
+
+    async fn request_shutdown(&self, planned_restart: bool) -> Result<()> {
         self.request(Method::POST, "daemon/shutdown")
             .json(&Shutdown {
                 expected_instance_id: self.status.instance_id.clone(),
+                planned_restart,
             })
             .send()
             .await?
@@ -301,7 +306,7 @@ impl Local {
             if !needs_restart(&c.status, false)? {
                 return Ok(c);
             }
-            self.stop(&c).await?;
+            self.shutdown(&c, true).await?;
         }
         self.spawn()?;
         let mut pause = 10;
@@ -322,7 +327,19 @@ impl Local {
     /// # Errors
     /// Refuses a stale instance or a daemon that has not released its ownership lock.
     pub async fn stop(&self, client: &Client) -> Result<()> {
-        client.stop().await?;
+        self.shutdown(client, false).await
+    }
+
+    /// Shut down the idle daemon and mark the next boot as a planned restart.
+    ///
+    /// # Errors
+    /// Returns an error when the instance rejects shutdown or retains its lock.
+    pub async fn prepare_restart(&self, client: &Client) -> Result<()> {
+        self.shutdown(client, true).await
+    }
+
+    async fn shutdown(&self, client: &Client, restart: bool) -> Result<()> {
+        client.request_shutdown(restart).await?;
         let _stopped = lock(
             &self.root.join("daemon.lock"),
             Instant::now() + Duration::from_secs(5),

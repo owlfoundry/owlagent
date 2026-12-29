@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 owlagent-protocol.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 serde_json.workspace = true
 serde.workspace = true
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }

@@ -47,6 +47,7 @@ pub struct Projection {
     initial: Option<String>,
     pub steering: SteeringText,
     observer: AguiObserver,
+    pub silent: Arc<std::sync::atomic::AtomicBool>,
     sink: DisplaySink,
 }
 
@@ -89,6 +90,7 @@ impl Projection {
         Ok(Self {
             initial,
             steering: SteeringText::default(),
+            silent: Arc::default(),
             observer,
             sink,
         })
@@ -114,7 +116,17 @@ impl Projection {
         }
     }
     pub async fn observe(&mut self, app: &Shared, event: &mut RunEvent<String>) -> Result<()> {
-        let batch = self.observer.observe(event)?;
+        let mut batch = self.observer.observe(event)?;
+        if self.silent.load(std::sync::atomic::Ordering::Acquire) {
+            batch.durable.retain(|frame| {
+                !matches!(
+                    frame,
+                    Event::TextMessageStart { .. }
+                        | Event::TextMessageContent { .. }
+                        | Event::TextMessageEnd { .. }
+                )
+            });
+        }
         let text = self.user_input(event);
         self.sink
             .write(
@@ -430,7 +442,7 @@ async fn window(
     Ok(Json(
         app.db
             .read(move |db| {
-                threads::find(db, &id)?;
+                let thread = threads::find(db, &id)?;
                 let mut list = vec![];
                 let mut before = w.before;
                 for _ in 0..w.limit.unwrap_or(10).clamp(1, 50) {
@@ -460,7 +472,15 @@ async fn window(
                     } else {
                         None
                     };
-                Ok(json!({"runs":list,"before":before, "context_percent":context_percent}))
+                let turns = db.prepare("SELECT d.run_id,d.run_ordinal,json_extract(r.input_json,'$.excerpt')
+                    FROM display_runs d JOIN runs r USING(run_id) WHERE d.thread_id=?1
+                    AND r.history_revision=?2
+                    AND json_extract(r.input_json,'$.excerpt') IS NOT NULL ORDER BY d.run_ordinal DESC LIMIT 100")?
+                    .query_map(params![id, thread.history_revision], |r| Ok(owlagent_protocol::TurnAnchor {
+                        run_id:r.get(0)?, ordinal:r.get(1)?, input_excerpt:r.get(2)?,
+                    }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(json!({"runs":list,"before":before,"context_percent":context_percent,
+                    "history_revision":thread.history_revision,"turns":turns}))
             })
             .await?,
     ))
@@ -499,6 +519,55 @@ fn write_pages(root: &FsPath, pages: &[std::sync::Arc<SealedDisplayPage>]) -> Re
     }
     Ok(())
 }
+pub fn saved_side_context(db: &Connection, root: &FsPath, id: &str) -> Result<String> {
+    use owlagent::stream_protocol::display::{Item, ItemKind, ItemValue};
+    let mut q = db.prepare(
+        "SELECT d.run_id,d.active_tail_json FROM display_runs d JOIN runs r USING(run_id)
+        JOIN threads t ON t.thread_id=d.thread_id WHERE d.thread_id=? AND r.ended_at IS NOT NULL
+        AND r.history_revision=t.history_revision ORDER BY d.run_ordinal DESC LIMIT 12",
+    )?;
+    let mut rows = q.query([id])?;
+    let mut lines = vec![];
+    let mut size = 0;
+    'runs: while let Some(row) = rows.next()? {
+        let run: String = row.get(0)?;
+        let mut items: Vec<Item> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let mut pages = db.prepare("SELECT digest_sha256 FROM display_pages WHERE run_id=? ORDER BY page_index DESC LIMIT 4")?;
+        let mut cursor = pages.query([run])?;
+        items.reverse();
+        while let Some(page) = cursor.next()? {
+            items.extend(
+                read_page(root, &page.get::<_, String>(0)?)?
+                    .items
+                    .into_iter()
+                    .rev(),
+            );
+        }
+        for item in items {
+            if !item.is_visible() || item.id.kind != ItemKind::TextMessage {
+                continue;
+            }
+            let Some(role @ ("user" | "assistant")) = item.shape.role.as_deref() else {
+                continue;
+            };
+            let Some(ItemValue::Inline(text)) = item.data.get("content") else {
+                continue;
+            };
+            let line = format!(
+                "{role}: {}\n",
+                json!(text.chars().take(4096).collect::<String>())
+            );
+            size += line.len();
+            if size > 16_384 {
+                break 'runs;
+            }
+            lines.push(line);
+        }
+    }
+    lines.reverse();
+    Ok(lines.concat())
+}
+
 fn read_page(root: &FsPath, digest: &str) -> Result<SealedDisplayPage> {
     let page: SealedDisplayPage = serde_json::from_slice(&fs::read(
         root.join(format!("cas/display_pages/{digest}.json")),

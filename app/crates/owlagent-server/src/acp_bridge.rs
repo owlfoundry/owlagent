@@ -39,6 +39,7 @@ pub struct Surface {
     pub questions: bool,
     pub web: bool,
     pub network: PrivateNetworkAccess,
+    pub collaboration: Option<crate::collaboration::Surface>,
 }
 
 impl Surface {
@@ -83,11 +84,15 @@ impl Surface {
                 &[("url", 4096)],
             );
         }
+        if let Some(surface) = self.collaboration {
+            tools.extend(crate::collaboration::specs(surface, false));
+        }
         tools
     }
 }
 
 pub struct Dispatcher {
+    pub app: Shared,
     pub db: Db,
     pub thread: String,
     pub writer: String,
@@ -174,7 +179,27 @@ impl ToolDispatcher for Dispatcher {
                         std::str::from_utf8(&page.data).map_err(|_| CallbackError::Denied)?;
                     json!({"source":page.source,"untrusted":true,"data":text.chars().take(8000).collect::<String>()})
                 }
-                _ => return Err(CallbackError::Denied),
+                identity => {
+                    let name = identity
+                        .strip_prefix("acp/host/")
+                        .ok_or(CallbackError::Denied)?;
+                    let source = crate::thread_bus::Source {
+                        thread: self.thread.clone(),
+                        run: self.writer.clone(),
+                    };
+                    let stable_id = tool.anchored_tool_id.clone().unwrap_or_else(|| {
+                        crate::checkpoint::hash(tool.arguments.to_string().as_bytes())
+                    });
+                    crate::collaboration::dispatch(
+                        &self.app,
+                        source,
+                        name,
+                        tool.arguments.clone(),
+                        stable_id,
+                    )
+                    .await
+                    .map_err(|_| CallbackError::Denied)?
+                }
             };
             self.allowed(&tool).await?;
             Ok(

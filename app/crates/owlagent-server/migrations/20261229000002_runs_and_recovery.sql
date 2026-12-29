@@ -16,6 +16,10 @@ CREATE TABLE runs (
     )),
     approval_revision INTEGER NOT NULL DEFAULT 0,
     pending_approvals_json TEXT,            -- Detached DeferredToolRequests batch when waiting_approval
+    input_json TEXT,
+    history_revision INTEGER NOT NULL DEFAULT 0,
+    dispatched INTEGER NOT NULL DEFAULT 0,
+    goal_json TEXT,
     safe_failure_json TEXT,
     usage_summary_json TEXT,
     started_at TEXT NOT NULL,
@@ -149,3 +153,21 @@ CREATE TABLE steering_submissions (
     receipt_json TEXT,
     PRIMARY KEY (run_id, submission_id)
 );
+
+CREATE TABLE thread_mailbox (
+    message_id TEXT PRIMARY KEY,
+    to_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    from_thread_id TEXT,
+    from_run_id TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('task', 'report', 'lifecycle')),
+    body TEXT NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    delivered_at TEXT,
+    delivered_run_id TEXT
+);
+CREATE INDEX idx_mailbox_pending
+    ON thread_mailbox(to_thread_id, created_at) WHERE delivered_at IS NULL;
+CREATE INDEX idx_mailbox_reports ON thread_mailbox(from_run_id) WHERE kind = 'report';
+CREATE UNIQUE INDEX idx_mailbox_pending_lifecycle
+    ON thread_mailbox(to_thread_id) WHERE kind='lifecycle' AND delivered_at IS NULL;

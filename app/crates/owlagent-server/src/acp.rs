@@ -174,14 +174,24 @@ impl Plan {
         if launch.cwd.starts_with(app.root.join("acp_tmp")) {
             tokio::fs::create_dir_all(&launch.cwd).await?;
         }
-        Self::bind(
+        let agent = &snapshot.resolved.root.agents[&conf.agent_id];
+        let mut plan = Self::bind(
             app,
             snapshot,
-            &snapshot.resolved.root.agents[&conf.agent_id],
+            agent,
             launch,
             &conf.acp_options,
             thread.project_id.clone(),
-        )
+        )?;
+        plan.surface.collaboration = Some(crate::collaboration::Surface {
+            role: thread.role,
+            inbox: agent
+                .capabilities
+                .as_ref()
+                .and_then(|p| p.inbox)
+                .unwrap_or(snapshot.resolved.root.capabilities.inbox),
+        });
+        Ok(plan)
     }
 
     fn bind(
@@ -231,9 +241,19 @@ impl Plan {
                 questions: snapshot.resolved.root.capabilities.user_interaction,
                 web: snapshot.resolved.root.capabilities.web.enabled,
                 network: agent.private_network_access.unwrap_or_default(),
+                collaboration: None,
             },
             project_id,
         })
+    }
+
+    fn stdio(&self) -> StdioBinding {
+        StdioBinding {
+            executable: self.executable.clone(),
+            arguments: self.arguments.clone(),
+            environment: self.environment.clone(),
+            working_directory: self.cwd.clone(),
+        }
     }
 
     async fn connect(
@@ -257,12 +277,7 @@ impl Plan {
             if let Some(window) = window {
                 window.remaining()?;
             }
-            let mut peer = Peer::spawn(StdioBinding {
-                executable: self.executable.clone(),
-                arguments: self.arguments.clone(),
-                environment: self.environment.clone(),
-                working_directory: self.cwd.clone(),
-            })?;
+            let mut peer = Peer::spawn(self.stdio())?;
             let attempt = async {
                 if use_http {
                     peer.bridge = Some(HttpBridge::listen(app, self.surface).await?);
@@ -384,16 +399,25 @@ impl Plan {
                 .and_then(|option| option["id"].as_str())
                 .unwrap_or(name)
                 .to_owned();
-            peer.client.set_config_option(&option, value).await?;
-            ensure!(
-                !peer.client.take_context_reset(),
-                "ACP option requires clearing the thread context"
-            );
+            if let Err(error) = peer.client.set_config_option(&option, value).await {
+                if matches!(
+                    error,
+                    AcpError::Refused(_) | AcpError::Setup | AcpError::Unsupported
+                ) {
+                    return Err(anyhow::Error::new(error).context(OptionConfiguration));
+                }
+                return Err(error.into());
+            }
+            ensure!(!peer.client.take_context_reset(), OptionConfiguration);
         }
         peer.options.clone_from(&self.options);
         Ok(())
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("ACP could not apply the saved Thread options")]
+pub struct OptionConfiguration;
 
 fn preset_command(preset: AcpPreset) -> Option<(&'static str, &'static [&'static str])> {
     match preset {
@@ -490,7 +514,7 @@ struct Peer {
     options: Options,
     bridge: Option<HttpBridge>,
     #[cfg(windows)]
-    child: tokio::process::Child,
+    child: Option<tokio::process::Child>,
 }
 
 impl Peer {
@@ -524,15 +548,17 @@ impl Peer {
             options: Options::new(),
             bridge: None,
             #[cfg(windows)]
-            child,
+            child: Some(child),
         })
     }
 
     async fn close(&mut self) -> Result<()> {
         let result = self.client.close().await;
         #[cfg(windows)]
-        if self.child.try_wait()?.is_none() {
-            tokio::time::timeout(Limits::default().cleanup, self.child.kill()).await??;
+        if let Some(child) = &mut self.child
+            && child.try_wait()?.is_none()
+        {
+            tokio::time::timeout(Limits::default().cleanup, child.kill()).await??;
         }
         result?;
         Ok(())
@@ -762,6 +788,8 @@ pub struct Turn {
     pub broker: Arc<AcpApprovalBroker>,
     pub cancel: CancellationToken,
     pub child_limits: Option<owlagent::harness::subagents::PlanLimits>,
+    pub allow_silent: bool,
+    pub inbox_reminder: bool,
 }
 
 impl Turn {
@@ -769,7 +797,10 @@ impl Turn {
         clippy::too_many_lines,
         reason = "one ACP prompt keeps transport, approval and display lifetimes together"
     )]
-    pub async fn drive(self, app: &Shared) -> Result<(StopReason, String)> {
+    pub async fn drive(
+        self,
+        app: &Shared,
+    ) -> Result<(StopReason, String, Option<crate::goal::Marker>)> {
         let thread = self.scope.thread_id.as_str().to_owned();
         let run = self.run.as_str().to_owned();
         let budget = self
@@ -840,6 +871,7 @@ impl Turn {
                                 None
                             };
                             let dispatcher = Arc::new(Dispatcher {
+                                app: app.clone(),
                                 db: app.db.clone(),
                                 thread: thread.clone(),
                                 writer: run.clone(),
@@ -868,6 +900,18 @@ impl Turn {
                         })
                         .await?;
                     let timeout = window.remaining()?;
+                    let dispatch_run = run.clone();
+                    app.db
+                        .write(move |db| {
+                            crate::http::require(
+                            db.execute(
+                                "UPDATE runs SET dispatched=1 WHERE run_id=? AND ended_at IS NULL",
+                                [&dispatch_run],
+                            )? == 1,
+                            Code::CONFLICT,
+                        )
+                        })
+                        .await?;
                     started_prompt = true;
                     let (observations, receiver) = mpsc::channel(64);
                     let prompt = Prompt {
@@ -888,8 +932,10 @@ impl Turn {
                         session,
                         projecting,
                         host_server,
+                        self.allow_silent,
+                        self.inbox_reminder,
                     );
-                    let (result, (stream, answer)) =
+                    let (result, (stream, answer, marker)) =
                         tokio::join!(peer.client.prompt(prompt, self.controls), observe);
                     drop(http_prompt);
                     if let Some((mut stream, mut messages)) = stream {
@@ -911,7 +957,7 @@ impl Turn {
                         }
                     }
                     result
-                        .map(|reason| (reason, answer))
+                        .map(|reason| (reason, answer, marker))
                         .map_err(anyhow::Error::from)
                 }
                 .await
@@ -926,7 +972,7 @@ impl Turn {
         }
         if result
             .as_ref()
-            .is_ok_and(|(reason, _)| *reason != StopReason::Cancelled)
+            .is_ok_and(|(reason, _, _)| *reason != StopReason::Cancelled)
             && !self.cancel.is_cancelled()
         {
             app.acp.put(peer, self.plan.generation).await;
@@ -1063,6 +1109,7 @@ impl AssistantMessages {
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "the projection driver owns a single scoped ACP observation stream"
 )]
 async fn observe(
@@ -1075,15 +1122,26 @@ async fn observe(
     session: String,
     mut projecting: bool,
     host_server: Option<String>,
-) -> (Option<(AcpRunStream, AssistantMessages)>, String) {
+    allow_silent: bool,
+    mut inbox_reminder: bool,
+) -> (
+    Option<(AcpRunStream, AssistantMessages)>,
+    String,
+    Option<crate::goal::Marker>,
+) {
     let mut stream = None;
     let mut messages = AssistantMessages::default();
     let mut answer = String::new();
     let mut remaining = 8_192usize;
+    let mut tail = crate::goal::Tail::default();
     let mut pending =
         FuturesUnordered::<owlagent::BoxFuture<'_, (SteeringOffer, SteeringEvidence)>>::new();
     let mut observing = true;
     let mut offering = true;
+    let mut prefix = allow_silent.then(|| (String::new(), Vec::<Observation>::new()));
+    let timer = tokio::time::sleep(Duration::from_mins(10));
+    tokio::pin!(timer);
+    let mut reminder = None;
     while observing || !pending.is_empty() {
         let item = tokio::select! {
             biased;
@@ -1118,47 +1176,89 @@ async fn observe(
                 }
                 continue;
             }
+            () = &mut timer, if observing && inbox_reminder => {
+                inbox_reminder = false;
+                reminder = Some(Box::pin(steering.peer.send(vec![json!({"type":"text", "text":crate::collaboration::INBOX_REMINDER})])));
+                continue;
+            }
+            () = async { let _ = reminder.as_mut().expect("scheduled reminder").await; }, if reminder.is_some() => {
+                reminder = None;
+                continue;
+            }
             item = receive.recv(), if observing => item,
         };
-        let Some(item) = item else {
-            // Drain any wire acknowledgments that raced the terminal observation.
+        let ready = if let Some(item) = item {
+            if let Some((mut text, mut buffered)) = prefix.take() {
+                if item.update["sessionUpdate"] == "agent_message_chunk"
+                    && let Some(chunk) = item.update["content"]["text"].as_str()
+                {
+                    text.push_str(chunk);
+                    buffered.push(item);
+                    if text.len() <= 128
+                        && ("[FINISH_SILENTLY]".starts_with(text.trim_start())
+                            || text.trim() == "[FINISH_SILENTLY]")
+                    {
+                        prefix = Some((text, buffered));
+                        continue;
+                    }
+                    buffered
+                } else if buffered.is_empty() {
+                    prefix = Some((text, buffered));
+                    vec![item]
+                } else {
+                    buffered.push(item);
+                    buffered
+                }
+            } else {
+                vec![item]
+            }
+        } else {
             observing = false;
             steering.receive.close();
-            continue;
+            prefix.take().map_or_else(Vec::new, |(text, buffered)| {
+                if text.trim() == "[FINISH_SILENTLY]" {
+                    vec![]
+                } else {
+                    buffered
+                }
+            })
         };
-        if item.update["sessionUpdate"] == "agent_message_chunk"
-            && item.update["content"]["type"] == "text"
-            && let Some(chunk) = item.update["content"]["text"].as_str()
-        {
-            for ch in chunk.chars().take(remaining) {
-                answer.push(ch);
-                remaining -= 1;
+        for item in ready {
+            if item.update["sessionUpdate"] == "agent_message_chunk"
+                && item.update["content"]["type"] == "text"
+                && let Some(chunk) = item.update["content"]["text"].as_str()
+            {
+                tail.push(chunk);
+                for ch in chunk.chars().take(remaining) {
+                    answer.push(ch);
+                    remaining -= 1;
+                }
             }
-        }
-        // The SDK admits and labels the observation after verifying its prompt owner.
-        // Keep draining even when display storage fails; it does not own the turn.
-        if projecting {
-            let stream = stream.get_or_insert_with(|| {
-                AcpRunStream::start(
-                    thread.clone(),
-                    run.clone(),
-                    session.clone(),
-                    item.incarnation.clone(),
-                    item.prompt_request,
-                    host_server.clone(),
-                )
-                .0
-            });
-            let saved = match stream.observe(&item) {
-                Ok(batch) => sink
-                    .write(app, messages.project(batch), &[], Vec::new(), None)
-                    .await
-                    .is_ok(),
-                Err(_) => false,
-            };
-            if !saved {
-                projecting = false;
-                sink.reset(app);
+            // The SDK admits and labels the observation after verifying its prompt owner.
+            // Keep draining even when display storage fails; it does not own the turn.
+            if projecting {
+                let stream = stream.get_or_insert_with(|| {
+                    AcpRunStream::start(
+                        thread.clone(),
+                        run.clone(),
+                        session.clone(),
+                        item.incarnation.clone(),
+                        item.prompt_request,
+                        host_server.clone(),
+                    )
+                    .0
+                });
+                let saved = match stream.observe(&item) {
+                    Ok(batch) => sink
+                        .write(app, messages.project(batch), &[], Vec::new(), None)
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
+                };
+                if !saved {
+                    projecting = false;
+                    sink.reset(app);
+                }
             }
         }
     }
@@ -1166,7 +1266,120 @@ async fn observe(
         stream
             .unwrap_or_else(|| AcpRunStream::start(thread, run, session, String::new(), 0, None).0)
     });
-    (stream.map(|stream| (stream, messages)), answer)
+    (
+        stream.map(|stream| (stream, messages)),
+        answer,
+        tail.marker(),
+    )
+}
+
+/// This connection never enters the main peer pool and does not publish an association.
+pub struct SidePeer(Peer);
+
+impl SidePeer {
+    pub async fn open(
+        app: &Shared,
+        snapshot: &Config,
+        thread: &Thread,
+        cancel: &CancellationToken,
+        allow_fork: bool,
+    ) -> Result<(Self, bool)> {
+        use crate::acp_side_fork::{self, Candidate};
+        let plan = Plan::prepare(app, snapshot, thread).await?;
+        let window = AcpWindow {
+            deadline: Instant::now() + Duration::from_secs(45),
+            cancel: cancel.clone(),
+        };
+        let candidate = if allow_fork {
+            Candidate::select(app, thread, &plan.key.configuration, &plan.generation).await?
+        } else {
+            None
+        };
+        if let Some(candidate) = candidate {
+            let (client, did_fork) = acp_side_fork::connect(plan.stdio(), candidate.clone())?;
+            let mut peer = Peer {
+                client,
+                association: None,
+                options: Options::new(),
+                bridge: None,
+                #[cfg(windows)]
+                child: None,
+            };
+            Self::setup(&plan, &window, &mut peer).await?;
+            if !did_fork.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok((Self(peer), false));
+            }
+            if candidate.valid().await? {
+                return Ok((Self(peer), true));
+            }
+            let _ = peer.close().await;
+        }
+        let mut peer = Peer::spawn(plan.stdio())?;
+        Self::setup(&plan, &window, &mut peer).await?;
+        Ok((Self(peer), false))
+    }
+
+    async fn setup(plan: &Plan, window: &AcpWindow, peer: &mut Peer) -> Result<()> {
+        window
+            .wait(async {
+                peer.client
+                    .open(SessionSetup {
+                        key: plan.key.clone(),
+                        existing: None,
+                        cwd: plan.cwd.clone(),
+                        mcp_servers: Vec::new(),
+                        capabilities: ClientCapabilities::default(),
+                        authenticate: plan.authenticate.clone(),
+                        profile: Profile::default(),
+                    })
+                    .await?;
+                plan.apply_options(peer).await
+            })
+            .await
+    }
+
+    pub async fn prompt(
+        &mut self,
+        text: String,
+        cancel: &CancellationToken,
+        send: &mpsc::Sender<owlagent_protocol::SideEvent>,
+    ) -> Result<String> {
+        let (controls, _) = PromptControls::new(cancel.clone());
+        let (observations, mut receive) = mpsc::channel::<Observation>(32);
+        let prompt = Prompt {
+            content: vec![json!({"type":"text", "text":text})],
+            timeout: Duration::from_mins(5),
+            callbacks: None,
+            bridge: None,
+            observations,
+        };
+        let consume = async {
+            let mut answer = String::new();
+            while let Some(item) = receive.recv().await {
+                if item.update["sessionUpdate"] == "agent_message_chunk"
+                    && let Some(delta) = item.update["content"]["text"].as_str()
+                {
+                    let extra = 8192usize.saturating_sub(answer.len());
+                    answer.push_str(&delta[..delta.floor_char_boundary(extra.min(delta.len()))]);
+                    send.send(owlagent_protocol::SideEvent::Text {
+                        delta: delta.to_owned(),
+                    })
+                    .await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(answer)
+        };
+        let (reason, answer) = tokio::join!(self.0.client.prompt(prompt, controls), consume);
+        ensure!(
+            reason? == StopReason::EndTurn,
+            "side ACP turn did not complete"
+        );
+        answer
+    }
+
+    pub async fn close(self, app: &Shared) {
+        app.acp.retire(self.0).await;
+    }
 }
 
 pub fn routes() -> Router<Shared> {

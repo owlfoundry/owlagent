@@ -650,8 +650,8 @@ pub async fn fork(
             tx.execute(
                 "INSERT INTO threads(thread_id, lineage_id, kind, title, selected_cut_id,
                  selected_checkpoint_digest, selected_state_pin_id, base_revision,
-                 writer_epoch, created_at, updated_at, activity_at, touched_at) SELECT ?1, ?2,
-                 'root', title, ?3, ?4, ?5, 1, 1, ?6, ?6, ?6, ?6
+                 writer_epoch, created_at, updated_at, activity_at, touched_at, history_revision) SELECT ?1, ?2,
+                 'root', title, ?3, ?4, ?5, 1, 1, ?6, ?6, ?6, ?6, history_revision+1
                  FROM threads
                  WHERE thread_id=?7",
                 params![

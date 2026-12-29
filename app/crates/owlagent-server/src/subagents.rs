@@ -70,8 +70,8 @@ impl Admission {
             require(selected.thread_id == id, Code::CONFLICT)?;
             return Ok(());
         }
-        tx.execute("INSERT INTO threads(thread_id,lineage_id,parent_thread_id,kind,title,created_at,updated_at,activity_at,touched_at)
-            VALUES(?1,?2,?3,'async_child',?4,?5,?5,?5,?5)", params![id,writer.scope.lineage_id.as_str(),parent,self.thread.title,now])?;
+        tx.execute("INSERT INTO threads(thread_id,lineage_id,parent_thread_id,kind,title,created_at,updated_at,activity_at,touched_at,role)
+            VALUES(?1,?2,?3,'async_child',?4,?5,?5,?5,?5,'async_child')", params![id,writer.scope.lineage_id.as_str(),parent,self.thread.title,now])?;
         let cfg = &self.thread.config;
         tx.execute("INSERT INTO thread_configs(thread_id,project_id,agent_runtime,agent_id,environment_profile_id,default_model_id)
             VALUES(?,?,?,?,?,?)", params![id,self.thread.project_id,if cfg.agent_runtime == AgentRuntime::Native { "native" } else { "acp" },cfg.agent_id,cfg.environment_profile_id,cfg.default_model_id])?;
@@ -420,6 +420,13 @@ impl Operator {
                 touched_at: timestamp,
                 latest_input_excerpt: None,
                 latest_reply_excerpt: None,
+                role: owlagent_protocol::ThreadRole::AsyncChild,
+                coordinator_thread_id: None,
+                auto_followup: false,
+                history_revision: 0,
+                pending_mailbox_count: 0,
+                retryable_run_id: None,
+                goal: None,
             }
         };
         let execution = new_id("execution");
