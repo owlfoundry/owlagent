@@ -1,0 +1,992 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "OwlAgent",
+    "description": "",
+    "license": {
+      "name": "BSD-3-Clause",
+      "identifier": "BSD-3-Clause"
+    },
+    "version": "1"
+  },
+  "paths": {
+    "/api/v1/auth/logout": {
+      "post": {
+        "tags": [],
+        "operationId": "logout",
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/auth/session": {
+      "post": {
+        "tags": [],
+        "operationId": "session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Session"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "401": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/config/status": {
+      "get": {
+        "tags": [],
+        "operationId": "config",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigStatus"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/daemon/shutdown": {
+      "post": {
+        "tags": [],
+        "operationId": "shutdown",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Shutdown"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/projects": {
+      "get": {
+        "tags": [],
+        "operationId": "projects",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Project"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runs": {
+      "get": {
+        "tags": [],
+        "summary": "Reserved for Run supervision.",
+        "operationId": "runs",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Run"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/status": {
+      "get": {
+        "tags": [],
+        "operationId": "status",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/threads": {
+      "get": {
+        "tags": [],
+        "operationId": "threads",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Thread"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateThread"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Thread"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}": {
+      "get": {
+        "tags": [],
+        "operationId": "thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Thread"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}/runs": {
+      "post": {
+        "tags": [],
+        "summary": "Reserved for Run admission.",
+        "operationId": "start",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartRun"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "BindMode": {
+        "type": "string",
+        "enum": [
+          "local",
+          "server"
+        ]
+      },
+      "BrowserAction": {
+        "type": "string",
+        "enum": [
+          "takeover",
+          "handback"
+        ]
+      },
+      "BrowserAttach": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "browser_key",
+              "tab_access",
+              "supports_resize",
+              "protocol",
+              "type"
+            ],
+            "properties": {
+              "browser_key": {
+                "type": "string"
+              },
+              "protocol": {
+                "type": "string"
+              },
+              "supports_resize": {
+                "type": "boolean"
+              },
+              "tab_access": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "browser.hello"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action",
+              "type"
+            ],
+            "properties": {
+              "action": {
+                "$ref": "#/components/schemas/BrowserAction"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "owlagent.control"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "ConfigStatus": {
+        "type": "object",
+        "required": [
+          "diagnostics"
+        ],
+        "properties": {
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "generation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Control": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "api_key",
+              "op"
+            ],
+            "properties": {
+              "api_key": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "auth"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "channel",
+              "stream",
+              "op"
+            ],
+            "properties": {
+              "after": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "channel": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "subscribe"
+                ]
+              },
+              "stream": {
+                "type": "string"
+              },
+              "thread_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "channel",
+              "op"
+            ],
+            "properties": {
+              "channel": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "unsubscribe"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "ts",
+              "op"
+            ],
+            "properties": {
+              "op": {
+                "type": "string",
+                "enum": [
+                  "pong"
+                ]
+              },
+              "ts": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "scope_key",
+              "base_revision",
+              "draft_text",
+              "attachment_ids",
+              "client_id",
+              "op"
+            ],
+            "properties": {
+              "attachment_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "base_revision": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "client_id": {
+                "type": "string"
+              },
+              "draft_text": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "draft.update"
+                ]
+              },
+              "scope_key": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "CreateThread": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "Frame": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "channel",
+              "resumed",
+              "cursor",
+              "op"
+            ],
+            "properties": {
+              "channel": {
+                "type": "string"
+              },
+              "cursor": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "summary.open"
+                ]
+              },
+              "resumed": {
+                "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "channel",
+              "kind",
+              "id",
+              "cursor",
+              "op"
+            ],
+            "properties": {
+              "channel": {
+                "type": "string"
+              },
+              "cursor": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "notice": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "summary.invalidation"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "channel",
+              "reason",
+              "op"
+            ],
+            "properties": {
+              "channel": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "summary.reset"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "channel",
+              "thread",
+              "pending_approvals",
+              "pending_interactions",
+              "display",
+              "resume_cursor",
+              "op"
+            ],
+            "properties": {
+              "active_run": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Run"
+                  }
+                ]
+              },
+              "channel": {
+                "type": "string"
+              },
+              "display": {},
+              "op": {
+                "type": "string",
+                "enum": [
+                  "focus.snapshot"
+                ]
+              },
+              "pending_approvals": {
+                "type": "array",
+                "items": {}
+              },
+              "pending_interactions": {
+                "type": "array",
+                "items": {}
+              },
+              "resume_cursor": {
+                "type": "string"
+              },
+              "thread": {
+                "$ref": "#/components/schemas/Thread"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "channel",
+              "resume_cursor",
+              "op"
+            ],
+            "properties": {
+              "channel": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "focus.ready"
+                ]
+              },
+              "resume_cursor": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "channel",
+              "run_id",
+              "position",
+              "event",
+              "resume_cursor",
+              "op"
+            ],
+            "properties": {
+              "channel": {
+                "type": "string"
+              },
+              "event": {},
+              "op": {
+                "type": "string",
+                "enum": [
+                  "focus.frame"
+                ]
+              },
+              "patch": {},
+              "position": {
+                "$ref": "#/components/schemas/Position"
+              },
+              "resume_cursor": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "channel",
+              "run_id",
+              "approval_revision",
+              "pending_approvals",
+              "pending_interactions",
+              "op"
+            ],
+            "properties": {
+              "approval_revision": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "channel": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "focus.approval_state"
+                ]
+              },
+              "pending_approvals": {
+                "type": "array",
+                "items": {}
+              },
+              "pending_interactions": {
+                "type": "array",
+                "items": {}
+              },
+              "run_id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "channel",
+              "reason",
+              "op"
+            ],
+            "properties": {
+              "channel": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "focus.reset"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "scope_key",
+              "revision",
+              "draft_text",
+              "attachment_ids",
+              "updated_by_client_id",
+              "op"
+            ],
+            "properties": {
+              "attachment_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "draft_text": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "draft.changed"
+                ]
+              },
+              "revision": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "scope_key": {
+                "type": "string"
+              },
+              "updated_by_client_id": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "Position": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "transient"
+            ]
+          },
+          {
+            "type": "object",
+            "required": [
+              "durable"
+            ],
+            "properties": {
+              "durable": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          }
+        ]
+      },
+      "Project": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "roots"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Run": {
+        "type": "object",
+        "required": [
+          "run_id",
+          "thread_id",
+          "status"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "required": [
+          "api_key"
+        ],
+        "properties": {
+          "api_key": {
+            "type": "string"
+          }
+        }
+      },
+      "Shutdown": {
+        "type": "object",
+        "required": [
+          "expected_instance_id"
+        ],
+        "properties": {
+          "expected_instance_id": {
+            "type": "string"
+          }
+        }
+      },
+      "StartRun": {
+        "type": "object",
+        "required": [
+          "parts"
+        ],
+        "properties": {
+          "config_patch": {},
+          "consume_draft_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parts": {
+            "type": "array",
+            "items": {}
+          },
+          "run_model_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Status": {
+        "type": "object",
+        "required": [
+          "instance_id",
+          "protocol_version",
+          "binary_version",
+          "bind_mode",
+          "active_runs"
+        ],
+        "properties": {
+          "active_runs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "binary_version": {
+            "type": "string"
+          },
+          "bind_mode": {
+            "$ref": "#/components/schemas/BindMode"
+          },
+          "config_generation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance_id": {
+            "type": "string"
+          },
+          "protocol_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "Thread": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "metadata_version",
+          "config_version",
+          "created_at"
+        ],
+        "properties": {
+          "config_version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "metadata_version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

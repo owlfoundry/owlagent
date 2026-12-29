@@ -20,6 +20,8 @@ PACKAGE_INPUTS = (
     ".github/workflows/release.yml",
 )
 RUST_INPUTS = (*PACKAGE_INPUTS, "rustfmt.toml", "clippy.toml", "deny.toml")
+APP_INPUTS = ("app/*", "crates/*", "Cargo.*", ".cargo/*", "rust-toolchain.toml", "rustfmt.toml", "clippy.toml",
+              "Makefile", ".github/workflows/app.yml")
 DOCS_INPUTS = ("docs/*", ".github/workflows/docs*.yml")
 DISPATCH_INPUTS = {".github/workflows/ci.yml", "scripts/ci-gate.py"}
 
@@ -33,6 +35,7 @@ def select_checks(paths, event, *, run_all=False):
     rust = full or matches(RUST_INPUTS)
     return {
         "rust": rust,
+        "app_rust": full or matches(APP_INPUTS),
         "docs": full or matches(DOCS_INPUTS),
         "package": full or matches(PACKAGE_INPUTS),
         "native_platforms": full or (rust if event == "push" else matches(NATIVE_PR_INPUTS)),
@@ -86,6 +89,7 @@ def verify_checks(needs):
         raise ValueError("package and native_platforms require the Rust workflow")
     return verify_results(needs, {
         "changes": True, "hygiene": True, "workflows": True, "rust": rust, "docs": flag(outputs, "docs"),
+        "app": flag(outputs, "app_rust"),
     })
 
 

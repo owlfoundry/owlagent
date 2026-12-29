@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
+      app_rust: ${{ steps.paths.outputs.app_rust }}
       docs: ${{ steps.paths.outputs.docs }}
       package: ${{ steps.paths.outputs.package }}
       native_platforms: ${{ steps.paths.outputs.native_platforms }}
@@ -86,6 +87,12 @@ jobs:
       run-package: ${{ needs.changes.outputs.package == 'true' }}
       native-platforms: ${{ needs.changes.outputs.native_platforms == 'true' }}
 
+  app:
+    name: Application checks
+    needs: changes
+    if: needs.changes.outputs.app_rust == 'true'
+    uses: ./.github/workflows/app.yml
+
   docs:
     name: Docs checks
     needs: changes
@@ -120,7 +127,7 @@ jobs:
 
   gate:
     name: CI Gate
-    needs: [changes, hygiene, workflows, rust, docs]
+    needs: [changes, hygiene, workflows, rust, docs, app]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
