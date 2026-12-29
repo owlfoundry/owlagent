@@ -1,0 +1,681 @@
+//! One selected writer per Thread. A writer keeps its captured predecessor and
+//! base revision; the increasing boundary sequence orders its intermediate cuts.
+use crate::{
+    db::Db,
+    files,
+    http::{ApiResult, Shared, fail, require},
+    now,
+    threads::{self, new_id},
+};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode as Code,
+};
+use owlagent::{
+    BoxFuture, ErrorKind, HistoryScope, LineageId, RunId, RunIdentity, SafeFailure, ThreadId,
+    core::{CutId, EffectDisposition},
+    harness::{
+        checkpoint::{
+            BoundaryKind, BoundarySink, CheckpointCandidate, DeferredClaim, ForkStores, ForkTarget,
+            Publication, PublicationReceipt, PublicationSelection, RestoreAuthority,
+            RestoreRequest,
+        },
+        tools::{
+            ApprovalDecision, DeferredBinding, DeferredFeedback, DeferredVerification,
+            EffectEvidence, EffectGate, EffectIntent, EffectPermit, GateDecision,
+            ReplayEligibility,
+        },
+    },
+};
+use owlagent_protocol::{HeadFence, Thread};
+use rusqlite::{OptionalExtension, Transaction, params};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+
+pub fn hash(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+pub fn store(root: &FsPath, kind: &str, bytes: &[u8]) -> Result<String> {
+    let digest = hash(bytes);
+    let path = root.join("cas").join(kind).join(format!("{digest}.json"));
+    if path.try_exists()? {
+        ensure!(std::fs::read(path)? == bytes, "CAS mismatch");
+    } else {
+        files::publish(&path, bytes)?;
+    }
+    Ok(digest)
+}
+pub fn load(root: &FsPath, digest: &str) -> Result<Arc<CheckpointCandidate>> {
+    let bytes = std::fs::read(root.join(format!("cas/checkpoints/{digest}.json")))?;
+    ensure!(hash(&bytes) == digest, "corrupt head");
+    Ok(Arc::new(serde_json::from_slice(&bytes)?))
+}
+fn failed() -> SafeFailure {
+    SafeFailure::new(
+        ErrorKind::StateOrIntegrity,
+        "writer_fenced",
+        "The current checkpoint or operation could not be verified.",
+    )
+}
+fn receipt_insert(
+    tx: &Transaction,
+    cut: &CheckpointCandidate,
+    digest: &str,
+    revision: u64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO publication_receipts VALUES(?,?,?,?,?,?)",
+        params![
+            cut.cut_id().as_str(),
+            cut.state().history.scope.thread_id.as_str(),
+            cut.run_id().as_str(),
+            cut.boundary_seq(),
+            revision,
+            digest
+        ],
+    )?;
+    Ok(())
+}
+#[derive(Clone)]
+pub struct Owner {
+    pub root: PathBuf,
+    pub db: Db,
+    pub selection: PublicationSelection,
+    pub composition: String,
+    pub revoked: CancellationToken,
+    pub approval: Option<(String, u64)>,
+    pub takeover: Option<Arc<CheckpointCandidate>>,
+    pub closing: bool,
+}
+impl Owner {
+    fn current(&self, id: &RunIdentity) -> bool {
+        !self.revoked.is_cancelled()
+            && self.selection.scope == id.history
+            && id.run_id == self.selection.writer_run
+    }
+    fn authorized(&self, v: &DeferredVerification) -> bool {
+        if !self.current(v.identity)
+            || v.target.request.request_id != v.feedback.request_id
+            || v.target.request.occurrence != v.feedback.occurrence
+        {
+            return false;
+        }
+        if let Some(prior) = &self.takeover {
+            return prior
+                .state()
+                .deferred
+                .as_ref()
+                .and_then(|b| b.accepted.as_ref())
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|a| &a.feedback == v.feedback && a.operation.as_ref() == v.operation)
+                });
+        }
+        if self.approval.is_none() {
+            return false;
+        }
+        match &v.feedback.feedback {
+            DeferredFeedback::Cancelled => true,
+            _ if v.target.request.expires_at <= time::OffsetDateTime::now_utc() => false,
+            DeferredFeedback::Approval(ApprovalDecision::Approve {
+                decision_ref,
+                authorized_override: None,
+            }) => decision_ref == self.selection.writer_run.as_str(),
+            DeferredFeedback::Approval(ApprovalDecision::Deny) | DeferredFeedback::External(_) => {
+                true
+            }
+            DeferredFeedback::Approval(_) => false,
+        }
+    }
+    async fn publish_cut(
+        &self,
+        cut: Arc<CheckpointCandidate>,
+        claim: Option<DeferredClaim>,
+        reconcile: bool,
+    ) -> Publication {
+        let root = self.root.clone();
+        let close_after_commit = self.closing && cut.kind() == BoundaryKind::ReadyForModel;
+        let owner = self.clone();
+        let copy = cut.clone();
+        let Ok(Ok(digest)) = tokio::task::spawn_blocking(move || -> Result<String> {
+            let bytes = serde_json::to_vec(&*copy)?;
+            if reconcile {
+                Ok(hash(&bytes))
+            } else {
+                store(&root, "checkpoints", &bytes)
+            }
+        })
+        .await
+        else {
+            return Publication::Rejected(failed());
+        };
+        let result = self
+            .db
+            .write(move |tx| {
+                let cid = cut.cut_id().as_str();
+                let saved = tx
+                    .query_row(
+                        "SELECT committed_revision, digest
+                         FROM publication_receipts
+                         WHERE cut_id=?",
+                        [cid],
+                        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
+                if let Some((revision, recorded)) = saved {
+                    ensure!(recorded == digest, "receipt mismatch");
+                    return Ok(Publication::Committed(PublicationReceipt::for_cut(
+                        &cut, revision,
+                    )));
+                }
+                if reconcile {
+                    return Ok(Publication::Rejected(failed()));
+                }
+                let (revision, instance) = owner.check_writer(tx, &cut, claim)?;
+                owner.select_cut(tx, &cut, &digest, revision + 1, &instance)
+            })
+            .await;
+        if close_after_commit && matches!(result, Ok(Publication::Committed(_))) {
+            self.revoked.cancel();
+        }
+        result.unwrap_or_else(|_| Publication::Unknown(failed()))
+    }
+    fn check_writer(
+        &self,
+        tx: &Transaction<'_>,
+        cut: &CheckpointCandidate,
+        claim: Option<DeferredClaim>,
+    ) -> Result<(u64, String)> {
+        let selection = &self.selection;
+        let id = selection.scope.thread_id.as_str();
+        let run = selection.writer_run.as_str();
+        ensure!(
+            PublicationReceipt::for_cut(cut, 0).selection == *selection,
+            "wrong selection"
+        );
+        let (head, revision, last, instance): (Option<String>, u64, Option<String>, String) = tx
+            .query_row(
+                "SELECT t.selected_cut_id,t.base_revision,r.latest_cut_id,r.instance_id
+                 FROM threads t JOIN runs r USING(thread_id)
+                 WHERE t.thread_id=?1 AND t.writer_epoch=?2 AND r.writer_epoch=?2
+                 AND r.run_id=?3 AND r.ended_at IS NULL AND t.lineage_id=?4",
+                params![
+                    id,
+                    selection.writer_epoch,
+                    run,
+                    selection.scope.lineage_id.as_str()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+        if let Some(last) = last {
+            let seq: u64 = tx.query_row(
+                "SELECT boundary_seq
+                 FROM publication_receipts
+                 WHERE cut_id=? AND run_id=?",
+                [&last, run],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                claim.is_none() && head == Some(last) && seq < cut.boundary_seq(),
+                "stale boundary"
+            );
+        } else {
+            ensure!(
+                head.as_deref() == selection.predecessor_cut_id.as_ref().map(CutId::as_str)
+                    && revision == selection.base_revision,
+                "stale writer"
+            );
+            ensure!(
+                (self.approval.is_some() || self.takeover.is_some()) == claim.is_some(),
+                "missing claim"
+            );
+        }
+        if let Some(claim) = claim {
+            ensure!(!self.revoked.is_cancelled(), "revoked");
+            match claim {
+                DeferredClaim::Consume { .. } => {
+                    let (old, rev) = self.approval.as_ref().context("approval")?;
+                    consume(tx, cut, old, *rev, &self.composition, self.closing)?;
+                }
+                DeferredClaim::Takeover { .. } => {
+                    let previous = self.takeover.as_ref().context("previous claim")?;
+                    let batch = previous
+                        .state()
+                        .deferred
+                        .as_ref()
+                        .context("accepted batch")?;
+                    ensure!(
+                        batch.accepted.is_some() && Some(batch) == cut.state().deferred.as_ref(),
+                        "decision changed"
+                    );
+                }
+            }
+        }
+        Ok((revision, instance))
+    }
+    fn select_cut(
+        &self,
+        tx: &Transaction<'_>,
+        cut: &CheckpointCandidate,
+        digest: &str,
+        revision: u64,
+        instance: &str,
+    ) -> Result<Publication> {
+        let selection = &self.selection;
+        let cid = cut.cut_id().as_str();
+        let id = selection.scope.thread_id.as_str();
+        let run = selection.writer_run.as_str();
+        receipt_insert(tx, cut, digest, revision)?;
+        crate::executions::retain(tx, cut)?;
+        tx.execute(
+            "UPDATE threads
+             SET selected_cut_id=?, selected_checkpoint_digest=?, selected_state_pin_id=?,
+             base_revision=?
+             WHERE thread_id=?",
+            params![
+                cid,
+                digest,
+                format!("owlagent.checkpoint:{cid}"),
+                revision,
+                id
+            ],
+        )?;
+        tx.execute(
+            "UPDATE runs
+             SET latest_cut_id=?, latest_checkpoint_digest=?, latest_boundary_kind=?
+             WHERE run_id=?",
+            params![cid, digest, format!("{:?}", cut.kind()), run],
+        )?;
+        tx.execute(
+            "UPDATE restart_handoffs SET state='consumed' WHERE batch_id=?
+             OR batch_id=(SELECT run_id FROM publication_receipts WHERE cut_id=?)",
+            params![
+                run,
+                selection.predecessor_cut_id.as_ref().map(CutId::as_str)
+            ],
+        )?;
+        if !self.closing
+            && (cut.kind() == BoundaryKind::ReadyForModel
+                || cut
+                    .state()
+                    .deferred
+                    .as_ref()
+                    .is_some_and(|b| b.accepted.is_some()))
+        {
+            let entry = serde_json::json!({"thread_id":id,"cut_id":cid});
+            tx.execute(
+                "INSERT OR REPLACE INTO restart_handoffs VALUES(?,?,'watching',?,?)",
+                params![run, instance, entry.to_string(), now()?],
+            )?;
+        }
+        Ok(Publication::Committed(PublicationReceipt::for_cut(
+            cut, revision,
+        )))
+    }
+}
+fn consume(
+    tx: &Transaction<'_>,
+    cut: &CheckpointCandidate,
+    old: &str,
+    revision: u64,
+    composition: &str,
+    closing: bool,
+) -> Result<()> {
+    let id = cut.state().history.scope.thread_id.as_str();
+    let batch = cut.state().deferred.as_ref().context("batch")?;
+    let accepted = batch.accepted.as_ref().context("feedback")?;
+    for entry in accepted {
+        let target = batch
+            .targets
+            .iter()
+            .find(|t| t.request.request_id == entry.feedback.request_id)
+            .context("target")?;
+        ensure!(
+            entry.feedback.feedback == DeferredFeedback::Cancelled
+                || target.request.expires_at > time::OffsetDateTime::now_utc(),
+            "expired"
+        );
+        if let Some(op) = &entry.operation {
+            ensure!(
+                !tx.query_row(
+                    "SELECT EXISTS(SELECT 1
+                     FROM effects
+                     WHERE thread_id=? AND operation=?)",
+                    [id, op.as_str()],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "already dispatched"
+            );
+        }
+    }
+    let updated = tx.execute(
+        "UPDATE runs SET approval_revision=approval_revision+1, pending_approvals_json=NULL, status=?
+         WHERE run_id=? AND approval_revision=? AND latest_cut_id=? AND thread_id=?
+         AND status='waiting_approval' AND composition_digest=?",
+         params![
+            if closing { "cancelled" } else { "completed" }, old, revision,
+            cut.predecessor_cut_id().map(CutId::as_str), id, composition,
+        ],
+    )?;
+    ensure!(updated == 1, "approval conflict");
+    Ok(())
+}
+impl BoundarySink for Owner {
+    fn publish(&self, cut: Arc<CheckpointCandidate>) -> BoxFuture<'_, Publication> {
+        Box::pin(self.publish_cut(cut, None, false))
+    }
+    fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> BoxFuture<'_, Publication> {
+        Box::pin(self.publish_cut(cut, None, true))
+    }
+    fn supports_deferred_claim(&self) -> bool {
+        true
+    }
+    fn deferred_incarnation(&self, b: DeferredBinding<'_>) -> Option<String> {
+        self.current(b.identity)
+            .then(|| format!("{}:{}:{}", self.composition, b.owner, b.target))
+    }
+    fn deferred_environment_continuity(&self, b: DeferredBinding<'_>) -> bool {
+        self.current(b.identity) && b.environment.is_some()
+    }
+    fn verify_deferred<'a>(
+        &'a self,
+        v: DeferredVerification<'a>,
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(async move { self.authorized(&v).then_some(()).ok_or_else(failed) })
+    }
+    fn deferred_decision_current(&self, v: DeferredVerification<'_>) -> bool {
+        self.authorized(&v)
+    }
+    fn deferred_replay<'a>(
+        &'a self,
+        v: DeferredVerification<'a>,
+    ) -> BoxFuture<'a, ReplayEligibility> {
+        Box::pin(async move {
+            if !self.authorized(&v) {
+                return ReplayEligibility::Unknown;
+            }
+            let Some(op) = v.operation else {
+                return ReplayEligibility::Eligible;
+            };
+            let op = op.as_str().to_owned();
+            let id = v.identity.history.thread_id.as_str().to_owned();
+            match self
+                .db
+                .read(move |c| {
+                    Ok(c.query_row(
+                        "SELECT EXISTS(SELECT 1
+                         FROM effects
+                         WHERE thread_id=? AND operation=?)",
+                        [id, op],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await
+            {
+                Ok(false) => ReplayEligibility::Eligible,
+                Ok(true) => ReplayEligibility::ReconcileOriginal,
+                Err(_) => ReplayEligibility::Unknown,
+            }
+        })
+    }
+    fn claim_deferred(
+        &self,
+        cut: Arc<CheckpointCandidate>,
+        claim: DeferredClaim,
+    ) -> BoxFuture<'_, Publication> {
+        Box::pin(self.publish_cut(cut, Some(claim), false))
+    }
+}
+impl RestoreAuthority for Owner {
+    fn verify<'a>(
+        &'a self,
+        id: &'a RunIdentity,
+        s: &'a PublicationSelection,
+        r: &'a RestoreRequest,
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(async move {
+            if !self.current(id) || &self.selection != s || !r.pending.is_empty() || r.resume_usage
+            {
+                return Err(failed());
+            }
+            let key = id.history.thread_id.as_str().to_owned();
+            let epoch = s.writer_epoch;
+            let cut = r.cut.clone();
+            self.db
+                .read(move |db| {
+                    let d: String = db.query_row(
+                        "SELECT selected_checkpoint_digest
+                         FROM threads
+                         WHERE thread_id=? AND writer_epoch=? AND selected_cut_id=?",
+                        params![key, epoch, cut.cut_id().as_str()],
+                        |row| row.get(0),
+                    )?;
+                    ensure!(hash(&serde_json::to_vec(&*cut)?) == d, "cut mismatch");
+                    Ok(())
+                })
+                .await
+                .map_err(|_| failed())
+        })
+    }
+}
+fn evidence(raw: Option<String>) -> Result<EffectEvidence> {
+    if let Some(raw) = raw {
+        let (disposition, reply) = serde_json::from_str(&raw)?;
+        Ok(EffectEvidence { disposition, reply })
+    } else {
+        Ok(EffectEvidence::operation(EffectDisposition::UnknownEffect))
+    }
+}
+impl EffectGate for Owner {
+    fn before_effect<'a>(
+        &'a self,
+        i: &'a EffectIntent,
+    ) -> BoxFuture<'a, Result<GateDecision, SafeFailure>> {
+        Box::pin(async move {
+            if !self.current(&i.run) {
+                return Ok(GateDecision::Refused);
+            }
+            let i = i.clone();
+            let token = self.revoked.clone();
+            let epoch = self.selection.writer_epoch;
+            self.db
+                .write(move |tx| {
+                    let id = i.run.history.thread_id.as_str();
+                    let op = i.effect.operation.as_str();
+                    let digest = hash(&serde_json::to_vec(&*i.effect)?);
+                    let n = tx.execute(
+                        "INSERT OR IGNORE INTO effects SELECT ?1, ?2, ?3, ?4, NULL
+                         FROM threads
+                         WHERE thread_id=?1 AND writer_epoch=?5",
+                        params![id, op, i.run.run_id.as_str(), digest, epoch],
+                    )?;
+                    if n == 0 {
+                        let raw = tx.query_row(
+                            "SELECT evidence_json
+                             FROM effects
+                             WHERE thread_id=? AND operation=? AND intent_digest=?",
+                            [id, op, &digest],
+                            |r| r.get(0),
+                        )?;
+                        return Ok(GateDecision::Existing(evidence(raw)?));
+                    }
+                    Ok(GateDecision::Permit(EffectPermit::issue(
+                        i,
+                        Instant::now() + Duration::from_secs(30),
+                        move || !token.is_cancelled(),
+                    )))
+                })
+                .await
+                .map_err(|_| failed())
+        })
+    }
+    fn record<'a>(
+        &'a self,
+        i: &'a EffectIntent,
+        e: EffectEvidence,
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(async move {
+            let i = i.clone();
+            let epoch = self.selection.writer_epoch;
+            self.db
+                .write(move |tx| {
+                    ensure!(
+                        tx.execute(
+                            "UPDATE effects
+                             SET evidence_json=?1
+                             WHERE thread_id=?2 AND operation=?3 AND run_id=?4 AND intent_digest=?5 AND
+                             EXISTS(SELECT 1
+                             FROM threads
+                             WHERE thread_id=?2 AND writer_epoch=?6)",
+                            params![
+                                serde_json::to_string(&(e.disposition, e.reply))?,
+                                i.run.history.thread_id.as_str(),
+                                i.effect.operation.as_str(),
+                                i.run.run_id.as_str(),
+                                hash(&serde_json::to_vec(&*i.effect)?),
+                                epoch
+                            ]
+                        )? == 1,
+                        "stale operation"
+                    );
+                    Ok(())
+                })
+                .await
+                .map_err(|_| failed())
+        })
+    }
+    fn reconcile<'a>(
+        &'a self,
+        caller: &'a RunIdentity,
+        i: &'a EffectIntent,
+    ) -> BoxFuture<'a, Result<EffectEvidence, SafeFailure>> {
+        Box::pin(async move {
+            if !self.current(caller) || caller.history != i.run.history {
+                return Err(failed());
+            }
+            let i = i.clone();
+            self.db
+                .read(move |db| {
+                    evidence(db.query_row(
+                        "SELECT evidence_json
+                         FROM effects
+                         WHERE thread_id=? AND operation=? AND run_id=? AND intent_digest=?",
+                        params![
+                            i.run.history.thread_id.as_str(),
+                            i.effect.operation.as_str(),
+                            i.run.run_id.as_str(),
+                            hash(&serde_json::to_vec(&*i.effect)?)
+                        ],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await
+                .map_err(|_| failed())
+        })
+    }
+}
+pub async fn fork(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(f): Json<HeadFence>,
+) -> ApiResult<(Code, Json<Thread>)> {
+    let key = id.clone();
+    let root = app.root.clone();
+    let cut = app
+        .db
+        .read(move |db| {
+            let digest: Option<String> = db.query_row(
+                "SELECT selected_checkpoint_digest FROM threads WHERE thread_id=?",
+                [key],
+                |r| r.get(0),
+            )?;
+            load(&root, &digest.ok_or_else(|| fail(Code::CONFLICT))?)
+        })
+        .await?;
+    let target = ForkTarget {
+        scope: HistoryScope {
+            thread_id: ThreadId::new(new_id("thread")),
+            lineage_id: LineageId::new(new_id("lineage")),
+        },
+        cut_id: CutId::new(new_id("cut")),
+    };
+    let selection = PublicationSelection {
+        scope: target.scope.clone(),
+        writer_run: RunId::new(new_id("run")),
+        predecessor_cut_id: None,
+        base_revision: 0,
+        writer_epoch: 1,
+    };
+    let blob = Some(app.blobs.as_ref() as &dyn owlagent::storage::state::StateBlobStore);
+    let next = cut
+        .fork(
+            &target,
+            &selection,
+            ForkStores {
+                source: blob,
+                target: blob,
+                rebind_namespace: None,
+                verify_external_settlement: None,
+            },
+            Instant::now() + Duration::from_secs(15),
+        )
+        .await
+        .map_err(|_| fail(Code::CONFLICT))?;
+    let root = app.root.clone();
+    let (digest, next) = tokio::task::spawn_blocking(move || -> Result<_> {
+        Ok((
+            store(&root, "checkpoints", &serde_json::to_vec(&next)?)?,
+            next,
+        ))
+    })
+    .await
+    .context("fork")??;
+    let t = app
+        .db
+        .write(move |tx| {
+            threads::fenced(tx, &id, &f)?;
+            require(
+                f.expected_cut_id.as_deref() == Some(cut.cut_id().as_str()),
+                Code::CONFLICT,
+            )?;
+            let dest = target.scope.thread_id.as_str();
+            tx.execute(
+                "INSERT INTO threads(thread_id, lineage_id, kind, title, selected_cut_id,
+                 selected_checkpoint_digest, selected_state_pin_id, base_revision,
+                 writer_epoch, created_at, updated_at, activity_at, touched_at) SELECT ?1, ?2,
+                 'root', title, ?3, ?4, ?5, 1, 1, ?6, ?6, ?6, ?6
+                 FROM threads
+                 WHERE thread_id=?7",
+                params![
+                    dest,
+                    target.scope.lineage_id.as_str(),
+                    next.cut_id().as_str(),
+                    digest,
+                    target.pin_id().as_str(),
+                    now()?,
+                    id
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO thread_configs SELECT ?, 1, project_id, agent_source_kind,
+                 agent_id, default_model_id, environment_profile_id, working_directory_mode,
+                 mounts_json, mcp_servers_json, browser_bindings_json
+                 FROM thread_configs
+                 WHERE thread_id=?",
+                [dest, &id],
+            )?;
+            receipt_insert(tx, &next, &digest, 1)?;
+            threads::find(tx, dest)
+        })
+        .await?;
+    app.hub.invalidate("thread", &t.thread_id);
+    Ok((Code::CREATED, Json(t)))
+}

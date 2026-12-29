@@ -1,0 +1,67 @@
+CREATE TABLE config_generations (
+    generation_digest TEXT PRIMARY KEY,
+    accepted_at TEXT NOT NULL,
+    is_current INTEGER NOT NULL CHECK (is_current IN (0, 1)),
+    diagnostics_json TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX idx_config_current ON config_generations(is_current) WHERE is_current = 1;
+
+CREATE TABLE threads (
+    thread_id TEXT PRIMARY KEY,             -- 'thread_<32hex>' or reserved 'thread_computer'
+    lineage_id TEXT NOT NULL,
+    parent_thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('root', 'async_child', 'computer')),
+    metadata_version INTEGER NOT NULL DEFAULT 1,
+    title TEXT,
+    archived INTEGER NOT NULL DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0,
+    first_input_excerpt TEXT,
+    latest_input_excerpt TEXT,
+    latest_reply_excerpt TEXT,
+    reply_kind TEXT NOT NULL DEFAULT 'none' CHECK (reply_kind IN ('none', 'progress', 'final')),
+    selected_cut_id TEXT,
+    selected_checkpoint_digest TEXT,        -- cas/checkpoints/<sha256>.json
+    selected_state_pin_id TEXT,             -- PinId in LocalDirStateBlobStore
+    base_revision INTEGER NOT NULL DEFAULT 0,
+    writer_epoch INTEGER NOT NULL DEFAULT 0,
+    completion_version INTEGER NOT NULL DEFAULT 0,
+    last_completed_run_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    activity_at TEXT NOT NULL,
+    touched_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_threads_nav ON threads(kind, archived, touched_at DESC, thread_id DESC);
+
+CREATE TABLE thread_configs (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+    config_version INTEGER NOT NULL DEFAULT 1,
+    project_id TEXT,
+    agent_source_kind TEXT NOT NULL CHECK (agent_source_kind IN ('native', 'acp', 'markdown', 'dynamic')),
+    agent_id TEXT NOT NULL,
+    default_model_id TEXT,
+    environment_profile_id TEXT NOT NULL,
+    working_directory_mode TEXT NOT NULL DEFAULT 'project' CHECK (working_directory_mode IN ('project', 'custom')),
+    mounts_json TEXT NOT NULL DEFAULT '[]',
+    mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+    browser_bindings_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE attachments (
+    attachment_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,
+    size INTEGER NOT NULL
+);
+
+CREATE TABLE composer_drafts (
+    scope_key TEXT PRIMARY KEY,             -- 'thread:<thread_id>' or 'new:<project_or_global>'
+    thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
+    draft_text TEXT NOT NULL DEFAULT '',
+    attachment_ids_json TEXT NOT NULL DEFAULT '[]',
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_by_client_id TEXT,
+    unsent_since TEXT,
+    updated_at TEXT NOT NULL
+);

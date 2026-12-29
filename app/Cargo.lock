@@ -167,7 +167,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64 0.22.1",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
@@ -183,8 +185,11 @@ dependencies = [
  "serde_core",
  "serde_json",
  "serde_path_to_error",
+ "serde_urlencoded",
+ "sha1 0.10.7",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -1352,6 +1357,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "json-patch"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dad96577e67e2a81948d409d9ac65e9a89f7f30044397c8bcff58f14fac1607d"
+dependencies = [
+ "jsonptr",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "jsonptr"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72c22d99362c7aac7d77efab6b49c2181674b165d7e6e7c755b3432ded64bf51"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jsonschema"
 version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1876,9 +1903,11 @@ name = "owlagent"
 version = "0.0.0-dev"
 dependencies = [
  "owlagent-core",
+ "owlagent-envd-client",
  "owlagent-harness",
  "owlagent-model",
  "owlagent-storage",
+ "owlagent-stream-protocol",
 ]
 
 [[package]]
@@ -1943,6 +1972,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "owlagent-envd-client"
+version = "0.0.0-dev"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "hex",
+ "owlagent-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+]
+
+[[package]]
 name = "owlagent-harness"
 version = "0.0.0-dev"
 dependencies = [
@@ -1954,8 +2003,10 @@ dependencies = [
  "image",
  "jsonschema",
  "owlagent-core",
+ "owlagent-envd-client",
  "owlagent-model",
  "owlagent-storage",
+ "reqwest",
  "rustix",
  "schemars",
  "serde",
@@ -1964,6 +2015,8 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
  "url",
  "uuid",
 ]
@@ -1978,10 +2031,12 @@ dependencies = [
  "futures-util",
  "owlagent-core",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
+ "time",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -2004,6 +2059,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.23.1",
+ "futures-util",
  "getrandom 0.4.4",
  "hex",
  "hyper",
@@ -2013,14 +2069,18 @@ dependencies = [
  "notify",
  "owlagent",
  "owlagent-protocol",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "tempfile",
+ "thiserror",
  "time",
  "tokio",
+ "tokio-stream",
+ "tokio-tungstenite",
  "tokio-util",
  "url",
  "uuid",
@@ -2042,6 +2102,20 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "uuid",
+]
+
+[[package]]
+name = "owlagent-stream-protocol"
+version = "0.0.0-dev"
+dependencies = [
+ "json-patch",
+ "owlagent-core",
+ "owlagent-harness",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "time",
 ]
 
 [[package]]
@@ -3426,6 +3500,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "tokio-tungstenite"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3688,6 +3774,7 @@ checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
  "sha1_smol",
  "wasm-bindgen",
 ]

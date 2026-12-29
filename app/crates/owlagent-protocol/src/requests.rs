@@ -1,0 +1,126 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use utoipa::ToSchema;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct ThreadConfig {
+    pub agent_id: String,
+    pub default_model_id: Option<String>,
+    pub environment_profile_id: String,
+    pub browser_bindings: Vec<String>,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MetadataPatch {
+    pub expected_metadata_version: u64,
+    pub title: Option<String>,
+    pub archived: Option<bool>,
+    pub starred: Option<bool>,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigPatch {
+    pub expected_config_version: u64,
+    pub agent_id: Option<String>,
+    pub default_model_id: Option<String>,
+    pub environment_profile_id: Option<String>,
+    pub browser_bindings: Option<Vec<String>>,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct HeadFence {
+    pub expected_cut_id: Option<String>,
+    pub writer_epoch: u64,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct Lookup {
+    pub thread_ids: Vec<String>,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct ResolveCwd {
+    pub cwd: String,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct Source {
+    pub content: String,
+    pub digest: String,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct PutSource {
+    pub content: String,
+    pub expected_source_digest: Option<String>,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct Steer {
+    pub submission_id: String,
+    pub input_id: String,
+    pub parts: Vec<Value>,
+    pub mode: SteerMode,
+    pub consume_draft_revision: Option<u64>,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerMode {
+    BestEffortPreempt,
+    Queued,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct Approval {
+    pub expected_cut_id: String,
+    pub expected_approval_revision: u64,
+    pub decision: Decision,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Approve,
+    Deny,
+    Cancel,
+    Answer(Value),
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct DraftUpdate {
+    pub base_revision: u64,
+    pub draft_text: String,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
+    #[serde(default)]
+    pub client_id: String,
+}
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+pub struct Draft {
+    pub scope_key: String,
+    pub revision: u64,
+    pub draft_text: String,
+    pub attachment_ids: Vec<String>,
+    pub updated_by_client_id: String,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct Attachment {
+    pub attachment_id: String,
+    pub size: usize,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct ComputerCheckpoint {
+    pub expected_cut_id: Option<String>,
+    pub writer_epoch: u64,
+    pub checkpoint: Value,
+    pub display: Value,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct KeyInput {
+    pub api_key: String,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct Callback {
+    pub url: String,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct Login {
+    pub flow: String,
+    pub client_id: Option<String>,
+    pub client_secret_ref: Option<String>,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct ModelRequest {
+    pub model_id: String,
+}

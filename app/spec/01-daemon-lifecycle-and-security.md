@@ -25,7 +25,15 @@ Loopback uses an explicit key from `--api-key-file` or `OWLAGENT_API_KEY`, other
 
 - Reject `api_key` or `token` query parameters with `400`. Check Host against the listener, applicable loopback authorities and configured WebUI origins. Reject untrusted authorities with `403`.
 - Compare SHA-256 digests of Bearer credentials in constant time. Browser login exchanges a key for a random `HttpOnly; SameSite=Lax; Path=/api` cookie, adding `Secure` on trusted HTTPS. Keep at most 64 sessions with seven days of sliding validity. Logout revokes the current session; restart invalidates all cookies.
-- Login and cookie mutations require both a matching or explicitly allowed Origin and `X-OwlAgent-Csrf: 1`. Cookie WebSocket upgrades require a validated Origin. Never enable permissive CORS. Apply `no-store`, CSP, frame denial and MIME sniffing protection to API responses, including failures.
+- Login and cookie mutations require both a matching or explicitly allowed Origin and `X-OwlAgent-Csrf: 1`. Cookie WebSocket upgrades require a validated Origin. Never enable permissive CORS. Apply CSP, frame denial and MIME sniffing protection to API responses, including failures. Use `no-store` except for verified [immutable display pages](04-http-ws-and-multi-surface-sync.md#realtime-contract).
+
+## Environment ownership
+
+The default Direct Local profile binds project roots. The `local` profile adds native shell and Host filesystem authority. Register [private paths](02-configuration-and-storage.md) before opening them. Shell access carries separate authority.
+
+`POST /api/v1/envd/start` starts the configured binary over SDK stdio. `GET /api/v1/envd` and `POST /api/v1/envd/check` report child liveness and connected devices. Stop releases the carrier and reaps the child, terminating it if the bounded wait expires.
+
+A reverse EIP v1 carrier connects at `/api/v1/devices/ws` with the Device's bearer credential. The daemon matches one configured device and validates its identity and generation before binding a Run. Cookies and query strings are invalid on this transport. Each acquisition compares the durable binding and records the Device ID, generation, EIP session and reserved owner epoch before attach. A reconnect must advance the epoch; an older carrier cannot remove its replacement.
 
 ## Drain
 
