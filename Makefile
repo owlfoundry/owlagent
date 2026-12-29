@@ -173,3 +173,15 @@ docs-check: docs-build ## Verify the built docs, preview lifecycle, and Worker b
 	WRANGLER_SEND_METRICS=false $(PNPM) --dir docs run check:worker
 
 check: lint lint-workflows test-scripts rust-check rust-test deny release-check docs-check docs-build ## Run all local checks
+
+.PHONY: app-check app-test app-deny
+app-check: ## Validate application formatting and lint all targets
+	cargo fmt --manifest-path app/Cargo.toml --all -- --check
+	cargo clippy --manifest-path app/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
+
+app-test: ## Test the application and its release tool
+	$(PYTHON) app/scripts/test_prepare_app_release.py
+	cargo test --manifest-path app/Cargo.toml --workspace --locked
+
+app-deny: ## Check the application dependency graph
+	cargo deny --manifest-path app/Cargo.toml --config app/deny.toml --locked check

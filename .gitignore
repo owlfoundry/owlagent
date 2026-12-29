@@ -23,3 +23,8 @@ __pycache__/
 !.env.example
 /.local/
 /.worktrees/
+
+# Application workspace
+/app/target/
+/app/frontend/webui/node_modules/
+/app/frontend/webui/dist/

@@ -1,0 +1,210 @@
+//! Single-owner application daemon.
+pub mod codeact;
+mod config;
+mod db;
+mod files;
+mod http;
+use anyhow::{Result, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use codeact::{SubprocessCodeActRuntime, WorkerCommand};
+use owlagent::storage::{reference::LocalDirStateBlobStore, state::StateStoreConfig};
+use owlagent_protocol::{BindMode, RuntimeFile, Status, VERSION};
+use std::{
+    fs,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub struct Options {
+    pub root: PathBuf,
+    pub config: PathBuf,
+    pub bind: SocketAddr,
+    pub child: bool,
+    pub key: Option<String>,
+    pub skip_permissions: bool,
+    pub worker: WorkerCommand,
+    pub ready: Option<tokio::sync::oneshot::Sender<SocketAddr>>,
+}
+
+fn now() -> Result<String> {
+    Ok(OffsetDateTime::now_utc().format(&Rfc3339)?)
+}
+
+fn secret() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("randomness unavailable"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn discover(mut addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        });
+    }
+    format!("http://{addr}")
+}
+
+async fn signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! { _ = term.recv() => (), _ = tokio::signal::ctrl_c() => () }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn resolve_key(
+    bind: SocketAddr,
+    key: Option<String>,
+    skip_permissions: bool,
+) -> Result<(Option<String>, bool)> {
+    let generated = key.is_none() && !skip_permissions;
+    ensure!(
+        !generated || bind.ip().is_loopback(),
+        "non-loopback binding requires an explicit API key"
+    );
+    let key = if generated {
+        Some(format!("oa_1_{}", secret()?))
+    } else {
+        key
+    };
+    ensure!(
+        key.as_ref()
+            .is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())),
+        "invalid API key"
+    );
+    Ok((key, generated))
+}
+
+/// Serve until shutdown. A losing auto-spawn child exits successfully.
+/// # Errors
+/// Rejects unsafe startup settings, unavailable storage or a failed transport.
+pub async fn serve(options: Options) -> Result<()> {
+    let root = &options.root;
+    files::private_dir(root)?;
+    let Some(_lock) = files::DaemonLock::acquire(root)? else {
+        ensure!(options.child, "daemon already running");
+        return Ok(());
+    };
+    let _protected = files::protect(root)?;
+    let path = root.join("runtime.json");
+    let (db, writer) = db::Db::open(&root.join("state.db"))?;
+    let result = async move {
+        let blobs = LocalDirStateBlobStore::open(
+            options.root.join("blobs"),
+            StateStoreConfig {
+                scope: "daemon".into(),
+                authorize: Arc::new(|scope, _| scope == "daemon"),
+            },
+        )
+        .await?;
+        let metadata = files::protect(&options.root);
+        let outcome = match &metadata {
+            Ok(_) => listen(options, db).await,
+            Err(e) => Err(anyhow::anyhow!("guarding private metadata: {e}")),
+        };
+        blobs.close().await;
+        outcome
+    }
+    .await;
+    let checkpoint = writer.join().await;
+    let remove = fs::remove_file(path);
+    result?;
+    checkpoint?;
+    remove?;
+    Ok(())
+}
+
+async fn listen(options: Options, db: db::Db) -> Result<()> {
+    let Options {
+        root,
+        config,
+        bind,
+        child,
+        key,
+        skip_permissions,
+        worker,
+        ready,
+    } = options;
+    let (key, generated) = resolve_key(bind, key, skip_permissions)?;
+    let listener = TcpListener::bind(bind).await?;
+    let addr = listener.local_addr()?;
+    let stop = CancellationToken::new();
+    let _stop_guard = stop.clone().drop_guard();
+    let (config, watcher) = config::start(db.clone(), config, &root, stop.clone()).await?;
+    let status = Status {
+        instance_id: format!("inst_{}", Uuid::new_v4().simple()),
+        protocol_version: VERSION,
+        binary_version: env!("CARGO_PKG_VERSION").into(),
+        bind_mode: if child {
+            BindMode::Local
+        } else {
+            BindMode::Server
+        },
+        active_runs: 0,
+        config_generation: None,
+    };
+    let runtime = RuntimeFile {
+        schema_version: 1,
+        url: discover(addr),
+        pid: std::process::id(),
+        started_at: now()?,
+        instance_id: status.instance_id.clone(),
+        protocol_version: VERSION,
+        binary_version: status.binary_version.clone(),
+        bind_mode: status.bind_mode,
+        api_key: key.clone().unwrap_or_default(),
+    };
+    let path = root.join("runtime.json");
+    let workers = SubprocessCodeActRuntime::new(worker);
+    let app = http::App {
+        db,
+        config,
+        status,
+        stop: stop.clone(),
+        auth: http::Auth::new(key.as_deref(), addr),
+    };
+    let result = async {
+        files::publish(&path, &serde_json::to_vec(&runtime)?)?;
+        if let Some(tx) = ready {
+            let _ = tx.send(addr);
+        }
+        if !child {
+            if generated {
+                println!("{}/#api_key={}", runtime.url, runtime.api_key);
+            } else {
+                println!("{}", runtime.url);
+            }
+        }
+        let serve = http::serve(app, listener);
+        tokio::pin!(serve);
+        tokio::select! {
+            res = &mut serve => res?,
+            () = signal() => {
+                stop.cancel();
+                serve.await?;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    stop.cancel();
+    workers.shutdown().await;
+    watcher.await?;
+    result
+}
+
+#[test]
+fn wildcard_discovery_is_always_loopback() {
+    assert_eq!(discover("0.0.0.0:0".parse().unwrap()), "http://127.0.0.1:0");
+    assert_eq!(discover("[::]:0".parse().unwrap()), "http://[::1]:0");
+}
