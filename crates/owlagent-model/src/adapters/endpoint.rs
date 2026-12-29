@@ -323,7 +323,7 @@ pub(super) fn address_denied() -> SafeFailure {
     projection_failure("address_denied")
 }
 
-pub(super) fn scoped_client(
+pub(crate) fn scoped_client(
     policy: &EndpointPolicy,
     transport: Transport,
 ) -> Result<reqwest::Client, SafeFailure> {

@@ -206,6 +206,11 @@ pub struct RequestSettings {
     pub input_tokens: Option<u64>,
     /// Sampling temperature for Gemini Live (0 through 2).
     pub temperature: Option<serde_json::Number>,
+    /// Subscription Responses tier. The native setting takes precedence over the unified value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openai_service_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub max_output_tokens: Option<u64>,
     pub anthropic_cache: Option<PromptCacheConfig>,
     pub parallel_tools: Option<bool>,
@@ -577,6 +582,9 @@ pub fn prepare(
     }
     owlagent_core::validate_history(&history.scope, history, &BTreeSet::new(), None)
         .map_err(|_| projection_failure("invalid_canonical_history"))?;
+    #[cfg(feature = "oauth")]
+    let (settings, header_policy, request_headers) =
+        super::oauth::subscription::normalize(profile, settings, header_policy, request_headers);
     validate_settings(profile, &settings)?;
     validate_tools(profile, &tools, &output, &settings)?;
     let authorizer = provider_file_authorizer.as_deref();
@@ -758,6 +766,11 @@ fn validate_settings(
 ) -> Result<(), SafeFailure> {
     let cap = &profile.capabilities;
     let adapter = profile.route.origin.adapter.as_str();
+    if (settings.openai_service_tier.is_some() || settings.service_tier.is_some())
+        && profile.route.origin.api_family != "codex"
+    {
+        return Err(projection_failure("unsupported_service_tier"));
+    }
     if settings.temperature.is_some() {
         return Err(projection_failure("unsupported_temperature"));
     }
@@ -1284,7 +1297,7 @@ fn project_response(
             };
             let needs_response_origin = matches!(
                 origin.api_family.as_str(),
-                "anthropic-messages" | "google-gla" | "google-vertex"
+                "anthropic-messages" | "google-gla" | "google-vertex" | "google-ai-plan"
             );
             invalid[i] = !origin.is_compatible_with(route)
                 || !materialized

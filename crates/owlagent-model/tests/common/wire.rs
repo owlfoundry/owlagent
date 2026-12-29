@@ -38,6 +38,7 @@ impl From<&str> for Segment {
 }
 
 pub enum Action {
+    Deferred(oneshot::Receiver<Action>),
     Http {
         status: u16,
         headers: Vec<(String, String)>,
@@ -239,6 +240,11 @@ async fn handle(
     observations: Arc<Observations>,
 ) -> io::Result<()> {
     let request = read_request(&mut socket).await?;
+    let action = if let Action::Deferred(rx) = action {
+        rx.await.map_err(|_| invalid_request())?
+    } else {
+        action
+    };
     if let Action::Upgrade { exchanges, headers } = action {
         observations.push(Observed::Http(request.clone()));
         let mut ws = upgrade(socket, &request, &headers).await?;

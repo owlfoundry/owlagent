@@ -53,6 +53,11 @@ fn failure(kind: ErrorKind, code: &str, message: &str) -> SafeFailure {
 
 /// Boundary for provider-specific HTTP and SSE adapters.
 pub mod adapters;
+mod discovery;
+pub use discovery::{
+    ApiProvider, ConnectionError, DiscoveredModel, DiscoveryOptions, ProbeOptions, discover_models,
+    probe_connection,
+};
 #[cfg(feature = "realtime")]
 pub mod realtime;
 

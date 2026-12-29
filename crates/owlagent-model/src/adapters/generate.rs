@@ -70,7 +70,10 @@ impl HttpModel {
             return Err(projection_failure("invalid_model_route"));
         }
         endpoint.target.origin = profile.route.origin.clone();
-        if adapter == "google" {
+        if matches!(
+            dialect,
+            super::google::GLA_DIALECT | super::google::VERTEX_DIALECT
+        ) {
             append_sse_query(&mut endpoint.target.url)?;
         }
         Ok(Self {
@@ -190,6 +193,16 @@ impl HttpModel {
             SseResponse::Stream(reader) => reader,
             SseResponse::Rejected(response) => {
                 let status = response.status();
+                #[cfg(feature = "oauth")]
+                if self.profile.route.origin.api_family == "google-ai-plan"
+                    && status == StatusCode::TOO_MANY_REQUESTS
+                    && !response.is_sse()
+                    && attempt.can_recover()
+                {
+                    return Err(
+                        super::google::burst_rejection(response, attempt, &mut decoder).await,
+                    );
+                }
                 let (body, cause) = response
                     .read(attempt, |body, _| extract_http_cause(status, body))
                     .await?;
@@ -251,7 +264,7 @@ impl HttpModel {
     }
 }
 
-fn rejected(
+pub(super) fn rejected(
     status: StatusCode,
     body: Option<&Value>,
     decoder: &mut impl Decoder,

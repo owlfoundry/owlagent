@@ -62,6 +62,21 @@ output, origin, disclosure and spend on a fresh projection. Admission or authori
 invalid input, cancellation and possible dispatch without conclusive evidence stop fallback.
 Driver recovery retains the selected route unless the Host authorizes a new routing decision.
 
+### Connection probes and model discovery
+
+`probe_connection` and `discover_models` inspect one connection without creating a Model or
+starting generation. Each operation has a ten-second total deadline, a 4 MiB response ceiling,
+no redirects and a direct, address-checked connection. Custom base URLs include the API prefix.
+OpenAI and compatible providers use Bearer authentication; Anthropic sends the same key in
+`X-Api-Key` and Bearer authorization with its version header. Google uses `x-goog-api-key`.
+These providers probe the model list. OpenRouter verifies the key at `/key`; its `/models`
+list is public. A successful probe establishes neither entitlement nor remaining quota.
+
+Discovery returns the first page in provider order as `DiscoveredModel` IDs and optional labels.
+ChatGPT includes visible (`list`) slugs only. Copilot includes unique IDs advertising
+`/chat/completions`. Both use the same selected account as inference. Discovery results carry
+no inferred capabilities or prices and never constrain model selection.
+
 ## ModelProfile and request projection
 
 Apply `ModelSettingsPatch` from the Agent, active capabilities in composition order and then
@@ -385,6 +400,34 @@ A rotated value retained in provider memory after a failed save is not a durable
 Grok and Copilot rotating sources coordinate the exchange with their Host store.
 The source validates the issuing account and application before adopting a replacement.
 
+### Subscription grants
+
+The Host presents login URLs, owns installation identity and durably publishes the complete
+credential generation, including private `GrantDetails`. Browser flows use S256 PKCE and
+validate a unique state and exact loopback callback within ten minutes. A pasted URL is data.
+Device challenges expire from issuance; polling respects pending and slowdown responses.
+Only an explicit development binding redirects protocol traffic to a literal loopback server.
+Production uses isolated HTTPS channels for login, key verification, refresh and inference.
+
+- **Codex** accepts browser login or the fifteen-minute device protocol. The Host publishes the
+  login ID token separately. Responses derives thread headers from `ModelAffinity` and routing
+  from the model and effective tier, omitting `auto`. The first nonempty successful turn header
+  wins for that Run and Thread. Create a fresh adapter for each live Run; share its grant owner.
+- **Sign in with ChatGPT** registers a public client with a stable Host UUIDv4 URN. The Host
+  protects and claims serialized pending state. The direct token response binds issuer,
+  audience, expiry, nonce and subject. Plan consent enables developer-role Responses.
+  Both OpenAI subscriptions stream with `store=false` and omit unsupported sampling and output limits.
+- **Copilot** binds GitHub device login to its issuing client, source and login. Absolute expiry
+  survives reload. **Grok** supports device login and discovered browser OIDC; the latter verifies
+  the ID-token signature against issuer keys and the advertised subset of RS256, ES256 and ES384.
+  Both use account-bound Chat Completions and reload before each request.
+- **Google AI Plan** uses an operator registration, a verified Google subject and ES256 DPoP
+  token proofs. Explicit nonce and clock challenges allow bounded resubmission. The atomic
+  source preserves the private key, nonce and grant expiry. Missing per-user quota consent
+  requires a new authorization. Stateless Interactions replay signed thoughts and call IDs,
+  and complete on `interaction.completed`. Only a classified one-minute burst refusal before
+  streaming can reuse admission once, after 15–60 seconds within the original deadline.
+
 ### Atomic rotation
 
 ```mermaid
@@ -646,3 +689,6 @@ Every replacement remains subject to generation admission and Run limits.
 15. **Cache wire and usage.** Exercise Anthropic slot budgets, the 17/18/20-block lookback and mixed
     TTLs, OpenAI retention and cache keys, and both Google deployments. Replay provider frames so
     missing cache counters remain distinguishable from explicit zero.
+16. **Subscription isolation.** Reject an altered callback, signature or origin before publication.
+    Rotate one grant through a concurrent rejection and preserve its complete successor. Reuse
+    Codex affinity across Runs without carrying turn state. Refuse a public catalog redirect.

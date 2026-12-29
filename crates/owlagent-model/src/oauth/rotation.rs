@@ -103,9 +103,12 @@ pub trait AtomicStore: Send + Sync + 'static {
     ) -> ModelFuture<'a, Result<bool, StoreError>>;
 }
 
-struct Exchange {
-    endpoint: TokenEndpoint,
-    client: Arc<dyn RefreshExchange>,
+enum Exchange {
+    Subscription(super::subscription::Grant),
+    Standard {
+        endpoint: TokenEndpoint,
+        client: Arc<dyn RefreshExchange>,
+    },
 }
 
 enum Mode {
@@ -141,6 +144,20 @@ struct State {
 }
 
 impl RotationOwner {
+    pub(super) fn subscription(
+        scope: CredentialScope,
+        store: super::subscription::Store,
+        grant: super::subscription::Grant,
+    ) -> Result<Arc<Self>, OAuthError> {
+        use super::subscription::Store;
+        let exchange = Exchange::Subscription(grant);
+        let mode = match store {
+            Store::Sdk(s) => Mode::Sdk(s, exchange),
+            Store::Atomic(s) => Mode::Atomic(s, exchange),
+        };
+        Self::new(scope, Duration::from_secs(30), mode)
+    }
+
     /// # Errors
     /// Rejects an incomplete scope, zero/invalid deadline, or a foreign token endpoint.
     pub fn single_owner(
@@ -158,7 +175,7 @@ impl RotationOwner {
             timeout,
             Mode::Sdk(
                 store,
-                Exchange {
+                Exchange::Standard {
                     endpoint,
                     client: exchange,
                 },
@@ -183,7 +200,7 @@ impl RotationOwner {
             timeout,
             Mode::Atomic(
                 store,
-                Exchange {
+                Exchange::Standard {
                     endpoint,
                     client: exchange,
                 },
@@ -222,13 +239,24 @@ impl RotationOwner {
         &self.scope
     }
 
+    pub(super) fn is_subscription(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::Sdk(_, Exchange::Subscription(_)) | Mode::Atomic(_, Exchange::Subscription(_))
+        )
+    }
     pub(super) fn socket_scope(&self) -> String {
         self.socket_scope.to_string()
     }
 
     pub(super) fn note_access_rejection(&self, generation: u64) {
-        if matches!(self.mode, Mode::Access(_)) {
-            let mut state = self.state();
+        let mut state = self.state();
+        if matches!(self.mode, Mode::Access(_))
+            || state
+                .current
+                .as_ref()
+                .is_some_and(|set| set.generation == generation && set.refresh_token.is_none())
+        {
             state.access_rejected = state.access_rejected.max(Some(generation));
         }
     }
@@ -349,6 +377,11 @@ impl RotationOwner {
     }
 
     fn check_version(&self, credentials: &CredentialSet) -> Result<(), OAuthError> {
+        if let Mode::Sdk(_, Exchange::Subscription(grant))
+        | Mode::Atomic(_, Exchange::Subscription(grant)) = &self.mode
+        {
+            grant.validate(credentials)?;
+        }
         let state = self.state();
         if credentials.scope != self.scope
             || credentials.generation < state.generation_floor
@@ -388,6 +421,16 @@ impl RotationOwner {
         exchange: &Exchange,
         rejected: Option<u64>,
     ) -> GrantResult {
+        if matches!(exchange, Exchange::Subscription(_)) {
+            let state = self.state();
+            if let Some(current) = &state.current
+                && state.sdk_dirty.is_none()
+                && state.sdk_blocked.is_none()
+                && usable(current, rejected)
+            {
+                return Ok(current.clone());
+            }
+        }
         let loaded = store
             .load(&self.scope)
             .await
@@ -427,6 +470,10 @@ impl RotationOwner {
             Err(RefreshFailure::AddressDenied) => {
                 self.state().sdk_blocked = Some(OAuthError::TargetDenied);
                 return Err(OAuthError::TargetDenied);
+            }
+            Err(RefreshFailure::ReconsentRequired) => {
+                self.state().sdk_blocked = Some(OAuthError::ReconsentRequired);
+                return Err(OAuthError::ReconsentRequired);
             }
             Err(RefreshFailure::Rejected) => {
                 self.state().sdk_blocked = Some(OAuthError::Reauthenticate);
@@ -479,7 +526,7 @@ impl RotationOwner {
                 AtomicRecord::Retired { .. } => return Err(OAuthError::Reauthenticate),
             };
             let current = self.adopt(credentials)?;
-            if usable(&current, rejected) {
+            if usable(&current, rejected.max(self.state().access_rejected)) {
                 return Ok(current);
             }
             let next_generation = prepare_exchange(&current, rejected)?;
@@ -569,6 +616,9 @@ impl RotationOwner {
             Err(RefreshFailure::AddressDenied) => {
                 (Resolution::ReleaseNotDispatched, OAuthError::TargetDenied)
             }
+            Err(RefreshFailure::ReconsentRequired) => {
+                (Resolution::Retire, OAuthError::ReconsentRequired)
+            }
             Err(RefreshFailure::Rejected) => (Resolution::Retire, OAuthError::Reauthenticate),
             // A reply from a foreign identity cannot establish whether the old
             // grant was consumed. Keep its durable reservation in place.
@@ -585,7 +635,10 @@ impl RotationOwner {
                     self.state().publication = None;
                     return self.adopt_usable((*credentials).clone(), rejected);
                 }
-                if terminal == OAuthError::Reauthenticate {
+                if matches!(
+                    terminal,
+                    OAuthError::Reauthenticate | OAuthError::ReconsentRequired
+                ) {
                     self.state().retired_through = Some(fence.generation);
                 }
                 return Err(terminal);
@@ -612,8 +665,17 @@ impl RotationOwner {
 }
 
 impl Exchange {
-    async fn run(&self, current: &CredentialSet) -> Result<Replacement, RefreshFailure> {
-        self.client.exchange(&self.endpoint, current).await
+    async fn run(
+        &self,
+        current: &CredentialSet,
+    ) -> Result<(Replacement, super::GrantDetails), RefreshFailure> {
+        match self {
+            Self::Standard { client, endpoint } => Ok((
+                client.exchange(endpoint, current).await?,
+                current.details.clone(),
+            )),
+            Self::Subscription(grant) => grant.refresh(current).await,
+        }
     }
 }
 
@@ -642,7 +704,7 @@ fn prepare_exchange(credentials: &CredentialSet, rejected: Option<u64>) -> Resul
 fn next_set(
     current: &CredentialSet,
     generation: u64,
-    value: Replacement,
+    (value, details): (Replacement, super::GrantDetails),
 ) -> Result<CredentialSet, OAuthError> {
     CredentialSet::new(
         current.scope.clone(),
@@ -653,6 +715,10 @@ fn next_set(
             .refresh_token
             .or_else(|| current.refresh_token.clone()),
     )
+    .map(|mut set| {
+        set.details = details;
+        set
+    })
     .map_err(|_| OAuthError::Reconcile)
 }
 

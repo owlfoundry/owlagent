@@ -77,7 +77,7 @@ impl GoogleDecoder {
         }
     }
 
-    fn part(&mut self, part: &Value, events: &mut Events) -> Result<(), SafeFailure> {
+    pub(super) fn part(&mut self, part: &Value, events: &mut Events) -> Result<(), SafeFailure> {
         let thought = match &part["thought"] {
             Value::Null => false,
             Value::Bool(value) => *value,

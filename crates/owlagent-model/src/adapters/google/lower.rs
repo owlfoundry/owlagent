@@ -362,7 +362,7 @@ fn settle(
     Ok(json!({"functionResponse":value}))
 }
 
-fn assistant<'a>(
+pub(super) fn assistant<'a>(
     prepared: &PreparedModelRequest,
     deployment: &GoogleDeployment,
     options: &GenerateContentOptions,

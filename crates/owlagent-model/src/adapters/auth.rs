@@ -25,7 +25,7 @@ pub trait AuthSource: Send + Sync {
 /// Headers fenced to an exact authorized target and opaque, non-secret credential identity.
 pub struct ScopedHeaders {
     pub(super) target: AuthorizedTarget,
-    pub(super) headers: HeaderMap,
+    pub(crate) headers: HeaderMap,
     pub(super) scope: String,
     pub(super) revision: String,
     #[cfg(feature = "oauth")]

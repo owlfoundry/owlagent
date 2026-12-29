@@ -1,13 +1,11 @@
 use std::{
-    collections::BTreeSet,
-    fmt,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use owlagent_core::PrivateNetworkAccess;
 use reqwest::{Client, StatusCode, Url};
-use serde::{Deserialize, Deserializer, de};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
@@ -63,6 +61,7 @@ pub enum RefreshFailure {
     RefreshNotDispatched,
     AddressDenied,
     Rejected,
+    ReconsentRequired,
     /// A returned credential could not be attributed to the authorized identity.
     Incompatible,
     Uncertain,
@@ -252,45 +251,6 @@ impl TokenReply {
     }
 }
 
-struct TokenRejection {
-    error: String,
-}
-
-impl<'de> Deserialize<'de> for TokenRejection {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RejectionVisitor;
-
-        impl<'de> de::Visitor<'de> for RejectionVisitor {
-            type Value = TokenRejection;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a token error object with unique fields")
-            }
-
-            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut seen = BTreeSet::new();
-                let mut error = None;
-                while let Some(field) = map.next_key::<String>()? {
-                    let is_error = field == "error";
-                    if !seen.insert(field) {
-                        return Err(de::Error::custom("duplicate token error field"));
-                    }
-                    if is_error {
-                        error = Some(map.next_value()?);
-                    } else {
-                        map.next_value::<de::IgnoredAny>()?;
-                    }
-                }
-                error
-                    .map(|error| TokenRejection { error })
-                    .ok_or_else(|| de::Error::missing_field("error"))
-            }
-        }
-
-        deserializer.deserialize_map(RejectionVisitor)
-    }
-}
-
 fn decode(
     status: StatusCode,
     bytes: &[u8],
@@ -300,11 +260,12 @@ fn decode(
         return Err(RefreshFailure::Uncertain);
     }
     if status != StatusCode::OK {
-        let rejection: TokenRejection =
-            serde_json::from_slice(bytes).map_err(|_| RefreshFailure::Uncertain)?;
+        let rejection = crate::discovery::object(bytes).map_err(|_| RefreshFailure::Uncertain)?;
         return Err(
             if matches!(
-                rejection.error.as_str(),
+                rejection["error"]
+                    .as_str()
+                    .ok_or(RefreshFailure::Uncertain)?,
                 "invalid_grant"
                     | "invalid_client"
                     | "unauthorized_client"
