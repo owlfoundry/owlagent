@@ -8,6 +8,7 @@ use axum::{
     routing::{get, post},
 };
 use owlagent_protocol::{self as api, Session, Shutdown, Status};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -65,12 +66,39 @@ pub struct App {
     pub status: Status,
     pub stop: CancellationToken,
     pub auth: Auth,
+    pub deployment: Option<crate::upgrade::routes::Deployment>,
 }
 
 pub struct Auth {
     key: Option<[u8; 32]>,
     bound: SocketAddr,
-    sessions: Mutex<VecDeque<(String, Instant)>>,
+    sessions: Mutex<SessionState>,
+}
+
+#[derive(Default)]
+struct SessionState {
+    frozen: bool,
+    entries: VecDeque<([u8; 32], Instant)>,
+}
+
+const SESSION_TTL: Duration = Duration::from_hours(168);
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SessionHandoff {
+    at: i64,
+    key_hash: Option<[u8; 32]>,
+    pub generated_key: Option<String>,
+    cookies: Vec<([u8; 32], Duration)>,
+}
+
+impl SessionHandoff {
+    pub fn age(&self) -> Option<Duration> {
+        let elapsed = time::OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .checked_sub(self.at)?;
+        let seconds = u64::try_from(elapsed).ok()?;
+        (seconds <= 120).then(|| Duration::from_secs(seconds))
+    }
 }
 
 impl Auth {
@@ -95,12 +123,64 @@ impl Auth {
         let Ok(mut sessions) = self.sessions.lock() else {
             return false;
         };
-        sessions.retain(|(_, time)| now.duration_since(*time) < Duration::from_hours(168));
-        let Some((_, last)) = sessions.iter_mut().find(|(id, _)| id == cookie) else {
+        let cookie: [u8; 32] = Sha256::digest(cookie).into();
+        let frozen = sessions.frozen;
+        sessions
+            .entries
+            .retain(|(_, time)| now.duration_since(*time) < SESSION_TTL);
+        let Some((_, last)) = sessions.entries.iter_mut().find(|(id, _)| *id == cookie) else {
             return false;
         };
-        *last = now;
+        if !frozen {
+            *last = now;
+        }
         true
+    }
+
+    pub(crate) fn restore(&self, handoff: SessionHandoff) {
+        if handoff.key_hash != self.key {
+            return;
+        }
+        let Some(elapsed) = handoff.age() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().expect("session mutex");
+        sessions.entries = handoff
+            .cookies
+            .into_iter()
+            .take(64)
+            .filter_map(|(id, age)| {
+                let age = age.checked_add(elapsed)?;
+                (age < SESSION_TTL).then_some(())?;
+                Some((id, now.checked_sub(age)?))
+            })
+            .collect();
+    }
+
+    fn freeze_for_shutdown(
+        &self,
+        generated_key: Option<String>,
+        save: impl FnOnce(&SessionHandoff) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut sessions = self.sessions.lock().expect("session mutex");
+        let now = Instant::now();
+        let handoff = SessionHandoff {
+            at: time::OffsetDateTime::now_utc().unix_timestamp(),
+            key_hash: self.key,
+            generated_key,
+            cookies: sessions
+                .entries
+                .iter()
+                .filter_map(|(id, last)| {
+                    let age = now.duration_since(*last);
+                    (age < SESSION_TTL).then_some((*id, age))
+                })
+                .collect(),
+        };
+        save(&handoff)?;
+        sessions.frozen = true;
+        Ok(())
     }
 
     fn valid_host(&self, host: &str, origins: &[Url]) -> bool {
@@ -214,10 +294,15 @@ async fn session(
         .sessions
         .lock()
         .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
-    if sessions.len() >= 64 {
-        sessions.pop_front();
+    if sessions.frozen {
+        return Err(Code::SERVICE_UNAVAILABLE);
     }
-    sessions.push_back((id.clone(), Instant::now()));
+    if sessions.entries.len() >= 64 {
+        sessions.entries.pop_front();
+    }
+    sessions
+        .entries
+        .push_back((Sha256::digest(&id).into(), Instant::now()));
     let secure = if header(&h, header::ORIGIN).is_some_and(|s| s.starts_with("https://")) {
         "; Secure"
     } else {
@@ -234,11 +319,16 @@ async fn session(
 }
 
 async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Response, Code> {
-    app.auth
+    let mut sessions = app
+        .auth
         .sessions
         .lock()
-        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
-        .retain(|(id, _)| Some(id.as_str()) != cookie(&h));
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+    if sessions.frozen {
+        return Err(Code::SERVICE_UNAVAILABLE);
+    }
+    let cookie = cookie(&h).map(|id| -> [u8; 32] { Sha256::digest(id).into() });
+    sessions.entries.retain(|(id, _)| Some(*id) != cookie);
     Ok((
         Code::NO_CONTENT,
         [(
@@ -249,7 +339,11 @@ async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Response, Cod
         .into_response())
 }
 
-async fn shutdown(State(app): State<Shared>, Json(input): Json<Shutdown>) -> ApiResult<Code> {
+async fn shutdown(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<Shutdown>,
+) -> ApiResult<Code> {
     require(
         input.expected_instance_id == app.status.instance_id,
         Code::CONFLICT,
@@ -257,10 +351,34 @@ async fn shutdown(State(app): State<Shared>, Json(input): Json<Shutdown>) -> Api
     require(
         app.runs.shutdown_if_idle(&app.stop, || {
             if input.planned_restart {
-                crate::files::publish(
-                    &app.root.join("planned-restart"),
-                    app.status.instance_id.as_bytes(),
-                )?;
+                let mark = || -> anyhow::Result<()> {
+                    crate::files::publish(
+                        &app.root.join("planned-restart"),
+                        app.status.instance_id.as_bytes(),
+                    )?;
+                    Ok(())
+                };
+                if let Some(id) = headers.get("x-owlagent-update-txn") {
+                    let id = id.to_str()?.parse()?;
+                    let deployment = app
+                        .deployment
+                        .as_ref()
+                        .ok_or_else(|| fail(Code::CONFLICT))?;
+                    let generated_key = deployment
+                        .generated_key
+                        .then(|| deployment.runtime.api_key.clone());
+                    app.auth.freeze_for_shutdown(generated_key, |cut| {
+                        crate::upgrade::save_handoff(
+                            &deployment.install,
+                            id,
+                            &app.status.instance_id,
+                            cut,
+                        )?;
+                        mark()
+                    })?;
+                } else {
+                    mark()?;
+                }
             }
             Ok(())
         })?,
@@ -297,6 +415,7 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
         .nest(
             "/api/v1",
             crate::threads::routes()
+                .merge(crate::upgrade::routes::routes())
                 .merge(crate::executions::routes())
                 .merge(crate::sources::routes())
                 .merge(crate::runs::routes())

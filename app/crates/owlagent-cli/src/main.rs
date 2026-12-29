@@ -5,6 +5,7 @@ use std::io::IsTerminal;
 mod auth;
 mod tui;
 mod turn;
+mod upgrades;
 use owlagent_client::{Client, Local};
 use owlagent_protocol::{CoordinationPatch, CreateThread, ThreadRole};
 use owlagent_server::{Options, codeact::WorkerCommand};
@@ -26,6 +27,8 @@ struct Cli {
     config: Option<PathBuf>,
     #[arg(long, global = true, env = "OWLAGENT_DATA_ROOT")]
     data_root: Option<PathBuf>,
+    #[arg(long, global = true, env = "OWLAGENT_STATE_DIR")]
+    state_dir: Option<PathBuf>,
     #[arg(long, global = true)]
     api_key_file: Option<PathBuf>,
     #[arg(long, global = true)]
@@ -73,11 +76,27 @@ enum Command {
         port: Option<u16>,
         #[arg(long, hide = true)]
         daemon_child: bool,
+        #[arg(long, hide = true, value_enum, conflicts_with = "daemon_child")]
+        supervised: Option<upgrades::Manager>,
+        #[arg(long, hide = true, requires = "trial")]
+        probation_oneshot: bool,
+        #[arg(long, hide = true)]
+        trial: Option<uuid::Uuid>,
         #[arg(long)]
         dangerously_skip_permissions: bool,
     },
     #[command(subcommand)]
     Daemon(Daemon),
+    #[command(subcommand)]
+    Service(upgrades::Service),
+    Update(upgrades::Update),
+    #[command(name = "__apply-update", hide = true)]
+    ApplyUpdate {
+        txn_id: uuid::Uuid,
+        #[cfg(unix)]
+        #[arg(long)]
+        detached: bool,
+    },
     #[command(subcommand)]
     Threads(Threads),
     #[command(subcommand)]
@@ -201,10 +220,12 @@ fn execute() -> Result<()> {
     #[cfg(unix)]
     if matches!(
         args.command,
-        Some(Command::Server {
-            daemon_child: true,
-            ..
-        })
+        Some(
+            Command::Server {
+                daemon_child: true,
+                ..
+            } | Command::ApplyUpdate { detached: true, .. }
+        )
     ) {
         nix::unistd::setsid()?;
     }
@@ -215,6 +236,10 @@ fn execute() -> Result<()> {
         .block_on(run(args))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "route local lifecycle commands before attaching to a daemon"
+)]
 async fn run(args: Cli) -> Result<()> {
     let config = match args.config {
         Some(p) => std::path::absolute(p)?,
@@ -238,40 +263,94 @@ async fn run(args: Cli) -> Result<()> {
     } else {
         env::var("OWLAGENT_API_KEY").ok()
     };
+    let state = match args.state_dir {
+        Some(path) => std::path::absolute(path)?,
+        None => PathBuf::from(
+            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .context("set --state-dir or a home directory")?,
+        )
+        .join(".owlagent/state"),
+    };
     let executable = env::current_exe()?;
+    let install = owlagent_server::upgrade::Install {
+        root,
+        config,
+        state,
+        exe: executable,
+        key_file: args
+            .api_key_file
+            .as_deref()
+            .map(std::path::absolute)
+            .transpose()?,
+        remote: args.remote.is_some(),
+    }
+    .normalize()?;
+    match args.command {
+        Some(Command::Service(action)) => return upgrades::service(&install, action).await,
+        Some(Command::Update(action)) => {
+            let remote = args.remote.as_deref();
+            return upgrades::update(&install, action, remote, key.as_deref()).await;
+        }
+        Some(Command::ApplyUpdate { txn_id, .. }) => {
+            let mut main = install;
+            main.exe = main.exe.with_file_name(if cfg!(windows) {
+                "owlagent.exe"
+            } else {
+                "owlagent"
+            });
+            return owlagent_server::upgrade::apply(&main, txn_id).await;
+        }
+        _ => (),
+    }
     if let Some(Command::Server {
         host,
         port,
         daemon_child,
+        supervised,
+        probation_oneshot,
+        trial,
         dangerously_skip_permissions,
     }) = args.command
     {
         if args.remote.is_some() {
             bail!("server cannot be remote")
         }
-        let bind = SocketAddr::new(host, port.unwrap_or(if daemon_child { 0 } else { 7420 }));
+        let child = daemon_child
+            || supervised.is_some_and(|m| !matches!(m, upgrades::Manager::SystemdSystem));
+        let bind = SocketAddr::new(host, port.unwrap_or(if child { 0 } else { 7420 }));
         let worker = WorkerCommand {
-            program: executable,
+            program: install.exe.clone(),
             args: vec!["__codeact-worker".into()],
         };
-        return owlagent_server::serve(Options {
-            root,
-            config,
-            child: daemon_child,
-            key,
-            skip_permissions: dangerously_skip_permissions,
-            bind,
-            worker,
-            ready: None,
-        })
+        return owlagent_server::serve_managed(
+            Options {
+                root: install.root.clone(),
+                config: install.config.clone(),
+                child,
+                key,
+                skip_permissions: dangerously_skip_permissions,
+                bind,
+                worker,
+                ready: None,
+            },
+            owlagent_server::ManagedStartup {
+                install,
+                supervisor: supervised
+                    .map(Into::into)
+                    .or(daemon_child.then_some(owlagent_protocol::Supervisor::Detached)),
+                trial,
+                probation_oneshot,
+            },
+        )
         .await;
     }
     let local = Local {
-        config,
-        root,
-        executable,
-        key_file: args.api_key_file,
+        config: install.config,
+        root: install.root,
+        executable: install.exe,
+        key_file: install.key_file,
     };
+    let state = install.state;
     let remote = args.remote.is_some();
     let client = if let Some(url) = args.remote {
         if matches!(
@@ -283,7 +362,10 @@ async fn run(args: Cli) -> Result<()> {
         Client::remote(&url, key.context("remote access requires an API key")?).await?
     } else {
         local
-            .attach(!matches!(args.command, Some(Command::Daemon(Daemon::Stop))))
+            .attach_with_state(
+                !matches!(args.command, Some(Command::Daemon(Daemon::Stop))),
+                Some(&state),
+            )
             .await?
     };
     if client.status.binary_version != env!("CARGO_PKG_VERSION") {
@@ -300,6 +382,7 @@ async fn run(args: Cli) -> Result<()> {
         args.thread,
         args.project,
         remote,
+        &state,
     )
     .await
 }
@@ -320,6 +403,7 @@ async fn dispatch(
     thread: Option<String>,
     mut project: Option<String>,
     remote: bool,
+    state: &std::path::Path,
 ) -> Result<()> {
     if !remote
         && project.is_none()
@@ -441,7 +525,7 @@ async fn dispatch(
             local.prepare_restart(&client).await?;
             println!(
                 "{}",
-                serde_json::to_string(&local.attach(true).await?.status)?
+                serde_json::to_string(&local.attach_with_state(true, Some(state)).await?.status)?
             );
         }
         Command::Threads(Threads::List) => {
@@ -458,7 +542,11 @@ async fn dispatch(
                     .await?
             )?
         ),
-        Command::Server { .. } | Command::Config(_) => unreachable!(),
+        Command::Server { .. }
+        | Command::Config(_)
+        | Command::Update(_)
+        | Command::Service(_)
+        | Command::ApplyUpdate { .. } => unreachable!(),
     }
     Ok(())
 }

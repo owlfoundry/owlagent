@@ -15,7 +15,7 @@ flowchart LR
     Worker --> Monty
 ```
 
-The CLI selects worker mode before starting Tokio. The server receives a worker command and never links an interpreter. The client and server share serialized contracts, never SQLite handles. See [lifecycle](01-daemon-lifecycle-and-security.md), [storage](02-configuration-and-storage.md), [credentials](03-oauth-and-credential-stores.md), [transport](04-http-ws-and-multi-surface-sync.md), [workers](05-codeact-monty-worker.md) and [surfaces](06-tui-webui-and-desktop-seams.md).
+The CLI selects worker mode before starting Tokio. The server receives a worker command and never links an interpreter. The client and server share serialized contracts, never SQLite handles. See [lifecycle](01-daemon-lifecycle-and-security.md), [storage](02-configuration-and-storage.md), [credentials](03-oauth-and-credential-stores.md), [transport](04-http-ws-and-multi-surface-sync.md), [workers](05-codeact-monty-worker.md) [surfaces](06-tui-webui-and-desktop-seams.md), and [upgrades](07-upgrade-and-distribution.md).
 
 ## Size and dependency budget
 

@@ -34,6 +34,10 @@ fn version(name: &str) -> Option<i64> {
 
 fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed=migrations");
+    println!(
+        "cargo:rustc-env=OWLAGENT_TARGET={}",
+        env::var("TARGET").unwrap()
+    );
     let mut paths = fs::read_dir("migrations")?
         .map(|entry| entry.map(|e| e.path()))
         .collect::<Result<Vec<_>, _>>()?;

@@ -40,3 +40,5 @@ A reverse EIP v1 carrier connects at `/api/v1/devices/ws` with the Device's bear
 ## Drain
 
 Stop accepting connections on shutdown, SIGINT or SIGTERM. Drain HTTP under a 15-second budget and abort stalled connections. Close workers and private blob storage, checkpoint the SQLite WAL with `TRUNCATE`, remove `runtime.json`, then release ownership. The Run supervisor reserves restart handoffs at checkpointed boundaries; an HTTP shutdown acknowledgement alone does not prove process exit.
+
+User-service registration, external deployment authority, and trial boot admission are defined in [Application upgrades and distribution](07-upgrade-and-distribution.md).

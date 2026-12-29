@@ -29,6 +29,7 @@ mod native_usage;
 mod native_web;
 mod realtime;
 mod runs;
+pub mod service;
 mod side;
 mod sources;
 mod subagents;
@@ -36,12 +37,13 @@ mod subagents;
 mod tests;
 mod thread_bus;
 mod threads;
+pub mod upgrade;
 
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use codeact::{SubprocessCodeActRuntime, WorkerCommand};
 use owlagent::storage::{reference::LocalDirStateBlobStore, state::StateStoreConfig};
-use owlagent_protocol::{BindMode, RuntimeFile, Status, VERSION};
+use owlagent_protocol::{BindMode, RuntimeFile, Status, Supervisor, VERSION};
 use std::{
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -129,14 +131,74 @@ async fn serve_with(
     options: Options,
     open: impl FnOnce(&std::path::Path) -> Result<credentials::CredentialRegistry>,
 ) -> Result<()> {
-    let root = &options.root;
-    files::private_dir(root)?;
-    let Some(_lock) = files::DaemonLock::acquire(root)? else {
+    serve_inner(options, None, open).await
+}
+
+pub struct ManagedStartup {
+    pub install: upgrade::Install,
+    pub supervisor: Option<Supervisor>,
+    pub trial: Option<Uuid>,
+    pub probation_oneshot: bool,
+}
+
+/// Run the daemon with user-mode installation and update admission.
+/// # Errors
+/// Returns an error if the supervisor or active transaction denies startup, or serving fails.
+pub async fn serve_managed(options: Options, startup: ManagedStartup) -> Result<()> {
+    serve_inner(
+        options,
+        Some(startup),
+        credentials::CredentialRegistry::open,
+    )
+    .await
+}
+
+async fn serve_inner(
+    mut options: Options,
+    startup: Option<ManagedStartup>,
+    open: impl FnOnce(&std::path::Path) -> Result<credentials::CredentialRegistry>,
+) -> Result<()> {
+    let root = options.root.clone();
+    let fixed_port = options.bind.port() != 0;
+    let mut boot = if let Some(startup) = &startup {
+        Some(
+            upgrade::trial::Boot::enter(
+                &startup.install,
+                startup.supervisor,
+                startup.trial,
+                startup.probation_oneshot,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let fixed_port = boot
+        .as_ref()
+        .map_or(fixed_port, |boot| boot.fixed_port(fixed_port));
+    files::private_dir(&root)?;
+    let Some(_lock) = files::DaemonLock::acquire(&root)? else {
         ensure!(options.child, "daemon already running");
         return Ok(());
     };
-    let _protected = files::protect(root)?;
+    let _protected = files::protect(&root)?;
+    let listener = if let Some(boot) = &mut boot {
+        boot.admit();
+        let oneshot = startup.as_ref().is_some_and(|mode| mode.probation_oneshot);
+        let listener = boot.listener(&mut options, oneshot).await?;
+        if oneshot {
+            return Ok(());
+        }
+        listener
+    } else {
+        None
+    };
     let path = root.join("runtime.json");
+    let handoff = boot
+        .as_ref()
+        .map(upgrade::trial::Boot::take_handoff)
+        .transpose()?
+        .flatten();
     let (db, writer) = db::Db::open(&root.join("state.db"))?;
     let result = async move {
         let blobs = LocalDirStateBlobStore::open(
@@ -150,7 +212,21 @@ async fn serve_with(
         let blobs = Arc::new(blobs);
         let metadata = files::protect(&options.root);
         let outcome = match &metadata {
-            Ok(_) => listen(options, db, blobs.clone(), open).await,
+            Ok(_) => {
+                listen(
+                    options,
+                    db,
+                    blobs.clone(),
+                    open,
+                    StartupContext {
+                        managed: startup,
+                        listener,
+                        fixed_port,
+                        handoff,
+                    },
+                )
+                .await
+            }
             Err(e) => Err(anyhow::anyhow!("guarding private metadata: {e}")),
         };
         blobs.close().await;
@@ -161,11 +237,21 @@ async fn serve_with(
     let remove = fs::remove_file(path);
     result?;
     checkpoint?;
-    remove?;
+    if let Err(error) = remove
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
     Ok(())
 }
 
-fn discovery(addr: SocketAddr, child: bool, key: Option<&str>) -> Result<(Status, RuntimeFile)> {
+fn discovery(
+    addr: SocketAddr,
+    child: bool,
+    key: Option<&str>,
+    supervisor: Option<Supervisor>,
+    fixed_port: bool,
+) -> Result<(Status, RuntimeFile)> {
     let status = Status {
         instance_id: format!("inst_{}", Uuid::new_v4().simple()),
         protocol_version: VERSION,
@@ -188,8 +274,19 @@ fn discovery(addr: SocketAddr, child: bool, key: Option<&str>) -> Result<(Status
         binary_version: status.binary_version.clone(),
         bind_mode: status.bind_mode,
         api_key: key.unwrap_or_default().to_owned(),
+        launch_mode: service::launch_mode(supervisor),
+        supervisor,
+        fixed_port,
+        install_id: None,
     };
     Ok((status, runtime))
+}
+
+struct StartupContext {
+    managed: Option<ManagedStartup>,
+    listener: Option<TcpListener>,
+    fixed_port: bool,
+    handoff: Option<http::SessionHandoff>,
 }
 
 #[expect(
@@ -201,7 +298,14 @@ async fn listen(
     db: db::Db,
     blobs: Arc<LocalDirStateBlobStore>,
     open: impl FnOnce(&std::path::Path) -> Result<credentials::CredentialRegistry>,
+    startup: StartupContext,
 ) -> Result<()> {
+    let StartupContext {
+        managed: startup,
+        listener,
+        fixed_port,
+        handoff,
+    } = startup;
     let Options {
         root,
         config,
@@ -212,8 +316,16 @@ async fn listen(
         worker,
         ready,
     } = options;
-    let (key, generated) = resolve_key(bind, key, skip_permissions)?;
-    let listener = TcpListener::bind(bind).await?;
+    let use_generated = key.is_none() && !skip_permissions;
+    let inherited = handoff
+        .as_ref()
+        .filter(|_| use_generated)
+        .and_then(|handoff| handoff.generated_key.clone());
+    let (key, generated) = resolve_key(bind, key.or(inherited), skip_permissions)?;
+    let listener = match listener {
+        Some(listener) => listener,
+        None => TcpListener::bind(bind).await?,
+    };
     let addr = listener.local_addr()?;
     let stop = CancellationToken::new();
     let _stop_guard = stop.clone().drop_guard();
@@ -222,7 +334,20 @@ async fn listen(
         files::private_dir(&root.join("cas").join(name))?;
     }
     let (config, watcher) = config::start(db.clone(), config, &root, stop.clone()).await?;
-    let (status, runtime) = discovery(addr, child, key.as_deref())?;
+    let supervisor = startup.as_ref().and_then(|mode| mode.supervisor);
+    let (status, mut runtime) = discovery(
+        addr,
+        child && bind.ip().is_loopback() && !skip_permissions,
+        key.as_deref(),
+        supervisor,
+        fixed_port,
+    )?;
+    runtime.install_id = startup
+        .as_ref()
+        .map(|mode| mode.install.identity())
+        .transpose()?;
+    let deployment = startup
+        .map(|mode| upgrade::routes::Deployment::new(mode.install, runtime.clone(), use_generated));
     let path = root.join("runtime.json");
     let workers = Arc::new(SubprocessCodeActRuntime::new(worker));
     let hub = Arc::new(realtime::LiveThreadHub::new(status.instance_id.clone()));
@@ -242,6 +367,10 @@ async fn listen(
         .overlay(overlay)
         .open()
         .await?;
+    let auth = http::Auth::new(key.as_deref(), addr);
+    if let Some(handoff) = handoff {
+        auth.restore(handoff);
+    }
     let app = Arc::new(http::App {
         root,
         sources,
@@ -265,7 +394,8 @@ async fn listen(
         config,
         status,
         stop: stop.clone(),
-        auth: http::Auth::new(key.as_deref(), addr),
+        auth,
+        deployment,
     });
     let state = app.clone();
     let mut changes = app.config.clone();

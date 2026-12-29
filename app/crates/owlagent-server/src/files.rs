@@ -84,9 +84,14 @@ pub fn protect(root: &Path) -> io::Result<[ProtectedFilesGuard; 2]> {
         "state.db-journal",
         "runtime.json",
         "planned-restart",
+        "service.json",
+        "daemon.lock",
     ]
     .map(|name| root.join(name));
-    let dirs = ["auth", "blobs", "memory", "objects", "cas", "threads"].map(|name| root.join(name));
+    let dirs = [
+        "auth", "blobs", "memory", "objects", "cas", "threads", "updates",
+    ]
+    .map(|name| root.join(name));
     for dir in &dirs {
         private_dir(dir)?;
     }
