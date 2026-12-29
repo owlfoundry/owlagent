@@ -10,6 +10,8 @@ use std::{
 };
 use tokio::time::{Instant, sleep};
 
+const DAEMON_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub struct Local {
     pub config: PathBuf,
     pub root: PathBuf,
@@ -109,6 +111,63 @@ impl Client {
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         let target = self.target.borrow();
         request(&self.http, &target.url, &target.key, method, path)
+    }
+
+    /// Resolve an authenticated release without applying it.
+    /// # Errors
+    /// Returns an HTTP or decoding error when release discovery fails.
+    pub async fn check_update(
+        &self,
+        selection: &owlagent_protocol::UpdateSelection,
+    ) -> Result<owlagent_protocol::UpdateCheck> {
+        Ok(self
+            .request(Method::GET, "update")
+            .query(selection)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    /// Request an upgrade of this local instance; the receipt identifies the journal to query.
+    /// # Errors
+    /// Returns the request failure without replaying an uncertain POST.
+    pub async fn start_update(
+        &self,
+        selection: owlagent_protocol::UpdateSelection,
+    ) -> Result<owlagent_protocol::UpdateAccepted> {
+        let url = self.target.borrow().url.clone();
+        Ok(self
+            .request(Method::POST, "update")
+            .header("Origin", url)
+            .header("X-OwlAgent-Csrf", "1")
+            .json(&owlagent_protocol::StartUpdate {
+                expected_instance_id: self.status.instance_id.clone(),
+                confirm: true,
+                selection,
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    /// Read the durable update journal through the currently attached daemon.
+    /// # Errors
+    /// Returns an HTTP or decoding error if the transaction is unavailable.
+    pub async fn update_status(
+        &self,
+        txn_id: uuid::Uuid,
+    ) -> Result<owlagent_protocol::UpdateStatus> {
+        Ok(self
+            .request(Method::GET, &format!("update/{txn_id}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     }
 
     /// # Errors
@@ -246,7 +305,7 @@ impl Local {
         Client::probe(&self.root.join("runtime.json")).await
     }
 
-    fn spawn(&self) -> Result<()> {
+    fn spawn(&self, state: Option<&Path>) -> Result<()> {
         #[cfg(not(windows))]
         use std::process::{Command, Stdio};
         #[cfg(windows)]
@@ -261,6 +320,9 @@ impl Local {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(state) = state {
+            command.arg("--state-dir").arg(state);
+        }
         if let Some(file) = &self.key_file {
             command.arg("--api-key-file").arg(file);
         }
@@ -284,11 +346,18 @@ impl Local {
     /// # Errors
     /// Fails closed on discovery, identity or protocol errors, or an unresponsive launch.
     pub async fn attach(&self, spawn: bool) -> Result<Client> {
-        let until = Instant::now() + Duration::from_secs(5);
-        if let Some(c) = self.probe().await?
-            && !needs_restart(&c.status, false)?
-        {
-            return Ok(c);
+        self.attach_with_state(spawn, None).await
+    }
+
+    /// Attach using an explicit account state directory for a newly spawned daemon.
+    /// # Errors
+    /// Fails closed on discovery/setup errors or if the daemon is operator-managed.
+    pub async fn attach_with_state(&self, spawn: bool, state: Option<&Path>) -> Result<Client> {
+        let until = Instant::now() + DAEMON_LIFECYCLE_TIMEOUT;
+        match self.probe().await {
+            Ok(Some(c)) if !needs_restart(&c.status, false)? => return Ok(c),
+            Err(error) if !spawn => return Err(error),
+            _ => (),
         }
         if !spawn {
             bail!("no compatible local daemon")
@@ -302,13 +371,44 @@ impl Local {
         }
         dir.create(&self.root)?;
         let _flight = lock(&self.root.join("spawn.lock"), until).await?;
-        if let Some(c) = self.probe().await? {
-            if !needs_restart(&c.status, false)? {
-                return Ok(c);
+        let probe_error = match self.probe().await {
+            Ok(Some(client)) => {
+                if !needs_restart(&client.status, false)? {
+                    return Ok(client);
+                }
+                self.shutdown(&client, true).await?;
+                None
             }
-            self.shutdown(&c, true).await?;
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        ensure!(
+            !self.manager_owned(None)?,
+            "daemon startup or restart is supervisor-owned, or an upgrade is in progress"
+        );
+        let daemon = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join("daemon.lock"))?;
+        match daemon.try_lock() {
+            Ok(()) => {
+                match fs::remove_file(self.root.join("runtime.json")) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
+                drop(daemon);
+                self.spawn(state)?;
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                if let Some(error) = probe_error {
+                    return Err(error);
+                }
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        self.spawn()?;
         let mut pause = 10;
         while Instant::now() < until {
             sleep(Duration::from_millis(pause)).await;
@@ -321,7 +421,10 @@ impl Local {
                 return Ok(c);
             }
         }
-        bail!("daemon did not become ready in 5s")
+        bail!(
+            "daemon did not become ready in {}s",
+            DAEMON_LIFECYCLE_TIMEOUT.as_secs()
+        )
     }
 
     /// # Errors
@@ -338,11 +441,52 @@ impl Local {
         self.shutdown(client, true).await
     }
 
+    fn manager_owned(&self, instance: Option<&str>) -> Result<bool> {
+        let discovered = if instance.is_some() {
+            discovery(&self.root.join("runtime.json"))?
+        } else {
+            None
+        };
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .context("no account home")?;
+        let pointer = PathBuf::from(home)
+            .join(owlagent_protocol::UPDATE_AUTHORITY_DIR)
+            .join("active.json");
+        let updating = match fs::read(pointer) {
+            Ok(bytes) => {
+                let active: owlagent_protocol::ActiveUpdate = serde_json::from_slice(&bytes)?;
+                let root = self
+                    .root
+                    .canonicalize()
+                    .unwrap_or_else(|_| self.root.clone());
+                let exe = self
+                    .executable
+                    .canonicalize()
+                    .unwrap_or_else(|_| self.executable.clone());
+                active.root == root || active.exe == self.executable || active.exe == exe
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(self.root.join("service.json").try_exists()?
+            || updating
+            || discovered.as_ref().is_some_and(|runtime| {
+                Some(runtime.instance_id.as_str()) == instance
+                    && runtime.launch_mode != owlagent_protocol::LaunchMode::Detached
+            })
+            || Path::new("/.dockerenv").exists()
+            || Path::new("/run/.containerenv").exists())
+    }
+
     async fn shutdown(&self, client: &Client, restart: bool) -> Result<()> {
+        ensure!(
+            !self.manager_owned(Some(&client.status.instance_id))?,
+            "daemon lifecycle is supervisor-owned; use owlagent service"
+        );
         client.request_shutdown(restart).await?;
         let _stopped = lock(
             &self.root.join("daemon.lock"),
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + DAEMON_LIFECYCLE_TIMEOUT,
         )
         .await
         .context("waiting for daemon shutdown")?;

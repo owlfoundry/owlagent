@@ -2833,6 +2833,123 @@
         }
       }
     },
+    "/api/v1/update": {
+      "get": {
+        "tags": [
+          "update"
+        ],
+        "operationId": "check_update",
+        "parameters": [
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/UpdateSource"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateCheck"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": ""
+          },
+          "503": {
+            "description": ""
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "update"
+        ],
+        "operationId": "start_update",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateAccepted"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "503": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/update/{txn_id}": {
+      "get": {
+        "tags": [
+          "update"
+        ],
+        "operationId": "update_status",
+        "parameters": [
+          {
+            "name": "txn_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateStatus"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          },
+          "503": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/usage": {
       "get": {
         "tags": [],
@@ -4985,6 +5102,28 @@
           }
         }
       },
+      "StartUpdate": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/UpdateSelection"
+          },
+          {
+            "type": "object",
+            "required": [
+              "expected_instance_id",
+              "confirm"
+            ],
+            "properties": {
+              "confirm": {
+                "type": "boolean"
+              },
+              "expected_instance_id": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
       "Status": {
         "type": "object",
         "required": [
@@ -5328,6 +5467,110 @@
           },
           "run_id": {
             "type": "string"
+          }
+        }
+      },
+      "UpdateAccepted": {
+        "type": "object",
+        "required": [
+          "txn_id"
+        ],
+        "properties": {
+          "txn_id": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdateCheck": {
+        "type": "object",
+        "required": [
+          "installed_version",
+          "version",
+          "source",
+          "available",
+          "check_only"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "check_only": {
+            "type": "boolean"
+          },
+          "installed_version": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/UpdateSource"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdatePhase": {
+        "type": "string",
+        "enum": [
+          "prepared",
+          "stopping",
+          "swapping",
+          "trial",
+          "rolling_back",
+          "committed",
+          "rollback_committed",
+          "aborted"
+        ]
+      },
+      "UpdateSelection": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/UpdateSource"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UpdateSource": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "mirror",
+          "github"
+        ]
+      },
+      "UpdateStatus": {
+        "type": "object",
+        "required": [
+          "txn_id",
+          "phase",
+          "recovery_required"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/UpdatePhase"
+          },
+          "recovery_required": {
+            "type": "boolean"
+          },
+          "txn_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }

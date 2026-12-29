@@ -8,6 +8,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+upgrade-test-fixtures = []
+
 [dependencies]
 anyhow.workspace = true
 owlagent-protocol.workspace = true
@@ -42,9 +45,15 @@ hayro-syntax = { version = "0.10", default-features = false, features = ["std"] 
 quick-xml = "0.41"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tempfile.workspace = true
+ring = "0.17"
+semver = { version = "1", features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
+tar = { version = "0.4", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-spawn = "0.1.0"
 
 [dev-dependencies]
 owlagent-client = { path = "../owlagent-client" }

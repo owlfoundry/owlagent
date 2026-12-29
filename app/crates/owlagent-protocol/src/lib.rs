@@ -13,10 +13,12 @@ pub use collaboration::*;
 pub use mcp::*;
 pub use requests::*;
 pub use responses::*;
+mod update;
 pub mod worker;
+pub use update::*;
 pub const VERSION: u32 = 1;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RuntimeFile {
     pub schema_version: u32,
     pub url: String,
@@ -27,6 +29,14 @@ pub struct RuntimeFile {
     pub binary_version: String,
     pub bind_mode: BindMode,
     pub api_key: String,
+    #[serde(default)]
+    pub launch_mode: LaunchMode,
+    #[serde(default)]
+    pub supervisor: Option<Supervisor>,
+    #[serde(default)]
+    pub fixed_port: bool,
+    #[serde(default)]
+    pub install_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -884,6 +894,9 @@ fn side_delete() {}
         session,
         logout,
         shutdown,
+        update::check_update,
+        update::start_update,
+        update::update_status,
         config,
         projects,
         threads,

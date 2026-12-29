@@ -317,6 +317,21 @@ async fn allocator_oom_is_a_memory_limit_and_host_continues() {
 }
 
 #[test]
+fn worker_self_test_succeeds_in_a_fresh_process() {
+    let output = Command::new(BIN)
+        .args(["__codeact-worker", "--self-test"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "worker self-test failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn hard_allocator_ceiling_uses_dedicated_exit_status() {
     use std::io::Write;
     let mut child = Command::new(BIN)
