@@ -93,6 +93,9 @@ impl Server {
         timeout(LIMIT, self.task).await.unwrap().unwrap().unwrap();
     }
     async fn focus(&self, id: &str) -> Socket {
+        self.focus_snapshot(id).await.0
+    }
+    async fn focus_snapshot(&self, id: &str) -> (Socket, Value) {
         let mut ws = self.ws("realtime/ws").await;
         send(
             &mut ws,
@@ -108,7 +111,7 @@ impl Server {
         let head = until(&mut ws, "focus.snapshot").await;
         assert_eq!(head["thread"]["thread_id"], id);
         until(&mut ws, "focus.ready").await;
-        ws
+        (ws, head)
     }
 }
 async fn response(req: RequestBuilder) -> Response {

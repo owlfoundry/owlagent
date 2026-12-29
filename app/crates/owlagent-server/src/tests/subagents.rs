@@ -196,19 +196,23 @@ async fn native_parent_admits_an_independent_acp_child_with_its_own_approval() {
 }
 
 async fn await_child(server: &Server, thread: &str, run: &str) {
-    let mut focus = server.focus(thread).await;
-    let runs = data(server.get("runs")).await;
-    if let Some(item) = runs
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["run_id"] == run)
-    {
-        if item["status"] == "completed" {
-            return;
-        }
-        assert_eq!(item["status"], "running", "{item}");
+    let (mut focus, snapshot) = server.focus_snapshot(thread).await;
+    // The writer orders the focus snapshot after any earlier post-commit callbacks.
+    // If the Run was still active at that barrier, wait for its terminal publication:
+    // an independent HTTP read can see the row before the supervisor releases the slot.
+    let active = &snapshot["active_run"];
+    if active.is_null() {
+        let runs = data(server.get("runs")).await;
+        assert!(
+            runs.as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["run_id"] == run && item["status"] == "completed"),
+            "{runs}"
+        );
+        return;
     }
+    assert_eq!(active["run_id"], run);
     loop {
         let state = until(&mut focus, "focus.approval_state").await;
         if state["run_id"] == run && state["status"] != "running" {
@@ -280,6 +284,10 @@ async fn native_async_resume_uses_the_selected_child_cut_and_keeps_the_original_
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise parent and child routing through daemon shutdown in one HTTP fixture"
+)]
 async fn native_async_child_inherits_explicit_parent_run_model_without_a_registry_fixture() {
     use axum::{Json, Router, extract::State, routing::post};
     let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -375,6 +383,15 @@ async fn native_async_child_inherits_explicit_parent_run_model_without_a_registr
     let child = children.as_array().unwrap()[0].as_str().unwrap();
     let state = data(server.get(&format!("threads/{child}"))).await;
     assert_eq!(state["config"]["default_model_id"], "gateway/async-picked");
+    let runs = data(server.get("runs")).await;
+    let child_run = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["thread_id"] == child)
+        .unwrap();
+    await_child(&server, child, child_run["run_id"].as_str().unwrap()).await;
+    drop(focus);
     server.stop().await;
     peer.abort();
 }
