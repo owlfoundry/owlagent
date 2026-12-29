@@ -40,7 +40,7 @@ impl Source {
         require(
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=? AND run_id=?
-            AND writer_epoch=? AND ended_at IS NULL AND status='running')",
+            AND writer_epoch=? AND ended_at IS NULL AND status IN ('running','waiting_approval'))",
                 params![self.thread, self.run, thread.writer_epoch],
                 |r| r.get(0),
             )?,
@@ -237,7 +237,7 @@ impl ThreadBus {
             };
             let _gate = app.thread_bus.lock(id).await;
             let key = id.to_owned();
-            let (thread, active, messages, next_goal) = app
+            let (thread, active, messages, mut next_goal) = app
                 .db
                 .read(move |db| {
                     let thread = threads::find(db, &key)?;
@@ -278,19 +278,31 @@ impl ThreadBus {
                     queued
                 });
             }
-            // Preserve the waiting Goal on the last Run until its Workers
-            // settle. Their pending messages accompany the verification turn.
+            // Keep a waiting Goal until its Workers settle. A human may drain
+            // pending messages earlier without consuming a verification iteration.
+            let mut carry_goal = false;
             if next_goal.is_none() && thread.goal.as_ref().is_some_and(crate::goal::active) {
                 let key = id.to_owned();
-                if !app
+                if app
                     .db
                     .write(move |tx| crate::goal::close_exhausted_wait(tx, &key))
                     .await?
                 {
-                    return Ok(queued);
-                }
-                app.hub.invalidate("thread", id);
-                if messages.is_empty() {
+                    app.hub.invalidate("thread", id);
+                    if messages.is_empty() {
+                        return Ok(queued);
+                    }
+                } else if explicit
+                    && !messages.is_empty()
+                    && thread.role == ThreadRole::Coordinator
+                    && thread
+                        .goal
+                        .as_ref()
+                        .is_some_and(|goal| goal.status == GoalStatus::Waiting)
+                {
+                    next_goal = crate::goal::carry(&thread);
+                    carry_goal = true;
+                } else {
                     return Ok(queued);
                 }
             }
@@ -301,7 +313,9 @@ impl ThreadBus {
             {
                 return Ok(queued);
             }
-            let run = runs::start_mailbox(app.clone(), id.to_owned(), messages, next_goal).await?;
+            let run =
+                runs::start_mailbox(app.clone(), id.to_owned(), messages, next_goal, carry_goal)
+                    .await?;
             Ok(MailboxDelivery {
                 mode: MailboxMode::Run,
                 run_id: Some(run.run_id),
@@ -313,7 +327,7 @@ impl ThreadBus {
         let inbox = app.db.read(move |db| {
             Ok(db.prepare("SELECT to_thread_id FROM thread_mailbox WHERE delivered_at IS NULL
                 UNION SELECT t.thread_id FROM threads t WHERE (SELECT json_extract(r.goal_json,'$.status')
-                FROM runs r WHERE r.thread_id=t.thread_id ORDER BY r.rowid DESC LIMIT 1) IN ('running','waiting')")?
+                FROM runs r WHERE r.thread_id=t.thread_id AND r.history_revision=t.history_revision ORDER BY r.rowid DESC LIMIT 1) IN ('running','waiting')")?
                 .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
         }).await?;
         for id in inbox {
@@ -530,6 +544,24 @@ mod tests {
             db.execute("INSERT INTO thread_configs(thread_id,agent_id,environment_profile_id) VALUES(?,'default','local')", [id]).unwrap();
         }
         (dir, db)
+    }
+
+    #[test]
+    fn active_approval_does_not_revoke_sibling_tool_authority() {
+        let (_dir, db) = state();
+        db.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at)
+            VALUES('acp','coord','daemon',0,'fixture','waiting_approval','now')", []).unwrap();
+        let source = Source {
+            thread: "coord".into(),
+            run: "acp".into(),
+        };
+        assert_eq!(source.authorize(&db).unwrap().role, ThreadRole::Coordinator);
+        db.execute(
+            "UPDATE threads SET writer_epoch=1 WHERE thread_id='coord'",
+            [],
+        )
+        .unwrap();
+        assert!(source.authorize(&db).is_err());
     }
 
     #[test]

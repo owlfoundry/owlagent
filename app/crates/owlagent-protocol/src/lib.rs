@@ -862,7 +862,8 @@ fn side() {}
     post,
     path = "/api/v1/threads/{id}/side/cancel",
     params(("id" = String, Path)),
-    responses((status = 204))
+    request_body = Option<SideCancel>,
+    responses((status = 204), (status = 400))
 )]
 fn side_cancel() {}
 

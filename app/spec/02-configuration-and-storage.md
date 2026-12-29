@@ -32,7 +32,7 @@ The [migration directory](../crates/owlagent-server/migrations) groups the basel
 - `retained_executions` indexes SDK execution identity and records supervised MCP task observations. The SDK execution head remains the authority for live ownership and results. `pending_interactions` holds presentation and expiry, not answers. `envd_sessions` fences attachment by owner epoch. `restart_handoffs` separates watching, ready and consumed recovery batches.
 - `display_runs`, `display_pages` and `display_journal` own projection heads, immutable 64-item page references and replay positions. `composer_drafts` owns revisioned text and attachment IDs.
 
-Private checkpoint payloads live under `blobs/` in the SDK state store. Objects, memory, Thread files and content-addressed snapshots have separate namespaces. Direct Local protects `auth/`, `blobs/`, `memory/`, `objects/`, `cas/` and `threads/` recursively, including later files. It also protects `state.db`, its WAL, SHM and journal names, and `runtime.json` as files. Shell execution remains a separate authority.
+Private checkpoint payloads live under `blobs/` in the SDK state store. Objects, memory, Thread files and content-addressed snapshots have separate namespaces. Direct Local protects `auth/`, `blobs/`, `memory/`, `objects/`, `cas/` and `threads/` recursively, including later files. It also protects `state.db`, its WAL, SHM and journal names, `runtime.json`, and `planned-restart` as files. Shell execution remains a separate authority.
 
 ### Collaboration state
 

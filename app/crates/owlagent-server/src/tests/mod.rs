@@ -10,7 +10,7 @@ use owlagent_client::{Client as AppClient, RealtimeSession};
 use owlagent_protocol::{DraftUpdate, Frame, Position};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{cell::Cell, fs, path::Path, sync::Arc, time::Duration};
 use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
@@ -208,12 +208,24 @@ async fn attach(client: &AppClient, id: &str) -> RealtimeSession {
     ));
     ws
 }
-async fn live_segment(ws: &mut RealtimeSession, status: &str) -> (Vec<Value>, Value, Value) {
+async fn live_segment(
+    ws: &mut RealtimeSession,
+    status: &str,
+    terminal: &str,
+) -> (Vec<Value>, Value, Value) {
     let mut frames = vec![];
     let mut replica = ItemList::default();
     let mut cleared = false;
     loop {
-        let frame = ws.recv_terminal().await.unwrap();
+        let frame = timeout(LIMIT, ws.recv_terminal())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{terminal}: waiting for {status}; received {} durable frames",
+                    frames.len()
+                )
+            })
+            .unwrap();
         match &frame {
             Frame::Event {
                 position: Position::Durable(pos),
@@ -260,7 +272,10 @@ async fn live_segment(ws: &mut RealtimeSession, status: &str) -> (Vec<Value>, Va
 
 #[tokio::test]
 async fn coattached_steering_and_approval_have_one_durable_effect() {
-    timeout(LIMIT, Box::pin(coattached())).await.unwrap();
+    let stage = Cell::new("daemon startup");
+    timeout(Duration::from_secs(30), Box::pin(coattached(&stage)))
+        .await
+        .unwrap_or_else(|_| panic!("coattached test exceeded its 30s budget: {}", stage.get()));
 }
 async fn steerable_server(dir: &Path) -> (Server, Arc<ScriptedModel>, StepBarrier) {
     fs::create_dir(dir.join("agents")).unwrap();
@@ -313,7 +328,11 @@ async fn conflict(b: &mut RealtimeSession, id: &str) {
         Frame::DraftError { status: 409, .. }
     ));
 }
-async fn coattached() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered transcript verifies both clients across approval and replay"
+)]
+async fn coattached(stage: &Cell<&str>) {
     let dir = tempfile::tempdir().unwrap();
     let (server, model, mut barrier) = steerable_server(dir.path()).await;
     let t = data(server.post("threads", &json!({}))).await;
@@ -322,10 +341,13 @@ async fn coattached() {
     let client = AppClient::remote(&server.file.url, server.file.api_key.clone())
         .await
         .unwrap();
+    stage.set("attach both clients");
     let (mut a, mut b) = tokio::join!(attach(&client, id), attach(&client, id));
     // Queue an unrelated summary invalidation ahead of the first draft acknowledgement.
     data(server.post("threads", &json!({}))).await;
+    stage.set("draft acknowledgement");
     conflict(&mut b, id).await;
+    stage.set("initial Run admission");
     let prompt = "durable text ".repeat(40);
     let run = data(server.post(
         &format!("{path}/runs"),
@@ -338,6 +360,7 @@ async fn coattached() {
         2
     );
     let run_path = format!("{path}/runs/{}", run["run_id"].as_str().unwrap());
+    stage.set("provider barrier and preemption");
     timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
     let steer = json!({"mode":"best_effort_preempt","submission_id":"s1","input_id":"i1","parts":["change direction"],"consume_draft_revision":2});
     let receipt = json!(
@@ -349,8 +372,12 @@ async fn coattached() {
             .await
             .unwrap()
     );
-    let first = live_segment(&mut a, "waiting_approval").await;
-    assert_eq!(first, live_segment(&mut b, "waiting_approval").await);
+    stage.set("both clients observe waiting approval");
+    let first = live_segment(&mut a, "waiting_approval", "client A").await;
+    assert_eq!(
+        first,
+        live_segment(&mut b, "waiting_approval", "client B").await
+    );
     assert!(!barrier.release());
     assert_eq!(
         receipt,
@@ -371,6 +398,7 @@ async fn coattached() {
         Frame::DraftChanged { revision: 4, .. }
     ));
     assert_eq!(slot["pending_approvals"].as_array().unwrap().len(), 1);
+    stage.set("competing approval requests");
     let decision = json!({"expected_cut_id":slot["latest_cut_id"],"expected_approval_revision":slot["approval_revision"],"decision":"approve"});
     let decide = || {
         server
@@ -381,8 +409,9 @@ async fn coattached() {
     let mut codes = [r1.unwrap().status().as_u16(), r2.unwrap().status().as_u16()];
     codes.sort_unstable();
     assert_eq!(codes, [200, 409]);
-    let second = live_segment(&mut a, "completed").await;
-    assert_eq!(second, live_segment(&mut b, "completed").await);
+    stage.set("both clients observe resumed completion");
+    let second = live_segment(&mut a, "completed", "client A").await;
+    assert_eq!(second, live_segment(&mut b, "completed", "client B").await);
     assert_ne!(second.1["run_id"], slot["run_id"]);
     assert_eq!(model.received().len(), 3);
     let work = data(server.get(&format!("{path}/work"))).await;
@@ -392,10 +421,12 @@ async fn coattached() {
         "first"
     );
     assert!(client.active_runs().await.unwrap().is_empty());
+    stage.set("durable replay");
     replay(&server, id, &frames, &second.0).await;
+    stage.set("third turn");
     data(server.post(&format!("{path}/runs"), &json!({"parts":["next turn"]}))).await;
-    let third = live_segment(&mut a, "completed").await;
-    assert_eq!(third, live_segment(&mut b, "completed").await);
+    let third = live_segment(&mut a, "completed", "client A").await;
+    assert_eq!(third, live_segment(&mut b, "completed", "client B").await);
     a.shutdown().await;
     b.shutdown().await;
     assert_turn_history(&client, id, &prompt).await;
@@ -409,6 +440,7 @@ async fn coattached() {
         json!({"expected_cut_id":head["selected_cut_id"],"writer_epoch":head["writer_epoch"]});
     let fork = data(server.post(&format!("{path}/fork"), &fence)).await;
     assert_ne!(fork["thread_id"], id);
+    stage.set("daemon shutdown");
     server.stop().await;
 }
 async fn assert_turn_history(client: &AppClient, id: &str, prompt: &str) {

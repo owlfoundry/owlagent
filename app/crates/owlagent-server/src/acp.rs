@@ -23,7 +23,7 @@ use owlagent::{
     core::{BytesValue, MediaSource},
     harness::subagents::acp::{
         AcpError, Association, AssociationKey, Client, ClientCapabilities, ConfigValue, Limits,
-        Observation, Profile, Prompt, PromptControls, SessionSetup, StdioBinding,
+        Observation, ObservedSession, Profile, Prompt, PromptControls, SessionSetup, StdioBinding,
         Steer as PeerSteer, SteeringEvidence, StopReason,
     },
     stream_protocol::{
@@ -245,6 +245,12 @@ impl Plan {
             },
             project_id,
         })
+    }
+
+    pub fn inbox_enabled(&self) -> bool {
+        self.surface
+            .collaboration
+            .is_some_and(|surface| surface.inbox)
     }
 
     fn stdio(&self) -> StdioBinding {
@@ -1107,6 +1113,21 @@ impl AssistantMessages {
     }
 }
 
+fn is_root(item: &Observation, session: &str) -> bool {
+    item.session_id == session && item.session == ObservedSession::Root
+}
+
+fn root_text<'a>(item: &'a Observation, session: &str) -> Option<&'a str> {
+    if is_root(item, session)
+        && item.update["sessionUpdate"] == "agent_message_chunk"
+        && item.update["content"]["type"] == "text"
+    {
+        item.update["content"]["text"].as_str()
+    } else {
+        None
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -1189,9 +1210,7 @@ async fn observe(
         };
         let ready = if let Some(item) = item {
             if let Some((mut text, mut buffered)) = prefix.take() {
-                if item.update["sessionUpdate"] == "agent_message_chunk"
-                    && let Some(chunk) = item.update["content"]["text"].as_str()
-                {
+                if let Some(chunk) = root_text(&item, &session) {
                     text.push_str(chunk);
                     buffered.push(item);
                     if text.len() <= 128
@@ -1202,12 +1221,16 @@ async fn observe(
                         continue;
                     }
                     buffered
-                } else if buffered.is_empty() {
-                    prefix = Some((text, buffered));
-                    vec![item]
-                } else {
+                } else if !buffered.is_empty()
+                    && is_root(&item, &session)
+                    && item.update["sessionUpdate"] == "tool_call"
+                {
                     buffered.push(item);
                     buffered
+                } else {
+                    // Usage, mode and other sessions do not end a root text prefix.
+                    prefix = Some((text, buffered));
+                    vec![item]
                 }
             } else {
                 vec![item]
@@ -1224,10 +1247,7 @@ async fn observe(
             })
         };
         for item in ready {
-            if item.update["sessionUpdate"] == "agent_message_chunk"
-                && item.update["content"]["type"] == "text"
-                && let Some(chunk) = item.update["content"]["text"].as_str()
-            {
+            if let Some(chunk) = root_text(&item, &session) {
                 tail.push(chunk);
                 for ch in chunk.chars().take(remaining) {
                     answer.push(ch);
@@ -1296,7 +1316,7 @@ impl SidePeer {
             None
         };
         if let Some(candidate) = candidate {
-            let (client, did_fork) = acp_side_fork::connect(plan.stdio(), candidate.clone())?;
+            let (client, attempt) = acp_side_fork::connect(plan.stdio(), candidate.clone())?;
             let mut peer = Peer {
                 client,
                 association: None,
@@ -1305,14 +1325,22 @@ impl SidePeer {
                 #[cfg(windows)]
                 child: None,
             };
-            Self::setup(&plan, &window, &mut peer).await?;
-            if !did_fork.load(std::sync::atomic::Ordering::Acquire) {
-                return Ok((Self(peer), false));
+            match Self::setup(&plan, &window, &mut peer).await {
+                Ok(()) if !attempt.accepted() => return Ok((Self(peer), false)),
+                Ok(()) if candidate.valid().await? => return Ok((Self(peer), true)),
+                Ok(()) => (),
+                Err(error)
+                    if attempt.refused()
+                        && matches!(
+                            error.downcast_ref::<AcpError>(),
+                            Some(AcpError::Refused(_))
+                        ) => {}
+                Err(error) => {
+                    app.acp.retire(peer).await;
+                    return Err(error);
+                }
             }
-            if candidate.valid().await? {
-                return Ok((Self(peer), true));
-            }
-            let _ = peer.close().await;
+            app.acp.retire(peer).await;
         }
         let mut peer = Peer::spawn(plan.stdio())?;
         Self::setup(&plan, &window, &mut peer).await?;
@@ -1322,17 +1350,20 @@ impl SidePeer {
     async fn setup(plan: &Plan, window: &AcpWindow, peer: &mut Peer) -> Result<()> {
         window
             .wait(async {
-                peer.client
-                    .open(SessionSetup {
-                        key: plan.key.clone(),
-                        existing: None,
-                        cwd: plan.cwd.clone(),
-                        mcp_servers: Vec::new(),
-                        capabilities: ClientCapabilities::default(),
-                        authenticate: plan.authenticate.clone(),
-                        profile: Profile::default(),
-                    })
-                    .await?;
+                peer.association = Some(
+                    peer.client
+                        .open(SessionSetup {
+                            key: plan.key.clone(),
+                            existing: None,
+                            cwd: plan.cwd.clone(),
+                            mcp_servers: Vec::new(),
+                            capabilities: ClientCapabilities::default(),
+                            authenticate: plan.authenticate.clone(),
+                            profile: Profile::default(),
+                        })
+                        .await?
+                        .clone(),
+                );
                 plan.apply_options(peer).await
             })
             .await
@@ -1353,12 +1384,16 @@ impl SidePeer {
             bridge: None,
             observations,
         };
+        let session = &self
+            .0
+            .association
+            .as_ref()
+            .context("missing side ACP association")?
+            .session_id;
         let consume = async {
             let mut answer = String::new();
             while let Some(item) = receive.recv().await {
-                if item.update["sessionUpdate"] == "agent_message_chunk"
-                    && let Some(delta) = item.update["content"]["text"].as_str()
-                {
+                if let Some(delta) = root_text(&item, session) {
                     let extra = 8192usize.saturating_sub(answer.len());
                     answer.push_str(&delta[..delta.floor_char_boundary(extra.min(delta.len()))]);
                     send.send(owlagent_protocol::SideEvent::Text {

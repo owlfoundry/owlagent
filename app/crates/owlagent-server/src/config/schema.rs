@@ -461,7 +461,7 @@ impl Default for CapabilitiesConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentCapabilitiesPatch {
     pub working_state: Option<bool>,

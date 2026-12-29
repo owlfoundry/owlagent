@@ -386,6 +386,13 @@ impl Client {
     pub async fn cancel_side(&self, id: &str) -> Result<()> {
         submit(self.endpoint(Method::POST, &["threads", id, "side", "cancel"])?).await
     }
+    pub async fn cancel_side_request(&self, id: &str, request_id: String) -> Result<()> {
+        submit(
+            self.endpoint(Method::POST, &["threads", id, "side", "cancel"])?
+                .json(&owlagent_protocol::SideCancel { request_id }),
+        )
+        .await
+    }
     pub async fn delete_side(&self, id: &str) -> Result<()> {
         submit(self.endpoint(Method::DELETE, &["threads", id, "side"])?).await
     }
@@ -395,11 +402,27 @@ impl Client {
         question: String,
     ) -> Result<impl futures_util::Stream<Item = Result<owlagent_protocol::SideEvent>> + use<>>
     {
+        self.side_stream(
+            id,
+            owlagent_protocol::SidePrompt {
+                question,
+                request_id: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn side_stream(
+        &self,
+        id: &str,
+        prompt: owlagent_protocol::SidePrompt,
+    ) -> Result<impl futures_util::Stream<Item = Result<owlagent_protocol::SideEvent>> + use<>>
+    {
         use futures_util::StreamExt;
         let body = self
             .endpoint(Method::POST, &["threads", id, "side"])?
             .timeout(std::time::Duration::from_mins(6))
-            .json(&owlagent_protocol::SidePrompt { question })
+            .json(&prompt)
             .send()
             .await?
             .error_for_status()?

@@ -27,6 +27,12 @@ pub fn active(goal: &GoalView) -> bool {
     matches!(goal.status, GoalStatus::Running | GoalStatus::Waiting)
 }
 
+pub fn carry(thread: &Thread) -> Option<GoalView> {
+    let mut goal = thread.goal.clone().filter(active)?;
+    goal.status = GoalStatus::Running;
+    Some(goal)
+}
+
 pub fn next(db: &Connection, thread: &Thread) -> Result<Option<GoalView>> {
     let Some(mut goal) = thread.goal.clone().filter(active) else {
         return Ok(None);
@@ -49,7 +55,8 @@ pub fn next(db: &Connection, thread: &Thread) -> Result<Option<GoalView>> {
 pub fn close_exhausted_wait(db: &Connection, id: &str) -> Result<bool> {
     let run = db
         .query_row(
-            "SELECT run_id,goal_json FROM runs WHERE thread_id=? ORDER BY rowid DESC LIMIT 1",
+            "SELECT r.run_id,r.goal_json FROM runs r JOIN threads t USING(thread_id)
+             WHERE r.thread_id=? AND r.history_revision=t.history_revision ORDER BY r.rowid DESC LIMIT 1",
             [id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
         )

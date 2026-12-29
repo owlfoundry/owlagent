@@ -21,10 +21,10 @@ use owlagent::{
     core::{Message, RequestPart, ResponsePart},
     harness::run::RunObservation,
 };
-use owlagent_protocol::{AgentRuntime, SideEvent, SidePrompt, Thread};
+use owlagent_protocol::{AgentRuntime, SideCancel, SideEvent, SidePrompt, Thread};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     fmt::Write as _,
     sync::{Arc, Mutex},
@@ -33,6 +33,7 @@ use std::{
 use tokio::{sync::mpsc, time::Instant};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 const IDLE: Duration = Duration::from_mins(30);
 const HISTORY_BYTES: usize = 16_384;
@@ -40,7 +41,20 @@ const SIDE_TURNS: usize = 12;
 pub const SIDE_BOUNDARY: &str = "You are answering a private side question. Use saved conversation only as background. Answer briefly. Do not perform actions, use tools, modify files or continue the main task.";
 
 #[derive(Default)]
-pub struct SideSessionManager(Mutex<HashMap<String, Session>>);
+pub struct SideSessionManager(Mutex<StateData>);
+
+#[derive(Default)]
+struct StateData {
+    sessions: HashMap<String, Session>,
+    // Match cancels that reach the daemon while an earlier POST is still
+    // loading its Thread snapshot. This bounded cache is process-local.
+    cancelled: VecDeque<(String, Uuid)>,
+}
+
+struct Active {
+    token: Arc<CancellationToken>,
+    request_id: Option<Uuid>,
+}
 
 struct Session {
     revision: u64,
@@ -49,7 +63,7 @@ struct Session {
     last: Instant,
     turns: Vec<(String, String)>,
     peer: Option<acp::SidePeer>,
-    active: Option<Arc<CancellationToken>>,
+    active: Option<Active>,
 }
 
 struct Admission {
@@ -64,13 +78,24 @@ impl SideSessionManager {
         thread: &Thread,
         snapshot: &Config,
         stop: &CancellationToken,
+        request_id: Option<Uuid>,
     ) -> Result<Admission> {
-        let mut sessions = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        let key = &thread.thread_id;
+        if let Some(request) = request_id {
+            require(
+                !state
+                    .cancelled
+                    .iter()
+                    .any(|(id, cancelled)| id == key && *cancelled == request),
+                Code::CONFLICT,
+            )?;
+        }
+        let sessions = &mut state.sessions;
         let now = Instant::now();
         sessions.retain(|_, session| {
             session.active.is_some() || now.duration_since(session.last) < IDLE
         });
-        let key = &thread.thread_id;
         let current = sessions.get(key);
         require(current.is_none_or(|s| s.active.is_none()), Code::CONFLICT)?;
         if current.is_some_and(|s| {
@@ -90,7 +115,10 @@ impl SideSessionManager {
             active: None,
         });
         let cancel = Arc::new(stop.child_token());
-        session.active = Some(cancel.clone());
+        session.active = Some(Active {
+            token: cancel.clone(),
+            request_id,
+        });
         Ok(Admission {
             turns: session.turns.clone(),
             peer: session.peer.take(),
@@ -105,9 +133,9 @@ impl SideSessionManager {
         turn: Option<(String, String)>,
         peer: Option<acp::SidePeer>,
     ) -> Option<Instant> {
-        let mut sessions = self.0.lock().unwrap();
-        let session = sessions.get_mut(id)?;
-        if !Arc::ptr_eq(session.active.as_ref()?, token) {
+        let mut state = self.0.lock().unwrap();
+        let session = state.sessions.get_mut(id)?;
+        if !Arc::ptr_eq(&session.active.as_ref()?.token, token) {
             return None;
         }
         session.active = None;
@@ -122,18 +150,35 @@ impl SideSessionManager {
         Some(session.last)
     }
 
-    fn cancel(&self, id: &str, remove: bool) {
-        let mut sessions = self.0.lock().unwrap();
-        if let Some(cancel) = sessions.get(id).and_then(|entry| entry.active.as_ref()) {
-            cancel.cancel();
+    fn cancel(&self, id: &str, request_id: Option<Uuid>) -> Option<Instant> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(request) = request_id {
+            if state.cancelled.len() == 256 {
+                state.cancelled.pop_front();
+            }
+            state.cancelled.push_back((id.to_owned(), request));
         }
-        if remove {
-            sessions.remove(id);
+        let entry = state.sessions.get_mut(id)?;
+        if request_id.is_some() && entry.active.as_ref()?.request_id != request_id {
+            return None;
+        }
+        entry.active.take()?.token.cancel();
+        // Release admission before returning 204. The old task still owns its
+        // peer cleanup, but its token can no longer finish a replacement turn.
+        entry.last = Instant::now();
+        Some(entry.last)
+    }
+
+    fn remove(&self, id: &str) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(active) = state.sessions.remove(id).and_then(|entry| entry.active) {
+            active.token.cancel();
         }
     }
 
     fn expire(&self, id: &str, last: Instant) {
-        let mut sessions = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        let sessions = &mut state.sessions;
         if sessions
             .get(id)
             .is_some_and(|s| s.active.is_none() && s.last == last)
@@ -158,6 +203,11 @@ async fn ask(
         !prompt.question.trim().is_empty() && prompt.question.len() <= 8192,
         Code::BAD_REQUEST,
     )?;
+    let request = prompt
+        .request_id
+        .as_deref()
+        .map(side_request_id)
+        .transpose()?;
     let key = id.clone();
     let thread = app
         .db
@@ -167,7 +217,8 @@ async fn ask(
         })
         .await?;
     let snapshot = app.config.borrow().clone();
-    let Admission { turns, peer, token } = app.side.begin(&thread, &snapshot, &app.stop)?;
+    let Admission { turns, peer, token } =
+        app.side.begin(&thread, &snapshot, &app.stop, request)?;
     let (send, receive) = mpsc::channel(32);
     let state = app.clone();
     app.tasks.spawn(async move {
@@ -190,15 +241,8 @@ async fn ask(
         if turn.is_none() && let Some(peer) = peer.take() {
             peer.close(&state).await;
         }
-        let last = state.side.finish(&id, &token, turn, peer);
-        if let Some(last) = last {
-            let expiry = state.clone();
-            state.tasks.spawn(async move {
-                tokio::select! {
-                    () = expiry.stop.cancelled() => (),
-                    () = tokio::time::sleep_until(last + IDLE) => expiry.side.expire(&id, last),
-                }
-            });
+        if let Some(last) = state.side.finish(&id, &token, turn, peer) {
+            schedule_expiry(&state, id, last);
         }
         let _ = send.send(event).await;
     });
@@ -209,12 +253,35 @@ async fn ask(
     })))
 }
 
-async fn cancel(State(app): State<Shared>, Path(id): Path<String>) -> Code {
-    app.side.cancel(&id, false);
-    Code::NO_CONTENT
+fn schedule_expiry(app: &Shared, id: String, last: Instant) {
+    let expiry = app.clone();
+    app.tasks.spawn(async move {
+        tokio::select! {
+            () = expiry.stop.cancelled() => (),
+            () = tokio::time::sleep_until(last + IDLE) => expiry.side.expire(&id, last),
+        }
+    });
+}
+
+fn side_request_id(value: &str) -> Result<Uuid> {
+    Uuid::parse_str(value).map_err(|_| fail(Code::BAD_REQUEST))
+}
+
+async fn cancel(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    body: Option<Json<SideCancel>>,
+) -> ApiResult<Code> {
+    let request = body
+        .map(|Json(cancel)| side_request_id(&cancel.request_id))
+        .transpose()?;
+    if let Some(last) = app.side.cancel(&id, request) {
+        schedule_expiry(&app, id, last);
+    }
+    Ok(Code::NO_CONTENT)
 }
 async fn drop_session(State(app): State<Shared>, Path(id): Path<String>) -> Code {
-    app.side.cancel(&id, true);
+    app.side.remove(&id);
     Code::NO_CONTENT
 }
 

@@ -696,3 +696,50 @@ fn side_question_routes_separately_and_inbox_count_renders() {
     assert!(app.side.is_none());
     assert_eq!(app.view.composer.text(), "");
 }
+
+#[test]
+fn side_dismissal_cancels_only_the_active_pane_and_respects_picker_priority() {
+    let mut app = sample();
+    let ask = |app: &mut AppState, question: &str| {
+        app.reduce(Action::Paste(format!("/btw {question}")))
+            .unwrap();
+        app.reduce(Action::Key(Key::Enter.into())).unwrap()
+    };
+    assert!(matches!(
+        ask(&mut app, "first").as_slice(),
+        [Effect::Side(_, _, _)]
+    ));
+    app.reduce(ctrl('k')).unwrap();
+    assert!(app.picker.is_some());
+    assert!(app.reduce(Action::Key(Key::Esc.into())).unwrap().is_empty());
+    assert!(app.picker.is_none() && app.side.is_some());
+    assert!(matches!(ask(&mut app, "replacement").as_slice(),
+        [Effect::CancelSide(old), Effect::Side(new, _, _)] if old == "one" && new == "one"));
+    let mut switch = vec![];
+    let next = app
+        .index
+        .threads
+        .iter()
+        .find(|t| t.thread_id == "two")
+        .unwrap()
+        .clone();
+    app.switch(Some(next), &mut switch);
+    assert!(
+        matches!(switch.as_slice(), [Effect::CancelSide(old), Effect::Focus(Some(new))] if old == "one" && new == "two")
+    );
+    assert!(app.side.is_none());
+    assert!(matches!(
+        ask(&mut app, "third").as_slice(),
+        [Effect::Side(_, _, _)]
+    ));
+    assert!(
+        matches!(app.reduce(Action::Key(Key::Esc.into())).unwrap().as_slice(), [Effect::CancelSide(id)] if id == "two")
+    );
+    let effects = ask(&mut app, "finished");
+    let [Effect::Side(_, request, _)] = effects.as_slice() else {
+        panic!("expected side turn")
+    };
+    app.reduce(Action::Side(*request, owlagent_protocol::SideEvent::Done))
+        .unwrap();
+    assert!(app.reduce(Action::Key(Key::Esc.into())).unwrap().is_empty());
+}

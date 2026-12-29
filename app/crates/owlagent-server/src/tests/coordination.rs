@@ -348,3 +348,196 @@ async fn only_planned_boot_automatically_drains_a_non_goal_mailbox() {
     drop(store);
     server.stop().await;
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the same Coordinator and Worker span all waiting Goal transitions"
+)]
+async fn waiting_coordinator_keeps_goal_through_user_guidance_and_drain_then_verifies_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let config =
+        json!({"pricing":{"auto_refresh":false},"projects":{"fixture":{"roots":[dir.path()]}}});
+    let server = native(
+        dir.path(),
+        config.clone(),
+        Arc::new(ScriptedModel::from_steps([
+            tool("create_worker", &json!({"title":"Verifier"})),
+            done(),
+        ])),
+    )
+    .await;
+    let root = data(server.post("threads", &json!({"project_id":"fixture"}))).await;
+    let id = root["thread_id"].as_str().unwrap();
+    let route = format!("threads/{id}/runs");
+    client(&server)
+        .await
+        .coordination(
+            id,
+            &CoordinationPatch {
+                role: Some(ThreadRole::Coordinator),
+                auto_followup: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut focus = server.focus(id).await;
+    response(server.post(&route, &json!({"parts":["Create the Worker"]}))).await;
+    status(&mut focus, "completed").await;
+    let worker = client(&server)
+        .await
+        .threads()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.role == ThreadRole::Worker)
+        .unwrap()
+        .thread_id;
+    drop(focus);
+    server.stop().await;
+
+    let (mut barrier, pause) = StepBarrier::pair();
+    let mut report = vec![Step::Pause(pause)];
+    report.extend(tool("send_thread_message", &json!({"thread_id":id,"kind":"report","message":"Reviewed the fixture and verified the evidence"})));
+    let server = native(
+        dir.path(),
+        config,
+        Arc::new(ScriptedModel::from_steps([
+            report,
+            text("The Worker is checking the evidence."),
+            text("I recorded the owner's guidance."),
+            text("I read the mailbox without advancing verification."),
+            done(),
+            text("The Worker verified the evidence.\n[GOAL_VERIFIED]"),
+        ])),
+    )
+    .await;
+    let api = client(&server).await;
+    let mut focus = server.focus(id).await;
+    let mut worker_focus = server.focus(&worker).await;
+    response(server.post(
+        &format!("threads/{worker}/runs"),
+        &json!({"parts":["Check evidence"]}),
+    ))
+    .await;
+    timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
+    response(server.post(&route, &json!({"parts":["Verify evidence"],"mode":"goal"}))).await;
+    status(&mut focus, "completed").await;
+    assert_waiting_goal(&api, id).await;
+
+    let guided = data(server.post(&route, &json!({"parts":["Use the fixture result"]}))).await;
+    assert_eq!(guided["goal"]["objective"], "Verify evidence");
+    assert_eq!(guided["goal"]["status"], "running");
+    status(&mut focus, "completed").await;
+    assert_waiting_goal(&api, id).await;
+
+    let store = db(dir.path());
+    crate::thread_bus::insert(
+        &store,
+        id,
+        None,
+        "task",
+        "Note this while the Worker is active",
+    )
+    .unwrap();
+    let explicit = api.drain_mailbox(id).await.unwrap().run_id.unwrap();
+    assert_eq!(status(&mut focus, "completed").await, explicit);
+    assert_waiting_goal(&api, id).await;
+
+    assert!(barrier.release());
+    let worker_run = status(&mut worker_focus, "completed").await;
+    let verified = status(&mut focus, "completed").await;
+    let thread = api.thread(id).await.unwrap();
+    let goal = thread.goal.as_ref().unwrap();
+    assert_eq!(goal.status, owlagent_protocol::GoalStatus::Verified);
+    assert_eq!(goal.iteration, 2);
+    let report: (String, String) = store
+        .query_row(
+            "SELECT kind,delivered_run_id FROM thread_mailbox WHERE from_run_id=?",
+            [&worker_run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(report, ("report".to_owned(), verified.clone()));
+    let cleared = api.clear_context(&thread).await.unwrap();
+    assert!(cleared.goal.is_none());
+    assert!(api.thread(id).await.unwrap().goal.is_none());
+    // The Goal snapshot remains on the historical Run; projection is fenced by revision.
+    let old: String = store
+        .query_row(
+            "SELECT goal_json FROM runs WHERE run_id=?",
+            [&verified],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&old).unwrap()["status"],
+        "verified"
+    );
+    drop(focus);
+    drop(worker_focus);
+    drop(store);
+    server.stop().await;
+}
+
+async fn assert_waiting_goal(client: &AppClient, id: &str) {
+    let goal = client.thread(id).await.unwrap().goal.unwrap();
+    assert_eq!(goal.objective, "Verify evidence");
+    assert_eq!(goal.status, owlagent_protocol::GoalStatus::Waiting);
+    assert_eq!(goal.iteration, 1);
+}
+
+#[tokio::test]
+async fn cancelling_side_releases_the_slot_before_a_replacement_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut barrier, pause) = StepBarrier::pair();
+    let model = Arc::new(ScriptedModel::from_steps([
+        vec![Step::Pause(pause)],
+        text("replacement answer"),
+    ]));
+    let server = native(dir.path(), json!({"pricing":{"auto_refresh":false}}), model).await;
+    let api = client(&server).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let original_id = uuid::Uuid::new_v4().to_string();
+    let unrelated_id = uuid::Uuid::new_v4().to_string();
+    let original = api
+        .side_stream(
+            id,
+            owlagent_protocol::SidePrompt {
+                question: "hold this side turn".into(),
+                request_id: Some(original_id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    tokio::pin!(original);
+    timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
+    api.cancel_side_request(id, unrelated_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        api.side(id, "the first client still owns the slot".into())
+            .await
+            .is_err()
+    );
+    api.cancel_side_request(id, original_id).await.unwrap();
+    assert!(
+        api.side_stream(
+            id,
+            owlagent_protocol::SidePrompt {
+                question: "a POST arriving after its own cancellation".into(),
+                request_id: Some(unrelated_id),
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(side_answer(&api, id).await, "replacement answer");
+    assert!(matches!(
+        original.next().await.unwrap().unwrap(),
+        SideEvent::Cancelled
+    ));
+    assert!(!barrier.release());
+    server.stop().await;
+}

@@ -99,10 +99,25 @@ struct Setup {
     pending: Option<Value>,
 }
 
+#[derive(Default)]
+pub struct Attempt {
+    accepted: AtomicBool,
+    refused: AtomicBool,
+}
+
+impl Attempt {
+    pub fn accepted(&self) -> bool {
+        self.accepted.load(Ordering::Acquire)
+    }
+    pub fn refused(&self) -> bool {
+        self.refused.load(Ordering::Acquire)
+    }
+}
+
 /// The relay is scoped to a side process and bounded by the SDK frame limit.
-/// A definite method-not-found is the only error that reuses the pending new
-/// request on this connection. Ambiguous outcomes are never replayed.
-pub fn connect(binding: StdioBinding, candidate: Candidate) -> Result<(Client, Arc<AtomicBool>)> {
+/// Fork results go through SDK validation. Only a definite refusal permits
+/// the caller to start a fresh side peer.
+pub fn connect(binding: StdioBinding, candidate: Candidate) -> Result<(Client, Arc<Attempt>)> {
     let limits = Limits::default();
     let max_frame = limits.max_frame_bytes;
     let mut child = Command::new(binding.executable)
@@ -120,8 +135,8 @@ pub fn connect(binding: StdioBinding, candidate: Candidate) -> Result<(Client, A
         child.stdin.take().context("ACP stdin")?,
     );
     let (sdk, relay) = io::duplex(64 * 1024);
-    let forked = Arc::new(AtomicBool::new(false));
-    let outcome = Arc::clone(&forked);
+    let attempt = Arc::new(Attempt::default());
+    let outcome = Arc::clone(&attempt);
     tokio::spawn(async move {
         let _ = relay_lines(
             Framed::new(relay, LinesCodec::new_with_max_length(max_frame)),
@@ -133,14 +148,14 @@ pub fn connect(binding: StdioBinding, candidate: Candidate) -> Result<(Client, A
         // Also reap a child that performs no protocol cleanup after EOF.
         let _ = child.kill().await;
     });
-    Ok((Client::connected(sdk, limits), forked))
+    Ok((Client::connected(sdk, limits), attempt))
 }
 
 async fn relay_lines<A, B>(
     mut sdk: Framed<A, LinesCodec>,
     mut peer: Framed<B, LinesCodec>,
     candidate: &Candidate,
-    forked: &AtomicBool,
+    attempt: &Attempt,
 ) -> Result<()>
 where
     A: io::AsyncRead + io::AsyncWrite + Unpin,
@@ -158,7 +173,7 @@ where
                     Some("initialize") => setup.initialize = Some(frame["id"].clone()),
                     Some("session/new") if setup.can_fork && candidate.valid().await? => {
                         setup.can_fork = false;
-                        setup.pending = Some(frame.clone());
+                        setup.pending = Some(frame["id"].clone());
                         frame["method"] = "session/fork".into();
                         frame["params"]["sessionId"] = session.into();
                         peer.send(frame.to_string()).await?;
@@ -176,15 +191,14 @@ where
                     setup.initialize = None;
                     setup.can_fork = frame.pointer("/result/agentCapabilities/sessionCapabilities/fork").is_some_and(Value::is_object);
                 }
-                if setup.pending.as_ref().is_some_and(|pending| frame["id"] == pending["id"] && frame.get("method").is_none()) {
-                    let pending = setup.pending.take().expect("matching fork request");
-                    if frame.pointer("/error/code").and_then(Value::as_i64) == Some(-32601) {
-                        peer.send(pending.to_string()).await?;
-                        continue;
+                if setup.pending.as_ref().is_some_and(|id| frame.get("id") == Some(id) && frame.get("method").is_none()) {
+                    setup.pending = None;
+                    if frame.pointer("/error/code").and_then(Value::as_i64).is_some() {
+                        attempt.refused.store(true, Ordering::Release);
                     }
                     if let Some(id) = frame.pointer("/result/sessionId").and_then(Value::as_str) {
                         anyhow::ensure!(id != session, "ACP fork returned the main session ID");
-                        forked.store(true, Ordering::Release);
+                        attempt.accepted.store(true, Ordering::Release);
                     }
                 }
                 sdk.send(line).await?;

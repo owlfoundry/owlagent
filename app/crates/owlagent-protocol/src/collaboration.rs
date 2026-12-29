@@ -30,7 +30,7 @@ pub struct CoordinationPatch {
     pub auto_followup: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GoalView {
     pub objective: String,
     pub iteration: u32,
@@ -143,6 +143,13 @@ pub struct MailboxDelivery {
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct SidePrompt {
     pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct SideCancel {
+    pub request_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

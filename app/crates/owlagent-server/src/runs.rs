@@ -292,6 +292,7 @@ pub fn start_mailbox(
     id: String,
     mailbox: Vec<thread_bus::Pending>,
     goal: Option<owlagent_protocol::GoalView>,
+    carry_goal: bool,
 ) -> owlagent::BoxFuture<'static, Result<Run>> {
     let prompt = if mailbox.is_empty() {
         "Verify progress toward the active goal.".to_owned()
@@ -305,6 +306,7 @@ pub fn start_mailbox(
             prompt: Some(RunInput::keyed_text("thread_bus", new_id("input"), prompt)),
             mailbox,
             automatic: true,
+            carry_goal,
             goal,
             ..Offer::default()
         },
@@ -381,6 +383,7 @@ struct Offer {
     retry: Option<String>,
     mailbox: Vec<thread_bus::Pending>,
     automatic: bool,
+    carry_goal: bool,
     silent: Arc<std::sync::atomic::AtomicBool>,
     goal: Option<owlagent_protocol::GoalView>,
 }
@@ -1279,8 +1282,10 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
             .content
             .push(Content::Text(thread_bus::message_block(&offer.mailbox)));
     }
-    if offer.approval.is_some() || offer.recovery.is_some() {
-        offer.goal = prepared.thread.goal.clone().filter(goal::active);
+    if offer.goal.is_none()
+        && (offer.authored.is_some() || offer.approval.is_some() || offer.recovery.is_some())
+    {
+        offer.goal = goal::carry(&prepared.thread);
     }
     if prepared.thread.config.agent_runtime == AgentRuntime::Acp {
         return admit_acp(app, id, prepared, offer, initial, excerpt).await;
@@ -1367,7 +1372,7 @@ async fn admit_acp(
         guidance.push(links);
     }
     let inbox_reminder = offer.authored.is_some()
-        && prepared.snapshot.resolved.root.capabilities.inbox
+        && plan.inbox_enabled()
         && matches!(
             prepared.thread.role,
             owlagent_protocol::ThreadRole::Ordinary | owlagent_protocol::ThreadRole::Coordinator
@@ -1611,7 +1616,12 @@ async fn reserve(
                 if offer.automatic {
                     require(!current.archived, Code::CONFLICT)?;
                     if let Some(goal) = &offer.goal {
-                        require(crate::goal::next(tx, &current)?.is_some_and(|next| next.iteration == goal.iteration), Code::CONFLICT)?;
+                        let admitted = if offer.carry_goal {
+                            crate::goal::carry(&current)
+                        } else {
+                            crate::goal::next(tx, &current)?
+                        };
+                        require(admitted.as_ref() == Some(goal), Code::CONFLICT)?;
                     }
                 }
                 if let Some(patch) = offer.patch {

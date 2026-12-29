@@ -170,6 +170,7 @@ pub enum Effect {
     Decide(Run, Decision),
     Respond(String, String, InteractionResponse),
     Side(String, u64, String),
+    CancelSide(String),
     Retry(String, String),
 }
 impl AppState {
@@ -550,6 +551,7 @@ impl AppState {
         Ok(())
     }
     pub fn switch(&mut self, target: Option<Thread>, out: &mut Vec<Effect>) {
+        self.dismiss_side(out);
         if let Some(old) = self.current.take() {
             self.cache
                 .insert(old.thread_id, std::mem::take(&mut self.view));
@@ -566,7 +568,6 @@ impl AppState {
         }
         self.sidebar.offset = None;
         self.current = target;
-        self.side = None;
         self.generation += 1;
         self.picker = None;
         out.push(Effect::Focus(self.id().map(str::to_owned)));
@@ -653,11 +654,21 @@ impl AppState {
             ));
         }
     }
+    fn dismiss_side(&mut self, out: &mut Vec<Effect>) {
+        if self.side.take().is_some_and(|pane| pane.status.is_none())
+            && let Some(id) = self.id()
+        {
+            out.push(Effect::CancelSide(id.to_owned()));
+        }
+    }
+
     fn side_key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) -> bool {
         let ctrl = key.modifiers.contains(Mod::CONTROL);
-        if let Some(pane) = &self.side {
+        if self.picker.is_none()
+            && let Some(pane) = &self.side
+        {
             if key.code == Key::Esc {
-                self.side = None;
+                self.dismiss_side(out);
                 return true;
             }
             if ctrl && key.code == Key::Char('y') {
@@ -686,6 +697,7 @@ impl AppState {
             let question = question.trim().to_owned();
             self.view.composer.take();
             self.picker = None;
+            self.dismiss_side(out);
             self.next_side += 1;
             self.side = Some(SidePane {
                 request: self.next_side,

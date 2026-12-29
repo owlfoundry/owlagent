@@ -53,7 +53,8 @@ pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_v
            AND r.predecessor_cut_id IS threads.selected_cut_id AND r.writer_epoch=threads.writer_epoch
            AND coalesce(json_extract(r.safe_failure_json,'$.code'), '') NOT IN ('configuration', 'invalid_configuration')
            THEN r.run_id END FROM runs r WHERE r.thread_id=threads.thread_id ORDER BY r.rowid DESC LIMIT 1),
-    (SELECT goal_json FROM runs r WHERE r.thread_id=threads.thread_id ORDER BY r.rowid DESC LIMIT 1)
+    (SELECT r.goal_json FROM runs r WHERE r.thread_id=threads.thread_id
+        AND r.history_revision=threads.history_revision ORDER BY r.rowid DESC LIMIT 1)
     FROM threads JOIN
     thread_configs USING(thread_id)";
 pub(crate) fn json_field<T: DeserializeOwned>(
