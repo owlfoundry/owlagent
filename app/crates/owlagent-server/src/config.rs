@@ -27,15 +27,19 @@ const DIRS: [&str; 9] = [
     "subagents",
 ];
 type Tree = BTreeMap<String, Value>;
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Config {
+    pub tree: std::sync::Arc<Tree>,
     pub status: ConfigStatus,
     pub origins: Vec<Url>,
     pub projects: Vec<Project>,
 }
 
 fn source(path: &Path) -> Result<Value> {
-    let text = fs::read_to_string(path)?;
+    text_source(path, &fs::read_to_string(path)?)
+}
+
+pub fn text_source(path: &Path, text: &str) -> Result<Value> {
     let text = if path.extension().is_some_and(|e| e == "md") {
         let normalized = text.replace("\r\n", "\n");
         if let Some((header, body)) = normalized
@@ -51,11 +55,11 @@ fn source(path: &Path) -> Result<Value> {
             "{}: unterminated front matter",
             path.display()
         );
-        return Ok(Value::String(text));
+        return Ok(Value::String(text.into()));
     } else {
         text
     };
-    parse(path, &text)
+    parse(path, text)
 }
 
 fn parse(path: &Path, text: &str) -> Result<Value> {
@@ -67,7 +71,55 @@ fn parse(path: &Path, text: &str) -> Result<Value> {
         )
     })?;
     ensure!(value.is_object(), "{}: expected a mapping", path.display());
+    check_public(&value)?;
     Ok(value)
+}
+
+// Config generations are durable and editable over HTTP. Keep provider secrets in the vault.
+fn check_public(value: &Value) -> Result<()> {
+    match value {
+        Value::Object(entries) => {
+            for (key, child) in entries {
+                let field = key.to_ascii_lowercase().replace('-', "_");
+                ensure!(
+                    !matches!(
+                        field.as_str(),
+                        "api_key"
+                            | "access_token"
+                            | "refresh_token"
+                            | "client_secret"
+                            | "id_token"
+                            | "token"
+                            | "authorization"
+                            | "password"
+                            | "private_key"
+                            | "x_api_key"
+                    ),
+                    "inline secret: use a credential reference"
+                );
+                if field == "base_url"
+                    && let Some(raw) = child.as_str()
+                {
+                    let url = Url::parse(raw).context("invalid base URL")?;
+                    ensure!(
+                        url.username().is_empty()
+                            && url.password().is_none()
+                            && url.query().is_none()
+                            && url.fragment().is_none(),
+                        "base URL must not include credentials, query or fragment"
+                    );
+                }
+                check_public(child)?;
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                check_public(child)?;
+            }
+        }
+        _ => (),
+    }
+    Ok(())
 }
 
 fn read(path: &Path) -> Result<Tree> {
@@ -120,7 +172,10 @@ fn read(path: &Path) -> Result<Tree> {
 }
 
 fn validate(tree: &Tree) -> Result<Config> {
-    let mut config = Config::default();
+    let mut config = Config {
+        tree: std::sync::Arc::new(tree.clone()),
+        ..Config::default()
+    };
     if let Some(web) = tree.get("root").and_then(|r| r.get("webui")) {
         ensure!(web.is_object(), "webui: expected a mapping");
         if let Some(list) = web.get("allowed_origins") {

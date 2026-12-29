@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::{OpenApi, ToSchema};
 
+mod requests;
+pub use requests::*;
 pub mod worker;
 pub const VERSION: u32 = 1;
 
@@ -65,7 +67,7 @@ pub struct CreateThread {
     pub project_id: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Thread {
     pub thread_id: String,
     pub title: Option<String>,
@@ -73,19 +75,34 @@ pub struct Thread {
     pub metadata_version: i64,
     pub config_version: i64,
     pub created_at: String,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub starred: bool,
+    pub selected_cut_id: Option<String>,
+    #[serde(default)]
+    pub writer_epoch: u64,
+    #[serde(default)]
+    pub config: ThreadConfig,
+    #[serde(default)]
+    pub touched_at: String,
+    pub latest_input_excerpt: Option<String>,
+    pub latest_reply_excerpt: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct Run {
     pub run_id: String,
     pub thread_id: String,
     pub status: String,
+    pub approval_revision: u64,
+    pub latest_cut_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct StartRun {
     pub parts: Vec<Value>,
-    pub config_patch: Option<Value>,
+    pub config_patch: Option<ConfigPatch>,
     pub run_model_id: Option<String>,
     pub mode: Option<String>,
     pub consume_draft_revision: Option<u64>,
@@ -148,7 +165,7 @@ pub enum Frame {
     #[serde(rename = "focus.snapshot")]
     Snapshot {
         channel: String,
-        thread: Thread,
+        thread: Box<Thread>,
         active_run: Option<Run>,
         pending_approvals: Vec<Value>,
         pending_interactions: Vec<Value>,
@@ -173,12 +190,16 @@ pub enum Frame {
     ApprovalState {
         channel: String,
         run_id: String,
+        status: String,
+        latest_cut_id: Option<String>,
         approval_revision: u64,
         pending_approvals: Vec<Value>,
         pending_interactions: Vec<Value>,
     },
     #[serde(rename = "focus.reset")]
     Reset { channel: String, reason: String },
+    #[serde(rename = "draft.error")]
+    DraftError { scope_key: String, status: u16 },
     #[serde(rename = "draft.changed")]
     DraftChanged {
         scope_key: String,
@@ -230,7 +251,7 @@ fn config() {}
 #[utoipa::path(get, path = "/api/v1/projects", responses((status = 200, body = [Project])))]
 fn projects() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(get, path = "/api/v1/threads", responses((status = 200, body = [Thread])))]
+#[utoipa::path(get, path = "/api/v1/threads", params(("archived" = Option<bool>, Query), ("project_id" = Option<String>, Query), ("q" = Option<String>, Query), ("sort" = Option<String>, Query), ("before" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = [Thread])))]
 fn threads() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(post, path = "/api/v1/threads", request_body = CreateThread, responses((status = 201, body = Thread)))]
@@ -238,19 +259,469 @@ fn create() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/threads/{id}", params(("id" = String, Path)), responses((status = 200, body = Thread), (status = 404)))]
 fn thread() {}
-/// Reserved for Run supervision.
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/runs", responses((status = 200, body = [Run])))]
 fn runs() {}
-/// Reserved for Run admission.
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(post, path = "/api/v1/threads/{id}/runs", params(("id" = String, Path)), request_body = StartRun, responses((status = 202, body = Run)))]
+#[utoipa::path(post, path = "/api/v1/threads/{id}/runs", params(("id" = String, Path)), request_body = StartRun, responses((status = 202, body = Run), (status = 409), (status = 422)))]
 fn start() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/config/sources/{path}",
+    params(("path" = String, Path)),
+    responses((status = 200, body = Source), (status = 404))
+)]
+fn source() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    put,
+    path = "/api/v1/config/sources/{path}",
+    params(("path" = String, Path)),
+    request_body = PutSource,
+    responses((status = 200, body = Source), (status = 409))
+)]
+fn put_source() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    delete,
+    path = "/api/v1/config/sources/{path}",
+    params(("path" = String, Path), ("expected_source_digest" = Option<String>, Query)),
+    responses((status = 204), (status = 409))
+)]
+fn remove_source() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/selectors",
+    responses((status = 200, body = Value))
+)]
+fn selectors() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/projects/resolve-cwd",
+    request_body = ResolveCwd,
+    responses((status = 200, body = Option<Project>), (status = 409))
+)]
+fn resolve_cwd() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/lookup",
+    request_body = Lookup,
+    responses((status = 200, body = [Thread]), (status = 409))
+)]
+fn lookup() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    delete,
+    path = "/api/v1/threads/{id}",
+    params(("id" = String, Path), ("expected_metadata_version" = u64, Query)),
+    responses((status = 204), (status = 409))
+)]
+fn remove_thread() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    patch,
+    path = "/api/v1/threads/{id}/metadata",
+    params(("id" = String, Path)),
+    request_body = MetadataPatch,
+    responses((status = 200, body = Thread), (status = 409))
+)]
+fn metadata() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    patch,
+    path = "/api/v1/threads/{id}/config",
+    params(("id" = String, Path)),
+    request_body = ConfigPatch,
+    responses((status = 200, body = Thread), (status = 409))
+)]
+fn configure() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/fork",
+    params(("id" = String, Path)),
+    request_body = HeadFence,
+    responses((status = 201, body = Thread), (status = 409))
+)]
+fn fork() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/clear-context",
+    params(("id" = String, Path)),
+    request_body = HeadFence,
+    responses((status = 200, body = Thread), (status = 409))
+)]
+fn clear_context() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/threads/{id}/display",
+    params(("id" = String, Path), ("before" = Option<u64>, Query), ("limit" = Option<u32>, Query), ("view" = Option<String>, Query)),
+    responses((status = 200, body = Value), (status = 404))
+)]
+fn display() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/threads/{id}/display/pages/{digest}",
+    params(("id" = String, Path), ("digest" = String, Path)),
+    responses((status = 200, body = Value), (status = 404))
+)]
+fn display_page() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/attachments",
+    params(("id" = String, Path)),
+    request_body(content = Vec<u8>, content_type = "application/octet-stream"),
+    responses((status = 201, body = Attachment), (status = 409), (status = 413))
+)]
+fn upload() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/threads/{id}/attachments/{att_id}",
+    params(("id" = String, Path), ("att_id" = String, Path)),
+    responses((status = 200, body = Vec<u8>, content_type = "application/octet-stream"), (status = 404))
+)]
+fn download() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/runs/{run_id}/steer",
+    params(("id" = String, Path), ("run_id" = String, Path)),
+    request_body = Steer,
+    responses((status = 200, body = Value), (status = 409))
+)]
+fn steer() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/runs/{run_id}/cancel",
+    params(("id" = String, Path), ("run_id" = String, Path)),
+    responses((status = 202), (status = 409))
+)]
+fn cancel_run() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/runs/{run_id}/approvals",
+    params(("id" = String, Path), ("run_id" = String, Path)),
+    request_body = Approval,
+    responses((status = 200, body = Run), (status = 409))
+)]
+fn approve() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/threads/{id}/executions",
+    params(("id" = String, Path)),
+    responses((status = 200, body = Value), (status = 404))
+)]
+fn executions() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/executions/{exec_id}/cancel",
+    params(("id" = String, Path), ("exec_id" = String, Path)),
+    responses((status = 200, body = Value), (status = 409))
+)]
+fn cancel_execution() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/executions/{exec_id}/respond",
+    params(("id" = String, Path), ("exec_id" = String, Path)),
+    request_body = Value,
+    responses((status = 200, body = Value), (status = 409))
+)]
+fn respond() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/threads/{id}/subagents",
+    params(("id" = String, Path)),
+    responses((status = 200, body = [String]), (status = 404))
+)]
+fn subagents() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/threads/{id}/work",
+    params(("id" = String, Path)),
+    responses((status = 200, body = Value), (status = 404))
+)]
+fn work() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/usage",
+    responses((status = 200, body = [Value]))
+)]
+fn usage() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/drafts",
+    responses((status = 200, body = [Draft]))
+)]
+fn drafts() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/drafts/{scope_key}",
+    params(("scope_key" = String, Path)),
+    responses((status = 200, body = Draft), (status = 404))
+)]
+fn draft() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    put,
+    path = "/api/v1/drafts/{scope_key}",
+    params(("scope_key" = String, Path)),
+    request_body = DraftUpdate,
+    responses((status = 200, body = Draft), (status = 409))
+)]
+fn put_draft() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    delete,
+    path = "/api/v1/drafts/{scope_key}",
+    params(("scope_key" = String, Path), ("base_revision" = u64, Query)),
+    responses((status = 200, body = Draft), (status = 409))
+)]
+fn delete_draft() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/envd",
+    responses((status = 200, body = Value))
+)]
+fn envd() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/envd/start",
+    responses((status = 200, body = Value), (status = 409))
+)]
+fn start_envd() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/envd/stop",
+    responses((status = 204), (status = 409))
+)]
+fn stop_envd() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/envd/check",
+    responses((status = 200, body = Value), (status = 409))
+)]
+fn check_envd() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/devices/ws",
+    responses((status = 101), (status = 401), (status = 403))
+)]
+fn devices() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/realtime/ws",
+    responses((status = 101), (status = 401), (status = 403))
+)]
+fn realtime() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/browsers/attach",
+    responses((status = 101), (status = 401), (status = 403))
+)]
+fn browser() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/browsers/{key}/takeover",
+    params(("key" = String, Path)),
+    responses((status = 204), (status = 409))
+)]
+fn takeover() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/browsers/{key}/handback",
+    params(("key" = String, Path)),
+    responses((status = 204), (status = 409))
+)]
+fn handback() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/computer/config",
+    responses((status = 200, body = Value))
+)]
+fn computer() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/thread_computer/checkpoints",
+    request_body = ComputerCheckpoint,
+    responses((status = 200, body = Value), (status = 409))
+)]
+fn computer_checkpoint() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/accounts",
+    responses((status = 200, body = Value))
+)]
+fn accounts() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/login/{provider}",
+    params(("provider" = String, Path)),
+    request_body = Login,
+    responses((status = 200, body = Value), (status = 409))
+)]
+fn login() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/login/sessions/{id}",
+    params(("id" = String, Path)),
+    responses((status = 200, body = Value), (status = 404))
+)]
+fn login_status() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/login/sessions/{id}/callback",
+    params(("id" = String, Path)),
+    request_body = Callback,
+    responses((status = 202), (status = 409))
+)]
+fn callback() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/logout/{provider}/{account_id}",
+    params(("provider" = String, Path), ("account_id" = String, Path)),
+    responses((status = 204), (status = 409))
+)]
+fn sign_out() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/keys/{key}",
+    params(("key" = String, Path)),
+    responses((status = 200, body = Value), (status = 404))
+)]
+fn key_status() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    put,
+    path = "/api/v1/auth/keys/{key}",
+    params(("key" = String, Path)),
+    request_body = KeyInput,
+    responses((status = 204), (status = 409))
+)]
+fn put_key() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    delete,
+    path = "/api/v1/auth/keys/{key}",
+    params(("key" = String, Path)),
+    responses((status = 204), (status = 409))
+)]
+fn delete_key() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/models/probe",
+    request_body = ModelRequest,
+    responses((status = 200, body = Value), (status = 409))
+)]
+fn probe() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/models/discover",
+    request_body = ModelRequest,
+    responses((status = 200, body = Value), (status = 409))
+)]
+fn discover() {}
 #[derive(OpenApi)]
 #[openapi(
     info(title = "OwlAgent", version = "1"),
     paths(
-        status, session, logout, shutdown, config, projects, threads, create, thread, runs, start
+        status,
+        session,
+        logout,
+        shutdown,
+        config,
+        projects,
+        threads,
+        create,
+        thread,
+        runs,
+        start,
+        source,
+        put_source,
+        remove_source,
+        selectors,
+        resolve_cwd,
+        lookup,
+        remove_thread,
+        metadata,
+        configure,
+        fork,
+        clear_context,
+        display,
+        display_page,
+        upload,
+        download,
+        steer,
+        cancel_run,
+        approve,
+        executions,
+        cancel_execution,
+        respond,
+        subagents,
+        work,
+        usage,
+        drafts,
+        draft,
+        put_draft,
+        delete_draft,
+        envd,
+        start_envd,
+        stop_envd,
+        check_envd,
+        devices,
+        realtime,
+        browser,
+        takeover,
+        handback,
+        computer,
+        computer_checkpoint,
+        accounts,
+        login,
+        login_status,
+        callback,
+        sign_out,
+        key_status,
+        put_key,
+        delete_key,
+        probe,
+        discover
     ),
     components(schemas(Control, Frame, Position, BrowserAction, BrowserAttach, BindMode))
 )]

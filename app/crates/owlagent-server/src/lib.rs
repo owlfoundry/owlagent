@@ -1,9 +1,24 @@
 //! Single-owner application daemon.
+mod browser;
+mod checkpoint;
 pub mod codeact;
 mod config;
+mod credentials;
 mod db;
+mod display;
+mod drafts;
+mod envd;
+mod executions;
 mod files;
 mod http;
+pub mod migrations;
+mod realtime;
+mod runs;
+mod sources;
+#[cfg(test)]
+mod tests;
+mod threads;
+
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use codeact::{SubprocessCodeActRuntime, WorkerCommand};
@@ -89,6 +104,13 @@ fn resolve_key(
 /// # Errors
 /// Rejects unsafe startup settings, unavailable storage or a failed transport.
 pub async fn serve(options: Options) -> Result<()> {
+    serve_with(options, credentials::CredentialRegistry::open).await
+}
+
+async fn serve_with(
+    options: Options,
+    open: impl FnOnce(&std::path::Path) -> Result<credentials::CredentialRegistry>,
+) -> Result<()> {
     let root = &options.root;
     files::private_dir(root)?;
     let Some(_lock) = files::DaemonLock::acquire(root)? else {
@@ -107,9 +129,10 @@ pub async fn serve(options: Options) -> Result<()> {
             },
         )
         .await?;
+        let blobs = Arc::new(blobs);
         let metadata = files::protect(&options.root);
         let outcome = match &metadata {
-            Ok(_) => listen(options, db).await,
+            Ok(_) => listen(options, db, blobs.clone(), open).await,
             Err(e) => Err(anyhow::anyhow!("guarding private metadata: {e}")),
         };
         blobs.close().await;
@@ -124,23 +147,7 @@ pub async fn serve(options: Options) -> Result<()> {
     Ok(())
 }
 
-async fn listen(options: Options, db: db::Db) -> Result<()> {
-    let Options {
-        root,
-        config,
-        bind,
-        child,
-        key,
-        skip_permissions,
-        worker,
-        ready,
-    } = options;
-    let (key, generated) = resolve_key(bind, key, skip_permissions)?;
-    let listener = TcpListener::bind(bind).await?;
-    let addr = listener.local_addr()?;
-    let stop = CancellationToken::new();
-    let _stop_guard = stop.clone().drop_guard();
-    let (config, watcher) = config::start(db.clone(), config, &root, stop.clone()).await?;
+fn discovery(addr: SocketAddr, child: bool, key: Option<&str>) -> Result<(Status, RuntimeFile)> {
     let status = Status {
         instance_id: format!("inst_{}", Uuid::new_v4().simple()),
         protocol_version: VERSION,
@@ -162,18 +169,77 @@ async fn listen(options: Options, db: db::Db) -> Result<()> {
         protocol_version: VERSION,
         binary_version: status.binary_version.clone(),
         bind_mode: status.bind_mode,
-        api_key: key.clone().unwrap_or_default(),
+        api_key: key.unwrap_or_default().to_owned(),
     };
+    Ok((status, runtime))
+}
+
+async fn listen(
+    options: Options,
+    db: db::Db,
+    blobs: Arc<LocalDirStateBlobStore>,
+    open: impl FnOnce(&std::path::Path) -> Result<credentials::CredentialRegistry>,
+) -> Result<()> {
+    let Options {
+        root,
+        config,
+        bind,
+        child,
+        key,
+        skip_permissions,
+        worker,
+        ready,
+    } = options;
+    let (key, generated) = resolve_key(bind, key, skip_permissions)?;
+    let listener = TcpListener::bind(bind).await?;
+    let addr = listener.local_addr()?;
+    let stop = CancellationToken::new();
+    let _stop_guard = stop.clone().drop_guard();
+    let sources = std::sync::Mutex::new(config.clone());
+    for name in ["checkpoints", "compositions", "display_pages", "computer"] {
+        files::private_dir(&root.join("cas").join(name))?;
+    }
+    let (config, watcher) = config::start(db.clone(), config, &root, stop.clone()).await?;
+    let (status, runtime) = discovery(addr, child, key.as_deref())?;
     let path = root.join("runtime.json");
-    let workers = SubprocessCodeActRuntime::new(worker);
-    let app = http::App {
+    let workers = Arc::new(SubprocessCodeActRuntime::new(worker));
+    let hub = Arc::new(realtime::LiveThreadHub::new(status.instance_id.clone()));
+    let executions = executions::open(db.clone(), blobs.clone()).await?;
+    let credentials = open(&root)?;
+    let mut changes = config.clone();
+    let notifications = hub.clone();
+    let closing = stop.clone();
+    let notifier = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = closing.cancelled() => break,
+                res = changes.changed() => {
+                    if res.is_err() { break; }
+                    notifications.invalidate("config", "current");
+                }
+            }
+        }
+    });
+    let app = Arc::new(http::App {
+        root,
+        sources,
+        hub,
+        credentials,
+        blobs,
+        workers: workers.clone(),
+        executions: executions.clone(),
+        envd: envd::LocalEnvdManager::default(),
+        browsers: browser::BrowserRegistry::default(),
+        runs: runs::RunSupervisor::default(),
+        tasks: tokio_util::task::TaskTracker::new(),
         db,
         config,
         status,
         stop: stop.clone(),
         auth: http::Auth::new(key.as_deref(), addr),
-    };
+    });
     let result = async {
+        runs::recover(&app).await?;
         files::publish(&path, &serde_json::to_vec(&runtime)?)?;
         if let Some(tx) = ready {
             let _ = tx.send(addr);
@@ -198,6 +264,10 @@ async fn listen(options: Options, db: db::Db) -> Result<()> {
     }
     .await;
     stop.cancel();
+    notifier.await?;
+    executions
+        .retire(std::time::Instant::now() + std::time::Duration::from_secs(5))
+        .await;
     workers.shutdown().await;
     watcher.await?;
     result

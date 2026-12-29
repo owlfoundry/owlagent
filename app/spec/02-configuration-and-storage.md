@@ -15,10 +15,18 @@ flowchart LR
 
 ## Durable authority
 
-The [initial migration](../crates/owlagent-server/migrations/0001_initial.sql) owns the normalized schema. Apply migrations forward only. Use bundled SQLite in WAL mode, one writer thread with immediate transactions and four read-only connections. No transaction crosses an await.
+The [migration directory](../crates/owlagent-server/migrations) groups the baseline by configuration and Threads, Runs and recovery, environments and executions, and display and streaming. Use bundled SQLite in WAL mode, one writer thread with immediate transactions and four read-only connections. No transaction crosses an await.
 
 - `threads` owns metadata, lineage and selected checkpoint cuts. `thread_configs` has a separate version for sticky choices. Create both rows atomically. Root navigation orders by touch time and ID.
 - `runs` owns segment, writer epoch, composition, checkpoint and approval revisions. `retained_executions` preserves cancellable work; `envd_sessions` fences attachment by owner epoch. `restart_handoffs` separates watching, ready and consumed recovery batches.
 - `display_runs`, `display_pages` and `display_journal` own projection heads, immutable 64-item page references and replay positions. `composer_drafts` owns revisioned text and attachment IDs.
 
 Private checkpoint payloads live under `blobs/` in the SDK state store. Objects, memory, Thread files and content-addressed snapshots have separate namespaces. Register `state.db` and its WAL, SHM and journal names, `runtime.json`, credential files and blob files with Direct Local before exposing reads. The SDK guards exact names and Unix file identities, not directory prefixes. Enumerate existing private files and register future names before publication; shell execution remains a separate authority. Keep guards until native handles close.
+
+## Migration history
+
+Name each migration `YYYYMMDDHHMMSS_<snake_case>.sql` in UTC. `app/scripts/new_migration.py <name>` creates a new file after the current tip. Use LF line endings. The server build discovers the files, validates strictly increasing calendar timestamps and embeds the SQL and lowercase SHA-256 of the raw bytes. The migrator owns `schema_migrations(version, name, checksum, applied_at)`.
+
+Before opening a writer, `migrations::verify_readonly` checks the installed history against the embedded prefix without changing the database. A newer version blocks downgrade. A gap, rename or checksum mismatch blocks startup. `migrations::apply` verifies that same prefix, requires WAL, `synchronous=FULL` and foreign keys, then installs each pending file and its history row in one immediate transaction. A failing `foreign_key_check` rolls back that migration. `max_supported_version()` reports the binary's schema ceiling.
+
+Before `app-v0.1.0`, `baseline-manifest.json` is an empty object and the four domain files can be consolidated. Development databases created from a replaced baseline require a fresh data root. Freeze the baseline before the first release by recording the SQL filenames and raw SHA-256 digests in the manifest. Published entries form an immutable prefix. Append later migrations in timestamp order. `app/scripts/check_migrations.py --base-ref <ref>` also protects every timestamped file and published digest from the specified tree. Release preparation requires a nonempty lock (`--require-locked`); `--check-dev` permits the unlocked baseline.

@@ -1,0 +1,253 @@
+use crate::{
+    checkpoint,
+    db::Db,
+    http::{ApiResult, Shared, fail},
+    threads::{self, new_id},
+};
+use anyhow::Result;
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode as Code,
+    routing::{get, post},
+};
+use owlagent::{
+    BlobBackedExecutionRecordStore, BoxFuture, ErrorKind, ExecutionId, ExecutionRecordHead,
+    ExecutionRecordPointer, HistoryScope, LineageId, LocalExecutionLimits,
+    LocalToolExecutionRuntime, RunId, RunIdentity, SafeFailure, ThreadId, ToolExecutionRuntime,
+    core::BytesValue,
+    harness::tools::{ExecutionControl, ExternalResult},
+    storage::state::StateBlobStore,
+};
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde_json::{Value, json};
+use std::sync::Arc;
+pub fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/usage", get(usage))
+        .route("/threads/{id}/work", get(work))
+        .route("/threads/{id}/subagents", get(children))
+        .route("/threads/{id}/executions", get(list))
+        .route("/threads/{id}/executions/{exec_id}/cancel", post(cancel))
+        .route("/threads/{id}/executions/{exec_id}/respond", post(respond))
+}
+fn lost() -> SafeFailure {
+    SafeFailure::new(
+        ErrorKind::StateOrIntegrity,
+        "execution_head_failed",
+        "Execution storage unavailable.",
+    )
+}
+impl ExecutionRecordHead for Db {
+    fn current(&self) -> BoxFuture<'_, Result<Option<ExecutionRecordPointer>, SafeFailure>> {
+        Box::pin(async move {
+            self.read(|db| {
+                let p: Option<String> = db
+                    .query_row("SELECT pointer FROM execution_head", [], |r| r.get(0))
+                    .optional()?;
+                Ok(p.map(|s| serde_json::from_str(&s)).transpose()?)
+            })
+            .await
+            .map_err(|_| lost())
+        })
+    }
+    fn publish(&self, pointer: ExecutionRecordPointer) -> BoxFuture<'_, Result<(), SafeFailure>> {
+        Box::pin(async move {
+            self.write(move |tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO execution_head VALUES(1,?)",
+                    [serde_json::to_string(&pointer)?],
+                )?;
+                Ok(())
+            })
+            .await
+            .map_err(|_| lost())
+        })
+    }
+}
+pub async fn open(
+    db: Db,
+    store: Arc<dyn StateBlobStore>,
+) -> Result<Arc<LocalToolExecutionRuntime>> {
+    let records = Arc::new(BlobBackedExecutionRecordStore::new(store, Arc::new(db)));
+    Ok(Arc::new(
+        LocalToolExecutionRuntime::open(
+            records,
+            LocalExecutionLimits::default(),
+            Arc::new(|i, _, _| i.principal == "owner"),
+            Arc::new(|_, _| None),
+        )
+        .await
+        .map_err(|_| fail(Code::INTERNAL_SERVER_ERROR))?,
+    ))
+}
+async fn caller(app: &Shared, id: String) -> Result<RunIdentity> {
+    app.db
+        .read(move |c| {
+            let lineage: String = c
+                .query_row(
+                    "SELECT lineage_id FROM threads WHERE thread_id=?",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| fail(Code::NOT_FOUND))?;
+            Ok(RunIdentity {
+                history: HistoryScope {
+                    thread_id: ThreadId::new(id),
+                    lineage_id: LineageId::new(lineage),
+                },
+                principal: "owner".into(),
+                run_id: RunId::new(new_id("control")),
+            })
+        })
+        .await
+}
+async fn list(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let who = caller(&app, id).await?;
+    let pending = app
+        .executions
+        .pending(&who, 50)
+        .await
+        .map_err(|_| fail(Code::CONFLICT))?;
+    Ok(Json(json!(pending)))
+}
+async fn cancel(
+    State(app): State<Shared>,
+    Path((id, exec)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let control = ExecutionControl {
+        caller: caller(&app, id.clone()).await?,
+        execution: ExecutionId::new(exec),
+    };
+    let status = app
+        .executions
+        .cancel(&control)
+        .await
+        .map_err(|_| fail(Code::CONFLICT))?;
+    app.hub.invalidate("execution", &id);
+    Ok(Json(json!({"status":status})))
+}
+async fn respond(
+    State(app): State<Shared>,
+    Path((id, exec)): Path<(String, String)>,
+    Json(answer): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let control = ExecutionControl {
+        caller: caller(&app, id.clone()).await?,
+        execution: ExecutionId::new(exec),
+    };
+    let status = app
+        .executions
+        .answer_external(&control, ExternalResult::Answer(answer), |_| false)
+        .await
+        .map_err(|_| fail(Code::CONFLICT))?;
+    app.hub.invalidate("execution", &id);
+    Ok(Json(json!({"status":status})))
+}
+async fn children(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<String>>> {
+    Ok(Json(
+        app.db
+            .read(move |c| {
+                threads::find(c, &id)?;
+                let mut q = c.prepare(
+                    "SELECT thread_id FROM threads WHERE parent_thread_id=? AND
+                     kind='async_child' ORDER BY created_at",
+                )?;
+                Ok(q.query_map([id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .await?,
+    ))
+}
+async fn work(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let root = app.root.clone();
+    let payload = app
+        .db
+        .read(move |c| {
+            threads::find(c, &id)?;
+            let digest: Option<String> = c.query_row(
+                "SELECT selected_checkpoint_digest FROM threads WHERE thread_id=?",
+                [id],
+                |r| r.get(0),
+            )?;
+            let Some(d) = digest else { return Ok(None) };
+            let cut = checkpoint::load(&root, &d)?;
+            Ok(cut
+                .state()
+                .capabilities
+                .namespaces()
+                .find(|ns| ns.id.as_str() == "owlagent.working_state")
+                .map(|ns| ns.payload.clone()))
+        })
+        .await?;
+    let bytes = match payload {
+        None => return Ok(Json(json!({"tasks":{},"notes":{}}))),
+        Some(BytesValue::Inline(b)) => b,
+        Some(BytesValue::Ref(r)) => app
+            .blobs
+            .load(&r)
+            .await
+            .map_err(|_| fail(Code::INTERNAL_SERVER_ERROR))?,
+    };
+    Ok(Json(
+        serde_json::from_slice(&bytes).map_err(anyhow::Error::from)?,
+    ))
+}
+async fn usage(State(app): State<Shared>) -> ApiResult<Json<Vec<Value>>> {
+    Ok(Json(
+        app.db
+            .read(|c| {
+                let mut q = c.prepare(
+                    "SELECT thread_id, run_id, started_at, usage_summary_json FROM runs WHERE
+                     usage_summary_json IS NOT NULL ORDER BY started_at DESC LIMIT 500",
+                )?;
+                let mut rows = q.query([])?;
+                let mut out = vec![];
+                while let Some(r) = rows.next()? {
+                    out.push(json!({
+                        "thread_id": r.get::<_,String>(0)?, "run_id": r.get::<_,String>(1)?,
+                        "started_at": r.get::<_,String>(2)?,
+                        "usage": serde_json::from_str::<Value>(&r.get::<_,String>(3)?)?,
+                    }));
+                }
+                Ok(out)
+            })
+            .await?,
+    ))
+}
+
+// Index the public identity and operation target from the same selected cut.
+// The SDK's pinned execution head owns live status, leases, results and expiry.
+pub fn retain(
+    tx: &Transaction<'_>,
+    cut: &owlagent::harness::checkpoint::CheckpointCandidate,
+) -> Result<()> {
+    use owlagent::harness::tools::EffectOwner;
+    let id = cut.state().history.scope.thread_id.as_str();
+    for entry in &cut.state().execution.entries {
+        let Some(exec) = &entry.execution else {
+            continue;
+        };
+        let target = entry.operations.last().map(|op| &op.target);
+        let kind = if matches!(entry.admission.owner, EffectOwner::External { .. }) {
+            "external_question"
+        } else {
+            match target.map(|v| v.surface.as_str()) {
+                Some("shell" | "shell_exec") => "shell",
+                Some("mcp" | "mcp_task") => "mcp_task",
+                Some("codeact") => "codeact",
+                _ => "tool",
+            }
+        };
+        let status = json!(entry.owner);
+        tx.execute("INSERT INTO retained_executions(execution_id,thread_id,origin_run_id,kind,status,target_json,updated_at)
+            VALUES(?,?,?,?,?,?,?) ON CONFLICT(execution_id) DO UPDATE SET status=excluded.status,
+            target_json=excluded.target_json,updated_at=excluded.updated_at WHERE thread_id=excluded.thread_id",
+            params![exec.as_str(),id,entry.producing_run.as_str(),kind,status.as_str(),serde_json::to_string(&target)?,crate::now()?])?;
+    }
+    Ok(())
+}

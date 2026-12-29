@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import tomllib
 
+from check_migrations import check_migrations
+
 APP = Path(__file__).resolve().parents[1]
 DEV = "0.0.0-dev"
 TAG = re.compile(r"app-v((?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)")
@@ -16,6 +18,7 @@ def prepare(app: Path, tag: str | None) -> str:
     source = manifest.read_text(encoding="utf-8")
     if tomllib.loads(source)["workspace"]["package"]["version"] != DEV:
         raise ValueError(f"expected {DEV} workspace package version")
+    check_migrations(app, require_locked=tag is not None)
     if tag is None:
         return DEV
     match = TAG.fullmatch(tag)
