@@ -358,31 +358,36 @@ async fn session(
                 match message? {
                     Message::Binary(bytes) => {
                         let (kind, seq, sync) = draft::unpack(&bytes).ok_or_else(|| fail(Code::BAD_REQUEST))?;
-                        let result = async {
+                        let result: Result<Option<Vec<u8>>> = async {
                             require(docs.contains(&kind), Code::FORBIDDEN)?;
                             match decode(sync)? {
                                 SyncMessage::SyncStep1(vector) => {
                                     let current = read_current(app, access, scope, &row.id).await?;
                                     let doc = document::load(kind, current.bytes(kind))?;
-                                    let diff = doc.transact().encode_diff_v1(&vector);
-                                    delivery.binary(ws, kind, seq, SyncMessage::SyncStep2(diff)).await
+                                    Ok(Some(doc.transact().encode_diff_v1(&vector)))
                                 }
                                 SyncMessage::SyncStep2(update) | SyncMessage::Update(update) => {
                                     stage(app, access, scope, &row.id, kind, update).await?;
-                                    delivery.frame(ws, DraftFrame::Ack { draft_id: row.id.clone(), seq }).await
+                                    Ok(None)
                                 }
                             }
                         }.await;
-                        if let Err(err) = result {
-                            let status = ApiError::from(err).0;
-                            let code = match status {
-                                Code::FORBIDDEN => "forbidden",
-                                Code::CONFLICT => "conflict",
-                                Code::PAYLOAD_TOO_LARGE => "limit",
-                                Code::BAD_REQUEST | Code::UNPROCESSABLE_ENTITY | Code::NOT_FOUND => "invalid_update",
-                                _ => "unavailable",
-                            };
-                            delivery.frame(ws, DraftFrame::Reject { code: code.to_owned(), seq }).await?;
+                        // Once committed, a delivery failure ends the session, not the update.
+                        // Reconnecting peers reconcile committed bytes by state vector.
+                        match result {
+                            Ok(Some(diff)) => delivery.binary(ws, kind, seq, SyncMessage::SyncStep2(diff)).await?,
+                            Ok(None) => delivery.frame(ws, DraftFrame::Ack { draft_id: row.id.clone(), seq }).await?,
+                            Err(err) => {
+                                let status = ApiError::from(err).0;
+                                let code = match status {
+                                    Code::FORBIDDEN => "forbidden",
+                                    Code::CONFLICT => "conflict",
+                                    Code::PAYLOAD_TOO_LARGE => "limit",
+                                    Code::BAD_REQUEST | Code::UNPROCESSABLE_ENTITY | Code::NOT_FOUND => "invalid_update",
+                                    _ => "unavailable",
+                                };
+                                delivery.frame(ws, DraftFrame::Reject { code: code.to_owned(), seq }).await?;
+                            }
                         }
                     }
                     Message::Text(text) => {

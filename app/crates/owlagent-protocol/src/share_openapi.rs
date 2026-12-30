@@ -96,13 +96,14 @@ pub(crate) fn guest_work() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/guest/{share_id}/threads/{id}/attachments/{att}",
     params(("share_id" = String, Path), ("id" = String, Path), ("att" = String, Path)),
-    responses((status = 200), (status = 403), (status = 404)))]
+    responses((status = 200, body = Vec<u8>, content_type = "application/octet-stream"), (status = 403), (status = 404)))]
 pub(crate) fn guest_attachment() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(post, path = "/api/v1/guest/{share_id}/threads/{id}/attachments",
     params(("share_id" = String, Path), ("id" = String, Path), ("filename" = Option<String>, Query), ("media_type" = Option<String>, Query)),
-    responses((status = 201, body = Attachment), (status = 403), (status = 404)))]
+    request_body(content = Vec<u8>, content_type = "application/octet-stream"),
+    responses((status = 201, body = Attachment), (status = 400), (status = 403), (status = 404), (status = 409), (status = 413)))]
 pub(crate) fn guest_upload() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

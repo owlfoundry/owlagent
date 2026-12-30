@@ -1,5 +1,6 @@
 //! SQLite owns draft incarnations. Each room publishes committed changes on the writer queue.
 mod document;
+mod option_ops;
 mod socket;
 
 use crate::{
@@ -377,10 +378,10 @@ fn consume_content(
     out: &mut Publication,
 ) -> Result<()> {
     let doc = document::load(draft::CONTENT, &row.content)?;
-    document::apply(&doc, clear)?;
+    let delta = document::consume_content(&doc, clear)?;
     let content = document::content(&doc)?;
     save_content(tx, row, &document::full(&doc), &content)?;
-    out.content = Some(clear.to_vec());
+    out.content = Some(delta);
     out.invalidation = row.unsent != content.unsent;
     Ok(())
 }

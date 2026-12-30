@@ -51,19 +51,31 @@ fn private_value(value: &Value) -> bool {
     }
 }
 
+fn private_metadata(item: &Item, key: &str, value: &ItemValue) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if lower.contains("acp") {
+        return !(key == "metadata.owlagent.acp"
+            && item.id.kind == ItemKind::TextMessage
+            && item.owner.is_none()
+            && matches!(value, ItemValue::Json(v)
+                if v.pointer("/session/kind").and_then(Value::as_str) == Some("root")
+                    && !private_value(v)));
+    }
+    lower.starts_with("metadata.")
+        && (private_text(key)
+            || match value {
+                ItemValue::Inline(text) => private_text(text),
+                ItemValue::Json(value) => private_value(value),
+                ItemValue::Reference(_) | ItemValue::Omitted => true,
+            })
+}
+
 pub(crate) fn item(item: &Item) -> Option<GuestItem> {
     if !item.is_visible()
-        || item.data.iter().any(|(key, value)| {
-            let lower = key.to_ascii_lowercase();
-            lower.contains("acp")
-                || (lower.starts_with("metadata.")
-                    && (private_text(key)
-                        || match value {
-                            ItemValue::Inline(text) => private_text(text),
-                            ItemValue::Json(value) => private_value(value),
-                            ItemValue::Reference(_) | ItemValue::Omitted => true,
-                        }))
-        })
+        || item
+            .data
+            .iter()
+            .any(|(key, value)| private_metadata(item, key, value))
     {
         return None;
     }
@@ -93,8 +105,7 @@ pub(crate) fn item(item: &Item) -> Option<GuestItem> {
         }
         ItemKind::ToolCall => {
             let name = item.shape.name.as_deref()?;
-            if item.shape.parent_message_id.is_none()
-                || item.data.get("args_complete") != Some(&ItemValue::Json(Value::Bool(true)))
+            if item.data.get("args_complete") != Some(&ItemValue::Json(Value::Bool(true)))
                 || !matches!(
                     name,
                     "file_read"
@@ -105,10 +116,13 @@ pub(crate) fn item(item: &Item) -> Option<GuestItem> {
                         | "web_search"
                         | "web_fetch"
                 )
-                || item.data.values().any(|value| match value {
+                || item.data.iter().any(|(key, value)| match value {
                     ItemValue::Inline(text) => private_text(text),
                     ItemValue::Json(value) => private_value(value),
-                    ItemValue::Reference(_) | ItemValue::Omitted => true,
+                    // The DTO emits neither payload nor reference. A deferred call
+                    // has complete arguments by contract but no argument body here.
+                    ItemValue::Omitted => !matches!(key.as_str(), "args" | "result"),
+                    ItemValue::Reference(_) => key != "result",
                 })
             {
                 return None;

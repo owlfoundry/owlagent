@@ -21,7 +21,7 @@ use tokio_tungstenite::{
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const LIMIT: Duration = Duration::from_secs(30);
-struct Server {
+pub(super) struct Server {
     file: RuntimeFile,
     client: Client,
     task: JoinHandle<anyhow::Result<()>>,
@@ -33,7 +33,7 @@ impl Server {
     ) -> Self {
         Self::launch(dir, open, None).await
     }
-    async fn inspected(dir: &Path) -> (Self, crate::http::Shared) {
+    pub(super) async fn inspected(dir: &Path) -> (Self, crate::http::Shared) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let server = Self::launch(dir, CredentialRegistry::open, Some(tx)).await;
         (server, rx.await.unwrap())
@@ -73,13 +73,13 @@ impl Server {
     fn url(&self, path: &str) -> String {
         format!("{}/api/v1/{path}", self.file.url)
     }
-    fn post(&self, path: &str, body: &Value) -> RequestBuilder {
+    pub(super) fn post(&self, path: &str, body: &Value) -> RequestBuilder {
         self.client
             .post(self.url(path))
             .bearer_auth(&self.file.api_key)
             .json(body)
     }
-    fn get(&self, path: &str) -> RequestBuilder {
+    pub(super) fn get(&self, path: &str) -> RequestBuilder {
         self.client
             .get(self.url(path))
             .bearer_auth(&self.file.api_key)
@@ -96,7 +96,7 @@ impl Server {
         );
         connect_async(request).await.unwrap().0
     }
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.post(
             "daemon/shutdown",
             &json!({"expected_instance_id":self.file.instance_id}),
@@ -133,7 +133,7 @@ impl Server {
 async fn response(req: RequestBuilder) -> Response {
     req.send().await.unwrap().error_for_status().unwrap()
 }
-async fn data(req: RequestBuilder) -> Value {
+pub(super) async fn data(req: RequestBuilder) -> Value {
     response(req).await.json().await.unwrap()
 }
 async fn send(ws: &mut Socket, v: Value) {
@@ -306,12 +306,13 @@ async fn steerable_server(dir: &Path) -> (Server, Arc<ScriptedModel>, StepBarrie
         PartValue::Arguments(json!({"key":"color","value":"clay"}).to_string()),
         FinishReason::ToolRequest,
     );
-    let model = Arc::new(ScriptedModel::from_steps([
-        vec![Step::Pause(wait)],
-        tool,
-        done(),
-        done(),
-    ]));
+    let mut profile = owlagent::model::testing::fixture_profile();
+    profile.capabilities.media_bytes = owlagent::model::Support::Yes;
+    profile.capabilities.document_mime = Some(["text/plain".to_owned()].into());
+    let model = Arc::new(
+        ScriptedModel::from_steps([vec![Step::Pause(wait)], tool, done(), done()])
+            .with_profile(profile),
+    );
     let provider = model.clone();
     let server = Server::start(dir, move |root| {
         let registry = CredentialRegistry::open(root)?;

@@ -224,3 +224,48 @@ fn detail_expiration_preserves_rows_and_admission_key() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn delayed_duplicate_cleanup_preserves_recreated_thread_attachment() {
+    use crate::tests::{Server, data};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = Server::inspected(dir.path()).await;
+    let id = "thread_11111111111111111111111111111111";
+    data(server.post("threads", &json!({"thread_id": id}))).await;
+    let delayed = app
+        .db
+        .write(move |tx| {
+            delete_rows(tx, &[id.to_owned()])?;
+            Ok(tx.query_row(
+                "SELECT thread_id FROM thread_cleanup WHERE thread_id=?",
+                [id],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    // The sweep already observed the tombstone, but explicit cleanup wins the race.
+    cleanup(&app, id.to_owned()).await.unwrap();
+    data(server.post("threads", &json!({"thread_id": id}))).await;
+    let route = format!("threads/{id}/attachments");
+    let uploaded = data(server.post(&route, &json!(null)).body("new incarnation")).await;
+    cleanup(&app, delayed).await.unwrap();
+    let bytes = server
+        .get(&format!(
+            "{route}/{}",
+            uploaded["attachment_id"].as_str().unwrap()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(bytes, "new incarnation");
+    drop(app);
+    server.stop().await;
+}

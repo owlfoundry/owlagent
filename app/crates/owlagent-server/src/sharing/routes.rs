@@ -563,11 +563,18 @@ pub(crate) async fn guest_send(
     let mut config = app.config.clone();
     config.borrow_and_update();
     timeout_at(deadline, authorized(app, guest, root, prompt)).await??;
-    tokio::select! {
-        biased;
-        _ = authority.changed() => Err(fail(Code::FORBIDDEN)),
-        _ = config.changed() => Err(fail(Code::FORBIDDEN)),
-        sent = timeout_at(deadline, socket.send(frame)) => Ok(sent??),
+    // Keep one in-flight send: cancelling and re-sending could duplicate a frame
+    // already buffered by the socket sink.
+    let send = timeout_at(deadline, socket.send(frame));
+    tokio::pin!(send);
+    loop {
+        tokio::select! {
+            biased;
+            change = authority.changed() => change?,
+            change = config.changed() => change?,
+            result = &mut send => return Ok(result??),
+        }
+        timeout_at(deadline, authorized(app, guest, root, prompt)).await??;
     }
 }
 

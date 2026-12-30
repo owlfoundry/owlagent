@@ -7,17 +7,15 @@ use owlagent_protocol::{DraftCapture, Prediction, RunMode, draft};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 use yrs::{
-    Any, Doc, GetString, Map, Observable, OffsetKind, Options, Out, ReadTxn, StateVector, Text,
-    Transact, Update, updates::decoder::Decode,
+    Any, Doc, GetString, Map, OffsetKind, Options, Out, ReadTxn, StateVector, Text, Transact,
+    Update, updates::decoder::Decode,
 };
 
 pub(super) const EMPTY: &[u8] = &[0, 0];
+const MAX_DORMANT_ATTACHMENTS: usize = 64;
 
 pub(super) fn replica(kind: u8) -> Doc {
     let doc = Doc::with_options(Options {
@@ -111,9 +109,12 @@ pub(super) fn content(doc: &Doc) -> Result<Content> {
         }),
         Code::UNPROCESSABLE_ENTITY,
     )?;
+    let units = text.len(&tx);
     let text = text.get_string(&tx);
     require(
-        !text.contains('\0') && text.chars().count() <= draft::MAX_CHARS,
+        usize::try_from(units).ok() == Some(text.encode_utf16().count())
+            && !text.contains('\0')
+            && text.chars().count() <= draft::MAX_CHARS,
         Code::UNPROCESSABLE_ENTITY,
     )?;
     require(map.len(&tx) <= 72, Code::PAYLOAD_TOO_LARGE)?;
@@ -146,7 +147,7 @@ pub(super) fn content(doc: &Doc) -> Result<Content> {
             .keys()
             .filter(|key| !live.contains(key.as_str()))
             .count()
-            <= 64,
+            <= MAX_DORMANT_ATTACHMENTS,
         Code::PAYLOAD_TOO_LARGE,
     )?;
     let preview = excerpt
@@ -175,6 +176,30 @@ pub(super) fn content(doc: &Doc) -> Result<Content> {
         count,
         unsent,
     })
+}
+
+/// Clear the captured text and trim dormant attachments against the resulting latest text.
+/// Live tokens (including concurrently inserted uses of a captured key) are never pruned.
+pub(super) fn consume_content(doc: &Doc, clear: &[u8]) -> Result<Vec<u8>> {
+    let text = doc.get_or_insert_text("text");
+    let map = doc.get_or_insert_map("attachments");
+    let mut tx = doc.transact_mut();
+    let update = Update::decode_v1(clear).map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
+    tx.apply_update(update)
+        .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
+    require(!tx.has_missing_updates(), Code::CONFLICT)?;
+    let text = text.get_string(&tx);
+    let live: HashSet<_> = draft::tokens(&text).map(|(_, key)| key).collect();
+    let mut dormant: Vec<_> = map
+        .keys(&tx)
+        .filter(|key| !live.contains(*key))
+        .map(str::to_owned)
+        .collect();
+    dormant.sort_unstable();
+    for key in dormant.iter().skip(MAX_DORMANT_ATTACHMENTS) {
+        map.remove(&mut tx, key);
+    }
+    Ok(tx.encode_update_v1())
 }
 
 fn prediction_value(value: Any) -> Result<Prediction> {
@@ -225,18 +250,10 @@ pub(super) fn options(doc: &Doc) -> Result<(RunMode, Option<Prediction>)> {
 
 pub(super) fn external_options(doc: &Doc, update: &[u8]) -> Result<Vec<u8>> {
     let (_, before) = options(doc)?;
-    let changed = Arc::new(AtomicBool::new(false));
-    let marker = changed.clone();
-    let map = doc.get_or_insert_map("options");
-    map.observe("validate_prediction", move |tx, event| {
-        marker.store(event.keys(tx).contains_key("prediction"), Ordering::Relaxed);
-    });
+    super::option_ops::authorize(&full(doc), update)?;
     let delta = apply(doc, update)?;
     let (_, after) = options(doc)?;
-    require(
-        before == after && !changed.load(Ordering::Relaxed),
-        Code::FORBIDDEN,
-    )?;
+    require(before == after, Code::FORBIDDEN)?;
     Ok(delta)
 }
 
@@ -347,4 +364,166 @@ pub(super) fn verify_capture(kind: u8, latest: &[u8], captured: &[u8]) -> Result
     let before = doc.transact().snapshot();
     apply(&doc, captured)?;
     require(doc.transact().snapshot() == before, Code::CONFLICT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::ApiError;
+    use yrs::Array;
+
+    fn prediction() -> Prediction {
+        Prediction {
+            continuation_id: "run_11111111111111111111111111111111".into(),
+            text: "host-only".into(),
+        }
+    }
+
+    #[test]
+    fn external_options_rejects_invisible_prediction_and_unknown_key_operations() {
+        let a = replica(draft::OPTIONS);
+        let b = replica(draft::OPTIONS);
+        let (host, losing) = if a.client_id() > b.client_id() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let expected = prediction();
+        set_prediction(&host, Some(&expected));
+        set_prediction(
+            &losing,
+            Some(&Prediction {
+                text: "losing write".into(),
+                ..expected.clone()
+            }),
+        );
+        let ordinary = load(draft::OPTIONS, &full(&host)).unwrap();
+        apply(&ordinary, &full(&losing)).unwrap();
+        assert_eq!(options(&ordinary).unwrap().1, Some(expected));
+        assert_eq!(
+            ApiError::from(external_options(&host, &full(&losing)).unwrap_err()).0,
+            Code::FORBIDDEN
+        );
+
+        for key in ["prediction", "unknown"] {
+            let peer = replica(draft::OPTIONS);
+            let map = peer.get_or_insert_map("options");
+            let delta = {
+                let mut tx = peer.transact_mut();
+                map.insert(&mut tx, key, "not visible");
+                map.remove(&mut tx, key);
+                tx.encode_update_v1()
+            };
+            assert_eq!(
+                ApiError::from(external_options(&host, &delta).unwrap_err()).0,
+                Code::FORBIDDEN
+            );
+        }
+    }
+
+    #[test]
+    fn external_options_accepts_concurrent_mode_edits_and_historical_tombstone_replay() {
+        let host = replica(draft::OPTIONS);
+        set_prediction(&host, Some(&prediction()));
+        set_prediction(&host, None);
+        let a = load(draft::OPTIONS, &full(&host)).unwrap();
+        let b = load(draft::OPTIONS, &full(&host)).unwrap();
+        for (peer, value) in [(&a, "goal"), (&b, "normal")] {
+            let map = peer.get_or_insert_map("options");
+            map.insert(&mut peer.transact_mut(), "mode", value);
+            external_options(&host, &full(peer)).unwrap();
+        }
+        let replacement = load(draft::OPTIONS, &full(&host)).unwrap();
+        let map = replacement.get_or_insert_map("options");
+        map.insert(&mut replacement.transact_mut(), "mode", "goal");
+        external_options(&host, &full(&replacement)).unwrap();
+        external_options(&host, &full(&replacement)).unwrap();
+        map.remove(&mut replacement.transact_mut(), "mode");
+        external_options(&host, &full(&replacement)).unwrap();
+        assert_eq!(options(&host).unwrap(), (RunMode::Normal, None));
+    }
+
+    #[test]
+    fn consumption_prunes_only_dormant_keys_and_replica_receives_the_combined_delta() {
+        let doc = replica(draft::CONTENT);
+        let text = doc.get_or_insert_text("text");
+        let map = doc.get_or_insert_map("attachments");
+        let key = |n| format!("inline-00000000-0000-0000-0000-{n:012x}");
+        let token = |n| format!("{mark}{}{mark}", key(n), mark = draft::TOKEN_MARKER);
+        let id = "att_11111111111111111111111111111111";
+        {
+            let mut tx = doc.transact_mut();
+            for n in 0..64 {
+                map.insert(&mut tx, key(n), "pending");
+            }
+            for n in [64, 65] {
+                map.insert(&mut tx, key(n), id);
+            }
+            text.insert(&mut tx, 0, &format!("{}{}", token(64), token(65)));
+        }
+        let frozen = capture(
+            DraftCapture {
+                draft_id: "draft_11111111111111111111111111111111".into(),
+                update_base64: STANDARD.encode(full(&doc)),
+                options_update_base64: None,
+            },
+            &[json!({"attachment_id":id}), json!({"attachment_id":id})],
+            None,
+            false,
+        )
+        .unwrap();
+        let peer = load(draft::CONTENT, &full(&doc)).unwrap();
+        let concurrent = {
+            let text = peer.get_or_insert_text("text");
+            let mut tx = peer.transact_mut();
+            let end = text.len(&tx);
+            text.insert(&mut tx, end, &format!("🦉{}", token(65)));
+            tx.encode_update_v1()
+        };
+        apply(&doc, &concurrent).unwrap();
+        let delta = consume_content(&doc, &frozen.clear).unwrap();
+        apply(&peer, &delta).unwrap();
+        for doc in [&doc, &peer] {
+            let projected = content(doc).unwrap();
+            assert_eq!(projected.text, format!("🦉{}", token(65)));
+            assert_eq!(projected.registry.len(), 65);
+            assert!(!projected.registry.contains_key(&key(64)));
+            assert_eq!(projected.registry[&key(65)], id);
+        }
+    }
+
+    #[test]
+    fn capture_requires_plain_text_covering_all_utf16_units() {
+        let valid = replica(draft::CONTENT);
+        let text = "before 🦉 after 🐣";
+        valid
+            .get_or_insert_text("text")
+            .insert(&mut valid.transact_mut(), 0, text);
+        let capture_from = |doc| DraftCapture {
+            draft_id: "draft_11111111111111111111111111111111".into(),
+            update_base64: STANDARD.encode(full(doc)),
+            options_update_base64: None,
+        };
+        let frozen = capture(capture_from(&valid), &[json!(text)], None, false).unwrap();
+        consume_content(&valid, &frozen.clear).unwrap();
+        assert_eq!(content(&valid).unwrap().text, "");
+
+        let peer = replica(draft::CONTENT);
+        peer.get_or_insert_array("text")
+            .push_back(&mut peer.transact_mut(), 42);
+        let wrong = load(draft::CONTENT, &full(&peer)).unwrap();
+        assert_eq!(
+            ApiError::from(content(&wrong).err().unwrap()).0,
+            Code::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            ApiError::from(
+                capture(capture_from(&peer), &[], None, false)
+                    .err()
+                    .unwrap()
+            )
+            .0,
+            Code::UNPROCESSABLE_ENTITY
+        );
+    }
 }

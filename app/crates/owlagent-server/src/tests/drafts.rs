@@ -5,7 +5,7 @@ use owlagent_protocol::{DraftCapture, draft};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 use yrs::{
-    Doc, GetString, OffsetKind, Options, ReadTxn, StateVector, Text, Transact, Update,
+    Doc, GetString, Map, OffsetKind, Options, ReadTxn, StateVector, Text, Transact, Update,
     sync::{Message as Sync, SyncMessage},
     updates::{decoder::Decode, encoder::Encode},
 };
@@ -70,6 +70,10 @@ impl Editor {
             body.insert(&mut txn, len, text);
             txn.encode_update_v1()
         };
+        self.commit(update).await;
+        self.capture()
+    }
+    async fn commit(&mut self, update: Vec<u8>) {
         self.sequence += 1;
         self.socket
             .send(message(self.sequence, SyncMessage::Update(update)))
@@ -77,7 +81,30 @@ impl Editor {
             .unwrap();
         let ack = control(&mut self.socket, "ack").await;
         assert_eq!(ack["seq"], self.sequence);
+    }
+    async fn saturated_attachment(&mut self, attachment: &str) -> DraftCapture {
+        let text = self.doc.get_or_insert_text("text");
+        let map = self.doc.get_or_insert_map("attachments");
+        let key = |n| format!("inline-00000000-0000-0000-0000-{n:012x}");
+        let token = format!("{mark}{}{mark}", key(64), mark = draft::TOKEN_MARKER);
+        let update = {
+            let mut tx = self.doc.transact_mut();
+            for n in 0..64 {
+                if map.get(&tx, &key(n)).is_none() {
+                    map.insert(&mut tx, key(n), "pending");
+                }
+            }
+            map.insert(&mut tx, key(64), attachment);
+            text.insert(&mut tx, 0, &token);
+            tx.encode_update_v1()
+        };
+        self.commit(update).await;
         self.capture()
+    }
+    fn registry_len(&self) -> u32 {
+        self.doc
+            .get_or_insert_map("attachments")
+            .len(&self.doc.transact())
     }
     pub(super) fn capture(&self) -> DraftCapture {
         DraftCapture {
@@ -313,4 +340,79 @@ async fn captured_send_clears_only_the_frozen_text_after_restart() {
     super::segment(&mut focus, "completed").await;
     drop((current, focus));
     server.stop().await;
+}
+
+#[tokio::test]
+async fn saturated_attachment_registry_survives_send_steer_and_checkpoint_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _, mut barrier) = super::steerable_server(dir.path()).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let scope = format!("thread:{id}");
+    let upload = data(
+        server
+            .post(
+                &format!("threads/{id}/attachments?filename=report.txt&media_type=text%2Fplain"),
+                &json!(null),
+            )
+            .body("fixture attachment"),
+    )
+    .await;
+    let parts = vec![json!({"attachment_id": upload["attachment_id"]})];
+    let att = upload["attachment_id"].as_str().unwrap();
+    let mut focus = server.focus(id).await;
+    let mut editor = Editor::open(&server, &scope).await;
+    let send = editor.saturated_attachment(att).await;
+    let run = data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":parts,"draft":send}),
+    ))
+    .await;
+    timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
+    let mut editor = Editor::open(&server, &scope).await;
+    assert_eq!(editor.text(), "");
+    assert_eq!(editor.registry_len(), 64);
+    let steer = editor.saturated_attachment(att).await;
+    let saved = STANDARD.decode(&steer.update_base64).unwrap();
+    let frozen = crate::drafts::capture(steer.clone(), &parts, None, false).unwrap();
+    let (draft_id, clear) = crate::drafts::steering_delta(&frozen);
+    let rid = run["run_id"].as_str().unwrap();
+    let run_path = format!("threads/{id}/runs/{rid}");
+    let receipt = data(server.post(&format!("{run_path}/steer"), &json!({
+        "mode":"best_effort_preempt","submission_id":"saturated","input_id":"saturated","parts":parts,"draft":steer
+    }))).await;
+    assert_eq!(receipt["submission_id"], "saturated");
+    assert!(receipt["position"].is_number());
+    super::segment(&mut focus, "waiting_approval").await;
+    let current = Editor::open(&server, &scope).await;
+    assert_eq!(current.text(), "");
+    assert_eq!(current.registry_len(), 64);
+    drop((current, editor, focus));
+    server.stop().await;
+
+    // Recreate the durable state from a crash after the checkpoint proved SDK
+    // steering admission, but before the daemon committed the receipt and clear.
+    {
+        let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+        assert_eq!(db.execute("UPDATE steering_submissions SET state='pending', receipt_json=NULL,draft_id=?1,clear_v1=?2 WHERE run_id=?3 AND submission_id='saturated' AND state='accepted'",
+            rusqlite::params![draft_id, clear, rid]).unwrap(), 1);
+        assert_eq!(
+            db.execute(
+                "UPDATE composer_drafts SET content_v1=?1 WHERE scope_key=?2",
+                rusqlite::params![saved, scope]
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let recovered = Server::start(dir.path(), crate::credentials::CredentialRegistry::open).await;
+    assert_eq!(
+        data(recovered.get(&format!("{run_path}/steering/saturated"))).await,
+        receipt
+    );
+    let editor = Editor::open(&recovered, &scope).await;
+    assert_eq!(editor.text(), "");
+    assert_eq!(editor.registry_len(), 64);
+    drop(editor);
+    recovered.stop().await;
 }

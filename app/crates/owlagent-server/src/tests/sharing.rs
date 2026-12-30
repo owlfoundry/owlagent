@@ -286,9 +286,28 @@ async fn prompt_activation_prediction_is_host_only_and_downgrade_closes_editors(
             .get(&options.transact(), "prediction"),
         Some(Out::Any(Any::Map(_)))
     ));
+    let unrelated = data(server.post("threads", &json!({}))).await;
+    let unrelated = Guest::new(
+        &server,
+        "thread",
+        unrelated["thread_id"].as_str().unwrap(),
+        "view",
+    )
+    .await;
+    unrelated.permission(&server, "prompt").await;
+    assert!(publish(None, "guest stayed connected").await.unwrap());
+    assert_eq!(
+        control(&mut editable, "prediction.changed").await["prediction"]["text"],
+        "guest stayed connected"
+    );
     view.permission(&server, "prompt").await;
-    // Authority transitions may close an in-flight delivery. Both the newly
-    // activated Guest and an existing Prompt Guest must reconnect to an empty slot.
+    // Existing Prompt editors get the committed clear even as another grant changes.
+    assert_eq!(
+        control(&mut editable, "prediction.changed")
+            .await
+            .get("prediction"),
+        Some(&Value::Null)
+    );
     let mut activated = view.socket(&server, &path).await.unwrap();
     let mut after_upgrade = prompt.socket(&server, &path).await.unwrap();
     assert_eq!(
@@ -357,9 +376,21 @@ fn display_fixture(
     id: &str,
     run: &str,
 ) -> owlagent::stream_protocol::display::PagedDisplaySnapshot {
-    use owlagent::stream_protocol::display::{
-        DisplayFold, DisplayIdentity, FrameCorrelation, FramePosition,
+    use owlagent::{
+        harness::subagents::acp::{Observation, ObservedSession, StopReason},
+        stream_protocol::{
+            acp::AcpRunStream,
+            display::{DisplayFold, DisplayIdentity, FrameCorrelation, FramePosition},
+        },
     };
+    let (mut acp, started) = AcpRunStream::start(
+        id.into(),
+        run.into(),
+        CANARY.into(),
+        "fixture".into(),
+        1,
+        None,
+    );
     let mut fold = DisplayFold::new(DisplayIdentity {
         thread: owlagent::ThreadId::new(id),
         run: owlagent::RunId::new(run),
@@ -378,7 +409,7 @@ fn display_fixture(
         )
         .unwrap();
     };
-    add(json!({"type":"RUN_STARTED","threadId":id,"runId":run,"protocolVersion":"1.0"}));
+    add(serde_json::to_value(started).unwrap());
     for (message_id, text) in [("m1", "safe sealed message"), ("m2", "safe tail message")] {
         add(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}));
         add(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":message_id,"delta":text}));
@@ -389,6 +420,39 @@ fn display_fixture(
                 json!({"type":"CUSTOM","name":"tool_execution.completion","value":{"result":CANARY,"nested":{"mount":CANARY},"acpSessionId":CANARY}}),
             );
         }
+    }
+    // The Native observer opens tools without a parent message; the fold omits large results.
+    add(json!({"type":"TOOL_CALL_START","toolCallId":"file","toolCallName":"file_read"}));
+    add(
+        json!({"type":"TOOL_CALL_ARGS","toolCallId":"file","delta":json!({"path":CANARY}).to_string()}),
+    );
+    add(json!({"type":"TOOL_CALL_END","toolCallId":"file"}));
+    add(
+        json!({"type":"TOOL_CALL_RESULT","toolCallId":"file","messageId":"result-file","content":CANARY.repeat(10_000)}),
+    );
+    for (session_id, session, text) in [
+        (CANARY, ObservedSession::Root, "safe root ACP answer"),
+        (
+            "peer-session",
+            ObservedSession::Child {
+                parent: CANARY.into(),
+            },
+            "excluded peer ACP answer",
+        ),
+    ] {
+        let item = Observation {
+            incarnation: "fixture".into(),
+            prompt_request: 1,
+            session_id: session_id.into(),
+            session,
+            update: json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+        };
+        for frame in acp.observe(&item).unwrap() {
+            add(serde_json::to_value(frame).unwrap());
+        }
+    }
+    for frame in acp.finish(StopReason::EndTurn).unwrap() {
+        add(serde_json::to_value(frame).unwrap());
     }
     fold.export_paged_snapshot()
 }
@@ -453,7 +517,10 @@ async fn project_guest_does_not_receive_canaries_in_pages_tail_live_or_reconnect
     let check = |value: Value| {
         let body = value.to_string();
         assert!(
-            body.contains("safe sealed message") && body.contains("safe tail message"),
+            body.contains("safe sealed message")
+                && body.contains("safe tail message")
+                && body.contains("safe root ACP answer")
+                && body.contains(r#""tool":"file_read""#),
             "{value}"
         );
         for redacted in [
@@ -464,6 +531,8 @@ async fn project_guest_does_not_receive_canaries_in_pages_tail_live_or_reconnect
             "producer_incarnation",
             "workspace_roots",
             "tool_execution.completion",
+            "excluded peer ACP answer",
+            "session_id",
         ] {
             assert!(!body.contains(redacted), "leaked {redacted}");
         }
@@ -506,5 +575,63 @@ async fn project_guest_does_not_receive_canaries_in_pages_tail_live_or_reconnect
     closed(&mut replay).await;
     ws_denied(guest.socket(&server, &thread_ws).await, 403);
     drop(app);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn native_run_publishes_parentless_tool_identity_to_view_guest() {
+    use super::{
+        CredentialRegistry, FinishReason, PartKind, PartValue, ScriptedModel, done, segment, turn,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join(CANARY), CANARY).unwrap();
+    let argument = json!({"path": CANARY}).to_string();
+    let server = Server::start(dir.path(), move |root| {
+        let registry = CredentialRegistry::open(root)?;
+        let read = turn(
+            PartKind::FunctionCall {
+                name: "file_read".into(),
+                provider_call_id: None,
+            },
+            PartValue::Arguments(argument),
+            FinishReason::ToolRequest,
+        );
+        *registry.fixture.lock().unwrap() = Some(std::sync::Arc::new(ScriptedModel::from_steps([
+            read,
+            done(),
+        ])));
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post(
+        "threads",
+        &json!({"workspace":{"roots":[workspace],"environment_profile_id":"local"}}),
+    ))
+    .await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let guest = Guest::new(&server, "thread", id, "view").await;
+    let mut focus = server.focus(id).await;
+    data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Read the fixture"]}),
+    ))
+    .await;
+    segment(&mut focus, "completed").await;
+    let display = data(guest.request(&server, Method::GET, &format!("threads/{id}/display"))).await;
+    let tools: Vec<_> = display["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|run| run["items"].as_array().unwrap())
+        .filter(|item| item["kind"] == "tool")
+        .collect();
+    assert_eq!(tools.len(), 1, "{display}");
+    assert_eq!(tools[0]["tool"], "file_read");
+    assert_eq!(tools[0]["status"], "completed");
+    assert!(!display.to_string().contains(CANARY));
+    drop(focus);
     server.stop().await;
 }
