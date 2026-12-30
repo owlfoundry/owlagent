@@ -186,6 +186,13 @@ impl SideSessionManager {
         Some(entry.last)
     }
 
+    pub(crate) async fn cleanup(&self, app: &Shared, id: &str) {
+        let session = self.0.lock().unwrap().sessions.remove(id);
+        if let Some(peer) = session.and_then(|s| s.peer) {
+            peer.close(app).await;
+        }
+    }
+
     fn remove(&self, id: &str) {
         let mut state = self.0.lock().unwrap();
         if let Some(active) = state.sessions.remove(id).and_then(|entry| entry.active) {
@@ -225,6 +232,7 @@ async fn ask(
         .as_deref()
         .map(side_request_id)
         .transpose()?;
+    let admission = app.thread_bus.lock(&id).await;
     let key = id.clone();
     let thread = app
         .db
@@ -252,9 +260,12 @@ async fn ask(
         request,
         prompt.acp_ancestry.as_deref(),
     )?;
+    let activity = app.thread_bus.activity(&id);
+    drop(admission);
     let (send, receive) = mpsc::channel(32);
     let state = app.clone();
     app.tasks.spawn(async move {
+        let _activity = activity;
         let mut peer = peer;
         let question = prompt.question;
         let answer = tokio::select! {
@@ -333,21 +344,29 @@ async fn drive(
     send: &mpsc::Sender<SideEvent>,
     ancestry: &[String],
 ) -> Result<String> {
-    let mut context = if peer.is_none() {
-        let root = app.root.clone();
-        let id = thread.thread_id.clone();
-        let runtime = thread.config.agent_runtime;
-        app.db
-            .read(move |db| {
-                if runtime == AgentRuntime::Acp {
-                    display::saved_side_context(db, &root, &id)
-                } else {
-                    native_snapshot(db, &root, &id)
-                }
-            })
-            .await?
-    } else {
+    let mut context = if peer.is_some() {
         String::new()
+    } else {
+        let id = thread.thread_id.clone();
+        let cas = app.db.cas.clone();
+        if thread.config.agent_runtime == AgentRuntime::Acp {
+            let runs = app
+                .db
+                .read(move |db| display::saved_runs(db, &cas, &id))
+                .await?;
+            let cache = app.display_cache.clone();
+            tokio::task::spawn_blocking(move || display::saved_side_context(runs, &cache)).await??
+        } else {
+            let lease = app
+                .db
+                .read(move |db| checkpoint::selected(db, &cas, &id))
+                .await?;
+            if let Some(lease) = lease {
+                tokio::task::spawn_blocking(move || native_snapshot(lease)).await??
+            } else {
+                String::new()
+            }
+        }
     };
     if peer.is_none() {
         for (q, a) in turns {
@@ -384,16 +403,8 @@ async fn drive(
     native(app, thread, snapshot, &context, question, token, send).await
 }
 
-fn native_snapshot(db: &rusqlite::Connection, root: &std::path::Path, id: &str) -> Result<String> {
-    let digest: Option<String> = db.query_row(
-        "SELECT selected_checkpoint_digest FROM threads WHERE thread_id=?",
-        [id],
-        |r| r.get(0),
-    )?;
-    let Some(digest) = digest else {
-        return Ok(String::new());
-    };
-    let cut = checkpoint::load(root, &digest)?;
+fn native_snapshot(lease: crate::cas::CasLease) -> Result<String> {
+    let cut = checkpoint::load(lease)?;
     let mut lines = vec![];
     let mut size = 0;
     for msg in cut.state().history.messages.iter().rev() {

@@ -569,6 +569,7 @@ async fn cookie_upgrade_requires_origin_and_never_accepts_query_secrets() {
     server.stop().await;
 }
 mod devices;
+pub(crate) mod load;
 mod mcp;
 mod rebind;
 mod subagents;
@@ -835,6 +836,18 @@ async fn async_question_can_only_be_answered_by_its_thread_after_restart() {
     }
     let response = data(server.post(&path(owner), &json!({"choices":[" Blue "]}))).await;
     assert_eq!(response["status"], "succeeded");
+    let latest = data(server.get(&format!("threads/{owner}"))).await;
+    let deleted = server
+        .client
+        .delete(server.url(&format!(
+            "threads/{owner}?expected_metadata_version={}",
+            latest["metadata_version"]
+        )))
+        .bearer_auth(&server.file.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), reqwest::StatusCode::NO_CONTENT);
     server.stop().await;
 }
 
@@ -966,7 +979,7 @@ async fn restart_repoints_async_execution_to_the_recovered_approval_segment() {
     // The child publishes a deferred cut before the execution's receipt follows its new segment.
     let mut db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
     let tx = db.transaction().unwrap();
-    tx.execute("UPDATE threads SET role='async_child',kind='async_child',parent_thread_id=?,auto_followup=0 WHERE thread_id=?",
+    tx.execute("UPDATE threads SET role='ordinary',kind='async_child',parent_thread_id=?,auto_followup=0 WHERE thread_id=?",
         [parent, child]).unwrap();
     tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at)
         SELECT 'earlier-child-run',thread_id,instance_id,0,composition_digest,'completed',started_at,started_at FROM runs WHERE run_id=?",
@@ -988,5 +1001,120 @@ async fn restart_repoints_async_execution_to_the_recovered_approval_segment() {
         .unwrap();
     assert_eq!(linked, run);
     drop(db);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ordinary_role_does_not_grant_root_privileges_to_other_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let root = data(server.post("threads", &json!({}))).await;
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    for kind in ["async_child", "bot", "computer"] {
+        let parent = (kind == "async_child").then(|| root["thread_id"].as_str().unwrap());
+        db.execute("INSERT INTO threads(thread_id,lineage_id,kind,role,parent_thread_id,auto_followup,
+            created_at,updated_at,activity_at,touched_at) VALUES(?1,?1,?1,'ordinary',?2,0,'now','now','now','now')",
+            rusqlite::params![kind, parent]).unwrap();
+        db.execute("INSERT INTO thread_configs(thread_id,agent_id,environment_profile_id) VALUES(?,'default','default')", [kind]).unwrap();
+        let path = format!("threads/{kind}");
+        let response = server.get(&path).send().await.unwrap();
+        if kind == "async_child" {
+            let thread: Value = response.error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(thread["kind"], "async_child");
+            assert_eq!(thread["role"], "ordinary");
+        } else {
+            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        }
+        for op in ["fork", "clear-context"] {
+            let rejected = server
+                .post(
+                    &format!("{path}/{op}"),
+                    &json!({"expected_cut_id":null,"writer_epoch":0}),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                rejected.status().is_client_error(),
+                "{kind} was allowed to {op}"
+            );
+        }
+        let rejected = server
+            .post(
+                &format!("{path}/runs"),
+                &json!({"parts":["Root-only prompt"]}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            rejected.status().is_client_error(),
+            "{kind} admitted a human prompt"
+        );
+    }
+    let sidebar = data(server.get("threads?limit=100")).await;
+    let items = sidebar.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["thread_id"], root["thread_id"]);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_trailing_native_delta_flushes_while_the_provider_is_still_open() {
+    use owlagent::model::PartDelta;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut paused, wait) = StepBarrier::pair();
+    let model = Arc::new(ScriptedModel::from_steps([vec![
+        Step::Emit(ProviderEvent::PartStart {
+            id: 0,
+            kind: PartKind::Text,
+        }),
+        Step::Emit(ProviderEvent::PartDelta {
+            id: 0,
+            delta: PartDelta::Text("trailing delta".into()),
+        }),
+        Step::Pause(wait),
+        Step::Emit(ProviderEvent::PartEnd { id: 0, value: None }),
+        Step::Emit(ProviderEvent::Finished {
+            reason: FinishReason::Stop,
+            safe_detail: None,
+        }),
+    ]]));
+    let server = Server::start(dir.path(), move |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(model);
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let mut ws = server.focus(id).await;
+    let run = data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Wait after one delta"]}),
+    ))
+    .await;
+    paused.arrived().await.unwrap();
+    let frame = loop {
+        let event = recv(&mut ws).await;
+        assert_ne!(event["op"], "focus.reset", "{event}");
+        if event["event"]["delta"] == "trailing delta" {
+            break event;
+        }
+    };
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    let (watermark, status): (u64, String) = db.query_row("SELECT d.watermark,r.status FROM display_runs d JOIN runs r USING(run_id) WHERE run_id=?",
+        [run["run_id"].as_str().unwrap()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(frame["position"]["durable"], watermark);
+    assert_eq!(status, "running");
+    assert!(paused.release());
+    loop {
+        let event = recv(&mut ws).await;
+        assert_ne!(event["op"], "focus.reset", "{event}");
+        if event["status"] == "completed" {
+            break;
+        }
+    }
     server.stop().await;
 }

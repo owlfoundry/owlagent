@@ -1,6 +1,6 @@
 //! Desktop owns the actual browser; this runtime owns one socket incarnation.
 use crate::{
-    checkpoint,
+    cas::Kind,
     http::{ApiResult, Shared, fail, require},
 };
 use anyhow::{Context, Result};
@@ -238,7 +238,7 @@ async fn save(
     State(app): State<Shared>,
     Json(input): Json<ComputerCheckpoint>,
 ) -> ApiResult<Json<Value>> {
-    let root = app.root.clone();
+    let cas = app.db.cas.clone();
     let predecessor = input.expected_cut_id.clone();
     let (id, c, d) = tokio::task::spawn_blocking(move || -> Result<_> {
         let cut: CheckpointCandidate =
@@ -272,15 +272,17 @@ async fn save(
         DisplayFold::from_paged_snapshot(display, expected).map_err(|_| fail(Code::BAD_REQUEST))?;
         Ok((
             cut.cut_id().as_str().to_owned(),
-            checkpoint::store(&root, "checkpoints", &serde_json::to_vec(&cut)?)?,
-            checkpoint::store(&root, "computer", &d)?,
+            cas.store(Kind::Checkpoint, &serde_json::to_vec(&cut)?)?,
+            cas.store(Kind::Computer, &d)?,
         ))
     })
     .await
     .context("computer")??;
+    let checkpoint = c.digest().to_owned();
+    let display = d.digest().to_owned();
     let result = app
         .db
-        .write(move |tx| {
+        .write_guarded((c, d), move |tx| {
             let current = tx
                 .query_row("SELECT cut_id,writer_epoch FROM computer_head", [], |r| {
                     Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u64>(1)?))
@@ -294,7 +296,7 @@ async fn save(
             let epoch = input.writer_epoch + 1;
             tx.execute(
                 "INSERT OR REPLACE INTO computer_head(singleton,cut_id,writer_epoch,checkpoint_digest,display_digest) VALUES(1,?,?,?,?)",
-                params![id, epoch, c, d],
+                params![id, epoch, checkpoint, display],
             )?;
             Ok(json!({"cut_id":id,"writer_epoch":epoch}))
         })

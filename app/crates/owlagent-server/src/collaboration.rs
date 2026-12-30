@@ -19,7 +19,7 @@ use owlagent::{
         tools::{BoundToolset, Tool, ToolAdapter, ToolDeclaration, Toolset, ValidatedInvocation},
     },
 };
-use owlagent_protocol::{GoalView, ThreadRole};
+use owlagent_protocol::{GoalView, ThreadKind, ThreadRole};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -31,6 +31,7 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub struct Surface {
+    pub kind: ThreadKind,
     pub role: ThreadRole,
     pub inbox: bool,
 }
@@ -52,7 +53,7 @@ pub fn specs(surface: Surface, silent: bool) -> Vec<ToolSpec> {
     };
     let text = |limit| json!({"type":"string","minLength":1,"maxLength":limit});
     let choices = |options: &[&str]| json!({"type":"string","enum":options});
-    if surface.role != ThreadRole::AsyncChild {
+    if surface.kind == ThreadKind::Root {
         if surface.role == ThreadRole::Coordinator {
             let opts = [
                 ("title", text(240)),
@@ -186,7 +187,7 @@ pub fn guidance(role: ThreadRole, coordinator: Option<&str>) -> Option<String> {
     match role {
         ThreadRole::Coordinator => Some("<coordination role=\"coordinator\">Own managed workers in this Project. Give each a bounded task; inspect saved outcomes before claiming completion. Handle material updates without acknowledgement loops. Use create_thread for an independent chat.</coordination>".to_owned()),
         ThreadRole::Worker => Some(format!("<coordination role=\"worker\" coordinator=\"{}\">Report verified outcomes, questions and blockers to your Coordinator with send_thread_message. Do not ask the user directly or create independent chats.</coordination>", coordinator.unwrap_or_default())),
-        _ => None,
+        ThreadRole::Ordinary => None,
     }
 }
 
@@ -251,6 +252,7 @@ impl ThreadCollaborationCapability {
             role_context: guidance(surface.role, owner),
             reminder: user_turn
                 && surface.inbox
+                && surface.kind == ThreadKind::Root
                 && matches!(surface.role, ThreadRole::Ordinary | ThreadRole::Coordinator),
             started: tokio::time::Instant::now(),
             reminders_sent: Arc::new(AtomicU8::new(0)),

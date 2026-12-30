@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 const SELECT: &str = "SELECT e.execution_id, e.child_thread_id, e.admitted_run_id, e.resumed_from,
     CASE WHEN r.safe_failure_json LIKE '%daemon_restarted%' THEN 'lost' ELSE r.status END,
-    CASE WHEN r.ended_at IS NOT NULL AND r.latest_cut_id=t.selected_cut_id
+    CASE WHEN e.detail_expired_at IS NULL AND r.ended_at IS NOT NULL AND r.latest_cut_id=t.selected_cut_id
         AND r.latest_boundary_kind IN ('Terminal', 'Interrupted') THEN r.latest_cut_id END,
     e.answer_excerpt, r.safe_failure_json, e.operands_json, e.child_run_id
     FROM subagent_executions e JOIN runs r ON r.run_id=e.child_run_id
@@ -71,7 +71,7 @@ impl Admission {
             return Ok(());
         }
         tx.execute("INSERT INTO threads(thread_id,lineage_id,parent_thread_id,kind,title,created_at,updated_at,activity_at,touched_at,role,auto_followup)
-            VALUES(?1,?2,?3,'async_child',?4,?5,?5,?5,?5,'async_child',0)", params![id,writer.scope.lineage_id.as_str(),parent,self.thread.title,now])?;
+            VALUES(?1,?2,?3,'async_child',?4,?5,?5,?5,?5,'ordinary',0)", params![id,writer.scope.lineage_id.as_str(),parent,self.thread.title,now])?;
         let cfg = &self.thread.config;
         tx.execute("INSERT INTO thread_configs(thread_id,project_id,agent_runtime,agent_id,environment_profile_id,default_model_id,mounts_json)
             VALUES(?,?,?,?,?,?,?)", params![id,self.thread.project_id,if cfg.agent_runtime == AgentRuntime::Native { "native" } else { "acp" },cfg.agent_id,cfg.environment_profile_id,cfg.default_model_id,serde_json::to_string(&cfg.workspace_roots)?])?;
@@ -409,6 +409,9 @@ impl Operator {
                 created_at: timestamp.clone(),
                 archived: false,
                 starred: false,
+                pinned: false,
+                last_primary_input_tokens: None,
+                context_limit: None,
                 selected_cut_id: None,
                 writer_epoch: 0,
                 config: ThreadConfig {
@@ -426,7 +429,8 @@ impl Operator {
                 touched_at: timestamp,
                 latest_input_excerpt: None,
                 latest_reply_excerpt: None,
-                role: owlagent_protocol::ThreadRole::AsyncChild,
+                kind: owlagent_protocol::ThreadKind::AsyncChild,
+                role: owlagent_protocol::ThreadRole::Ordinary,
                 coordinator_thread_id: None,
                 auto_followup: false,
                 history_revision: 0,

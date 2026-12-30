@@ -5,7 +5,10 @@ use owlagent::{
 };
 pub use owlagent_protocol::{AcpOptionValue, AgentRuntime};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU32, NonZeroU64},
+};
 use url::Url;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -20,10 +23,71 @@ pub struct RootConfig {
     pub devices: BTreeMap<String, DeviceConfig>,
     pub capabilities: CapabilitiesConfig,
     pub security: SecurityConfig,
+    pub retention: RetentionConfig,
     pub pricing: PricingConfig,
     pub webui: WebUiConfig,
     pub envd: Option<LocalDeviceConfig>,
     pub computer: Option<ComputerConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "public configuration keys include the unit"
+)]
+pub struct RetentionConfig {
+    #[serde(with = "retention_days")]
+    pub inactivity_archive_days: Option<NonZeroU32>,
+    #[serde(with = "retention_days")]
+    pub archived_delete_days: Option<NonZeroU32>,
+    #[serde(with = "retention_days")]
+    pub subagent_detail_retention_days: Option<NonZeroU32>,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            inactivity_archive_days: None,
+            archived_delete_days: None,
+            subagent_detail_retention_days: NonZeroU32::new(7),
+        }
+    }
+}
+
+mod retention_days {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+    use std::num::NonZeroU32;
+
+    #[expect(
+        clippy::ref_option,
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde with requires the field by reference"
+    )]
+    pub fn serialize<S: Serializer>(days: &Option<NonZeroU32>, out: S) -> Result<S::Ok, S::Error> {
+        match days {
+            Some(days) => out.serialize_u32(days.get()),
+            None => out.serialize_str("never"),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        input: D,
+    ) -> Result<Option<NonZeroU32>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Days {
+            Count(NonZeroU32),
+            Disabled(String),
+        }
+        match Days::deserialize(input)? {
+            Days::Count(n) => Ok(Some(n)),
+            Days::Disabled(s) if s == "never" => Ok(None),
+            Days::Disabled(_) => Err(D::Error::custom(
+                "retention expects positive days or 'never'",
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

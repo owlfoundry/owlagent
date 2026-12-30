@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
+use rusqlite::{Connection, OptionalExtension as _};
 use std::{fs, path::Path};
 
 pub(super) const DB: &str = "state.db";
@@ -29,8 +29,11 @@ pub(super) fn snapshot(root: &Path, txn: &Path) -> Result<Option<String>> {
     }
     let temporary = txn.join("backup.tmp");
     let backup = txn.join("backup.db");
-    let connection = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // The last read/write connection removes WAL sidecars when closing. An
+    // isolated read-only VACUUM source can leave those sidecars behind.
+    let connection = Connection::open(source)?;
     crate::migrations::verify_readonly(&connection)?;
+    let auto_vacuum: u8 = connection.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
     // VACUUM INTO writes its destination; unlike the shared readers, this connection has no query_only pragma.
     connection.execute(
         "VACUUM INTO ?1",
@@ -39,6 +42,11 @@ pub(super) fn snapshot(root: &Path, txn: &Path) -> Result<Option<String>> {
     drop(connection);
     let snapshot = Connection::open(&temporary)?;
     wal(&snapshot)?;
+    let backup_auto_vacuum: u8 = snapshot.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
+    ensure!(
+        backup_auto_vacuum == auto_vacuum,
+        "SQLite snapshot changed auto_vacuum mode"
+    );
     validate(&snapshot)?;
     drop(snapshot);
     fs::OpenOptions::new()
@@ -140,6 +148,8 @@ fn sqlite_snapshot_restores_wal_with_no_sidecars() {
         .unwrap();
     drop(conn);
     let digest = snapshot(root, &txn).unwrap().unwrap();
+    require_no_sidecars(root).unwrap();
+    assert_eq!(fs::read_dir(&txn).unwrap().count(), 1);
     let conn = Connection::open(root.join(DB)).unwrap();
     conn.execute("UPDATE sample SET n = 2", []).unwrap();
     drop(conn);
@@ -158,4 +168,11 @@ fn sqlite_snapshot_restores_wal_with_no_sidecars() {
         .query_row("SELECT n FROM sample", [], |row| row.get(0))
         .unwrap();
     assert_eq!((mode.as_str(), n), ("wal", 1));
+    let auto_vacuum: u8 = conn
+        .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+        .unwrap();
+    assert_eq!(auto_vacuum, 2);
+    validate(&conn).unwrap();
+    drop(conn);
+    require_no_sidecars(root).unwrap();
 }

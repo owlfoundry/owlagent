@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use unicode_width::UnicodeWidthStr;
 
 fn thread(id: &str, title: &str, project: &str) -> Thread {
-    serde_json::from_value(json!({"thread_id":id,"title":title,"project_id":project,"metadata_version":1,"config_version":1,"created_at":"now","config":{"agent_id":"default","default_model_id":"gpt-5.4","environment_profile_id":"local","browser_bindings":[]}})).unwrap()
+    serde_json::from_value(json!({"thread_id":id,"kind":"root","title":title,"project_id":project,"metadata_version":1,"config_version":1,"created_at":"now","config":{"agent_id":"default","default_model_id":"gpt-5.4","environment_profile_id":"local","browser_bindings":[]}})).unwrap()
 }
 fn run(id: &str, status: &str) -> Run {
     Run {

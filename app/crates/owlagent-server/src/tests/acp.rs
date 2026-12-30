@@ -497,3 +497,182 @@ done
     drop(focus);
     server.stop().await;
 }
+
+// Real callback requests. A second prompt reuses the process but has a new callback scope.
+const FILE_PEER: &str = r#"
+while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      case "$line" in *'"readTextFile":true'*) ;; *) exit 20 ;; esac
+      case "$line" in *'"writeTextFile":true'*) ;; *) exit 20 ;; esac
+      case "$line" in *'"terminal":true'*) exit 21 ;; esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"files"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      prompt=$id
+      read_done=
+      write_done=
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"files","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before host approval"}}}}'
+      printf '{"jsonrpc":"2.0","id":"r","method":"fs/read_text_file","params":{"sessionId":"files","path":"%s/input.txt"}}\n' "$1"
+      printf '{"jsonrpc":"2.0","id":"w","method":"fs/write_text_file","params":{"sessionId":"files","path":"%s/output.txt","content":"workspace output"}}\n' "$1"
+      ;;
+    *'"id":"r"'*'"content":"workspace input"'*) read_done=yes ;;
+    *'"id":"w"'*'"result":{}'*) write_done=yes ;;
+    *'"id":"outside"'*'"error":'*|*'"error":'*'"id":"outside"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt"
+      ;;
+    *) printf '%s\n' "$line" >&2; exit 22 ;;
+  esac
+  if [ "$read_done$write_done" = yesyes ]; then
+    read_done=
+    printf '{"jsonrpc":"2.0","id":"outside","method":"fs/read_text_file","params":{"sessionId":"files","path":"%s"}}\n' "$2"
+  fi
+done
+"#;
+
+#[tokio::test]
+async fn standalone_acp_workspace_callbacks_flush_approve_and_settle_each_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("input.txt"), "workspace input").unwrap();
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, "not in the workspace").unwrap();
+    let script = dir.path().join("files.sh");
+    fs::write(&script, FILE_PEER).unwrap();
+    let config = json!({
+        "pricing":{"auto_refresh":false},"defaults":{"agent":"files"},
+        "agents":{"files":{"runtime":"acp","preset":"custom","command":"/bin/sh","args":[script,root,outside]}},
+    });
+    fs::write(
+        dir.path().join("owlagent.yaml"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let thread = data(server.post(
+        "threads",
+        &json!({"workspace":{"roots":[root],"environment_profile_id":"local"}}),
+    ))
+    .await;
+    let path = format!("threads/{}/runs", thread["thread_id"].as_str().unwrap());
+    let mut effects = Vec::new();
+    for _ in 0..2 {
+        let mut focus = server.focus(thread["thread_id"].as_str().unwrap()).await;
+        let run = data(server.post(&path, &json!({"parts":["Use workspace files"]}))).await;
+        let rid = run["run_id"].as_str().unwrap();
+        let approval = format!("{path}/{rid}/approvals");
+        let (frames, mut waiting) = segment(&mut focus, "waiting_approval").await;
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame["event"]["delta"] == "before host approval")
+        );
+        let mut approved = std::collections::BTreeSet::new();
+        for revision in 1..=2 {
+            assert_eq!(waiting["approval_revision"], revision);
+            let pending = &waiting["pending_approvals"][0];
+            assert_eq!(pending["target"], "ACP workspace file");
+            let title = pending["title"].as_str().unwrap().to_owned();
+            assert!(title.ends_with("input.txt") || title.ends_with("output.txt"));
+            if title.ends_with("output.txt") {
+                assert!(!root.join("output.txt").exists());
+            }
+            assert!(approved.insert(title));
+            effects.push(pending["request_id"].as_str().unwrap().to_owned());
+            data(server.post(
+                &approval,
+                &json!({"expected_approval_revision":revision,"decision":"approve"}),
+            ))
+            .await;
+            waiting = loop {
+                let event = recv(&mut focus).await;
+                assert_ne!(event["op"], "focus.reset", "{event}");
+                if event["op"] == "focus.approval_state" && event["status"] != "running" {
+                    break event;
+                }
+            };
+        }
+        assert_eq!(waiting["status"], "completed", "{waiting}");
+        let output = root.join("output.txt");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "workspace output");
+        fs::remove_file(output).unwrap();
+    }
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT operation, evidence_json FROM effects ORDER BY operation")
+        .unwrap();
+    let recorded = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    effects.sort_unstable();
+    assert_eq!(effects.len(), 4);
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|(operation, _)| operation)
+            .collect::<Vec<_>>(),
+        effects.iter().collect::<Vec<_>>()
+    );
+    assert!(
+        recorded.iter().all(|(_, evidence)| matches!(
+            serde_json::from_str::<(owlagent::core::EffectDisposition, serde_json::Value)>(
+                evidence
+            )
+            .unwrap()
+            .0,
+            owlagent::core::EffectDisposition::Terminal { .. }
+        )),
+        "{recorded:?}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn probe_reports_auth_methods_when_session_open_requires_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("login.sh");
+    fs::write(&script, r#"
+while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"login","name":"Sign in","description":"Sign in to this peer"}]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
+      ;;
+    *) exit 9 ;;
+  esac
+done
+"#).unwrap();
+    let config = json!({"pricing":{"auto_refresh":false},
+        "agents":{"login":{"runtime":"acp","preset":"custom","command":"/bin/sh","args":[script]}}});
+    fs::write(
+        dir.path().join("owlagent.yaml"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let client = owlagent_client::Client::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    let probe = client.probe_agent("login").await.unwrap();
+    assert!(!probe.available);
+    assert_eq!(probe.auth_methods.len(), 1);
+    assert_eq!(probe.auth_methods[0].id, "login");
+    assert_eq!(probe.auth_methods[0].name.as_deref(), Some("Sign in"));
+    assert_eq!(
+        probe.auth_methods[0].description.as_deref(),
+        Some("Sign in to this peer")
+    );
+    server.stop().await;
+}

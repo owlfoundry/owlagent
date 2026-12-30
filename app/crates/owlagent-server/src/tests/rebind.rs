@@ -54,7 +54,9 @@ async fn rebind_commits_a_distinct_fenced_cut_before_the_next_run() {
             |row| row.get(0),
         )
         .unwrap();
-    let old = checkpoint::load(&root, &old_digest).unwrap();
+    let cas = crate::cas::Cas::new(&root);
+    let old =
+        checkpoint::load(cas.lease(crate::cas::Kind::Checkpoint, old_digest).unwrap()).unwrap();
     assert!(old.state().history.messages.iter().any(|m| matches!(m, Message::Response(r) if r.provider_response_id.as_deref() == Some("old-provider-response"))));
 
     let mut next = fixture_profile();
@@ -71,7 +73,8 @@ async fn rebind_commits_a_distinct_fenced_cut_before_the_next_run() {
         "SELECT runs.writer_epoch, receipts.digest FROM runs JOIN publication_receipts receipts ON receipts.cut_id=runs.predecessor_cut_id WHERE runs.run_id=? AND receipts.run_id LIKE 'rebind_%'",
         [run], |row| Ok((row.get(0)?, row.get(1)?)),
     ).unwrap();
-    let rebound = checkpoint::load(&root, &digest).unwrap();
+    let rebound =
+        checkpoint::load(cas.lease(crate::cas::Kind::Checkpoint, digest).unwrap()).unwrap();
     assert_eq!(rebound.predecessor_cut_id(), Some(old.cut_id()));
     assert_eq!(rebound.writer_epoch(), old.writer_epoch() + 1);
     assert_eq!(writer_epoch, rebound.writer_epoch() + 1);

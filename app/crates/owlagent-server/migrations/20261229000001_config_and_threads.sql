@@ -10,14 +10,17 @@ CREATE TABLE threads (
     thread_id TEXT PRIMARY KEY,             -- 'thread_<32hex>' or reserved 'thread_computer'
     lineage_id TEXT NOT NULL,
     parent_thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('root', 'async_child', 'computer')),
-    role TEXT NOT NULL DEFAULT 'ordinary' CHECK (role IN ('ordinary', 'coordinator', 'worker', 'async_child')),
+    kind TEXT NOT NULL CHECK (kind IN ('root', 'async_child', 'bot', 'computer')),
+    role TEXT NOT NULL DEFAULT 'ordinary' CHECK (role IN ('ordinary', 'coordinator', 'worker')),
     coordinator_thread_id TEXT REFERENCES threads(thread_id) ON DELETE RESTRICT,
     auto_followup INTEGER NOT NULL DEFAULT 1,
     history_revision INTEGER NOT NULL DEFAULT 0,
     metadata_version INTEGER NOT NULL DEFAULT 1,
     title TEXT,
-    archived INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    archived_at TEXT,
+    restored_at TEXT,
+    pinned_at TEXT,
     starred INTEGER NOT NULL DEFAULT 0,
     first_input_excerpt TEXT,
     latest_input_excerpt TEXT,
@@ -25,6 +28,8 @@ CREATE TABLE threads (
     reply_kind TEXT NOT NULL DEFAULT 'none' CHECK (reply_kind IN ('none', 'progress', 'final')),
     selected_cut_id TEXT,
     selected_checkpoint_digest TEXT,        -- cas/checkpoints/<sha256>.json
+    last_primary_input_tokens INTEGER,
+    context_limit INTEGER,
     selected_state_pin_id TEXT,             -- PinId in LocalDirStateBlobStore
     base_revision INTEGER NOT NULL DEFAULT 0,
     writer_epoch INTEGER NOT NULL DEFAULT 0,
@@ -35,7 +40,11 @@ CREATE TABLE threads (
     activity_at TEXT NOT NULL,
     touched_at TEXT NOT NULL,
     CHECK ((role = 'worker') = (coordinator_thread_id IS NOT NULL)),
-    CHECK ((role = 'async_child') = (parent_thread_id IS NOT NULL))
+    CHECK ((kind = 'async_child') = (parent_thread_id IS NOT NULL)),
+    CHECK (kind = 'root' OR role = 'ordinary'),
+    CHECK (kind != 'async_child' OR auto_followup = 0),
+    CHECK (coordinator_thread_id != thread_id),
+    CHECK (parent_thread_id != thread_id)
 );
 
 CREATE INDEX idx_threads_nav ON threads(kind, archived, touched_at DESC, thread_id DESC);
@@ -71,6 +80,8 @@ CREATE TABLE attachments (
     media_type TEXT
 );
 
+CREATE INDEX idx_attachments_thread ON attachments(thread_id);
+
 CREATE TABLE composer_drafts (
     scope_key TEXT PRIMARY KEY,             -- 'thread:<thread_id>' or 'new:<project_or_global>'
     thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
@@ -79,6 +90,12 @@ CREATE TABLE composer_drafts (
     revision INTEGER NOT NULL DEFAULT 1,
     updated_by_client_id TEXT,
     updated_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_drafts_thread ON composer_drafts(thread_id);
+
+CREATE TABLE thread_cleanup (
+    thread_id TEXT PRIMARY KEY
 );
 
 CREATE INDEX idx_threads_coordinator ON threads(coordinator_thread_id) WHERE coordinator_thread_id IS NOT NULL;
@@ -108,3 +125,7 @@ CREATE TABLE inbox_items (
 );
 CREATE INDEX idx_inbox_read_order ON inbox_items(read_at, created_at DESC, item_id DESC);
 CREATE INDEX idx_inbox_page ON inbox_items(created_at DESC, item_id DESC);
+
+CREATE INDEX idx_threads_selected_checkpoint ON threads(selected_checkpoint_digest) WHERE selected_checkpoint_digest IS NOT NULL;
+CREATE INDEX idx_threads_selected_pin ON threads(selected_state_pin_id) WHERE selected_state_pin_id IS NOT NULL;
+CREATE INDEX idx_inbox_thread ON inbox_items(thread_id);

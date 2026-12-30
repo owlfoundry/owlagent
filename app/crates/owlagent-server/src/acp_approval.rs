@@ -22,6 +22,7 @@ pub struct AcpApprovalBroker {
     // One visible question at a time, even if a peer asks concurrently.
     queue: Mutex<()>,
     pending: Mutex<Option<Pending>>,
+    display: std::sync::Mutex<Option<crate::display::FlushHandle>>,
 }
 
 struct Pending {
@@ -52,7 +53,12 @@ impl AcpApprovalBroker {
             cancel,
             queue: Mutex::new(()),
             pending: Mutex::new(None),
+            display: std::sync::Mutex::default(),
         }
+    }
+
+    pub fn attach_display(&self, handle: crate::display::FlushHandle) {
+        *self.display.lock().unwrap() = Some(handle);
     }
 
     async fn ask(&self, callback: Callback) -> Result<Option<String>> {
@@ -102,6 +108,39 @@ impl AcpApprovalBroker {
         .await
     }
 
+    pub(crate) async fn allow_file(
+        &self,
+        operation: &str,
+        callback: &Callback,
+        action: &str,
+    ) -> Result<bool> {
+        let choices = [
+            ("allow", "Allow once", "allow_once"),
+            ("reject", "Reject", "reject_once"),
+        ]
+        .into_iter()
+        .map(|(id, name, kind)| OptionChoice {
+            id: id.into(),
+            name: name.into(),
+            kind: kind.into(),
+        })
+        .collect();
+        let path = callback.params["path"].as_str().unwrap_or_default();
+        let title = format!("{action} {}", path.chars().take(240).collect::<String>());
+        Ok(self
+            .offer(
+                json!(operation),
+                None,
+                "ACP workspace file",
+                title,
+                choices,
+                || callback.admit(),
+            )
+            .await?
+            .as_deref()
+            == Some("allow"))
+    }
+
     pub async fn question(
         &self,
         title: &str,
@@ -140,6 +179,13 @@ impl AcpApprovalBroker {
         }
         let _queue = self.queue.lock().await;
         if !admitted() || self.cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let display = self.display.lock().unwrap().clone();
+        if let Some(display) = display {
+            display.flush().await?;
+        }
+        if self.cancel.is_cancelled() {
             return Ok(None);
         }
         let app = self.app.upgrade().ok_or_else(|| fail(Code::CONFLICT))?;

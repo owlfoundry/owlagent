@@ -17,7 +17,7 @@ use axum::{
 };
 use owlagent_protocol::{
     AgentRuntime, Attachment, ConfigPatch, CoordinationPatch, CreateThread, HeadFence, Lookup,
-    MetadataPatch, Thread, ThreadConfig, ThreadRole,
+    MetadataPatch, Thread, ThreadConfig, ThreadKind, ThreadRole,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -56,7 +56,8 @@ pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_v
            AND coalesce(json_extract(r.safe_failure_json,'$.code'), '') NOT IN ('configuration', 'invalid_configuration')
            THEN r.run_id END FROM runs r WHERE r.thread_id=threads.thread_id ORDER BY r.writer_epoch DESC LIMIT 1),
     (SELECT r.goal_json FROM runs r WHERE r.thread_id=threads.thread_id
-        AND r.history_revision=threads.history_revision ORDER BY r.writer_epoch DESC LIMIT 1), mounts_json
+        AND r.history_revision=threads.history_revision ORDER BY r.writer_epoch DESC LIMIT 1), mounts_json,
+    threads.kind, pinned_at IS NOT NULL, last_primary_input_tokens, context_limit
     FROM threads JOIN
     thread_configs USING(thread_id)";
 pub(crate) fn json_field<T: DeserializeOwned>(
@@ -109,8 +110,8 @@ pub(crate) fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         role: match r.get::<_, String>(20)?.as_str() {
             "coordinator" => ThreadRole::Coordinator,
             "worker" => ThreadRole::Worker,
-            "async_child" => ThreadRole::AsyncChild,
-            _ => ThreadRole::Ordinary,
+            "ordinary" => ThreadRole::Ordinary,
+            _ => return Err(rusqlite::Error::InvalidQuery),
         },
         coordinator_thread_id: r.get(21)?,
         auto_followup: r.get(22)?,
@@ -118,12 +119,29 @@ pub(crate) fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         pending_mailbox_count: r.get(24)?,
         retryable_run_id: r.get(25)?,
         goal: json_field(r, 26, "null")?,
+        kind: match r.get::<_, String>(28)?.as_str() {
+            "root" => ThreadKind::Root,
+            "async_child" => ThreadKind::AsyncChild,
+            "bot" => ThreadKind::Bot,
+            "computer" => ThreadKind::Computer,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        pinned: r.get(29)?,
+        last_primary_input_tokens: r.get(30)?,
+        context_limit: r.get(31)?,
     })
 }
 pub fn find(c: &Connection, id: &str) -> Result<Thread> {
-    c.query_row(&format!("{SELECT} WHERE thread_id=?"), [id], row)
+    c.prepare_cached(&format!("{SELECT} WHERE thread_id=?"))?
+        .query_row([id], row)
         .optional()?
         .ok_or_else(|| fail(Code::NOT_FOUND))
+}
+
+pub(crate) fn find_visible(c: &Connection, id: &str) -> Result<Thread> {
+    let thread = find(c, id)?;
+    require(thread.kind.human_visible(), Code::NOT_FOUND)?;
+    Ok(thread)
 }
 pub fn idle(c: &Connection, id: &str) -> Result<()> {
     require(
@@ -210,6 +228,17 @@ struct Filter {
     before: Option<String>,
     limit: Option<u32>,
 }
+pub(crate) fn list_sql(order: &str, archive_filter: &str, cursor: bool) -> String {
+    let seek = if cursor {
+        format!("AND ({order}, threads.thread_id)<(?4,?5)")
+    } else {
+        String::new()
+    };
+    format!("{SELECT} WHERE threads.kind='root' {archive_filter} AND (?1 IS NULL OR project_id=?1)
+        AND (?2 IS NULL OR instr(lower(coalesce(title, '')||' '||coalesce(latest_input_excerpt, '')), lower(?2))>0)
+        {seek} ORDER BY {order} DESC, threads.thread_id DESC LIMIT ?3")
+}
+
 async fn list(
     State(app): State<Shared>,
     Query(filter): Query<Filter>,
@@ -228,24 +257,30 @@ async fn list(
                     (false, true) => "AND archived=1",
                     (false, false) => "AND archived=0",
                 };
-                let mut query = db.prepare(&format!(
-                    "{SELECT} WHERE kind='root' {archive_filter} AND (?1 IS NULL OR
-                     project_id=?1) AND (?2 IS NULL OR instr(lower(coalesce(title, '')||'
-                     '||coalesce(latest_input_excerpt, '')), lower(?2))>0) AND (?3 IS NULL OR
-                     ({order}, thread_id)<(SELECT {order}, thread_id FROM threads WHERE
-                     thread_id=?3)) ORDER BY {order} DESC, thread_id DESC LIMIT ?4"
-                ))?;
-                Ok(query
-                    .query_map(
-                        params![
-                            filter.project_id,
-                            filter.q,
-                            filter.before,
-                            filter.limit.unwrap_or(100).clamp(1, 200)
-                        ],
-                        row,
-                    )?
-                    .collect::<rusqlite::Result<_>>()?)
+                let limit = filter.limit.unwrap_or(100).clamp(1, 200);
+                if let Some(before) = filter.before {
+                    let time = db
+                        .prepare_cached(&format!(
+                            "SELECT {order} FROM threads WHERE thread_id=? AND kind='root'"
+                        ))?
+                        .query_row([&before], |r| r.get::<_, String>(0))
+                        .optional()?;
+                    let Some(time) = time else {
+                        return Ok(vec![]);
+                    };
+                    let mut query = db.prepare_cached(&list_sql(order, archive_filter, true))?;
+                    Ok(query
+                        .query_map(
+                            params![filter.project_id, filter.q, limit, time, before],
+                            row,
+                        )?
+                        .collect::<rusqlite::Result<_>>()?)
+                } else {
+                    let mut query = db.prepare_cached(&list_sql(order, archive_filter, false))?;
+                    Ok(query
+                        .query_map(params![filter.project_id, filter.q, limit], row)?
+                        .collect::<rusqlite::Result<_>>()?)
+                }
             })
             .await?,
     ))
@@ -258,7 +293,9 @@ async fn lookup(
     Ok(Json(
         app.db
             .read(move |c| {
-                let mut q = c.prepare(&format!("{SELECT} WHERE thread_id=?"))?;
+                let mut q = c.prepare_cached(&format!(
+                    "{SELECT} WHERE thread_id=? AND kind IN ('root','async_child')"
+                ))?;
                 Ok(input
                     .thread_ids
                     .iter()
@@ -269,7 +306,7 @@ async fn lookup(
     ))
 }
 async fn get_one(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Thread>> {
-    Ok(Json(app.db.read(move |c| find(c, &id)).await?))
+    Ok(Json(app.db.read(move |c| find_visible(c, &id)).await?))
 }
 async fn create(
     State(app): State<Shared>,
@@ -501,10 +538,14 @@ async fn metadata(
     let t = app
         .db
         .write(move |tx| {
+            require_root(tx, &id)?;
             let n = tx.execute(
                 "UPDATE threads
                  SET title=coalesce(?1, title), archived=coalesce(?2, archived),
                  starred=coalesce(?3, starred), metadata_version=metadata_version+1,
+                 archived_at=CASE WHEN ?2=1 AND archived=0 THEN ?4 ELSE archived_at END,
+                 restored_at=CASE WHEN ?2=0 AND archived=1 THEN ?4 ELSE restored_at END,
+                 pinned_at=CASE WHEN ?7=1 THEN coalesce(pinned_at,?4) WHEN ?7=0 THEN NULL ELSE pinned_at END,
                  updated_at=?4, touched_at=?4
                  WHERE thread_id=?5 AND metadata_version=?6",
                 params![
@@ -513,7 +554,8 @@ async fn metadata(
                     m.starred,
                     now()?,
                     id,
-                    m.expected_metadata_version
+                    m.expected_metadata_version,
+                    m.pinned,
                 ],
             )?;
             require(n == 1, Code::CONFLICT)?;
@@ -669,6 +711,7 @@ async fn config(
     Query(scope): Query<ConfigScope>,
     Json(m): Json<ConfigPatch>,
 ) -> ApiResult<Json<Thread>> {
+    let _admission = app.thread_bus.lock(&id).await;
     let _guard = app.acp.lock(&id).await;
     let snapshot = app.config.borrow().clone();
     let root = app.root.clone();
@@ -680,7 +723,9 @@ async fn config(
             if scope.workspace_session {
                 idle(tx, &id)?;
                 require(
-                    thread.role == ThreadRole::Ordinary && !thread.archived,
+                    thread.kind == ThreadKind::Root
+                        && thread.role == ThreadRole::Ordinary
+                        && !thread.archived,
                     Code::NOT_FOUND,
                 )?;
                 require(
@@ -713,47 +758,7 @@ async fn remove(
     Path(id): Path<String>,
     Query(v): Query<Version>,
 ) -> ApiResult<Code> {
-    let _guard = app.acp.lock(&id).await;
-    let key = id.clone();
-    let deleted = app
-        .db
-        .write(move |tx| {
-            idle_tree(tx, &key)?;
-            let ids = tx
-                .prepare(&format!("{OWNED_TREE} SELECT id FROM owned"))?
-                .query_map([&key], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            require(
-                tx.execute(
-                    "DELETE FROM threads WHERE thread_id=?1 AND metadata_version=?2 AND kind='root'
-                    AND NOT EXISTS (SELECT 1 FROM threads w WHERE w.coordinator_thread_id=?1)",
-                    params![key, v.expected_metadata_version],
-                )? == 1,
-                Code::CONFLICT,
-            )?;
-            Ok(ids)
-        })
-        .await?;
-    for thread in &deleted {
-        app.acp.clear(thread).await;
-        app.hub.invalidate("thread", thread);
-    }
-    let root = app.root.clone();
-    tokio::task::spawn_blocking(move || {
-        for path in deleted
-            .iter()
-            .flat_map(|id| [root.join("threads").join(id), root.join("acp_tmp").join(id)])
-        {
-            match std::fs::remove_dir_all(path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
-        }
-        Ok(())
-    })
-    .await
-    .context("remove files")?
-    .context("remove thread")?;
+    crate::retention::remove(&app, id, v.expected_metadata_version).await?;
     Ok(Code::NO_CONTENT)
 }
 async fn clear(
@@ -761,17 +766,19 @@ async fn clear(
     Path(id): Path<String>,
     Json(f): Json<HeadFence>,
 ) -> ApiResult<Json<Thread>> {
+    let _admission = app.thread_bus.lock(&id).await;
     let _guard = app.acp.lock(&id).await;
     let t = app
         .db
         .write(move |tx| {
             fenced(tx, &id, &f)?;
             idle_tree(tx, &id)?;
+            crate::retention::retire_pin(tx, &id, None)?;
             tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [&id])?;
             tx.execute(
                 "UPDATE threads
                  SET selected_cut_id=NULL, selected_checkpoint_digest=NULL,
-                 selected_state_pin_id=NULL, lineage_id=?, writer_epoch=writer_epoch+1,
+                 selected_state_pin_id=NULL, last_primary_input_tokens=NULL, context_limit=NULL, lineage_id=?, writer_epoch=writer_epoch+1,
                  base_revision=0, history_revision=history_revision+1, updated_at=?
                  WHERE thread_id=?",
                 params![new_id("lineage"), now()?, id],
@@ -810,8 +817,27 @@ async fn upload(
         }),
         Code::BAD_REQUEST,
     )?;
+    let state = app.clone();
+    app.tasks
+        .spawn(async move { upload_owned(&state, id, meta, bytes).await })
+        .await
+        .context("attachment task")?
+}
+
+async fn upload_owned(
+    app: &Shared,
+    id: String,
+    meta: AttachmentQuery,
+    bytes: Bytes,
+) -> ApiResult<(Code, Json<Attachment>)> {
+    let _admission = app.thread_bus.lock(&id).await;
     let tid = id.clone();
-    app.db.read(move |c| find(c, &tid)).await?;
+    app.db
+        .read(move |c| {
+            require_root(c, &tid)?;
+            require(!find(c, &tid)?.archived, Code::CONFLICT)
+        })
+        .await?;
     let dir = app.root.join("threads").join(&id).join("attachments");
     let att = new_id("att");
     let dest = dir.join(&att);
@@ -867,7 +893,13 @@ async fn download(
         .join(&id)
         .join("attachments")
         .join(&att);
-    app.db.read(move |c| attachment(c, &id, &att)).await?;
+    let _admission = app.thread_bus.lock(&id).await;
+    app.db
+        .read(move |c| {
+            find_visible(c, &id)?;
+            attachment(c, &id, &att)
+        })
+        .await?;
     let bytes = tokio::task::spawn_blocking(move || std::fs::read(file))
         .await
         .context("attachment")?

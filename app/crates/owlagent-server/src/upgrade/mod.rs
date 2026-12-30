@@ -170,6 +170,9 @@ impl Install {
     pub(crate) fn root_lock(&self) -> Result<File> {
         self.root_lock_with(false)
     }
+    pub(crate) fn maintenance_lock(&self) -> Result<File> {
+        self.root_lock_with(true)
+    }
     fn root_lock_with(&self, shared: bool) -> Result<File> {
         files::private_dir(&self.updates())?;
         lock_now(&self.updates().join("upgrade.lock"), shared)

@@ -334,12 +334,7 @@ impl Client {
         .await
     }
     pub async fn context_percent(&self, id: &str) -> Result<Option<u64>> {
-        let window: DisplayWindow = read(
-            self.endpoint(Method::GET, &["threads", id, "display"])?
-                .query(&[("view", "conversation"), ("limit", "1")]),
-        )
-        .await?;
-        Ok(window.context_percent)
+        Ok(self.thread(id).await?.context_percent())
     }
     pub async fn display_page(&self, id: &str, digest: &str) -> Result<DisplayPage> {
         read(self.endpoint(Method::GET, &["threads", id, "display", "pages", digest])?).await

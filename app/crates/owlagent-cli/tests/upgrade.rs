@@ -26,6 +26,8 @@ use tokio::{net::TcpListener, process::Command};
 
 const BIN: &str = env!("CARGO_BIN_EXE_owlagent");
 const TIMEOUT: Duration = Duration::from_secs(120);
+// Signed fixtures use the same account-level transaction lock even with separate data roots.
+static SIGNED_UPGRADE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Installation {
     tmp: tempfile::TempDir,
@@ -119,7 +121,7 @@ impl Mirror {
         let archive = Bytes::from(archive(executable));
         let manifest = serde_json::to_vec(&serde_json::json!({
             "schema":1, "product":"owlagent", "tag":tag, "version":version,
-            "protocol_version":1, "breaking":false, "min_auto_upgrade_from":"0.0.0-dev",
+            "protocol_version":owlagent_protocol::VERSION, "breaking":false, "min_auto_upgrade_from":"0.0.0-dev",
             "targets":[{"target":fixtures::TARGET,"archive_name":name,"size":archive.len(),"sha256":sha(&archive)}]
         })).unwrap();
         let rng = SystemRandom::new();
@@ -177,6 +179,7 @@ impl Mirror {
     }
 
     async fn apply(&self, install: &Install) -> owlagent_protocol::UpdateStatus {
+        let _serial = SIGNED_UPGRADE.lock().await;
         tokio::time::timeout(
             TIMEOUT,
             fixtures::apply(

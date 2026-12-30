@@ -301,7 +301,10 @@ impl Turn {
             return Ok(cancelled());
         }
         let thread = self.client.thread(&self.thread).await?;
-        if thread.archived || thread.role != ThreadRole::Ordinary {
+        if thread.archived
+            || thread.kind != owlagent_protocol::ThreadKind::Root
+            || thread.role != ThreadRole::Ordinary
+        {
             return Err(Error::missing());
         }
         match prompt {

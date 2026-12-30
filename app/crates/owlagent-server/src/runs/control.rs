@@ -1,0 +1,375 @@
+//! Cancellation, prompt ownership and steering.
+use super::Live;
+use super::LiveControl;
+use super::admission::Offer;
+use super::admission::input_text;
+use super::admission::spawn;
+use super::request::input;
+use super::request::reserved_run;
+use crate::acp;
+use crate::checkpoint;
+use crate::drafts;
+use crate::goal;
+use crate::http::ApiResult;
+use crate::http::Shared;
+use crate::http::fail;
+use crate::http::require;
+use crate::now;
+use crate::thread_bus;
+use crate::threads;
+use anyhow::Context;
+use anyhow::Result;
+use axum::Json;
+use axum::extract::Path;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::http::StatusCode as Code;
+use owlagent::RunInput;
+use owlagent::core::SubmissionId;
+use owlagent::harness::steering::HandoffMode;
+use owlagent::harness::steering::SteeringAdmission;
+use owlagent::harness::steering::SteeringOptions;
+use owlagent_protocol::Approval;
+use owlagent_protocol::Decision;
+use owlagent_protocol::Run;
+use owlagent_protocol::Steer;
+use owlagent_protocol::SteerMode;
+use rusqlite::OptionalExtension;
+use rusqlite::params;
+use serde_json::Value;
+use serde_json::json;
+
+pub(crate) async fn cancel(
+    State(app): State<Shared>,
+    Path((id, run)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<(Code, Json<owlagent_protocol::CancelRun>)> {
+    let _gate = app.thread_bus.lock(&id).await;
+    let reserved = reserved_run(&headers)?;
+    require_prompt_owner(&app, &id, &run, reserved.is_some()).await?;
+    let successor = cancel_exact(app, id, run, reserved, false).await?;
+    Ok((
+        Code::ACCEPTED,
+        Json(owlagent_protocol::CancelRun { successor }),
+    ))
+}
+
+pub(super) async fn require_prompt_owner(
+    app: &Shared,
+    id: &str,
+    run: &str,
+    reserved: bool,
+) -> Result<()> {
+    let key = id.to_owned();
+    let run = run.to_owned();
+    let root: Option<String> = app.db.read(move |db| {
+        Ok(db.query_row("SELECT json_extract(goal_json,'$.prompt_run_id') FROM runs WHERE thread_id=? AND run_id=?
+            AND json_extract(goal_json,'$.status') IN ('running','waiting')",
+            [&key, &run], |r| r.get(0)).optional()?.flatten())
+    }).await?;
+    require(
+        root.is_none_or(|root| reserved && app.hub.owns_goal(id, &root)),
+        Code::CONFLICT,
+    )
+}
+
+// Caller holds the Thread gate and has verified the prompt owner, or has
+// established that its exact Focus lease ended.
+async fn cancel_exact(
+    app: Shared,
+    id: String,
+    run: String,
+    reserved: Option<String>,
+    orphaned: bool,
+) -> Result<Option<Run>> {
+    if let Some(live) = app.runs.active(&id, &run) {
+        live.cancel.cancel();
+        return Ok(None);
+    }
+    if orphaned || reserved.is_some() {
+        let key = id.clone();
+        let prior = run.clone();
+        let stopped = app.db.write(move |tx| {
+            let thread = threads::find(tx, &key)?;
+            if !goal::prompt_head(tx, &thread, &prior)? {
+                return Ok(false);
+            }
+            tx.execute("UPDATE runs SET goal_json=json_set(goal_json,'$.status','unverified_stop') WHERE run_id=?", [&prior])?;
+            Ok(true)
+        }).await?;
+        if stopped {
+            app.hub.invalidate("run", &id);
+            app.hub.invalidate("thread", &id);
+            return Ok(None);
+        }
+    }
+    let key = id.clone();
+    let prior = run.clone();
+    let pending = app
+        .db
+        .read(move |db| {
+            db.query_row(
+                "SELECT approval_revision, latest_cut_id
+                 FROM runs
+                 WHERE thread_id=? AND run_id=? AND ended_at IS NULL AND
+                 status='waiting_approval'",
+                [key, prior],
+                |r| {
+                    Ok(Approval {
+                        expected_approval_revision: r.get(0)?,
+                        expected_cut_id: r.get(1)?,
+                        decision: Decision::Cancel,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| fail(Code::CONFLICT))
+        })
+        .await?;
+    let successor = spawn(
+        app,
+        id,
+        Offer {
+            run_id: reserved,
+            approval: Some((run, pending)),
+            ..Offer::default()
+        },
+    )
+    .await?;
+    Ok(Some(successor))
+}
+
+/// The Thread gate fences the head against concurrent approval or admission.
+pub async fn stop_orphaned_goal(
+    app: &Shared,
+    thread: &owlagent_protocol::Thread,
+    active: Option<&str>,
+) -> Result<()> {
+    let run = if let Some(run) = active {
+        run.to_owned()
+    } else {
+        let id = thread.thread_id.clone();
+        let revision = thread.history_revision;
+        app.db.read(move |db| Ok(db.query_row(
+            "SELECT run_id FROM runs WHERE thread_id=? AND history_revision=? ORDER BY writer_epoch DESC LIMIT 1",
+            params![id, revision], |r| r.get(0),
+        )?)).await?
+    };
+    cancel_exact(app.clone(), thread.thread_id.clone(), run, None, true).await?;
+    Ok(())
+}
+
+pub fn native_steering(app: &Shared, id: &str, run: &str) -> bool {
+    app.runs
+        .active(id, run)
+        .is_some_and(|live| matches!(live.control, LiveControl::Native { .. }))
+}
+
+pub(crate) async fn steer(
+    State(app): State<Shared>,
+    Path((id, run)): Path<(String, String)>,
+    Json(s): Json<Steer>,
+) -> ApiResult<Json<Value>> {
+    require(!s.submission_id.starts_with("mailbox:"), Code::BAD_REQUEST)?;
+    let state = app.clone();
+    let receipt = app
+        .tasks
+        .spawn(async move { submit(&state, id, run, s).await })
+        .await
+        .context("steer")??;
+    Ok(Json(receipt))
+}
+
+pub async fn steer_mailbox(
+    app: &Shared,
+    id: &str,
+    run: &str,
+    message: &thread_bus::Pending,
+) -> Result<()> {
+    let admission = Steer {
+        submission_id: format!("mailbox:{}", message.id),
+        input_id: message.id.clone(),
+        mode: SteerMode::Queued,
+        parts: vec![json!(message.text())],
+        consume_draft_revision: None,
+    };
+    submit(app, id.to_owned(), run.to_owned(), admission).await?;
+    app.hub.invalidate("thread", id);
+    Ok(())
+}
+
+async fn accept_steering(
+    live: Live,
+    prompt: RunInput,
+    submission: &str,
+    mode: SteerMode,
+) -> Result<Value> {
+    let LiveControl::Native {
+        steering,
+        text: steering_text,
+    } = live.control
+    else {
+        unreachable!("ACP commits its own receipt before projecting the accepted text");
+    };
+    let text = input_text(&prompt);
+    let offer = SteeringAdmission {
+        input: prompt,
+        submission_id: SubmissionId::new(submission),
+        mode: match mode {
+            SteerMode::BestEffortPreempt => HandoffMode::BestEffortPreempt,
+            SteerMode::Queued => HandoffMode::Queued,
+        },
+    };
+    let receipt = steering
+        .submit(
+            offer,
+            SteeringOptions {
+                cancellation: live.cancel,
+                ..Default::default()
+            },
+            |record| {
+                if let Some(text) = text {
+                    steering_text
+                        .lock()
+                        .unwrap()
+                        .insert(record.receipt.position, text);
+                }
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|_| fail(Code::CONFLICT))?;
+    Ok(json!(receipt))
+}
+
+async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value> {
+    let digest = checkpoint::hash(&serde_json::to_vec(&s)?);
+    let (prompt, _) = input(app, id.clone(), s.input_id, s.parts).await?;
+    let rid = run.clone();
+    let tid = id.clone();
+    let submission = s.submission_id.clone();
+    let revision = s.consume_draft_revision;
+    let control = app.runs.active(&id, &run);
+    let is_acp = control
+        .as_ref()
+        .is_some_and(|live| matches!(live.control, LiveControl::Acp { .. }));
+    let gate = if revision.is_some() {
+        Some(app.runs.lock_draft(&format!("thread:{id}")).await)
+    } else {
+        None
+    };
+    let saved = app
+        .db
+        .write(move |tx| {
+            let previous = tx
+                .query_row(
+                    "SELECT request_digest, receipt_json FROM steering_submissions
+                     JOIN runs USING(run_id) WHERE thread_id=? AND run_id=? AND submission_id=?",
+                    params![tid, rid, submission],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?;
+            if let Some((prior, receipt)) = previous {
+                require(prior == digest, Code::CONFLICT)?;
+                if let Some(raw) = receipt {
+                    return Ok(Some(serde_json::from_str(&raw)?));
+                }
+                // ACP does not accept our idempotency key. A missing receipt
+                // cannot authorize repeating an offer to that peer.
+                require(!is_acp, Code::CONFLICT)?;
+            }
+            if let Some(rev) = revision {
+                require(
+                    drafts::has_revision(tx, &format!("thread:{tid}"), rev)?,
+                    Code::CONFLICT,
+                )?;
+            }
+            let n = tx.execute(
+                "INSERT INTO steering_submissions
+                 (run_id, submission_id, request_digest, draft_revision)
+                 SELECT run_id, ?, ?, ? FROM runs WHERE thread_id=? AND run_id=?
+                 AND status='running' AND ended_at IS NULL
+                 ON CONFLICT(run_id, submission_id) DO UPDATE
+                 SET request_digest=excluded.request_digest",
+                params![submission, digest, revision, tid, rid],
+            )?;
+            require(n == 1, Code::CONFLICT)?;
+            Ok(None)
+        })
+        .await?;
+    if let Some(saved) = saved {
+        return Ok(saved);
+    }
+    let live = control.ok_or_else(|| fail(Code::CONFLICT))?;
+    if let LiveControl::Acp { steering, .. } = live.control {
+        // External ACP can block while an editor continues in the same Thread.
+        drop(gate);
+        require(
+            matches!(s.mode, SteerMode::BestEffortPreempt),
+            Code::CONFLICT,
+        )?;
+        let text = input_text(&prompt);
+        return steering
+            .send(acp::content(prompt)?, text, s.submission_id, revision)
+            .await;
+    }
+    let value = accept_steering(live, prompt, &s.submission_id, s.mode).await?;
+    persist_steering(app, id, run, s.submission_id, revision, &value).await?;
+    Ok(value)
+}
+
+pub(crate) async fn persist_acp_steering(
+    app: &Shared,
+    id: String,
+    run: String,
+    submission: String,
+    revision: Option<u64>,
+    value: &Value,
+) -> Result<()> {
+    let _gate = if revision.is_some() {
+        Some(app.runs.lock_draft(&format!("thread:{id}")).await)
+    } else {
+        None
+    };
+    persist_steering(app, id, run, submission, revision, value).await
+}
+
+async fn persist_steering(
+    app: &Shared,
+    id: String,
+    run: String,
+    submission: String,
+    revision: Option<u64>,
+    value: &Value,
+) -> Result<()> {
+    let raw = value.to_string();
+    let hub = app.hub.clone();
+    app.db
+        .publish(
+            move |tx| {
+                tx.execute(
+                    "UPDATE steering_submissions
+                     SET receipt_json=?
+                     WHERE run_id=? AND submission_id=?",
+                    params![raw, run, submission],
+                )?;
+                if let Some(message) = submission.strip_prefix("mailbox:") {
+                    thread_bus::delivered(tx, &id, &run, message, &now()?)?;
+                }
+                let revision = match revision {
+                    Some(rev) if drafts::has_revision(tx, &format!("thread:{id}"), rev)? => {
+                        Some(rev)
+                    }
+                    _ => None,
+                };
+                drafts::consume(tx, &id, revision)
+            },
+            move |draft| {
+                if let Some(draft) = draft {
+                    hub.changed(draft);
+                }
+            },
+        )
+        .await
+        .map(|_| ())
+}

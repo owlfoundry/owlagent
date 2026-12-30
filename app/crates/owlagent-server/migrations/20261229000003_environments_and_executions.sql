@@ -9,6 +9,8 @@ CREATE TABLE retained_executions (
     updated_at TEXT NOT NULL
 );
 
+CREATE INDEX idx_retained_thread ON retained_executions(thread_id, kind, status);
+
 CREATE TABLE execution_head (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     pointer TEXT NOT NULL
@@ -25,3 +27,5 @@ CREATE TABLE envd_sessions (
     status TEXT NOT NULL CHECK (status IN ('active', 'detached', 'retired')),
     updated_at TEXT NOT NULL
 );
+
+CREATE INDEX idx_envd_thread ON envd_sessions(thread_id);

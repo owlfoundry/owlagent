@@ -17,6 +17,7 @@ CREATE TABLE runs (
     approval_revision INTEGER NOT NULL DEFAULT 0,
     pending_approvals_json TEXT,            -- Detached DeferredToolRequests batch when waiting_approval
     input_json TEXT,
+    input_excerpt TEXT,
     history_revision INTEGER NOT NULL DEFAULT 0,
     dispatched INTEGER NOT NULL DEFAULT 0,
     goal_json TEXT,
@@ -28,7 +29,13 @@ CREATE TABLE runs (
 
 CREATE INDEX idx_runs_thread ON runs(thread_id, started_at DESC, run_id DESC);
 CREATE INDEX idx_runs_epoch ON runs(thread_id, writer_epoch DESC);
+CREATE INDEX idx_runs_history_epoch ON runs(thread_id, history_revision, writer_epoch DESC);
+CREATE INDEX idx_runs_usage ON runs(started_at DESC, run_id DESC) WHERE usage_summary_json IS NOT NULL;
 CREATE INDEX idx_runs_history ON runs(started_at DESC, run_id DESC);
+
+CREATE INDEX idx_runs_checkpoint ON runs(latest_checkpoint_digest) WHERE latest_checkpoint_digest IS NOT NULL;
+CREATE INDEX idx_runs_composition ON runs(composition_digest);
+CREATE INDEX idx_runs_latest_cut ON runs(latest_cut_id) WHERE latest_cut_id IS NOT NULL;
 
 CREATE UNIQUE INDEX active_segment ON runs(thread_id) WHERE ended_at IS NULL;
 
@@ -48,6 +55,7 @@ CREATE TABLE subagent_executions (
     agent_id TEXT NOT NULL,
     resumed_from TEXT REFERENCES subagent_executions(execution_id) ON DELETE SET NULL,
     answer_excerpt TEXT,
+    detail_expired_at TEXT,
     created_at TEXT NOT NULL,
     UNIQUE(parent_lineage_id, call_key_json, operation)
 );
@@ -55,6 +63,8 @@ CREATE TABLE subagent_executions (
 CREATE INDEX subagent_owner_page ON subagent_executions(parent_thread_id, execution_id);
 CREATE INDEX subagent_child ON subagent_executions(child_thread_id);
 CREATE INDEX subagent_child_run ON subagent_executions(child_run_id);
+
+CREATE INDEX idx_subagent_resumed_from ON subagent_executions(resumed_from);
 
 CREATE TABLE inline_subagent_claims (
     parent_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
@@ -114,6 +124,12 @@ CREATE TABLE usage_delta_receipts (
 );
 
 CREATE INDEX idx_usage_writer ON usage_delta_receipts(writer_run);
+
+CREATE INDEX idx_inline_parent ON inline_subagent_claims(parent_thread_id);
+
+CREATE TABLE blob_pin_retirements (
+    pin_id TEXT PRIMARY KEY
+);
 
 CREATE TABLE publication_receipts (
     cut_id TEXT PRIMARY KEY,

@@ -21,6 +21,8 @@ CREATE TABLE display_pages (
     PRIMARY KEY (run_id, page_index)
 );
 
+CREATE INDEX idx_display_digest ON display_pages(digest_sha256, run_id);
+
 CREATE TABLE display_journal (
     run_id TEXT NOT NULL REFERENCES display_runs(run_id) ON DELETE CASCADE,
     position INTEGER NOT NULL,              -- 1-based FramePosition::Durable(position)

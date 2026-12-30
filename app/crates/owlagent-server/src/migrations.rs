@@ -70,6 +70,18 @@ pub fn verify_readonly(conn: &Connection) -> Result<()> {
 /// Propagates verification, database, durability and referential integrity failures.
 pub fn apply(conn: &mut Connection) -> Result<()> {
     let applied = verified_prefix(conn)?;
+    // Changing auto_vacuum from NONE after creating a table would require a full VACUUM.
+    if !conn
+        .prepare("SELECT 1 FROM sqlite_schema LIMIT 1")?
+        .exists([])?
+    {
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        let mode: u8 = conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
+        ensure!(
+            mode == 2,
+            "incremental auto_vacuum required for a new database"
+        );
+    }
     let journal: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     ensure!(journal == "wal", "WAL mode required");
     conn.execute_batch(
@@ -156,7 +168,7 @@ fn ownership_checks_and_hot_indexes_match_the_baseline() -> Result<()> {
     let mut db = Connection::open(dir.path().join("state.db"))?;
     apply(&mut db)?;
     let insert = "INSERT INTO threads(thread_id,lineage_id,kind,role,coordinator_thread_id,parent_thread_id,
-        created_at,updated_at,activity_at,touched_at) VALUES(?1,?1,?2,?3,?4,?5,'now','now','now','now')";
+        created_at,updated_at,activity_at,touched_at,auto_followup) VALUES(?1,?1,?2,?3,?4,?5,'now','now','now','now',?2='root')";
     let parent = Some("root");
     let none: Option<&str> = None;
     db.execute(insert, params!["root", "root", "coordinator", none, none])?;
@@ -174,7 +186,7 @@ fn ownership_checks_and_hot_indexes_match_the_baseline() -> Result<()> {
     db.execute(insert, params!["worker", "root", "worker", parent, none])?;
     db.execute(
         insert,
-        params!["child", "async_child", "async_child", none, parent],
+        params!["child", "async_child", "ordinary", none, parent],
     )?;
     assert!(
         db.execute("DELETE FROM threads WHERE thread_id='root'", [])
@@ -214,5 +226,59 @@ fn ownership_checks_and_hot_indexes_match_the_baseline() -> Result<()> {
         let plan: String = db.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))?;
         assert!(plan.contains(index), "{sql}: {plan}");
     }
+    Ok(())
+}
+
+#[test]
+fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
+    fn details(db: &Connection, sql: &str, binds: impl rusqlite::Params) -> Result<String> {
+        Ok(db
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(binds, |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join("\n"))
+    }
+    let dir = tempfile::tempdir()?;
+    let mut db = Connection::open(dir.path().join("state.db"))?;
+    apply(&mut db)?;
+    let absent = Option::<String>::None;
+    let nav = details(
+        &db,
+        &crate::threads::list_sql("touched_at", "AND archived=0", true),
+        params![absent, absent, 100, "2026-12-30T00:00:00Z", "thread_deep"],
+    )?;
+    assert!(
+        nav.contains("idx_threads_nav") && nav.contains("(touched_at,thread_id)<(?,?)"),
+        "{nav}"
+    );
+    let display = details(
+        &db,
+        &crate::display::window_sql(true),
+        params!["thread_deep", 20, 50],
+    )?;
+    assert!(display.contains("run_ordinal<?"), "{display}");
+    let delete = details(
+        &db,
+        "DELETE FROM threads WHERE thread_id=?",
+        ["thread_root"],
+    )?;
+    for index in [
+        "idx_attachments_thread",
+        "idx_inline_parent",
+        "idx_drafts_thread",
+        "idx_retained_thread",
+        "idx_envd_thread",
+        "idx_inbox_thread",
+        "idx_threads_parent",
+        "idx_threads_coordinator",
+    ] {
+        assert!(delete.contains(index), "missing {index}: {delete}");
+    }
+    let child = details(
+        &db,
+        "DELETE FROM subagent_executions WHERE execution_id=?",
+        ["execution"],
+    )?;
+    assert!(child.contains("idx_subagent_resumed_from"), "{child}");
     Ok(())
 }

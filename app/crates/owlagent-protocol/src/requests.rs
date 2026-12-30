@@ -40,6 +40,7 @@ pub struct MetadataPatch {
     pub title: Option<String>,
     pub archived: Option<bool>,
     pub starred: Option<bool>,
+    pub pinned: Option<bool>,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]

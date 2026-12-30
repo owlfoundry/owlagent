@@ -1,0 +1,129 @@
+//! The supervisor owns the stream, not the request or any attached surface.
+use crate::acp;
+use crate::http::Shared;
+use anyhow::Result;
+use axum::Router;
+use axum::routing::get;
+use axum::routing::post;
+use owlagent::harness::steering::SteeringHandle;
+use request::approve;
+use request::list;
+use request::retry;
+use request::start;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::Weak;
+use tokio_util::sync::CancellationToken;
+
+mod admission;
+mod control;
+mod drive;
+mod native;
+mod recovery;
+mod request;
+
+pub(crate) use control::{cancel, persist_acp_steering, steer};
+pub use control::{native_steering, steer_mailbox, stop_orphaned_goal};
+pub(crate) use native::{model_settings, permissions};
+pub use recovery::recover;
+pub(crate) use request::reserved_run;
+pub use request::{start_child, start_mailbox};
+
+pub fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/runs", get(list))
+        .route("/threads/{id}/runs", post(start))
+        .route("/threads/{id}/runs/{run_id}/steer", post(steer))
+        .route("/threads/{id}/runs/{run_id}/retry", post(retry))
+        .route("/threads/{id}/runs/{run_id}/cancel", post(cancel))
+        .route("/threads/{id}/runs/{run_id}/approvals", post(approve))
+}
+#[derive(Default)]
+pub struct RunSupervisor {
+    live: Mutex<HashMap<String, Live>>,
+    admissions: Mutex<HashMap<String, CancellationToken>>,
+    draft_gate: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+#[derive(Clone)]
+struct Live {
+    run: String,
+    control: LiveControl,
+    cancel: CancellationToken,
+}
+#[derive(Clone)]
+enum LiveControl {
+    Native {
+        steering: SteeringHandle,
+        text: crate::display::SteeringText,
+    },
+    Acp {
+        steering: acp::Steer,
+        approval: Arc<acp::AcpApprovalBroker>,
+    },
+}
+impl RunSupervisor {
+    pub async fn lock_draft(&self, scope: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self.draft_gate.lock().unwrap();
+            if let Some(gate) = gates.get(scope).and_then(Weak::upgrade) {
+                gate
+            } else {
+                gates.retain(|_, gate| gate.strong_count() != 0);
+                let gate = Arc::new(tokio::sync::Mutex::new(()));
+                gates.insert(scope.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.lock_owned().await
+    }
+
+    pub fn count(&self) -> u32 {
+        u32::try_from(self.live.lock().unwrap().len()).unwrap_or(u32::MAX)
+    }
+    pub fn shutdown_if_idle(
+        &self,
+        stop: &CancellationToken,
+        prepare: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
+        let live = self.live.lock().unwrap();
+        if !live.is_empty() || stop.is_cancelled() {
+            return Ok(false);
+        }
+        prepare()?;
+        stop.cancel();
+        Ok(true)
+    }
+    pub fn cancel_all(&self) {
+        for live in self.live.lock().unwrap().values() {
+            live.cancel.cancel();
+        }
+    }
+    fn active(&self, id: &str, run: &str) -> Option<Live> {
+        self.live
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|l| l.run == run)
+            .cloned()
+    }
+}
+impl RunSupervisor {
+    fn remove(&self, id: &str, run: &str) {
+        let mut live = self.live.lock().unwrap();
+        if live.get(id).is_some_and(|v| v.run == run) {
+            live.remove(id);
+        }
+    }
+}
+#[tokio::test]
+async fn a_held_draft_scope_does_not_block_another_editor() {
+    let runs = RunSupervisor::default();
+    let first = runs.lock_draft("thread:first").await;
+    let mut same = Box::pin(runs.lock_draft("thread:first"));
+    assert!(futures_util::poll!(&mut same).is_pending());
+    let mut other = Box::pin(runs.lock_draft("thread:other"));
+    assert!(futures_util::poll!(&mut other).is_ready());
+    drop(first);
+    drop(same.await);
+}
