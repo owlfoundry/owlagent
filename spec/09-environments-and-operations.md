@@ -136,6 +136,18 @@ current provider's validated export. Removing or replacing an incarnation drops 
 from future cuts, even under the same alias. A replacement has only its own authorized state;
 late exports from a retired incarnation cannot overwrite it.
 
+### Standalone Environment sessions
+
+A Host can activate a `MountCatalog` with `open_session()` on an active Tokio runtime for uses
+outside a Run, such as ACP callbacks. The `EnvironmentSession` supplies an `Environment` view
+and a separate Host-only `EnvironmentController`. Standalone sessions share mount readiness,
+routing, and authority rules with Run environments. A mount that rejects fresh-state validation
+returns its validation error on use without starting preparation.
+
+Explicit close makes all cloned views stale and cancels in-flight preparations before waiting
+for cleanup up to the Host's deadline. Dropping a session also revokes its views and cancels
+preparation. Hosts use explicit close to wait for cleanup and receive cleanup errors.
+
 ### Dynamic mount changes
 
 | Operation      | Commit precondition and effect                                                 |

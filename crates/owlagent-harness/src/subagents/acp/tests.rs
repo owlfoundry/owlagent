@@ -24,9 +24,9 @@ use crate::{
     checkpoint::PortableState,
     environment::{
         Action, EnvironmentBinding, EnvironmentConnector, EnvironmentDescriptor,
-        EnvironmentExecution, EnvironmentMount, EnvironmentOwner, EnvironmentSource, MountCatalog,
-        NativeExit, OutputPage, PathStyle, ProcessControl, ProcessObservation, ProcessOperation,
-        ProcessResult, ProcessTreeCleanup, ShellRequest, TargetEvidence,
+        EnvironmentExecution, EnvironmentMount, EnvironmentSession, EnvironmentSource,
+        MountCatalog, NativeExit, OutputPage, PathStyle, ProcessControl, ProcessObservation,
+        ProcessOperation, ProcessResult, ProcessTreeCleanup, ShellRequest, TargetEvidence,
     },
     run::EgressPolicy,
 };
@@ -45,6 +45,9 @@ fn setup() -> SessionSetup {
         },
         existing: None,
         cwd: std::env::current_dir().unwrap(),
+        additional_directories: Vec::new(),
+        system_prompt_append: None,
+        fork: None,
         mcp_servers: Vec::new(),
         capabilities: ClientCapabilities::default(),
         authenticate: None,
@@ -98,6 +101,336 @@ async fn handshake(
         &reply(new["id"].clone(), json!({"sessionId":"root"})),
     )
     .await;
+}
+
+fn setup_peer(
+    hello: Value,
+    exchanges: Vec<(&'static str, Value, Result<Value, i64>)>,
+) -> (Client, tokio::task::JoinHandle<()>) {
+    let (host, peer) = tokio::io::duplex(16 * 1024);
+    let task = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(peer);
+        let mut read = BufReader::new(read);
+        if !hello.is_null() {
+            let init = recv(&mut read).await;
+            assert_eq!(init["method"], "initialize");
+            send(&mut write, &reply(init["id"].clone(), hello)).await;
+        }
+        for (method, params, result) in exchanges {
+            let request = recv(&mut read).await;
+            assert_eq!(request["method"], method);
+            assert_eq!(request["params"], params);
+            let id = request["id"].clone();
+            let response = match result {
+                Ok(value) => reply(id, value),
+                Err(code) => error(id, code, "fixture refusal"),
+            };
+            send(&mut write, &response).await;
+        }
+        // No retries, fallback after a refusal, or setup traffic after local validation fails.
+        assert!(
+            crate::rpc_stdio::read_frame(&mut read, 64 * 1024)
+                .await
+                .is_err()
+        );
+    });
+    (Client::connected(host, Limits::default()), task)
+}
+
+fn session_params(setup: &SessionSetup) -> Value {
+    json!({"cwd": setup.cwd, "mcpServers": setup.mcp_servers})
+}
+
+#[tokio::test]
+async fn auth_offers_survive_success_and_later_refusals() {
+    let methods = json!([
+        {"id":"login", "name":"Sign in", "description":"Use the peer login"},
+        {"id":"interactive", "type":"terminal"},
+        {"id":"explicit", "type":"agent"}
+    ]);
+    for refusal in [None, Some("authenticate"), Some("session/new")] {
+        let mut setup = setup();
+        let login = if refusal == Some("session/new") {
+            "explicit"
+        } else {
+            "login"
+        };
+        setup.authenticate = Some(login.into());
+        let mut exchanges = vec![(
+            "authenticate",
+            json!({"methodId": login}),
+            if refusal == Some("authenticate") {
+                Err(-32001)
+            } else {
+                Ok(json!({}))
+            },
+        )];
+        if refusal != Some("authenticate") {
+            exchanges.push((
+                "session/new",
+                session_params(&setup),
+                if refusal == Some("session/new") {
+                    Err(-32000)
+                } else {
+                    Ok(json!({"sessionId":"root"}))
+                },
+            ));
+        }
+        let (mut client, peer) = setup_peer(
+            json!({"protocolVersion":1,"authMethods":methods}),
+            exchanges,
+        );
+        match refusal {
+            None => assert_eq!(client.open(setup).await.unwrap().session_id, "root"),
+            Some("authenticate") => {
+                assert_eq!(client.open(setup).await, Err(AcpError::Refused(-32001)));
+            }
+            Some(_) => assert_eq!(client.open(setup).await, Err(AcpError::Refused(-32000))),
+        }
+        assert_eq!(
+            serde_json::to_value(client.auth_methods()).unwrap(),
+            methods
+        );
+        client.close().await.unwrap();
+        peer.await.unwrap();
+    }
+
+    let mut setup = setup();
+    setup.authenticate = Some("interactive".into());
+    let (mut client, peer) = setup_peer(json!({"protocolVersion":1,"authMethods":methods}), vec![]);
+    assert_eq!(client.open(setup).await, Err(AcpError::Setup));
+    assert_eq!(client.auth_methods()[1].kind.as_deref(), Some("terminal"));
+    client.close().await.unwrap();
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn initialize_rejects_malformed_auth_offers_without_publishing_partial_results() {
+    for methods in [
+        json!({}),
+        json!([["not-an-object"]]),
+        json!([null]),
+        json!([{}]),
+        json!([{"id":7}]),
+        json!([{"id":""}]),
+        json!([{"id":"good"}, {"id":"bad\n"}]),
+        json!([{"id":"login","type":false}]),
+        json!([{"id":"login","name":{}}]),
+        json!([{"id":"login","description":[]}]),
+    ] {
+        let (mut client, peer) =
+            setup_peer(json!({"protocolVersion":1,"authMethods":methods}), vec![]);
+        assert_eq!(client.open(setup()).await, Err(AcpError::Protocol));
+        assert_eq!(client.auth_methods(), []);
+        client.close().await.unwrap();
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn setup_sends_negotiated_directories_and_prompt_on_every_session_method() {
+    for method in [
+        "session/new",
+        "session/load",
+        "session/resume",
+        "session/fork",
+    ] {
+        let mut setup = setup();
+        setup.additional_directories = vec![setup.cwd.join("extra"), setup.cwd.join("other")];
+        setup.system_prompt_append = Some("Use workspace context.".into());
+        let mut caps =
+            json!({"sessionCapabilities":{"additionalDirectories":{},"systemPrompt":{}}});
+        let mut params = session_params(&setup);
+        params["additionalDirectories"] = json!(setup.additional_directories);
+        params["systemPrompt"] =
+            json!({"mode":"append","content":[{"type":"text","text":"Use workspace context."}]});
+        let (expected_id, result) = match method {
+            "session/load" | "session/resume" => {
+                if method == "session/resume" {
+                    caps["sessionCapabilities"]["resume"] = json!({});
+                }
+                caps["loadSession"] = json!(true);
+                setup.existing = Some(Association {
+                    key: setup.key.clone(),
+                    session_id: "source".into(),
+                });
+                params["sessionId"] = json!("source");
+                ("source", json!({}))
+            }
+            "session/fork" => {
+                caps["sessionCapabilities"]["fork"] = json!({});
+                setup.fork = Some(SessionFork {
+                    source_session_id: "source".into(),
+                    fallback_to_new: false,
+                });
+                params["sessionId"] = json!("source");
+                ("copy", json!({"sessionId":"copy"}))
+            }
+            _ => ("root", json!({"sessionId":"root"})),
+        };
+        let (mut client, peer) = setup_peer(
+            json!({"protocolVersion":1,"agentCapabilities":caps,"authMethods":null}),
+            vec![(method, params, Ok(result))],
+        );
+        assert_eq!(client.open(setup).await.unwrap().session_id, expected_id);
+        assert_eq!(client.auth_methods(), []);
+        assert_eq!(
+            client.fork_outcome(),
+            if method == "session/fork" {
+                ForkOutcome::Forked
+            } else {
+                ForkOutcome::NotAttempted
+            }
+        );
+        client.close().await.unwrap();
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn setup_rejects_unsupported_options_and_invalid_local_inputs() {
+    for (field, advertised) in [
+        ("additionalDirectories", json!(true)),
+        ("systemPrompt", Value::Null),
+    ] {
+        let mut setup = setup();
+        if field == "additionalDirectories" {
+            setup.additional_directories.push(setup.cwd.join("extra"));
+        } else {
+            setup.system_prompt_append = Some(String::new());
+        }
+        let (mut client, peer) = setup_peer(
+            json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{(field):advertised}}}),
+            vec![],
+        );
+        assert_eq!(client.open(setup).await, Err(AcpError::Unsupported));
+        client.close().await.unwrap();
+        peer.await.unwrap();
+    }
+
+    for invalid in ["relative", "both", "empty-id", "control-id"] {
+        let mut setup = setup();
+        match invalid {
+            "relative" => setup.additional_directories.push("relative".into()),
+            "both" => {
+                setup.existing = Some(Association {
+                    key: setup.key.clone(),
+                    session_id: "source".into(),
+                });
+                setup.fork = Some(SessionFork {
+                    source_session_id: "source".into(),
+                    fallback_to_new: true,
+                });
+            }
+            _ => {
+                setup.fork = Some(SessionFork {
+                    source_session_id: if invalid == "empty-id" { "" } else { "bad\n" }.into(),
+                    fallback_to_new: true,
+                });
+            }
+        }
+        let (mut client, peer) = setup_peer(Value::Null, vec![]);
+        assert_eq!(client.open(setup).await, Err(AcpError::Setup));
+        client.close().await.unwrap();
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn fork_falls_back_only_when_capability_is_absent_and_host_allows_it() {
+    for fallback_to_new in [false, true] {
+        let mut setup = setup();
+        setup.fork = Some(SessionFork {
+            source_session_id: "source".into(),
+            fallback_to_new,
+        });
+        let mut params = session_params(&setup);
+        params["additionalDirectories"] = json!([]);
+        let exchanges = if fallback_to_new {
+            vec![("session/new", params, Ok(json!({"sessionId":"fresh"})))]
+        } else {
+            vec![]
+        };
+        let (mut client, peer) = setup_peer(
+            json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"additionalDirectories":{}}}}),
+            exchanges,
+        );
+        if fallback_to_new {
+            assert_eq!(client.open(setup).await.unwrap().session_id, "fresh");
+        } else {
+            assert_eq!(client.open(setup).await, Err(AcpError::Unsupported));
+        }
+        assert_eq!(client.fork_outcome(), ForkOutcome::NotAttempted);
+        client.close().await.unwrap();
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn fork_fallback_rejects_a_malformed_offer_or_a_nonfresh_session() {
+    for (caps, reply_with_source) in [(json!({"fork": true}), false), (json!({}), true)] {
+        let mut setup = setup();
+        setup.fork = Some(SessionFork {
+            source_session_id: "source".into(),
+            fallback_to_new: true,
+        });
+        let exchanges = if reply_with_source {
+            vec![(
+                "session/new",
+                session_params(&setup),
+                Ok(json!({"sessionId":"source"})),
+            )]
+        } else {
+            vec![]
+        };
+        let (mut client, peer) = setup_peer(
+            json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":caps}}),
+            exchanges,
+        );
+        assert_eq!(client.open(setup).await, Err(AcpError::Protocol));
+        assert_eq!(client.fork_outcome(), ForkOutcome::NotAttempted);
+        client.close().await.unwrap();
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn fork_rejects_invalid_responses_and_reports_refusal_without_creating_a_session() {
+    for (result, expected, outcome) in [
+        (
+            Ok(json!({"sessionId":"source"})),
+            AcpError::Protocol,
+            ForkOutcome::NotAttempted,
+        ),
+        (
+            Ok(json!({"sessionId":""})),
+            AcpError::Protocol,
+            ForkOutcome::NotAttempted,
+        ),
+        (
+            Ok(json!({"sessionId":"copy", "configOptions":{}})),
+            AcpError::Protocol,
+            ForkOutcome::NotAttempted,
+        ),
+        (Err(-32601), AcpError::Refused(-32601), ForkOutcome::Refused),
+    ] {
+        let mut setup = setup();
+        setup.fork = Some(SessionFork {
+            source_session_id: "source".into(),
+            fallback_to_new: true,
+        });
+        let mut params = session_params(&setup);
+        params["sessionId"] = json!("source");
+        let (mut client, peer) = setup_peer(
+            json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"fork":{}}}}),
+            vec![("session/fork", params, result)],
+        );
+        assert_eq!(client.open(setup).await, Err(expected));
+        assert_eq!(client.association, None);
+        assert_eq!(client.fork_outcome(), outcome);
+        client.close().await.unwrap();
+        peer.await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -479,7 +812,7 @@ impl environment::EnvironmentHost for TerminalHost {
 fn terminal_fixture(
     source: Arc<dyn EnvironmentSource>,
     host: TerminalHost,
-) -> (EnvironmentOwner, environment::EnvironmentCallbacks) {
+) -> (EnvironmentSession, environment::EnvironmentCallbacks) {
     let descriptor = source.descriptor();
     let mount = EnvironmentMount {
         alias: "work".into(),
@@ -493,11 +826,9 @@ fn terminal_fixture(
         },
         source,
     };
-    let (owner, _) = MountCatalog::new([mount], None).unwrap().bind();
-    owner.stage(&std::collections::BTreeMap::new()).unwrap();
-    owner.activate();
-    let callbacks = environment::EnvironmentCallbacks::new(owner.view(), Arc::new(host));
-    (owner, callbacks)
+    let session = MountCatalog::new([mount], None).unwrap().open_session();
+    let callbacks = environment::EnvironmentCallbacks::new(session.environment(), Arc::new(host));
+    (session, callbacks)
 }
 
 fn terminal_scope() -> CallbackScope {
@@ -539,7 +870,7 @@ async fn long_terminal_pages_both_streams_and_waits_for_incomplete_utf8() {
         .unwrap(),
     );
     let waiting = Arc::new(Notify::new());
-    let (owner, callbacks) = terminal_fixture(
+    let (session, callbacks) = terminal_fixture(
         source,
         TerminalHost {
             cwd: root_str.into(),
@@ -578,9 +909,8 @@ async fn long_terminal_pages_both_streams_and_waits_for_incomplete_utf8() {
         assert_eq!(complete["exitStatus"], exit);
         callbacks.finish(&scope).await.unwrap();
     }).await.unwrap();
-    owner.freeze();
     assert_eq!(
-        owner
+        session
             .close(tokio::time::Instant::now() + Duration::from_secs(2))
             .await,
         [],
@@ -742,7 +1072,7 @@ async fn terminal_controls_authorize_exact_run_local_process_references() {
     let projections = Arc::new(Mutex::new(Vec::new()));
     let dispatched = Arc::new(Mutex::new(Vec::new()));
     let cwd = "/native/work";
-    let (owner, callbacks) = terminal_fixture(
+    let (session, callbacks) = terminal_fixture(
         Arc::new(SettledTerminal {
             truncated: false,
             waits: Arc::default(),
@@ -792,9 +1122,8 @@ async fn terminal_controls_authorize_exact_run_local_process_references() {
     assert_eq!(*projections.lock().unwrap(), expected_projections);
     assert_eq!(*dispatched.lock().unwrap(), expected_dispatch);
     callbacks.finish(&scope).await.unwrap();
-    owner.freeze();
     assert_eq!(
-        owner
+        session
             .close(tokio::time::Instant::now() + Duration::from_secs(2))
             .await,
         [],
@@ -815,7 +1144,7 @@ async fn settled_terminal_with_retained_handle_still_fetches_missing_pages() {
 
 async fn settled_output(truncated: bool, first: &str) {
     let waits = Arc::new(Mutex::new(Vec::new()));
-    let (owner, callbacks) = terminal_fixture(
+    let (session, callbacks) = terminal_fixture(
         Arc::new(SettledTerminal {
             truncated,
             waits: waits.clone(),
@@ -854,9 +1183,8 @@ async fn settled_output(truncated: bool, first: &str) {
     let offset = if truncated { 3 } else { 0 };
     assert_eq!(*waits.lock().unwrap(), [(offset, offset, Duration::ZERO)]);
     callbacks.finish(&scope).await.unwrap();
-    owner.freeze();
     assert_eq!(
-        owner
+        session
             .close(tokio::time::Instant::now() + Duration::from_secs(2))
             .await,
         []

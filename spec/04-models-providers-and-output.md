@@ -81,11 +81,15 @@ no inferred capabilities or prices and never constrain model selection.
 
 Apply `ModelSettingsPatch` from the Agent, active capabilities in composition order and then
 `RunOverrides`. Host limits and profile support bound the result. This includes reasoning,
-thinking, parallel tool use, tool choice and maximum output tokens. Function declarations carry
-strictness and deferred loading. A deferred function needs an active `deferral` setting supported
-by the serving profile. A native tool also requires a Host grant for its kind. The driver
-matches native calls to offered kinds, serving origin, call keys, provider IDs and observed results
-before resolving effect evidence. Responses matches `web_search_preview` to `web_search_call`;
+thinking, parallel tool use, tool choice, maximum output tokens and `service_tier`. The model
+adapter validates the requested service tier for Codex; other turn-based routes reject it as
+`unsupported_service_tier`.
+
+Function declarations carry strictness and deferred loading. A deferred function needs an active
+`deferral` setting supported by the serving profile. A native tool also requires a Host grant for
+its kind. The driver matches native calls to offered kinds, serving origin, call keys, provider
+IDs and observed results before resolving effect evidence. Responses matches `web_search_preview`
+to `web_search_call`;
 Anthropic Messages matches `code_execution_20250522` to `code_execution`. These aliases apply
 only to the declaring provider family. Anthropic search results require private replay, so use a
 bound local search provider or reject a direct native search declaration before dispatch.

@@ -119,6 +119,37 @@ async fn codex_pkce_exact_callback_and_separate_id_token() {
     pkce(&url, &http(&wire)[0]);
 }
 #[tokio::test]
+async fn service_tier_fails_closed_before_dispatch_for_invalid_codex_and_other_routes() {
+    let wire = Wire::new([]).await;
+    let set = codex_set();
+    let scope = set.scope().clone();
+    let session = codex::connect(client(&wire), scope, Sdk::new(set)).unwrap();
+    let model = session
+        .responses("demo", TransportLimits::default())
+        .unwrap();
+    let mut opts = options();
+    opts.settings.service_tier = Some("priority;injected".into());
+    let request = request_with(model.profile(), 0, &history(), opts);
+    let admission = Admission::default();
+    let error = model
+        .stream(request, &admission, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.failure.code, "invalid_service_tier");
+
+    let model = responses(
+        &wire,
+        Arc::new(StaticApiKey::new("fixture").unwrap()),
+        false,
+    );
+    let mut opts = options();
+    opts.settings.service_tier = Some("priority".into());
+    let error = owlagent_model::prepare(&history(), model.profile(), opts).unwrap_err();
+    assert_eq!(error.code, "unsupported_service_tier");
+    assert!(http(&wire).is_empty());
+}
+
+#[tokio::test]
 async fn codex_replays_one_401_and_keeps_turn_state_out_of_other_runs() {
     let wire = Wire::new([
         denial(json!({})),

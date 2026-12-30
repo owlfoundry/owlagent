@@ -88,10 +88,40 @@ pub struct Profile {
     pub ordered_prompt_boundary: bool,
 }
 
+/// A peer-advertised authentication offer. Only agent methods are usable in-band.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuthMethod {
+    pub id: String,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionFork {
+    pub source_session_id: String,
+    /// Create a fresh session only if the peer did not advertise fork support.
+    pub fallback_to_new: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ForkOutcome {
+    #[default]
+    NotAttempted,
+    Forked,
+    Refused,
+}
+
 pub struct SessionSetup {
     pub key: AssociationKey,
     pub existing: Option<Association>,
     pub cwd: PathBuf,
+    pub additional_directories: Vec<PathBuf>,
+    pub system_prompt_append: Option<String>,
+    pub fork: Option<SessionFork>,
     pub mcp_servers: Vec<Value>,
     pub capabilities: ClientCapabilities,
     /// If selected, the peer must advertise this in-band authentication method.
@@ -128,6 +158,8 @@ pub struct Client {
     children: std::collections::BTreeMap<String, String>,
     incarnation: Uuid,
     association: Option<Association>,
+    auth_methods: Vec<AuthMethod>,
+    fork_outcome: ForkOutcome,
     settings: config::Settings,
     capabilities: ClientCapabilities,
     negotiated: Negotiated,
@@ -168,6 +200,8 @@ impl Client {
             children: std::collections::BTreeMap::new(),
             incarnation: Uuid::new_v4(),
             association: None,
+            auth_methods: Vec::new(),
+            fork_outcome: ForkOutcome::default(),
             settings: config::Settings::default(),
             capabilities: ClientCapabilities::default(),
             negotiated: Negotiated::default(),
@@ -177,12 +211,30 @@ impl Client {
         }
     }
 
+    /// Validated offers from `initialize`, retained even if later setup fails.
+    #[must_use]
+    pub fn auth_methods(&self) -> &[AuthMethod] {
+        &self.auth_methods
+    }
+
+    /// The peer's validated success or explicit refusal of `session/fork`.
+    #[must_use]
+    pub fn fork_outcome(&self) -> ForkOutcome {
+        self.fork_outcome
+    }
+
     /// # Errors
     /// Fails closed on incompatible association, capabilities, negotiation, or transport.
     pub async fn open(&mut self, setup: SessionSetup) -> Result<&Association, AcpError> {
         if self.retired
             || self.association.is_some()
-            || !setup.cwd.is_absolute()
+            || std::iter::once(&setup.cwd)
+                .chain(&setup.additional_directories)
+                .any(|path| !path.is_absolute() || path.to_str().is_none())
+            || setup
+                .fork
+                .as_ref()
+                .is_some_and(|fork| setup.existing.is_some() || !valid_id(&fork.source_session_id))
             || setup.existing.as_ref().is_some_and(|existing| {
                 existing.key != setup.key || !valid_id(&existing.session_id)
             })
@@ -202,11 +254,7 @@ impl Client {
         Ok(self.association.insert(association))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keep protocol negotiation, authentication and recovery ordered"
-    )]
-    async fn setup(&mut self, setup: SessionSetup) -> Result<Association, AcpError> {
+    async fn setup(&mut self, mut setup: SessionSetup) -> Result<Association, AcpError> {
         let caps = &setup.capabilities;
         let hello = self.request("initialize", json!({
             "protocolVersion": 1,
@@ -235,15 +283,10 @@ impl Client {
                 return Err(AcpError::Protocol);
             }
         }
-        if !hello["authMethods"].is_null() && !hello["authMethods"].is_array() {
-            return Err(AcpError::Protocol);
-        }
-        if let Some(method) = setup.authenticate {
-            if !hello["authMethods"].as_array().is_some_and(|methods| {
-                methods.iter().any(|offer| {
-                    offer["id"].as_str() == Some(&method)
-                        && (offer["type"].is_null() || offer["type"] == "agent")
-                })
+        self.auth_methods = parse_auth_methods(&hello["authMethods"])?;
+        if let Some(method) = &setup.authenticate {
+            if !self.auth_methods.iter().any(|offer| {
+                offer.id == *method && matches!(offer.kind.as_deref(), None | Some("agent"))
             }) {
                 return Err(AcpError::Setup);
             }
@@ -267,6 +310,7 @@ impl Client {
                 setup
                     .profile
                     .text_steering
+                    .take()
                     .filter(|name| profile["textSteering"].as_str() == Some(name))
                     .map(|name| SteeringMethod {
                         name,
@@ -277,6 +321,14 @@ impl Client {
             ordered_prompt_boundary: setup.profile.ordered_prompt_boundary
                 && profile["orderedPromptBoundary"] == true,
         };
+        self.setup_session(setup, caps).await
+    }
+
+    async fn setup_session(
+        &mut self,
+        setup: SessionSetup,
+        caps: &Value,
+    ) -> Result<Association, AcpError> {
         self.capabilities = setup.capabilities;
         if setup
             .mcp_servers
@@ -290,9 +342,23 @@ impl Client {
         {
             return Err(AcpError::Unsupported);
         }
+        let session = &caps["sessionCapabilities"];
         let mut params = json!({"cwd":setup.cwd,"mcpServers":setup.mcp_servers});
-        let (session_id, result) = if let Some(association) = setup.existing {
-            let method = if caps["sessionCapabilities"]["resume"].is_object() {
+        if session["additionalDirectories"].is_object() {
+            params["additionalDirectories"] = json!(setup.additional_directories);
+        } else if !setup.additional_directories.is_empty() {
+            return Err(AcpError::Unsupported);
+        }
+        if let Some(text) = setup.system_prompt_append {
+            if !session["systemPrompt"].is_object() {
+                return Err(AcpError::Unsupported);
+            }
+            params["systemPrompt"] = json!({
+                "mode": "append", "content": [{"type": "text", "text": text}]
+            });
+        }
+        let (session_id, result, forked) = if let Some(association) = setup.existing {
+            let method = if session["resume"].is_object() {
                 "session/resume"
             } else if caps["loadSession"] == true {
                 "session/load"
@@ -301,21 +367,49 @@ impl Client {
             };
             params["sessionId"] = json!(association.session_id);
             let result = self.request(method, params).await?;
-            (association.session_id, result)
+            (association.session_id, result, false)
         } else {
-            let result = self.request("session/new", params).await?;
-            let id = result["sessionId"]
-                .as_str()
-                .filter(|id| valid_id(id))
-                .ok_or(AcpError::Protocol)?
-                .to_owned();
-            (id, result)
+            self.create_session(params, setup.fork.as_ref(), &session["fork"])
+                .await?
         };
         self.settings.setup(&result)?;
+        if forked {
+            self.fork_outcome = ForkOutcome::Forked;
+        }
         Ok(Association {
             key: setup.key,
             session_id,
         })
+    }
+
+    async fn create_session(
+        &mut self,
+        mut params: Value,
+        fork: Option<&SessionFork>,
+        advertised_fork: &Value,
+    ) -> Result<(String, Value, bool), AcpError> {
+        let method = match fork {
+            Some(fork) if advertised_fork.is_object() => {
+                params["sessionId"] = json!(fork.source_session_id);
+                "session/fork"
+            }
+            Some(_) if !advertised_fork.is_null() => return Err(AcpError::Protocol),
+            Some(fork) if !fork.fallback_to_new => return Err(AcpError::Unsupported),
+            _ => "session/new",
+        };
+        let forking = method == "session/fork";
+        let result = self.request(method, params).await;
+        if forking && matches!(result, Err(AcpError::Refused(_))) {
+            self.fork_outcome = ForkOutcome::Refused;
+        }
+        let result = result?;
+        let source = fork.map(|fork| fork.source_session_id.as_str());
+        let id = result["sessionId"]
+            .as_str()
+            .filter(|id| valid_id(id) && source != Some(*id))
+            .ok_or(AcpError::Protocol)?
+            .to_owned();
+        Ok((id, result, forking))
     }
 
     /// Close an idle session only when the method was negotiated.
@@ -390,6 +484,8 @@ impl Client {
                         .write(error(peer_id, -32601, "callback unavailable during setup"))
                         .await?;
                 } else if frame["method"] == "session/update"
+                    // Fork's request ID names the source, not the new association.
+                    && method != "session/fork"
                     && expected_session
                         .as_deref()
                         .is_some_and(|id| frame["params"]["sessionId"].as_str() == Some(id))
@@ -405,6 +501,27 @@ impl Client {
             }
         }
     }
+}
+
+fn parse_auth_methods(value: &Value) -> Result<Vec<AuthMethod>, AcpError> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    value
+        .as_array()
+        .ok_or(AcpError::Protocol)?
+        .iter()
+        .map(|offer| {
+            if !offer.is_object() {
+                return Err(AcpError::Protocol);
+            }
+            let method = AuthMethod::deserialize(offer).map_err(|_| AcpError::Protocol)?;
+            if !valid_id(&method.id) {
+                return Err(AcpError::Protocol);
+            }
+            Ok(method)
+        })
+        .collect()
 }
 
 fn valid_id(id: &str) -> bool {
