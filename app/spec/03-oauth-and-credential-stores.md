@@ -18,6 +18,16 @@ A subscription provider declares optional ordered account IDs, `strategy` (`orde
 
 A Run binds the selected route and eligible fallback routes. A static API provider uses its configured provider ID as the account identity, even when several configurations share a gateway endpoint. The SDK can switch accounts only on eligible pre-dispatch failures. A 429 applies cooldown; a 401 marks the account reauth-required. When a healthy fallback answers, it can become the sticky account. Runs and catalog requests share the account's SDK subscription and refresh operation. `/api/v1/models/probe` and `/api/v1/models/discover` use bounded SDK API-key calls or a supported subscription catalog; they do not try a different credential to emulate an unsupported catalog.
 
+A Native model preset can select a named `subscription_group`. Codex and Grok groups contain 1–256 distinct accounts with weights from 1 to 1000. `ordered` preserves preference order; `weighted` selects a stable weighted order for the model and current login revisions. Included or unknown quota takes precedence over accounts that require credits. `allow_credits` defaults to `false`; `cooldown_seconds` defaults to 60. There is no implicit fallback outside the chosen group. Before dispatch, the daemon rechecks account health, selection, cooldown, and known included quota. SDK fallback can change routes only before dispatch is proven; it cannot replay an uncertain provider call.
+
+## Live quotas
+
+`GET /auth/quotas` returns cached summaries and offers a refresh. `POST /auth/quotas/refresh` requests refresh subject to the ten-second debounce. The daemon shares in-flight work and bounds refresh concurrency. Codex and Copilot use their SDK quota endpoints. The Copilot cache has a ten-minute refresh interval. For an Antigravity ACP preset, the daemon invokes the resolved executable with `--log-file <null-device> usage --json`, a 15-second timeout and a 256 KiB output limit; its cache interval is three minutes. Antigravity does not use Google OAuth. A transient failure preserves the last successful observation as stale. Logout and a credential proven invalid remove its quota from selection and display.
+
+## Copilot CLI binding
+
+The Owner may select an App-managed Copilot account or an account from the shared Copilot CLI file. The daemon reads `$COPILOT_HOME/config.json` or `~/.copilot/config.json` only when the adjacent `settings.json` explicitly enables `storeTokenPlaintext`. The selected GitHub identity and its grant are re-read for access-only SDK binding; the daemon does not copy the token. Unbind changes the App selection only. Signing out of the shared file requires confirmation and the file revision, then removes the selected user's token fields. App logout never silently changes the file.
+
 ## Provider binding contract
 
 - **Codex:** device code or loopback, with explicit one-time adoption of a local account. Preserve the ID token, model affinity and account groups; keep turn state Run-local.

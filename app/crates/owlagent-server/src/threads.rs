@@ -62,7 +62,8 @@ pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_v
     default_model_id, environment_profile_id, browser_bindings_json,
     touched_at, latest_input_excerpt, latest_reply_excerpt, agent_runtime, mcp_servers_json,
     acp_options_json, role, coordinator_thread_id, auto_followup, history_revision,
-    (SELECT count(*) FROM thread_mailbox WHERE to_thread_id=threads.thread_id AND delivered_at IS NULL),
+    (SELECT count(*) FROM thread_mailbox WHERE to_thread_id=threads.thread_id AND delivered_at IS NULL
+        AND (recipient_lineage_id IS NULL OR recipient_lineage_id=threads.lineage_id)),
     (SELECT CASE WHEN r.status IN ('failed','cancelled') AND r.dispatched=0 AND r.input_json IS NOT NULL
            AND r.ended_at IS NOT NULL AND r.purpose='chat' AND r.segment_index=0
            AND threads.kind='root' AND threads.archived=0 AND r.history_revision=threads.history_revision
@@ -201,7 +202,7 @@ pub(crate) fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
 
 pub(crate) fn sample_visible(c: &Connection, id: &str) -> Result<ThreadRow> {
     c.prepare_cached(&format!(
-        "{SELECT} WHERE thread_id=? AND kind IN ('root','async_child')"
+        "{SELECT} WHERE thread_id=? AND kind IN ('root','async_child') AND memory_scope IS NULL"
     ))?
     .query_row([id], sample_row)
     .optional()?
@@ -209,10 +210,12 @@ pub(crate) fn sample_visible(c: &Connection, id: &str) -> Result<ThreadRow> {
 }
 
 pub fn find(c: &Connection, id: &str) -> Result<Thread> {
-    c.prepare_cached(&format!("{SELECT} WHERE thread_id=?"))?
-        .query_row([id], row)
-        .optional()?
-        .ok_or_else(|| fail(Code::NOT_FOUND))
+    c.prepare_cached(&format!(
+        "{SELECT} WHERE thread_id=? AND memory_scope IS NULL"
+    ))?
+    .query_row([id], row)
+    .optional()?
+    .ok_or_else(|| fail(Code::NOT_FOUND))
 }
 
 pub(crate) fn find_visible(c: &Connection, id: &str) -> Result<Thread> {
@@ -235,7 +238,7 @@ pub fn idle(c: &Connection, id: &str) -> Result<()> {
 pub(crate) fn require_root(db: &Connection, id: &str) -> Result<()> {
     require(
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND kind='root')",
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND kind='root' AND memory_scope IS NULL)",
             [id],
             |row| row.get(0),
         )?,
@@ -314,7 +317,7 @@ pub(crate) fn list_sql(order: &str, archive_filter: &str, cursor: bool) -> Strin
     } else {
         String::new()
     };
-    format!("{SELECT} WHERE threads.kind='root' {archive_filter} AND (?1 IS NULL OR project_id=?1)
+    format!("{SELECT} WHERE threads.kind='root' AND memory_scope IS NULL {archive_filter} AND (?1 IS NULL OR project_id=?1)
         AND (?2 IS NULL OR instr(lower(coalesce(title, '')||' '||coalesce(latest_input_excerpt, '')), lower(?2))>0)
         {seek} ORDER BY {order} DESC, threads.thread_id DESC LIMIT ?3")
 }
@@ -341,7 +344,7 @@ async fn list(
                 if let Some(before) = filter.before {
                     let time = db
                         .prepare_cached(&format!(
-                            "SELECT {order} FROM threads WHERE thread_id=? AND kind='root'"
+                            "SELECT {order} FROM threads WHERE thread_id=? AND kind='root' AND memory_scope IS NULL"
                         ))?
                         .query_row([&before], |r| r.get::<_, String>(0))
                         .optional()?;
@@ -374,7 +377,7 @@ async fn lookup(
         app.db
             .read(move |c| {
                 let mut q = c.prepare_cached(&format!(
-                    "{SELECT} WHERE thread_id=? AND kind IN ('root','async_child')"
+                    "{SELECT} WHERE thread_id=? AND kind IN ('root','async_child') AND memory_scope IS NULL"
                 ))?;
                 Ok(input
                     .thread_ids
@@ -1031,6 +1034,7 @@ async fn clear(
                  WHERE thread_id=?",
                 params![new_id("lineage"), now()?, id],
             )?;
+            crate::thread_bus::discard_stale_mail(tx, &id)?;
             let prediction = crate::drafts::clear_prediction(tx, format!("thread:{id}"))?;
             let generation = tx.query_row("SELECT prediction_generation FROM threads WHERE thread_id=?",[&id],|r|r.get(0))?;
             Ok((find(tx, &id)?,generation,prediction))

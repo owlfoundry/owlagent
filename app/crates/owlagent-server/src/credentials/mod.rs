@@ -1,5 +1,6 @@
 //! Only SDK subscriptions cross this boundary. Each clone shares the SDK's
 //! single rotation owner with all model adapters and account discovery calls.
+mod copilot_file;
 mod import;
 pub(crate) mod login;
 mod metadata;
@@ -19,7 +20,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode as Code,
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use owlagent::{
     ModelBinding, ModelProfile, ThreadId,
@@ -48,8 +49,10 @@ use owlagent_protocol::{
     Account as PublicAccount, AccountOrigin, AccountPatch, Accounts, KeyInput, ModelRequest,
     SubscriptionKind,
 };
-pub(crate) use pool::unavailable_model;
+pub(crate) use pool::{ModelCandidate, unavailable_model};
 use pool::{PoolScheduler, PoolScope};
+mod quotas;
+pub(crate) use quotas::hydrate as hydrate_quotas;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -72,6 +75,17 @@ fn invalid() -> anyhow::Error {
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/auth/accounts", get(accounts))
+        .route("/auth/quotas", get(quotas::list))
+        .route("/auth/quotas/refresh", post(quotas::force))
+        .route("/auth/accounts/copilot/sources", get(copilot_file::list))
+        .route(
+            "/auth/accounts/copilot/selection",
+            put(copilot_file::select).delete(copilot_file::unbind),
+        )
+        .route(
+            "/auth/accounts/copilot/sign-out-shared-file",
+            post(copilot_file::sign_out),
+        )
         .route("/auth/accounts/{account_id}", patch(patch_account))
         .route(
             "/auth/keys/{key}",
@@ -118,6 +132,40 @@ enum IndexEntry {
     Legacy(String),
     Current(AccountMeta),
 }
+
+fn group_provider(group: crate::config::GroupProvider) -> SubscriptionKind {
+    use crate::config::GroupProvider;
+    match group {
+        GroupProvider::Codex => SubscriptionKind::Codex,
+        GroupProvider::Grok => SubscriptionKind::Grok,
+    }
+}
+
+pub(crate) fn validate_groups(data: &FsPath, root: &RootConfig) -> Result<()> {
+    if root.subscription_groups.is_empty() {
+        return Ok(());
+    }
+    let path = data.join("auth/oauth_accounts.json");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let index: Index<IndexEntry> = store::read(&path)?;
+    for (id, group) in &root.subscription_groups {
+        for member in &group.accounts {
+            let provider = match index.accounts.get(&member.account) {
+                Some(IndexEntry::Current(meta)) => Some(meta.provider),
+                Some(IndexEntry::Legacy(kind)) => SubscriptionKind::from_name(kind),
+                None => None,
+            };
+            ensure!(
+                provider.is_none_or(|provider| provider == group_provider(group.provider)),
+                "subscription group {id}: account {} belongs to a different provider",
+                member.account,
+            );
+        }
+    }
+    Ok(())
+}
 struct StateFiles {
     index: Index,
     keys: Keys,
@@ -128,6 +176,8 @@ pub struct CredentialRegistry {
     files: Mutex<StateFiles>,
     client: OAuthClient,
     scheduler: Arc<PoolScheduler>,
+    quota_refresh: quotas::Refreshes,
+    copilot_binding: Mutex<copilot_file::Binding>,
     sessions: Mutex<BTreeMap<String, login::Session>>,
     pub(crate) accounts_changed: watch::Sender<()>,
     #[cfg(test)]
@@ -238,6 +288,11 @@ impl CredentialRegistry {
         if changed {
             store::write(&path, &index)?;
         }
+        let copilot_binding = copilot_file::Binding::open(&root, &client)?;
+        if let Some((external, _)) = copilot_binding.external() {
+            scheduler.reset(&external);
+        }
+        scheduler.select_copilot(copilot_binding.mode());
         Ok(Self {
             root,
             files: Mutex::new(StateFiles {
@@ -247,6 +302,8 @@ impl CredentialRegistry {
             }),
             client,
             scheduler,
+            quota_refresh: quotas::Refreshes::default(),
+            copilot_binding: Mutex::new(copilot_binding),
             sessions: Mutex::default(),
             accounts_changed: watch::Sender::new(()),
             #[cfg(test)]
@@ -366,6 +423,7 @@ impl CredentialRegistry {
         )?;
         store::write(&self.root.join("oauth_accounts.json"), &index)?;
         files.index = index;
+        self.scheduler.enabled(id, false);
         self.accounts_changed.send_replace(());
         let (account, _) = files.accounts.remove(id).context("account")?;
         account.logout()
@@ -378,6 +436,32 @@ impl CredentialRegistry {
         pool: &SubscriptionPoolConfig,
         thread: Option<&ThreadId>,
     ) -> Vec<(AccountMeta, Subscription)> {
+        let selected = if kind == COPILOT {
+            let binding = self.copilot_binding.lock().unwrap();
+            match binding.mode() {
+                copilot_file::BindingMode::Selected(selection)
+                    if selection.source == owlagent_protocol::CopilotSource::CopilotCliFile =>
+                {
+                    return binding
+                        .external()
+                        .filter(|(meta, _)| {
+                            self.scheduler
+                                .health(meta, time::OffsetDateTime::now_utc())
+                                .0
+                                == owlagent_protocol::AccountHealth::Healthy
+                        })
+                        .into_iter()
+                        .collect();
+                }
+                copilot_file::BindingMode::Selected(selection) => {
+                    Some(selection.account_id.clone())
+                }
+                copilot_file::BindingMode::Unbound => return Vec::new(),
+                copilot_file::BindingMode::Legacy => None,
+            }
+        } else {
+            None
+        };
         let f = self.files.lock().unwrap();
         let eligible = |a: &&AccountMeta| {
             a.provider.storage_kind() == kind
@@ -385,7 +469,14 @@ impl CredentialRegistry {
                     .get(&a.account_id)
                     .is_some_and(|(a, _)| a.status() != "retired")
         };
-        let candidates = if pool.accounts.is_empty() {
+        let candidates = if let Some(id) = &selected {
+            f.index
+                .accounts
+                .get(id)
+                .into_iter()
+                .filter(eligible)
+                .collect()
+        } else if pool.accounts.is_empty() {
             let mut all: Vec<_> = f.index.accounts.values().filter(eligible).collect();
             all.sort_by_key(|a| (&a.registered_at, &a.account_id));
             all
@@ -406,6 +497,36 @@ impl CredentialRegistry {
             )
             .into_iter()
             .map(|a| (a.clone(), f.accounts[&a.account_id].1.clone()))
+            .collect()
+    }
+
+    fn grouped_subscriptions(
+        &self,
+        id: &str,
+        model: &str,
+        group: &crate::config::SubscriptionGroup,
+    ) -> Vec<(AccountMeta, Subscription)> {
+        let files = self.files.lock().unwrap();
+        let provider = group_provider(group.provider);
+        let candidates = group
+            .accounts
+            .iter()
+            .filter_map(|member| {
+                let meta = files.index.accounts.get(&member.account)?;
+                let (account, _) = files.accounts.get(&member.account)?;
+                let status = account.status();
+                // Orphaned reservations were fenced at registry startup. An active
+                // Grok flight shares the same SDK subscription while it rotates.
+                (meta.provider == provider
+                    && (status == "current"
+                        || (provider == SubscriptionKind::Grok && status == "reserved")))
+                    .then_some((meta, member.weight))
+            })
+            .collect();
+        self.scheduler
+            .group(id, model, group, candidates)
+            .into_iter()
+            .map(|meta| (meta.clone(), files.accounts[&meta.account_id].1.clone()))
             .collect()
     }
 
@@ -461,10 +582,11 @@ impl CredentialRegistry {
             meta.enabled = enabled;
         }
         meta.updated_at = crate::now()?;
-        let result = self.account_view(meta);
+        let meta = meta.clone();
         store::write(&self.root.join("oauth_accounts.json"), &index)?;
         files.index = index;
-        Ok(result)
+        self.scheduler.enabled(id, meta.enabled);
+        Ok(self.account_view(&meta))
     }
 
     pub fn secret(&self, reference: &SecretRef) -> Result<String> {
@@ -509,6 +631,23 @@ impl CredentialRegistry {
                 .map(|account| account.subject.clone())
         })
     }
+    pub(crate) fn model_ready(
+        &self,
+        root: &RootConfig,
+        id: &str,
+        model: &str,
+        preset: Option<&ModelPreset>,
+    ) -> bool {
+        if let Some(group_id) = preset.and_then(|preset| preset.subscription_group.as_deref()) {
+            return root.subscription_groups.get(group_id).is_some_and(|group| {
+                !self
+                    .grouped_subscriptions(group_id, model, group)
+                    .is_empty()
+            });
+        }
+        self.provider_ready(id, &root.providers[id])
+    }
+
     pub fn provider_ready(&self, id: &str, config: &ProviderConfig) -> bool {
         if let Some((kind, pool_config)) = pool(config) {
             return self.subscription(id, kind, pool_config).is_ok();
@@ -532,24 +671,56 @@ impl CredentialRegistry {
         spec: &str,
         thread: &ThreadId,
     ) -> Result<Vec<ModelBinding<'static>>> {
+        self.model_candidates(root, spec, thread).map(|candidates| {
+            candidates
+                .into_iter()
+                .map(|candidate| candidate.binding)
+                .collect()
+        })
+    }
+
+    pub(crate) fn model_candidates(
+        &self,
+        root: &RootConfig,
+        spec: &str,
+        thread: &ThreadId,
+    ) -> Result<Vec<pool::ModelCandidate>> {
         #[cfg(test)]
         if let Some(f) = self.fixture.lock().unwrap().clone() {
-            return Ok(vec![ModelBinding::new(
-                f,
-                owlagent::model::EgressPolicy::LocalOnly,
-            )]);
+            return Ok(vec![
+                ModelBinding::new(f, owlagent::model::EgressPolicy::LocalOnly).into(),
+            ]);
         }
         let (id, name, preset) = root.route(spec).map_err(|_| invalid())?;
         let config = &root.providers[id];
         let limits = TransportLimits::default();
         if let Some((kind, pool)) = pool(config) {
-            let candidates = self.subscriptions(id, kind, pool, Some(thread));
+            let group = preset
+                .and_then(|preset| preset.subscription_group.as_deref())
+                .map(|name| {
+                    root.subscription_groups
+                        .get(name)
+                        .map(|group| (name, group))
+                        .ok_or_else(invalid)
+                })
+                .transpose()?;
+            let candidates = if let Some((group_id, group)) = group {
+                self.grouped_subscriptions(group_id, name, group)
+            } else {
+                self.subscriptions(id, kind, pool, Some(thread))
+            };
             require(!candidates.is_empty(), Code::SERVICE_UNAVAILABLE)?;
             let scope = PoolScope {
                 provider: id.into(),
                 thread: thread.clone(),
-                strategy: pool.strategy,
-                cooldown_seconds: pool.cooldown_seconds,
+                strategy: if group.is_some() {
+                    crate::config::PoolStrategy::Ordered
+                } else {
+                    pool.strategy
+                },
+                cooldown_seconds: group
+                    .map_or(pool.cooldown_seconds, |(_, group)| group.cooldown_seconds),
+                group_credits: group.map(|(_, group)| group.allow_credits),
             };
             return candidates
                 .into_iter()
@@ -577,13 +748,13 @@ impl CredentialRegistry {
                     }
                     .map_err(|_| invalid())?;
                     self.scheduler
-                        .bind(&binding, scope.clone(), account, preset)
+                        .candidate(&binding, scope.clone(), account, preset)
                 })
                 .collect();
         }
         let (provider, config) = api_provider(config).ok_or_else(invalid)?;
         self.static_model(id, provider, config, preset, name, root.auto_prompt_cache)
-            .map(|binding| vec![binding])
+            .map(|binding| vec![binding.into()])
     }
     fn static_model(
         &self,
@@ -981,6 +1152,7 @@ async fn logout(
     })
     .await
     .context("logout")??;
+    quotas::forget(&app, changed.clone()).await?;
     app.hub.invalidate("account", &changed);
     Ok(Code::NO_CONTENT)
 }
@@ -1045,6 +1217,97 @@ mod tests {
     use super::*;
     use owlagent_protocol::AccountHealth;
     use time::OffsetDateTime;
+
+    #[tokio::test]
+    async fn grok_group_shares_active_reservations_but_rejects_restart_orphans() -> Result<()> {
+        use owlagent::model::oauth::{AtomicRecord, AtomicStore, Reservation, Version};
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir()?;
+        let registry = CredentialRegistry::open(dir.path())?;
+        let now = SystemTime::now();
+        let set = grok::GrokCredentials {
+            account_id: "grok-fixture".into(),
+            issuer: "https://auth.x.ai".into(),
+            client_id: "fixture-client".into(),
+            create_time: now,
+            expires_at: now + Duration::from_secs(3600),
+            access_token: "fixture-access".into(),
+            refresh_token: Some("fixture-refresh".into()),
+        }
+        .into_set("fixture".into(), 1)?;
+        let meta = registry.install(
+            SubscriptionKind::Grok,
+            &set,
+            None,
+            None,
+            AccountOrigin::Native,
+        )?;
+        let group = crate::config::SubscriptionGroup {
+            name: None,
+            provider: crate::config::GroupProvider::Grok,
+            strategy: crate::config::GroupStrategy::Ordered,
+            allow_credits: false,
+            cooldown_seconds: 60,
+            accounts: vec![crate::config::WeightedAccount {
+                account: meta.account_id.clone(),
+                weight: 1,
+            }],
+        };
+        let account = registry.files.lock().unwrap().accounts[&meta.account_id]
+            .0
+            .clone();
+        let scope = account.scope();
+        let AtomicRecord::Current { revision, .. } = account.read(&scope).await.unwrap() else {
+            panic!("current account");
+        };
+        assert!(
+            account
+                .reserve(
+                    Version {
+                        generation: 1,
+                        revision
+                    },
+                    &Reservation {
+                        scope,
+                        generation: 1,
+                        operation: Uuid::new_v4(),
+                        reserved_revision: Uuid::new_v4(),
+                    }
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            registry
+                .grouped_subscriptions("single", "grok-fixture", &group)
+                .len(),
+            1
+        );
+        let mut root = RootConfig::default();
+        root.subscription_groups
+            .insert("single".into(), group.clone());
+        validate_groups(dir.path(), &root)?;
+        root.subscription_groups.get_mut("single").unwrap().provider =
+            crate::config::GroupProvider::Codex;
+        assert!(
+            validate_groups(dir.path(), &root)
+                .unwrap_err()
+                .to_string()
+                .contains("different provider")
+        );
+        root.subscription_groups.get_mut("single").unwrap().accounts[0].account =
+            "logged-out".into();
+        validate_groups(dir.path(), &root)?;
+        drop(account);
+        drop(registry);
+        let reopened = CredentialRegistry::open(dir.path())?;
+        assert!(
+            reopened
+                .grouped_subscriptions("single", "grok-fixture", &group)
+                .is_empty()
+        );
+        Ok(())
+    }
 
     #[test]
     fn logout_and_login_do_not_reuse_a_live_health_revision() {

@@ -1,7 +1,6 @@
 //! Native Run resources owned by the Daemon rather than by the SDK definition.
 use crate::{
     config::{AgentConfig, CapabilitiesConfig, Mem0BackendConfig, ModelPreset, ResolvedConfig},
-    files,
     http::{Shared, fail},
 };
 use anyhow::Result;
@@ -21,51 +20,54 @@ use owlagent::{
         },
     },
     model::{InstructionStability, PromptCacheRetention},
-    storage::{
-        memory::{
-            file::DEFAULT_WRITE_BYTES,
-            mem0::{Mem0Backend, Mem0RecordStore},
-        },
-        reference::LocalDirFileStore,
-    },
+    storage::memory::mem0::{Mem0Backend, Mem0RecordStore},
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::sync::Arc;
+
+pub(crate) fn memory_enabled(root: &crate::config::RootConfig, agent: &AgentConfig) -> bool {
+    root.memory.enabled
+        && root.capabilities.file_memory
+        && agent
+            .capabilities
+            .as_ref()
+            .and_then(|a| a.file_memory)
+            .unwrap_or(true)
+}
 
 pub async fn file_memory(
-    root: &Path,
+    app: &crate::http::Shared,
     project: Option<&str>,
-    global: &CapabilitiesConfig,
+    root: &crate::config::RootConfig,
     agent: &AgentConfig,
+    bot: bool,
 ) -> Result<Option<FileMemoryMounts>> {
-    if !agent
-        .capabilities
-        .as_ref()
-        .and_then(|a| a.file_memory)
-        .unwrap_or(global.file_memory)
-    {
+    use crate::memory::Scope;
+    if !memory_enabled(root, agent) {
         return Ok(None);
     }
-    let memory = root.join("memory");
-    let mut mounts = vec![memory_mount("global", "global", memory.join("global")).await?];
-    if let Some(project) = project {
-        let scope = format!("project/{project}");
-        mounts.push(memory_mount("project", &scope, memory.join("projects").join(project)).await?);
-    }
+    let mounts = if bot {
+        vec![memory_mount(app, "bot", &Scope::Bot).await?]
+    } else {
+        let mut mounts = vec![memory_mount(app, "global", &Scope::Global).await?];
+        if let Some(project) = project {
+            mounts.push(memory_mount(app, "project", &Scope::Project(project.into())).await?);
+        }
+        mounts
+    };
     Ok(Some(FileMemoryMounts(mounts)))
 }
 
-async fn memory_mount(name: &str, scope: &str, path: PathBuf) -> Result<FileMemoryMount> {
-    files::private_dir(&path)?;
-    let store = LocalDirFileStore::open(path, scope, DEFAULT_WRITE_BYTES).await?;
+pub(crate) async fn memory_mount(
+    app: &crate::http::Shared,
+    name: &str,
+    scope: &crate::memory::Scope,
+) -> Result<FileMemoryMount> {
     Ok(FileMemoryMount {
         name: name.into(),
-        cursor_key: scope.into(),
+        cursor_key: scope.store_key(),
         access: MemoryAccess::ReadWrite,
         always_load: vec!["MEMORY.md".into()],
-        store: Arc::new(store),
+        store: crate::memory::Store::open(app, scope).await?,
     })
 }
 

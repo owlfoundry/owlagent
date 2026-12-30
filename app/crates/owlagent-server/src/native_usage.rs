@@ -1,5 +1,9 @@
 //! Durable model admission, settlement, and replayable usage acknowledgements.
-use crate::{checkpoint, db::Db};
+use crate::{
+    checkpoint,
+    db::Db,
+    usage_ledger::{Attribution, Fact},
+};
 use owlagent::{
     BoxFuture, RunId,
     core::{ErrorKind, ModelCallId, ModelUsageRecord, SafeFailure, UsageScope},
@@ -27,7 +31,6 @@ impl GenerationAdmission for Admission {
     ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
         Box::pin(async move {
             if self.cancel.is_cancelled()
-                || request.binding.run != self.writer
                 || request.limits.capacity_exhausted
                 || request.limits.usage_exhausted
             {
@@ -38,6 +41,7 @@ impl GenerationAdmission for Admission {
             let evidence = serde_json::to_string(&request.binding).map_err(|_| failure())?;
             let call_key = call.as_str().to_owned();
             let run = self.writer.as_str().to_owned();
+            let requested_run = request.binding.run.as_str().to_owned();
             let cancel = self.cancel.clone();
             // Root requests have no app-level spend reservation. An SDK async
             // budget finalizer would turn an ordinary preempt into pending budget
@@ -46,6 +50,10 @@ impl GenerationAdmission for Admission {
             let state = if holds_budget { "held" } else { "admitted" };
             let inserted = self.db.write(move |t| {
                 if cancel.is_cancelled() { return Ok(0); }
+                if requested_run != run && !t.query_row("SELECT EXISTS(SELECT 1 FROM inline_subagent_claims
+                    WHERE inline_run_id=?1 AND parent_run_id=?2)", params![requested_run, run], |row| row.get::<_, bool>(0))? {
+                    return Ok(0);
+                }
                 t.execute("UPDATE runs SET dispatched=1 WHERE run_id=? AND ended_at IS NULL AND dispatched=0", [&run])?;
                 Ok(t.execute("INSERT INTO generation_admissions(call_id,run_id,binding_json,state) SELECT ?1,run_id,?3,?4 FROM runs WHERE run_id=?2 AND ended_at IS NULL", params![call_key, run, evidence, state])?)
             }).await.map_err(|_| failure())?;
@@ -143,14 +151,26 @@ impl UsageDeltaReporter for UsageReporter {
                 let end = ack.scope.sequence;
                 let start = ack.after_sequence;
                 let writer = ack.writer.as_str();
-                if let Some((previous_writer, previous_digest)) = t.query_row("SELECT writer_run,digest FROM usage_delta_receipts WHERE usage_id=?1 AND after_sequence=?2 AND through_sequence=?3", params![usage, start, end], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).optional()? {
+                if let Some((previous_writer, previous_digest)) = t.query_row("SELECT reported_writer,digest FROM usage_delta_receipts WHERE usage_id=?1 AND after_sequence=?2 AND through_sequence=?3", params![usage, start, end], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).optional()? {
                     anyhow::ensure!(previous_writer == writer && previous_digest == digest, "conflicting usage replay");
                     return Ok(());
                 }
                 let overlaps: bool = t.query_row("SELECT EXISTS(SELECT 1 FROM usage_delta_receipts WHERE usage_id=?1 AND after_sequence < ?3 AND through_sequence > ?2)", params![usage, start, end], |r| r.get(0))?;
                 anyhow::ensure!(!overlaps, "overlapping usage delta interval");
-                t.execute("INSERT INTO usage_delta_receipts(usage_id,after_sequence,through_sequence,writer_run,digest,records_json) VALUES (?1,?2,?3,?4,?5,?6)", params![usage, start, end, writer, digest, payload])?;
+                let inline: Option<String> = t.query_row("SELECT parent_run_id FROM inline_subagent_claims WHERE inline_run_id=?", [writer], |r| r.get(0)).optional()?.flatten();
+                let owner = inline.as_deref().unwrap_or(writer);
+                t.execute("INSERT INTO usage_delta_receipts(usage_id,after_sequence,through_sequence,writer_run,reported_writer,digest,records_json) VALUES (?,?,?,?,?,?,?)", params![usage, start, end, owner, writer, digest, payload])?;
+                let mut attribution = Attribution::run(t, owner, inline.is_some())?;
                 for record in &changed {
+                    anyhow::ensure!(record.key.usage_id == ack.scope.usage_id, "usage fact outside receipt scope");
+                    let kind = attribution.kind;
+                    if record.source == owlagent::core::ModelUsageSource::Compaction {
+                        attribution.kind = "compaction";
+                    }
+                    Fact { writer, provider: &record.provider, model: &record.model,
+                        revision: record.revision, counts: record.usage.counts }
+                        .publish_quote(t, &attribution, &record.key, &record.valuation)?;
+                    attribution.kind = kind;
                     t.execute("UPDATE generation_admissions SET state='settled' WHERE call_id=?1 AND state='admitted'", [record.call_id.as_str()])?;
                 }
                 Ok(())
@@ -164,7 +184,7 @@ impl UsageDeltaReporter for UsageReporter {
             // The writer is the barrier: a dropped report with a queued write either
             // commits or rolls back before this lookup can say evidence is absent.
             self.0.write(move |t| {
-                let writer: Option<String> = t.query_row("SELECT writer_run FROM usage_delta_receipts WHERE usage_id=?1 AND after_sequence=?2 AND through_sequence=?3", params![offer.scope.usage_id.as_str(), offer.after_sequence, offer.scope.sequence], |row| row.get(0)).optional()?;
+                let writer: Option<String> = t.query_row("SELECT reported_writer FROM usage_delta_receipts WHERE usage_id=?1 AND after_sequence=?2 AND through_sequence=?3", params![offer.scope.usage_id.as_str(), offer.after_sequence, offer.scope.sequence], |row| row.get(0)).optional()?;
                 if let Some(writer) = writer {
                     anyhow::ensure!(writer == offer.writer.as_str(), "usage receipt writer mismatch");
                     return Ok(Some(offer));

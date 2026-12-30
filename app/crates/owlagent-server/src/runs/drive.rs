@@ -378,13 +378,16 @@ async fn settle(
                 }
                 let maintenance: bool = tx.query_row("SELECT purpose='manual_compact' FROM runs WHERE run_id=?", [&run], |r| r.get(0))?;
                 let prediction = if maintenance && status == "completed" {
-                    tx.execute("UPDATE acp_sessions SET context_json=NULL WHERE thread_id=?", [&id])?;
+                    tx.execute("UPDATE acp_sessions SET context_json=NULL,memory_state_json='{}' WHERE thread_id=?", [&id])?;
                     crate::drafts::clear_prediction(tx, format!("thread:{id}"))?
                 } else { None };
                 if !maintenance { goal::settle(tx, &id, &run, status, marker)?; }
                 let deferred = matches!(status, "failed" | "cancelled")
                     && thread_bus::release_before_dispatch(tx, Some(&run))? != 0;
-                let coordinator = if waiting || maintenance { None } else { thread_bus::worker_settled(tx, &id, &run, status, &timestamp)? };
+                let coordinator = if waiting || maintenance { None } else {
+                    thread_bus::worker_settled(tx, &id, &run, status, &timestamp)?
+                        .or(subagents::terminal_message(tx,&id,&run,status,reply.as_deref())?)
+                };
                 let excerpt = reply.as_deref().filter(|text| !text.trim().is_empty() && text.trim() != "[FINISH_SILENTLY]")
                     .map(|text| text.chars().take(240).collect::<String>());
                 let completed = status == "completed" && excerpt.is_some() && tx.execute(

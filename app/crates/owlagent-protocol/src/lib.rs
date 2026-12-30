@@ -5,23 +5,35 @@ use utoipa::{OpenApi, ToSchema};
 
 mod acp;
 mod collaboration;
+mod content;
+pub use content::*;
+mod copilot_sources;
+pub use copilot_sources::*;
 pub mod draft;
 mod mcp;
+mod memory;
+pub use memory::*;
 mod model_controls;
+mod quotas;
 mod requests;
+pub use quotas::*;
 mod responses;
 mod share_openapi;
 pub mod sharing;
+mod subagents;
 pub use acp::*;
 pub use collaboration::*;
 pub use mcp::*;
 pub use model_controls::*;
 pub use requests::*;
 pub use responses::*;
+pub use subagents::*;
 mod update;
 pub mod worker;
 pub use update::*;
-pub const VERSION: u32 = 4;
+mod usage;
+pub use usage::*;
+pub const VERSION: u32 = 5;
 /// Reserve an exact Run ID before sending a state-changing request.
 pub const RUN_RESERVATION_HEADER: &str = "x-owlagent-run-id";
 
@@ -583,10 +595,30 @@ fn respond() {}
 #[utoipa::path(
     get,
     path = "/api/v1/threads/{id}/subagents",
-    params(("id" = String, Path)),
-    responses((status = 200, body = [String]), (status = 404))
+    params(("id" = String, Path), ("cursor" = Option<String>, Query), ("limit" = Option<usize>, Query)),
+    responses((status = 200, body = SubagentPage), (status = 404))
 )]
 fn subagents() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/subagents/import/preview", request_body = ImportSubagents,
+    responses((status = 200, body = SubagentImportPreview),(status=403),(status=422)))]
+fn preview_subagent_import() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/subagents/import/apply", request_body = ApplySubagentImport,
+    responses((status = 200, body = SubagentImportPreview),(status=403),(status=409),(status=422)))]
+fn apply_subagent_import() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/content-plugins",
+    responses((status = 200, body = [ContentPlugin]),(status=403)))]
+fn content_plugins() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/content-plugins/install", request_body = InstallContentPlugin,
+    responses((status = 201, body = ContentPlugin),(status=403),(status=409),(status=422),(status=502),(status=504)))]
+fn install_content_plugin() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(delete, path = "/api/v1/content-plugins/{id}", params(("id"=String,Path)),
+    responses((status = 204),(status=403),(status=404),(status=409)))]
+fn remove_content_plugin() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     get,
@@ -599,9 +631,32 @@ fn work() {}
 #[utoipa::path(
     get,
     path = "/api/v1/usage",
-    responses((status = 200, body = [Value]))
+    params(("days" = Option<u16>, Query, description = "UTC calendar days: 7, 30 (default), or 90"),
+        ("project_id" = Option<String>, Query)),
+    responses((status = 200, body = UsageLedger), (status = 422))
 )]
-fn usage() {}
+fn usage_ledger() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/usage/recent", responses((status = 200, body = [Value])))]
+fn recent_usage() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/memory/scopes", responses((status = 200, body = [MemoryScope]), (status = 403)))]
+fn memory_scopes() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/memory/{scope}/files", params(("scope" = String, Path), ("path" = Option<String>, Query)), responses((status = 200, body = [MemoryFile]), (status = 403)))]
+fn memory_files() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(put, path = "/api/v1/memory/{scope}/files", params(("scope" = String, Path)), request_body = MemoryWrite, responses((status = 200, body = MemoryFile), (status = 409)))]
+fn memory_write() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/memory/{scope}/history", params(("scope" = String, Path), ("before" = Option<i64>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = MemoryRevisionPage), (status = 403)))]
+fn memory_history() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/memory/{scope}/revisions", params(("scope" = String, Path), ("path" = String, Query), ("before" = Option<i64>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = MemoryRevisionPage), (status = 403)))]
+fn memory_revisions() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/memory/{scope}/restore", params(("scope" = String, Path)), request_body = MemoryRestore, responses((status = 200, body = MemoryFile), (status = 409)))]
+fn memory_restore() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     get,
@@ -716,6 +771,24 @@ fn computer_checkpoint() {}
     responses((status = 200, body = Accounts))
 )]
 fn accounts() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/auth/quotas", responses((status = 200, body = QuotaList)))]
+fn quotas() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/auth/quotas/refresh", responses((status = 200, body = QuotaList)))]
+fn refresh_quotas() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/auth/accounts/copilot/sources", responses((status = 200, body = CopilotSources)))]
+fn copilot_sources() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(put, path = "/api/v1/auth/accounts/copilot/selection", request_body = CopilotSelection, responses((status = 204), (status = 409)))]
+fn copilot_select() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(delete, path = "/api/v1/auth/accounts/copilot/selection", responses((status = 204)))]
+fn copilot_unbind() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/auth/accounts/copilot/sign-out-shared-file", request_body = CopilotSharedSignOut, responses((status = 204), (status = 409)))]
+fn copilot_sign_out() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     patch,
@@ -1114,8 +1187,20 @@ fn side_delete() {}
         cancel_execution,
         respond,
         subagents,
+        preview_subagent_import,
+        apply_subagent_import,
+        content_plugins,
+        install_content_plugin,
+        remove_content_plugin,
         work,
-        usage,
+        usage_ledger,
+        recent_usage,
+        memory_scopes,
+        memory_files,
+        memory_write,
+        memory_history,
+        memory_revisions,
+        memory_restore,
         drafts,
         new_draft_metadata,
         discard_draft,
@@ -1156,6 +1241,12 @@ fn side_delete() {}
         computer,
         computer_checkpoint,
         accounts,
+        quotas,
+        refresh_quotas,
+        copilot_sources,
+        copilot_select,
+        copilot_unbind,
+        copilot_sign_out,
         patch_account,
         import_account,
         login,

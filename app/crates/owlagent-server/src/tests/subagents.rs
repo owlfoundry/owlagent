@@ -222,6 +222,26 @@ async fn await_child(server: &Server, thread: &str, run: &str) {
     }
 }
 
+async fn await_terminal_delivery(
+    server: &Server,
+    db: &rusqlite::Connection,
+    parent: &str,
+    child_run: &str,
+) {
+    let mut focus = server.focus(parent).await;
+    let delivered = loop {
+        let run: Option<String> = db.query_row(
+            "SELECT delivered_run_id FROM thread_mailbox WHERE to_thread_id=? AND from_run_id=? AND kind='subagent_terminal'",
+            [parent, child_run], |r| r.get(0),
+        ).unwrap();
+        if let Some(delivered) = run {
+            break delivered;
+        }
+        super::recv(&mut focus).await;
+    };
+    await_child(server, parent, &delivered).await;
+}
+
 #[tokio::test]
 async fn native_async_resume_uses_the_selected_child_cut_and_keeps_the_original_receipt() {
     let dir = tempfile::tempdir().unwrap();
@@ -229,7 +249,12 @@ async fn native_async_resume_uses_the_selected_child_cut_and_keeps_the_original_
     let server = configure(
         dir.path(),
         config.clone(),
-        vec![delegate("delegate_async", "executor"), done(), done()],
+        vec![
+            delegate("delegate_async", "executor"),
+            done(),
+            done(),
+            done(),
+        ],
     )
     .await;
     let parent = data(server.post("threads", &json!({}))).await;
@@ -249,6 +274,7 @@ async fn native_async_resume_uses_the_selected_child_cut_and_keeps_the_original_
     await_child(&server, &child, &original_run).await;
     let child_head = data(server.get(&format!("threads/{child}"))).await;
     let cut = child_head["selected_cut_id"].as_str().unwrap();
+    await_terminal_delivery(&server, &db, parent, &original_run).await;
     server.stop().await;
 
     let resume = turn(
@@ -262,7 +288,7 @@ async fn native_async_resume_uses_the_selected_child_cut_and_keeps_the_original_
         ),
         FinishReason::ToolRequest,
     );
-    let server = configure(dir.path(), config, vec![resume, done(), done()]).await;
+    let server = configure(dir.path(), config, vec![resume, done(), done(), done()]).await;
     let mut focus = server.focus(parent).await;
     data(server.post(
         &format!("threads/{parent}/runs"),
@@ -280,6 +306,7 @@ async fn native_async_resume_uses_the_selected_child_cut_and_keeps_the_original_
     assert_eq!(same_thread, child);
     assert_eq!(predecessor, cut);
     await_child(&server, &child, &next_run).await;
+    await_terminal_delivery(&server, &db, parent, &next_run).await;
     server.stop().await;
 }
 
@@ -301,7 +328,7 @@ async fn native_async_child_inherits_explicit_parent_run_model_without_a_registr
                 .iter()
                 .any(|msg| msg["role"] == "tool");
             seen.send(body).unwrap();
-            if child || returned {
+            if child || returned || messages.contains("subagent_terminal") {
                 super::accounts::chat_reply(
                     json!({"role":"assistant","content":"completed"}),
                     "stop",
@@ -380,7 +407,7 @@ async fn native_async_child_inherits_explicit_parent_run_model_without_a_registr
     assert_eq!(child, 1);
 
     let children = data(server.get(&format!("threads/{id}/subagents"))).await;
-    let child = children.as_array().unwrap()[0].as_str().unwrap();
+    let child = children["items"][0]["thread_id"].as_str().unwrap();
     let state = data(server.get(&format!("threads/{child}"))).await;
     assert_eq!(state["config"]["default_model_id"], "gateway/async-picked");
     let runs = data(server.get("runs")).await;
@@ -390,7 +417,10 @@ async fn native_async_child_inherits_explicit_parent_run_model_without_a_registr
         .iter()
         .find(|run| run["thread_id"] == child)
         .unwrap();
-    await_child(&server, child, child_run["run_id"].as_str().unwrap()).await;
+    let child_run = child_run["run_id"].as_str().unwrap();
+    await_child(&server, child, child_run).await;
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    await_terminal_delivery(&server, &db, id, child_run).await;
     drop(focus);
     server.stop().await;
     peer.abort();

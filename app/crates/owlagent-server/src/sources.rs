@@ -59,7 +59,7 @@ async fn selectors(
     } else {
         None
     };
-    let mcp_servers = crate::mcp::summaries(&app, &c, project_id, true).await?;
+    let mcp_servers = crate::mcp::summaries(&app, &c, project_id.clone(), true).await?;
     Ok(Json(Selectors {
         default_model_id,
         default_agent_id: Some(default_agent.to_owned()),
@@ -73,6 +73,12 @@ async fn selectors(
         agents: root
             .agents
             .iter()
+            .filter(|(_, agent)| {
+                agent
+                    .import_project
+                    .as_ref()
+                    .is_none_or(|id| project_id.as_ref() == Some(id))
+            })
             .map(|(id, agent)| AgentSummary {
                 id: id.clone(),
                 name: agent.name.clone().unwrap_or_else(|| id.clone()),
@@ -145,7 +151,7 @@ async fn model_auth_status(
     let config = app.config.borrow();
     let root = &config.resolved.root;
     Json(match root.route(&query.model) {
-        Ok((id, _, _)) if app.credentials.provider_ready(id, &root.providers[id]) => {
+        Ok((id, model, preset)) if app.credentials.model_ready(root, id, model, preset) => {
             ModelAuthStatus::Authenticated
         }
         Ok(_) => ModelAuthStatus::Unauthenticated,
@@ -161,7 +167,7 @@ async fn workspace(Json(roots): Json<Vec<String>>) -> ApiResult<Json<Vec<String>
 fn ext(name: &str) -> Option<&str> {
     FsPath::new(name).extension()?.to_str()
 }
-fn path(config: &FsPath, relative: &str) -> Result<PathBuf> {
+pub(crate) fn path(config: &FsPath, relative: &str) -> Result<PathBuf> {
     let parts = relative.split('/').collect::<Vec<_>>();
     for p in &parts {
         require(

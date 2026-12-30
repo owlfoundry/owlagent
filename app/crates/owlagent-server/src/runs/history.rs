@@ -255,6 +255,7 @@ pub(super) fn apply_edit(
             AND r.input_excerpt IS NOT NULL ORDER BY d.ordinal LIMIT 1),
         read_state_version=read_state_version+unread,unread=0
         WHERE thread_id=?7", params![actual.parent_id,digest,pin,lineage,input,limit,id])?;
+    crate::thread_bus::discard_stale_mail(tx, id)?;
     Ok(())
 }
 

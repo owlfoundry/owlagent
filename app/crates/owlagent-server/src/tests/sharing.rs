@@ -640,3 +640,56 @@ async fn native_run_publishes_parentless_tool_identity_to_view_guest() {
     drop(focus);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn guest_credentials_cannot_access_owner_conversation_resources() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = Server::inspected(dir.path()).await;
+    drop(app);
+    let thread = data(server.post("threads", &json!({}))).await;
+    let guest = Guest::new(
+        &server,
+        "thread",
+        thread["thread_id"].as_str().unwrap(),
+        "prompt",
+    )
+    .await;
+    for (method, path) in [
+        (Method::GET, "usage"),
+        (Method::GET, "auth/quotas"),
+        (Method::POST, "auth/quotas/refresh"),
+        (Method::GET, "auth/accounts/copilot/sources"),
+        (Method::PUT, "auth/accounts/copilot/selection"),
+        (Method::DELETE, "auth/accounts/copilot/selection"),
+        (Method::POST, "auth/accounts/copilot/sign-out-shared-file"),
+        (Method::POST, "subagents/import/preview"),
+        (Method::POST, "subagents/import/apply"),
+        (Method::GET, "content-plugins"),
+        (Method::POST, "content-plugins/install"),
+        (Method::DELETE, "content-plugins/fixture"),
+    ] {
+        let scoped = guest
+            .request(&server, method.clone(), path)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scoped.status(), 403, "guest/{path}");
+        let owner = server.client.request(method, server.url(path));
+        assert_eq!(
+            owner.try_clone().unwrap().send().await.unwrap().status(),
+            401,
+            "anonymous {path}"
+        );
+        assert_eq!(
+            owner
+                .header("Cookie", &guest.cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+            "guest on owner {path}"
+        );
+    }
+    server.stop().await;
+}

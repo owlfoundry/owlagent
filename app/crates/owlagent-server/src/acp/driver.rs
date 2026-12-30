@@ -3,7 +3,6 @@ use super::{AcpApprovalBroker, Plan, pool::Peer};
 use crate::{
     acp_bridge::{self as bridge, Dispatcher},
     acp_environment::{FileHost, Workspace},
-    config::AgentConfig,
     display::DisplaySink,
     http::{Shared, fail},
 };
@@ -206,19 +205,26 @@ impl Turn {
                     if let Some(limits) = self.child_limits {
                         surface.network = surface.network.min(limits.private_network_access);
                     }
+                    let mut content = self.content;
+                    let mut memory_delivery = None;
                     let prompt_bridge = window
                         .wait(async {
                             if surface.specs().is_empty() {
                                 return Ok(None);
                             }
+                            if surface.file_memory && peer.file_memory.is_none() {
+                                peer.file_memory = Some(
+                                    crate::acp_memory::Session::open(
+                                        app,
+                                        &thread,
+                                        self.plan.project_id.as_deref(),
+                                        &session,
+                                    )
+                                    .await?,
+                                );
+                            }
                             let memory = if surface.file_memory {
-                                crate::native::file_memory(
-                                    &app.root,
-                                    self.plan.project_id.as_deref(),
-                                    &crate::config::CapabilitiesConfig::default(),
-                                    &AgentConfig::default(),
-                                )
-                                .await?
+                                peer.file_memory.clone()
                             } else {
                                 None
                             };
@@ -230,6 +236,7 @@ impl Turn {
                                 epoch: self.epoch,
                                 run_cancel: self.cancel.clone(),
                                 memory,
+                                peer: session.clone(),
                                 broker: self.broker.clone(),
                                 network: surface.network,
                                 web: if surface.web {
@@ -238,6 +245,11 @@ impl Turn {
                                     None
                                 },
                             });
+                            if let Some(memory) = &dispatcher.memory {
+                                let (memory_blocks, cursors) = memory.context().await?;
+                                content.splice(0..0, memory_blocks);
+                                memory_delivery = Some((dispatcher.memory_fence(), cursors));
+                            }
                             Ok(Some(bridge::prompt_bridge(
                                 surface,
                                 dispatcher,
@@ -286,12 +298,13 @@ impl Turn {
                     let host_server = (prompt_bridge.is_some() && peer.bridge.is_some())
                         .then(|| bridge::SERVER.to_owned());
                     let prompt = Prompt {
-                        content: self.content,
+                        content,
                         timeout,
                         callbacks: Some(callbacks),
                         bridge: prompt_bridge,
                         observations,
                     };
+                    let model = effective_model(peer.client.config_options());
                     let observe = observe(
                         app,
                         &mut sink,
@@ -301,6 +314,7 @@ impl Turn {
                         thread,
                         run,
                         session,
+                        model,
                         projecting,
                         host_server,
                         self.allow_silent,
@@ -310,6 +324,13 @@ impl Turn {
                         tokio::join!(peer.client.prompt(prompt, self.controls), observe);
                     if let Some(supports_compact) = supports_compact {
                         peer.supports_compact = supports_compact;
+                    }
+                    if result
+                        .as_ref()
+                        .is_ok_and(|reason| *reason != StopReason::Cancelled)
+                        && let Some((fence, cursors)) = memory_delivery
+                    {
+                        let _ = crate::acp_memory::record_context_delivery(fence, cursors).await;
                     }
                     // The SDK finishes callbacks before returning a successful prompt.
                     // Failed prompts keep the session on the retiring peer until SDK cleanup.
@@ -529,6 +550,7 @@ async fn observe(
     thread: String,
     run: String,
     session: String,
+    mut model: Option<String>,
     mut projecting: bool,
     host_server: Option<String>,
     allow_silent: bool,
@@ -679,21 +701,18 @@ async fn observe(
         };
         for item in ready {
             if is_root(&item, &session) {
-                let (advertisement, measured) = session_update(&item.update, &run);
-                if let Some(value) = advertisement {
-                    supports_compact = Some(value);
-                }
-                if advertisement.is_some() || measured.is_some() {
-                    let (thread, run, session) = (thread.clone(), run.clone(), session.clone());
-                    let _ = app.db.write(move |db| {
-                        db.execute("UPDATE acp_sessions SET supports_compact=coalesce(?1,supports_compact),
-                            context_json=coalesce(?2,context_json) WHERE thread_id=?3 AND peer_session_id=?4
-                            AND EXISTS(SELECT 1 FROM runs r JOIN threads t USING(thread_id)
-                                WHERE r.thread_id=?3 AND r.run_id=?5 AND r.ended_at IS NULL
-                                AND r.writer_epoch=t.writer_epoch)",
-                            params![advertisement,measured.map(|value| serde_json::to_string(&value)).transpose()?,thread,session,run])?;
-                        Ok(())
-                    }).await;
+                update_model(&mut model, &item.update);
+                let advertisement = record_session_update(
+                    app,
+                    &thread,
+                    &run,
+                    &session,
+                    model.as_deref(),
+                    &item.update,
+                )
+                .await;
+                if advertisement.is_some() {
+                    supports_compact = advertisement;
                 }
             }
             if let Some(chunk) = root_text(&item, &session) {
@@ -745,6 +764,68 @@ async fn observe(
         tail.marker(),
         supports_compact,
     )
+}
+
+fn effective_model(options: &[Value]) -> Option<String> {
+    options.iter().find_map(|option| {
+        (option["category"] == "model")
+            .then(|| option["currentValue"].as_str())
+            .flatten()
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn update_model(model: &mut Option<String>, update: &Value) {
+    if update["sessionUpdate"] == "config_option_update"
+        && let Some(options) = update["configOptions"].as_array()
+    {
+        *model = effective_model(options);
+    }
+}
+
+async fn record_session_update(
+    app: &Shared,
+    thread: &str,
+    run: &str,
+    session: &str,
+    model: Option<&str>,
+    update: &Value,
+) -> Option<bool> {
+    let (advertisement, measured) = session_update(update, run);
+    let usage = crate::usage_ledger::AcpUsage::from_update(update);
+    if advertisement.is_some() || measured.is_some() || usage.is_some() {
+        let (thread, run, session) = (thread.to_owned(), run.to_owned(), session.to_owned());
+        let model = model.map(str::to_owned);
+        let _ = app
+            .db
+            .write(move |db| {
+                let matched = db.execute(
+                    "UPDATE acp_sessions SET supports_compact=coalesce(?1,supports_compact),
+                context_json=coalesce(?2,context_json) WHERE thread_id=?3 AND peer_session_id=?4
+                AND EXISTS(SELECT 1 FROM runs r JOIN threads t USING(thread_id)
+                    WHERE r.thread_id=?3 AND r.run_id=?5 AND r.ended_at IS NULL
+                    AND r.writer_epoch=t.writer_epoch)",
+                    params![
+                        advertisement,
+                        measured
+                            .map(|value| serde_json::to_string(&value))
+                            .transpose()?,
+                        thread,
+                        session,
+                        run
+                    ],
+                )?;
+                if matched == 1
+                    && let Some(usage) = usage
+                {
+                    usage.record(db, &thread, &session, &run, model.as_deref())?;
+                }
+                Ok(())
+            })
+            .await;
+    }
+    advertisement
 }
 
 fn session_update(
@@ -811,6 +892,8 @@ impl CompactionSession {
         cancel: CancellationToken,
     ) -> Result<StopReason> {
         let writer = run.to_owned();
+        let association = self.peer.association.as_ref();
+        let scope = association.map(|a| (a.key.thread.as_str().to_owned(), a.session_id.clone()));
         if let Err(error) = app
             .db
             .write(move |db| {
@@ -821,7 +904,14 @@ impl CompactionSession {
                         [&writer],
                     )? == 1,
                     Code::CONFLICT,
-                )
+                )?;
+                // The peer may compact successfully even if we lose its reply. Do
+                // not restore old delivery cursors after this dispatch boundary.
+                if let Some((thread, peer)) = scope {
+                    db.execute("UPDATE acp_sessions SET memory_state_json='{}' WHERE thread_id=? AND peer_session_id=?",
+                        params![thread, peer])?;
+                }
+                Ok(())
             })
             .await
         {
@@ -838,9 +928,30 @@ impl CompactionSession {
             bridge: None,
             observations,
         };
-        let drain = async { while receiver.recv().await.is_some() {} };
+        let mut model = effective_model(self.peer.client.config_options());
+        let drain = async {
+            while let Some(item) = receiver.recv().await {
+                if let Some(association) = association
+                    && is_root(&item, &association.session_id)
+                {
+                    update_model(&mut model, &item.update);
+                    record_session_update(
+                        app,
+                        association.key.thread.as_str(),
+                        run,
+                        &association.session_id,
+                        model.as_deref(),
+                        &item.update,
+                    )
+                    .await;
+                }
+            }
+        };
         let (result, ()) = tokio::join!(self.peer.client.prompt(prompt, controls), drain);
         if matches!(result, Ok(StopReason::EndTurn)) {
+            if let Some(memory) = &self.peer.file_memory {
+                memory.reset().await;
+            }
             self.release(app).await;
         } else {
             app.acp.retire(self.peer).await;

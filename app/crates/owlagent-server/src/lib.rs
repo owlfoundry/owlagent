@@ -3,6 +3,7 @@ mod acp;
 mod acp_approval;
 mod acp_bridge;
 mod acp_environment;
+mod acp_memory;
 pub mod acp_scope;
 mod acp_side_fork;
 mod auxiliary;
@@ -11,8 +12,11 @@ mod cas;
 mod checkpoint;
 pub mod codeact;
 mod config;
+mod content_plugins;
 mod presence;
-pub use config::validate_file as validate_configuration;
+pub use config::{
+    validate_file as validate_configuration, validate_file_at as validate_configuration_at,
+};
 mod collaboration;
 mod credentials;
 mod db;
@@ -25,6 +29,8 @@ mod goal;
 mod http;
 mod inbox;
 mod mcp;
+mod memory;
+mod memory_organizer;
 pub mod migrations;
 mod model_controls;
 mod native;
@@ -41,12 +47,14 @@ mod sharing;
 mod side;
 mod skills;
 mod sources;
+mod subagent_import;
 mod subagents;
 #[cfg(test)]
 mod tests;
 mod thread_bus;
 mod threads;
 pub mod upgrade;
+mod usage_ledger;
 
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -426,6 +434,7 @@ async fn listen(
         interactions: mcp::interactions::McpInteractionBroker::default(),
         tasks: tokio_util::task::TaskTracker::new(),
         auxiliary: crate::auxiliary::Jobs::default(),
+        organizer: crate::memory_organizer::Organizer::default(),
         db,
         config,
         status,
@@ -433,6 +442,7 @@ async fn listen(
         auth,
         deployment,
     });
+    credentials::hydrate_quotas(&app).await?;
     #[cfg(test)]
     if let Some(inspect) = inspect {
         let _ = inspect.send(app.clone());

@@ -83,6 +83,81 @@
         }
       }
     },
+    "/api/v1/auth/accounts/copilot/selection": {
+      "put": {
+        "tags": [],
+        "operationId": "copilot_select",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CopilotSelection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "operationId": "copilot_unbind",
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/auth/accounts/copilot/sign-out-shared-file": {
+      "post": {
+        "tags": [],
+        "operationId": "copilot_sign_out",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CopilotSharedSignOut"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/auth/accounts/copilot/sources": {
+      "get": {
+        "tags": [],
+        "operationId": "copilot_sources",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CopilotSources"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/accounts/{account_id}": {
       "patch": {
         "tags": [],
@@ -428,6 +503,42 @@
         }
       }
     },
+    "/api/v1/auth/quotas": {
+      "get": {
+        "tags": [],
+        "operationId": "quotas",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/quotas/refresh": {
+      "post": {
+        "tags": [],
+        "operationId": "refresh_quotas",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/session": {
       "post": {
         "tags": [],
@@ -681,6 +792,103 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/content-plugins": {
+      "get": {
+        "tags": [],
+        "operationId": "content_plugins",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ContentPlugin"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/content-plugins/install": {
+      "post": {
+        "tags": [],
+        "operationId": "install_content_plugin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstallContentPlugin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContentPlugin"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "422": {
+            "description": ""
+          },
+          "502": {
+            "description": ""
+          },
+          "504": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/content-plugins/{id}": {
+      "delete": {
+        "tags": [],
+        "operationId": "remove_content_plugin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
           }
         }
       }
@@ -1625,6 +1833,23 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         ],
         "responses": {
@@ -1633,10 +1858,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
+                  "$ref": "#/components/schemas/GuestSubagentPage"
                 }
               }
             }
@@ -2199,6 +2421,260 @@
             "description": ""
           },
           "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/memory/scopes": {
+      "get": {
+        "tags": [],
+        "operationId": "memory_scopes",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MemoryScope"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/memory/{scope}/files": {
+      "get": {
+        "tags": [],
+        "operationId": "memory_files",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MemoryFile"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      },
+      "put": {
+        "tags": [],
+        "operationId": "memory_write",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryFile"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/memory/{scope}/history": {
+      "get": {
+        "tags": [],
+        "operationId": "memory_history",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryRevisionPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/memory/{scope}/restore": {
+      "post": {
+        "tags": [],
+        "operationId": "memory_restore",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryRestore"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryFile"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/memory/{scope}/revisions": {
+      "get": {
+        "tags": [],
+        "operationId": "memory_revisions",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryRevisionPage"
+                }
+              }
+            }
+          },
+          "403": {
             "description": ""
           }
         }
@@ -2844,6 +3320,77 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/subagents/import/apply": {
+      "post": {
+        "tags": [],
+        "operationId": "apply_subagent_import",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplySubagentImport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubagentImportPreview"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "422": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/subagents/import/preview": {
+      "post": {
+        "tags": [],
+        "operationId": "preview_subagent_import",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportSubagents"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubagentImportPreview"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "422": {
+            "description": ""
           }
         }
       }
@@ -4687,6 +5234,23 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         ],
         "responses": {
@@ -4695,10 +5259,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
+                  "$ref": "#/components/schemas/SubagentPage"
                 }
               }
             }
@@ -4946,7 +5507,49 @@
     "/api/v1/usage": {
       "get": {
         "tags": [],
-        "operationId": "usage",
+        "operationId": "usage_ledger",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "UTC calendar days: 7, 30 (default), or 90",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageLedger"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/usage/recent": {
+      "get": {
+        "tags": [],
+        "operationId": "recent_usage",
         "responses": {
           "200": {
             "description": "",
@@ -5357,6 +5960,22 @@
           }
         }
       },
+      "ApplySubagentImport": {
+        "type": "object",
+        "required": [
+          "source",
+          "preview_digest"
+        ],
+        "properties": {
+          "preview_digest": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ImportSubagents"
+          }
+        },
+        "additionalProperties": false
+      },
       "Approval": {
         "type": "object",
         "required": [
@@ -5754,6 +6373,29 @@
           }
         }
       },
+      "ContentPlugin": {
+        "type": "object",
+        "required": [
+          "id",
+          "repository",
+          "commit",
+          "enabled"
+        ],
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          }
+        }
+      },
       "ContextGroupUsage": {
         "type": "object",
         "required": [
@@ -5946,6 +6588,103 @@
           "coordinator"
         ]
       },
+      "CopilotAccountSource": {
+        "type": "object",
+        "required": [
+          "source",
+          "account_id",
+          "login",
+          "available"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "file_revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque confirmation token for explicit shared-file sign-out."
+          },
+          "login": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/CopilotSource"
+          }
+        }
+      },
+      "CopilotSelection": {
+        "type": "object",
+        "required": [
+          "source",
+          "account_id"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/CopilotSource"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CopilotSharedSignOut": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "expected_file_revision",
+          "confirm"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "expected_file_revision": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CopilotSource": {
+        "type": "string",
+        "enum": [
+          "native",
+          "copilot_cli_file"
+        ]
+      },
+      "CopilotSources": {
+        "type": "object",
+        "required": [
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CopilotAccountSource"
+            }
+          },
+          "selection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CopilotSelection"
+              }
+            ]
+          }
+        }
+      },
       "CreateShare": {
         "type": "object",
         "required": [
@@ -6056,6 +6795,22 @@
           }
         },
         "additionalProperties": false
+      },
+      "DailyUsage": {
+        "type": "object",
+        "required": [
+          "day_utc",
+          "totals"
+        ],
+        "properties": {
+          "day_utc": {
+            "type": "string",
+            "description": "UTC calendar date in YYYY-MM-DD form."
+          },
+          "totals": {
+            "$ref": "#/components/schemas/UsageTotals"
+          }
+        }
       },
       "Decision": {
         "oneOf": [
@@ -7164,6 +7919,41 @@
         },
         "additionalProperties": false
       },
+      "GuestSubagentItem": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          }
+        }
+      },
+      "GuestSubagentPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuestSubagentItem"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "GuestThread": {
         "type": "object",
         "required": [
@@ -7265,6 +8055,74 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "ImportProduct": {
+        "type": "string",
+        "enum": [
+          "claude-code",
+          "cursor",
+          "codex",
+          "markdown"
+        ]
+      },
+      "ImportScope": {
+        "type": "string",
+        "enum": [
+          "user",
+          "project"
+        ]
+      },
+      "ImportSubagents": {
+        "type": "object",
+        "required": [
+          "product",
+          "scope"
+        ],
+        "properties": {
+          "enroll_in": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inherit_runtime": {
+            "type": "boolean"
+          },
+          "product": {
+            "$ref": "#/components/schemas/ImportProduct"
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ImportScope"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ImportedSubagent": {
+        "type": "object",
+        "required": [
+          "id",
+          "definition_digest"
+        ],
+        "properties": {
+          "definition_digest": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "target_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -7397,6 +8255,30 @@
           "needs_human",
           "updates"
         ]
+      },
+      "InstallContentPlugin": {
+        "type": "object",
+        "required": [
+          "repository"
+        ],
+        "properties": {
+          "plugin_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "InteractionAction": {
         "type": "string",
@@ -7786,6 +8668,184 @@
         },
         "additionalProperties": false
       },
+      "MemoryFile": {
+        "type": "object",
+        "required": [
+          "path",
+          "version",
+          "size"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "MemoryRestore": {
+        "type": "object",
+        "required": [
+          "path",
+          "revision"
+        ],
+        "properties": {
+          "expected_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "MemoryRevision": {
+        "type": "object",
+        "required": [
+          "seq",
+          "path",
+          "operation",
+          "created_at"
+        ],
+        "properties": {
+          "content": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "prior_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "MemoryRevisionPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryRevision"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "MemoryScope": {
+        "type": "object",
+        "required": [
+          "scope"
+        ],
+        "properties": {
+          "last_outcome": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_attempt_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "observation_thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          }
+        }
+      },
+      "MemoryWrite": {
+        "type": "object",
+        "required": [
+          "path",
+          "text"
+        ],
+        "properties": {
+          "expected_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An omitted or null version requires that the file does not exist."
+          },
+          "path": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "MetadataPatch": {
         "type": "object",
         "required": [
@@ -8002,6 +9062,25 @@
         },
         "additionalProperties": false
       },
+      "ModelUsage": {
+        "type": "object",
+        "required": [
+          "provider",
+          "model",
+          "totals"
+        ],
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/UsageTotals"
+          }
+        }
+      },
       "NewDraftMetadata": {
         "type": "object",
         "required": [
@@ -8105,6 +9184,23 @@
           }
         }
       },
+      "ProjectUsage": {
+        "type": "object",
+        "required": [
+          "totals"
+        ],
+        "properties": {
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "totals": {
+            "$ref": "#/components/schemas/UsageTotals"
+          }
+        }
+      },
       "ProviderSummary": {
         "type": "object",
         "required": [
@@ -8136,6 +9232,158 @@
             ]
           }
         }
+      },
+      "QuotaBucket": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "entitlement": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "name": {
+            "type": "string"
+          },
+          "overage_permitted": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "remaining": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "remaining_fraction": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "reset_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unlimited": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "QuotaEntry": {
+        "type": "object",
+        "required": [
+          "source",
+          "status"
+        ],
+        "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checked_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds. An unsuccessful check updates `checked_at`, not `observed_at`."
+          },
+          "observed_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "snapshot": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QuotaSnapshot"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/QuotaSource"
+          },
+          "status": {
+            "$ref": "#/components/schemas/QuotaStatus"
+          }
+        }
+      },
+      "QuotaList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaEntry"
+            }
+          }
+        }
+      },
+      "QuotaSnapshot": {
+        "type": "object",
+        "required": [
+          "buckets"
+        ],
+        "properties": {
+          "buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaBucket"
+            }
+          },
+          "plan": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "QuotaSource": {
+        "type": "string",
+        "enum": [
+          "codex",
+          "copilot",
+          "antigravity"
+        ]
+      },
+      "QuotaStatus": {
+        "type": "string",
+        "enum": [
+          "available",
+          "stale",
+          "unavailable"
+        ]
       },
       "ResolveCwd": {
         "type": "object",
@@ -8863,6 +10111,92 @@
         ],
         "description": "Native admission and ACP wire acknowledgment carry different evidence."
       },
+      "SubagentImportPreview": {
+        "type": "object",
+        "required": [
+          "items",
+          "preview_digest"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImportedSubagent"
+            }
+          },
+          "preview_digest": {
+            "type": "string"
+          }
+        }
+      },
+      "SubagentItem": {
+        "type": "object",
+        "required": [
+          "execution_id",
+          "thread_id",
+          "run_id",
+          "status",
+          "source"
+        ],
+        "properties": {
+          "definition_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "role_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SubagentSource"
+          },
+          "status": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          }
+        }
+      },
+      "SubagentPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubagentItem"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SubagentSource": {
+        "type": "string",
+        "enum": [
+          "declared",
+          "dynamic",
+          "builtin",
+          "markdown"
+        ]
+      },
       "SubscriptionKind": {
         "type": "string",
         "enum": [
@@ -9375,6 +10709,127 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "UsageLedger": {
+        "type": "object",
+        "required": [
+          "daily",
+          "by_project",
+          "by_model",
+          "root",
+          "subagent",
+          "by_kind",
+          "totals"
+        ],
+        "properties": {
+          "by_kind": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/UsageTotals"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "by_model": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelUsage"
+            }
+          },
+          "by_project": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectUsage"
+            }
+          },
+          "daily": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DailyUsage"
+            }
+          },
+          "root": {
+            "$ref": "#/components/schemas/UsageTotals"
+          },
+          "subagent": {
+            "$ref": "#/components/schemas/UsageTotals"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/UsageTotals"
+          }
+        }
+      },
+      "UsageTotals": {
+        "type": "object",
+        "description": "The sum of measured counters, or null when no contribution measured that counter.",
+        "required": [
+          "contributions",
+          "currency_totals",
+          "unvalued_contributions"
+        ],
+        "properties": {
+          "cache_read_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_write_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "contributions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "currency_totals": {
+            "type": "object",
+            "description": "Exact decimal sums keyed by currency code. Missing valuations contribute no amount.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "input_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "reasoning_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "unvalued_contributions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       }

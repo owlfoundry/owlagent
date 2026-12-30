@@ -195,6 +195,18 @@ fn ownership_checks_and_hot_indexes_match_the_baseline() -> Result<()> {
     assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
     for (sql, index) in [
         (
+            "SELECT thread_id FROM threads WHERE memory_scope='global'",
+            "idx_memory_scope",
+        ),
+        (
+            "SELECT seq,version FROM memory_revisions WHERE scope='global' AND path='MEMORY.md' AND seq<100 ORDER BY seq DESC LIMIT 50",
+            "idx_memory_history",
+        ),
+        (
+            "SELECT execution_id FROM subagent_executions WHERE parent_thread_id='root' AND execution_id>'cursor' ORDER BY execution_id LIMIT 50",
+            "subagent_owner_page",
+        ),
+        (
             "SELECT thread_id FROM threads WHERE kind='root' AND archived=0 ORDER BY touched_at DESC,thread_id DESC LIMIT 100",
             "idx_threads_nav",
         ),
@@ -203,7 +215,7 @@ fn ownership_checks_and_hot_indexes_match_the_baseline() -> Result<()> {
             "idx_threads_parent",
         ),
         (
-            "SELECT count(*) FROM threads INDEXED BY idx_threads_unread WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1",
+            "SELECT count(*) FROM threads INDEXED BY idx_threads_unread WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1 AND memory_scope IS NULL",
             "idx_threads_unread",
         ),
         (
@@ -286,6 +298,16 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
     assert!(
         usage.contains("idx_runs_usage") && !usage.contains("TEMP B-TREE"),
         "{usage}"
+    );
+    let day = details(
+        &db,
+        crate::usage_ledger::DAILY_SQL,
+        params!["2026-12-24", "2026-12-30", absent],
+    )?;
+    assert!(
+        day.contains("SEARCH usage_facts USING INDEX idx_usage_day")
+            && !day.contains("TEMP B-TREE"),
+        "{day}"
     );
     for (kind, indexes) in [
         (

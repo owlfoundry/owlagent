@@ -406,13 +406,9 @@ pub(crate) async fn resolve(
             if let Some(home) = std::env::home_dir() {
                 scan(&mut out, &home, ".agents/skills", "home");
             }
-            for plugin in directories(&plugins) {
-                if let Some(id) = plugin
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .filter(|id| crate::config::valid_id(id))
-                {
-                    scan(&mut out, &plugin, "skills", &format!("plugin:{id}"));
+            for id in &snapshot.root.content_plugins {
+                if let Some((plugin, skills)) = crate::content_plugins::skill_folder(&plugins, id) {
+                    scan(&mut out, &plugin, &skills, &format!("plugin:{id}"));
                 }
             }
         }

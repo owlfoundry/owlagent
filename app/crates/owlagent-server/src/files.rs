@@ -71,6 +71,14 @@ pub fn private_dir(root: &Path) -> io::Result<()> {
 }
 
 pub fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    publish_checked(path, bytes, || Ok(()))
+}
+
+pub(crate) fn publish_checked(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let tmp = dir.join(format!(".tmp-{}", Uuid::new_v4()));
     let _guard = protect_local_files([tmp.clone()]);
@@ -84,7 +92,10 @@ pub fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = options.open(&tmp)?;
     let write = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    if let Err(e) = write.and_then(|()| fs::rename(&tmp, path)) {
+    if let Err(e) = write
+        .and_then(|()| check())
+        .and_then(|()| fs::rename(&tmp, path))
+    {
         let _ = fs::remove_file(tmp);
         return Err(e);
     }
@@ -106,7 +117,14 @@ pub fn protect(root: &Path) -> io::Result<[ProtectedFilesGuard; 2]> {
     ]
     .map(|name| root.join(name));
     let dirs = [
-        "auth", "blobs", "memory", "objects", "cas", "threads", "updates",
+        "auth",
+        "blobs",
+        "memory",
+        "objects",
+        "cas",
+        "threads",
+        "updates",
+        "content-plugins",
     ]
     .map(|name| root.join(name));
     for dir in &dirs {

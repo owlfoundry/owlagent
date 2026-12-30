@@ -71,6 +71,10 @@ enum Command {
     #[command(subcommand)]
     Agents(Agents),
     #[command(subcommand)]
+    Import(Import),
+    #[command(subcommand)]
+    Plugin(Plugin),
+    #[command(subcommand)]
     Config(Config),
     #[command(subcommand)]
     Mcp(Mcp),
@@ -118,6 +122,52 @@ enum Command {
 enum Agents {
     List,
     Probe { id: String },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum ImportProduct {
+    ClaudeCode,
+    Cursor,
+    Codex,
+    Markdown,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum ImportScope {
+    User,
+    Project,
+}
+
+#[derive(Subcommand)]
+enum Import {
+    /// Preview an import, or apply a previously reviewed preview digest.
+    Subagents {
+        #[arg(long, value_enum)]
+        product: ImportProduct,
+        #[arg(long, value_enum)]
+        scope: ImportScope,
+        #[arg(long)]
+        inherit_runtime: bool,
+        #[arg(long, value_name = "AGENT")]
+        enroll_in: Option<String>,
+        #[arg(long, value_name = "PREVIEW_DIGEST")]
+        apply: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Plugin {
+    Install {
+        repository: String,
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+        #[arg(long)]
+        plugin_id: Option<String>,
+    },
+    List,
+    Remove {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -270,15 +320,15 @@ async fn run(args: Cli) -> Result<()> {
         )
         .join(".owlagent/owlagent.yaml"),
     };
-    if matches!(args.command, Some(Command::Config(Config::Validate))) {
-        owlagent_server::validate_configuration(&config)?;
-        println!("Configuration is valid");
-        return Ok(());
-    }
     let root = std::path::absolute(
         args.data_root
             .unwrap_or_else(|| config.with_file_name("data")),
     )?;
+    if matches!(args.command, Some(Command::Config(Config::Validate))) {
+        owlagent_server::validate_configuration_at(&config, &root)?;
+        println!("Configuration is valid");
+        return Ok(());
+    }
     let key = if let Some(file) = &args.api_key_file {
         Some(std::fs::read_to_string(file)?.trim().to_owned())
     } else {
@@ -508,6 +558,61 @@ async fn dispatch(
         Command::Auth(auth) => auth::execute(&client, auth, remote).await?,
         Command::Agents(Agents::List) => print_json(&client.selectors().await?.agents)?,
         Command::Agents(Agents::Probe { id }) => print_json(&client.probe_agent(&id).await?)?,
+        Command::Import(Import::Subagents {
+            product,
+            scope,
+            inherit_runtime,
+            enroll_in,
+            apply,
+        }) => {
+            use owlagent_protocol as api;
+            let (scope, project_id) = match scope {
+                ImportScope::User => (api::ImportScope::User, None),
+                ImportScope::Project => (
+                    api::ImportScope::Project,
+                    Some(project.context("Select a configured Project with --project")?),
+                ),
+            };
+            let source = api::ImportSubagents {
+                product: match product {
+                    ImportProduct::ClaudeCode => api::ImportProduct::ClaudeCode,
+                    ImportProduct::Cursor => api::ImportProduct::Cursor,
+                    ImportProduct::Codex => api::ImportProduct::Codex,
+                    ImportProduct::Markdown => api::ImportProduct::Markdown,
+                },
+                scope,
+                project_id,
+                inherit_runtime,
+                enroll_in,
+            };
+            let result = match apply {
+                Some(preview_digest) => {
+                    client
+                        .apply_subagent_import(&api::ApplySubagentImport {
+                            source,
+                            preview_digest,
+                        })
+                        .await?
+                }
+                None => client.preview_subagent_import(&source).await?,
+            };
+            print_json(&result)?;
+        }
+        Command::Plugin(Plugin::List) => print_json(&client.content_plugins().await?)?,
+        Command::Plugin(Plugin::Install {
+            repository,
+            git_ref,
+            plugin_id,
+        }) => print_json(
+            &client
+                .install_content_plugin(&owlagent_protocol::InstallContentPlugin {
+                    repository,
+                    git_ref,
+                    plugin_id,
+                })
+                .await?,
+        )?,
+        Command::Plugin(Plugin::Remove { id }) => client.remove_content_plugin(&id).await?,
         Command::Mcp(Mcp::List) => print_json(&client.mcp_servers(project.as_deref()).await?)?,
         Command::Mcp(Mcp::Login { id, paste }) => {
             let paste = paste || remote;

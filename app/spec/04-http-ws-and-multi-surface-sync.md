@@ -40,6 +40,16 @@ ACP permission requests use the same approvals endpoint and their live request r
 
 Inline Native subagents borrow a scoped parent binding. Async subagents run in app-owned child Threads using the configured Native or ACP runtime, with a separate Run slot and approvals. A Native child without an explicit model inherits the parent Run’s resolved selection; a linked resume retains the child Thread’s captured selection. `GET /threads/{id}/subagents` returns direct child Thread IDs. The SDK delegate, inspect, wait and cancel operations target the child execution identity, not the parent's current Run. A linked Native resume selects the exact resumable child cut. ACP child executions do not claim a Native resume cut or Native steering receipt.
 
+`GET /threads/{id}/subagents` pages direct asynchronous executions with `cursor` and `limit`, returning `items` and `next_cursor`. The Guest projection exposes only child Thread IDs and statuses. `spawn_subagent` admits a task-only leaf under the parent's current Run. It returns an admission receipt, not a result. `send_parent_message` derives its destination from the live child execution; the daemon deduplicates progress by execution and tool call and terminal reports by execution. Both use the parent's lineage-fenced mailbox.
+
+## Accounting and File Memory
+
+`GET /usage?days=7|30|90[&project_id=…]` returns a zero-filled UTC series and aggregates by project, provider/model, actor, and work kind. Monetary amounts are decimal strings aggregated separately by currency. Missing valuation remains distinct from zero cost. `/usage/recent` returns the previous recent Run-summary shape.
+
+The Owner can list `/memory/scopes`, read `/memory/{scope}/files` and `/history`, and page `/revisions` with a path and `before` sequence. `PUT /files` and `POST /restore` use the expected file version; a stale version returns `409`. Guests cannot read File Memory or its revisions. Observation Threads do not accept manual Runs, steering, retries, or approvals.
+
+`POST /subagents/import/preview` inspects the configured user or project source and returns resource digests. `POST /subagents/import/apply` requires the same preview digest covering generated definitions, target versions, and roster selection. Changed inputs or targets require a new preview. Owner content plugin endpoints list, install, and remove local installations. See the [OpenAPI document](openapi.json) for request types.
+
 ## Thread collaboration
 
 `PATCH /api/v1/threads/{id}` updates `role` and `auto_followup` using `expected_metadata_version`. The role accepts `ordinary` or `coordinator`. An idle, Project-bound ordinary Thread can become a Coordinator. An idle Coordinator can become ordinary after all owned Workers are removed; any remaining Worker yields `409 Conflict`. Workers can see and message themselves and their owner; Coordinators can see and message themselves and their owned Workers. Ordinary Threads can see and message independent roots. Both roles and collaboration operations are root-only. Child executions remain observable and can receive decisions on their own approvals.

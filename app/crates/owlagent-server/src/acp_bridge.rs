@@ -11,10 +11,9 @@ use owlagent::{
     BoxFuture,
     core::PrivateNetworkAccess,
     harness::{
-        capability::file_memory::FileMemoryMounts,
         run::RunLimits,
         subagents::acp::{
-            CallbackError, PromptBridge,
+            CallbackError, CallbackScope, PromptBridge,
             bridge::{Bridge, DispatchTool, ToolCall, ToolDispatcher, ToolSpec},
         },
         web::WebAccess,
@@ -22,13 +21,18 @@ use owlagent::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub const SERVER: &str = "owlagent-host";
+const MAX_WRITE_IDS: usize = 16_384;
 
 #[derive(Clone, Copy)]
 pub struct Surface {
@@ -81,6 +85,9 @@ impl Surface {
                 &[("url", 4096)],
             );
         }
+        if self.file_memory {
+            tools.extend(crate::acp_memory::specs());
+        }
         if let Some(surface) = self.collaboration {
             tools.extend(crate::collaboration::specs(surface, false));
         }
@@ -95,13 +102,26 @@ pub struct Dispatcher {
     pub writer: String,
     pub epoch: u64,
     pub run_cancel: CancellationToken,
-    pub memory: Option<FileMemoryMounts>,
+    pub memory: Option<Arc<crate::acp_memory::Session>>,
+    pub peer: String,
     pub broker: Arc<AcpApprovalBroker>,
     pub web: Option<Arc<dyn owlagent::WebProvider>>,
     pub network: PrivateNetworkAccess,
 }
 
 impl Dispatcher {
+    pub(crate) fn memory_fence(&self) -> crate::acp_memory::Fence {
+        crate::acp_memory::Fence {
+            app: self.app.clone(),
+            thread: self.thread.clone(),
+            writer: self.writer.clone(),
+            epoch: self.epoch,
+            peer: self.peer.clone(),
+            cancelled: self.run_cancel.clone(),
+            revocation: None,
+        }
+    }
+
     async fn allowed(&self, tool: &DispatchTool) -> Result<(), CallbackError> {
         let thread = self.thread.clone();
         let writer = self.writer.clone();
@@ -132,27 +152,13 @@ impl ToolDispatcher for Dispatcher {
             let result = match tool.target.identity.as_str() {
                 "acp/host/memory_file_list" | "acp/host/memory_file_read" => {
                     let name = string("mount")?;
-                    let mount = self
-                        .memory
-                        .as_ref()
-                        .and_then(|mounts| mounts.0.iter().find(|mount| mount.name == name))
-                        .ok_or(CallbackError::Denied)?;
-                    if tool.target.identity.ends_with("_list") {
-                        let mut files = mount
-                            .store
-                            .list()
-                            .await
-                            .map_err(|_| CallbackError::Denied)?;
-                        files.truncate(32);
-                        json!(files)
+                    let memory = self.memory.as_ref().ok_or(CallbackError::Denied)?;
+                    let path = if tool.target.identity.ends_with("_list") {
+                        None
                     } else {
-                        let view = mount
-                            .store
-                            .read(string("path")?, 8192)
-                            .await
-                            .map_err(|_| CallbackError::Denied)?;
-                        json!(view)
-                    }
+                        Some(string("path")?)
+                    };
+                    memory.read_compat(name, path).await?
                 }
                 "acp/host/ask_user_question" => {
                     let answer = self
@@ -175,6 +181,13 @@ impl ToolDispatcher for Dispatcher {
                     let text =
                         std::str::from_utf8(&page.data).map_err(|_| CallbackError::Denied)?;
                     json!({"source":page.source,"untrusted":true,"data":text.chars().take(8000).collect::<String>()})
+                }
+                identity if identity.starts_with("acp/host/memory_file_") => {
+                    let memory = self.memory.as_ref().ok_or(CallbackError::Denied)?;
+                    let name = identity
+                        .strip_prefix("acp/host/")
+                        .ok_or(CallbackError::Denied)?;
+                    memory.call(name, &tool, self.memory_fence()).await?
                 }
                 identity => {
                     let name = identity
@@ -228,6 +241,50 @@ struct HttpState {
     bridge: Arc<Bridge>,
     token: String,
     host: String,
+    write_scopes: Mutex<HashMap<String, Uuid>>,
+}
+
+impl HttpState {
+    fn anchor_write(
+        &self,
+        scope: &CallbackScope,
+        id: &Value,
+        call: &mut ToolCall,
+    ) -> Result<(), CallbackError> {
+        if !matches!(
+            call.name.as_str(),
+            "memory_file_create"
+                | "memory_file_edit"
+                | "memory_file_append"
+                | "memory_file_move"
+                | "memory_file_delete"
+        ) || !call.metadata["owlagent"]["toolCallId"].is_null()
+        {
+            return Ok(());
+        }
+        if !(call.metadata.is_object() || call.metadata.is_null())
+            || !(call.metadata["owlagent"].is_object() || call.metadata["owlagent"].is_null())
+        {
+            return Err(CallbackError::InvalidParameters);
+        }
+        // IDs in this carrier's MCP session identify requests across prompts. Keep
+        // the original scope so an HTTP retry can never adopt a later prompt's authority.
+        // Bound the insert-only map; eviction would allow old writes to replay.
+        let key = crate::checkpoint::hash(id.to_string().as_bytes());
+        let mut scopes = self.write_scopes.lock().unwrap();
+        match scopes.get(&key) {
+            Some(original) if *original == scope.scope_id => (),
+            Some(_) => return Err(CallbackError::Denied),
+            None if scopes.len() >= MAX_WRITE_IDS => return Err(CallbackError::Denied),
+            None => {
+                scopes.insert(key, scope.scope_id);
+            }
+        }
+        let key = json!(["mcp-tools/call", scope.scope_id, id]);
+        let hash = crate::checkpoint::hash(key.to_string().as_bytes());
+        call.metadata["owlagent"]["toolCallId"] = json!(format!("rpc_{hash}"));
+        Ok(())
+    }
 }
 
 pub struct HttpBridge {
@@ -249,6 +306,7 @@ impl HttpBridge {
             bridge: Arc::new(Bridge::new(surface.specs())?),
             token,
             host: addr.to_string(),
+            write_scopes: Mutex::default(),
         });
         let router = Router::new()
             .route("/mcp", post(rpc))
@@ -326,7 +384,10 @@ async fn rpc(
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools":state.bridge.list(scope.as_ref())})),
         "tools/call" => match (scope, serde_json::from_value::<ToolCall>(input.params)) {
-            (Some(scope), Ok(call)) => state.bridge.call(&scope, call).await,
+            (Some(scope), Ok(mut call)) => match state.anchor_write(&scope, &id, &mut call) {
+                Ok(()) => state.bridge.call(&scope, call).await,
+                Err(error) => Err(error),
+            },
             (None, _) => Err(CallbackError::Denied),
             _ => Err(CallbackError::InvalidParameters),
         },
@@ -345,4 +406,49 @@ async fn rpc(
         }
     })
     .into_response()
+}
+
+#[tokio::test]
+async fn http_discovery_lists_sdk_memory_tools_before_a_prompt() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, app) = crate::tests::Server::inspected(dir.path()).await;
+    let bridge = HttpBridge::listen(
+        &app,
+        Surface {
+            file_memory: true,
+            questions: false,
+            web: false,
+            network: PrivateNetworkAccess::default(),
+            collaboration: None,
+        },
+    )
+    .await?;
+    let entry = bridge.entry();
+    let found: Value = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .post(entry["url"].as_str().unwrap())
+        .header(
+            "Authorization",
+            entry["headers"][0]["value"].as_str().unwrap(),
+        )
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let tools = found["result"]["tools"].as_array().unwrap();
+    for suffix in ["view", "grep", "create", "edit", "append", "move", "delete"] {
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == format!("memory_file_{suffix}")),
+            "{suffix}"
+        );
+    }
+    drop(bridge);
+    drop(app);
+    server.stop().await;
+    Ok(())
 }
