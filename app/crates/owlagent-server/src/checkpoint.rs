@@ -38,6 +38,14 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static FORK_COMMIT_PAUSE: std::cell::RefCell<Option<(
+        tokio::sync::oneshot::Sender<String>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>>;
+}
+
 pub fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -614,7 +622,7 @@ pub async fn fork(
     Json(f): Json<owlagent_protocol::ForkThread>,
 ) -> ApiResult<(Code, Json<Thread>)> {
     let _admission = app.thread_bus.lock(&id).await;
-    let _blob_use = app.blob_users.read().await;
+    let blob_use = app.blob_users.clone().read_owned().await;
     let snapshot = app.config.borrow().clone();
     let key = id.clone();
     let initial = app
@@ -775,9 +783,17 @@ pub async fn fork(
     )
     .await?;
     let staged = display.copied_paths();
+    #[cfg(test)]
+    if let Ok(Some((ready, resume))) = FORK_COMMIT_PAUSE.try_with(|pause| pause.borrow_mut().take())
+    {
+        let _ = ready.send(target.pin_id().as_str().to_owned());
+        let _ = resume.await;
+    }
+    // A queued writer can outlive the HTTP request. Keep both leases until it
+    // settles, so GC cannot release the target pin before it has a durable root.
     let result = app
         .db
-        .write_guarded(lease, move |tx| {
+        .write_guarded((lease, blob_use), move |tx| {
             let source = threads::fenced(tx, &id, &f.head)?;
             if let Some(from) = &f.from_cut_id {
                 require(crate::runs::history::selected_cut(tx, &id, from)? == historical

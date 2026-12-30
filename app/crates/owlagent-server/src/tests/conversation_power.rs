@@ -786,3 +786,94 @@ async fn run_override_cannot_admit_an_invalid_sticky_control() {
     drop(app);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn cancelled_fork_request_keeps_queued_commit_pin_live_through_gc() {
+    use axum::{
+        Json,
+        body::Bytes,
+        extract::{Path as RoutePath, State},
+    };
+    use owlagent::storage::state::{PinId, StateBlobStore};
+    use owlagent_protocol::ForkThread;
+    use std::cell::RefCell;
+    use tokio::sync::oneshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::from_steps([text("A forkable answer")]));
+    let (server, client, app) =
+        configured(dir.path(), json!({"auto_chat_title":false}), model).await;
+    let id = root(&server, json!({})).await.thread_id;
+    chat(&server, &id, "Save a terminal checkpoint").await;
+    // The chat's settlement notification can precede its own blob guard drop.
+    drop(timeout(LIMIT, app.blob_users.write()).await.unwrap());
+    let head = client.branch_points(&id).await.unwrap().head;
+    let (ready, pin) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    let mut request = Box::pin(crate::checkpoint::FORK_COMMIT_PAUSE.scope(
+        RefCell::new(Some((ready, paused))),
+        crate::checkpoint::fork(
+            State(app.clone()),
+            RoutePath(id),
+            Json(ForkThread {
+                head,
+                from_cut_id: None,
+                workspace: None,
+                system_prompt_append: None,
+                acp_options: std::collections::BTreeMap::new(),
+                acp_ancestry: None,
+            }),
+        ),
+    ));
+    let pin = timeout(LIMIT, async {
+        tokio::select! {
+            pin = pin => pin.unwrap(),
+            _ = &mut request => panic!("fork did not reach its commit"),
+        }
+    })
+    .await
+    .unwrap();
+    // Text alone may have no SDK blobs. Register a payload owned only by the fork pin.
+    let payload = Bytes::from_static(b"retained by the fork pin");
+    let blob = app
+        .blobs
+        .put(&PinId::new(&pin), payload.clone())
+        .await
+        .unwrap();
+
+    let (entered, running) = oneshot::channel();
+    let (release, blocked) = oneshot::channel();
+    let mut writer = Box::pin(app.db.barrier(move |_| {
+        let _ = entered.send(());
+        blocked.blocking_recv()?;
+        Ok(())
+    }));
+    assert!(futures_util::poll!(&mut writer).is_pending());
+    timeout(LIMIT, running).await.unwrap().unwrap();
+    resume.send(()).unwrap();
+    // The barrier holds the writer. One poll enqueues the fork and waits for its reply.
+    assert!(futures_util::poll!(&mut request).is_pending());
+    drop(request);
+
+    assert!(
+        app.blob_users.try_write().is_err(),
+        "queued fork lost its GC guard on request drop"
+    );
+    timeout(LIMIT, crate::retention::retire_blobs(&app))
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    writer.await.unwrap();
+    // The fork still commits even though nobody is waiting for the HTTP response.
+    let committed = app.db.barrier(move |db| {
+        Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN turn_cuts c USING(thread_id)
+            WHERE t.selected_cut_id=c.cut_id AND c.kind='fork_base' AND t.selected_state_pin_id=?1 AND c.pin_id=?1)",
+            [pin], |r| r.get::<_, bool>(0))?)
+    }).await.unwrap();
+    assert!(committed);
+    app.blobs.sweep_unreferenced().await.unwrap();
+    assert_eq!(app.blobs.load(&blob).await.unwrap(), payload);
+    drop(app);
+    server.stop().await;
+}

@@ -1,7 +1,7 @@
 //! Scheduled family lifecycle and post-commit cleanup. Projects are not owned by Threads.
 mod gc;
 #[cfg(test)]
-pub(crate) use gc::{BLOB_PIN_ROOT, cas_root_sql};
+pub(crate) use gc::{BLOB_PIN_ROOT, cas_root_sql, retire_blobs};
 #[cfg(test)]
 mod tests;
 

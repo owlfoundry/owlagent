@@ -236,7 +236,7 @@ pub(super) async fn prune_checkpoints(app: &Shared) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn retire_blobs(app: &Shared) -> Result<()> {
+pub(crate) async fn retire_blobs(app: &Shared) -> Result<()> {
     let idle = retire_outbox(&app.db, app.blobs.as_ref(), &app.blob_users, &app.stop).await?;
     if idle
         && !app.stop.is_cancelled()
