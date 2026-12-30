@@ -76,7 +76,35 @@ impl MountCatalog {
         self.mounts.get(alias).map(|mount| mount.id)
     }
 
+    /// Activates this catalog for use outside a Run. A mount whose provider rejects
+    /// a fresh binding remains failed and returns its validation error on use.
+    ///
+    /// # Panics
+    /// Requires an active Tokio runtime.
+    #[must_use]
+    pub fn open_session(self) -> EnvironmentSession {
+        let (owner, controller) = self.bind_with(|mount| {
+            match mount
+                .config
+                .source
+                .validate_state(&mount.config.binding, None)
+            {
+                Ok(()) => Status::Inert(None, true),
+                Err(error) => Status::Failed(error, None),
+            }
+        });
+        owner.activate();
+        EnvironmentSession { owner, controller }
+    }
+
     pub(crate) fn bind(self) -> (EnvironmentOwner, EnvironmentController) {
+        self.bind_with(|_| Status::Inert(None, false))
+    }
+
+    fn bind_with(
+        self,
+        initial_status: impl Fn(&Mount) -> Status,
+    ) -> (EnvironmentOwner, EnvironmentController) {
         let owner = EnvironmentOwner(
             Arc::new(Mutex::new(Table {
                 default: self.default,
@@ -87,8 +115,8 @@ impl MountCatalog {
                         (
                             alias,
                             Entry {
+                                status: initial_status(&mount),
                                 mount,
-                                status: Status::Inert(None, false),
                             },
                         )
                     })
@@ -100,6 +128,37 @@ impl MountCatalog {
         );
         let controller = EnvironmentController(owner.clone());
         (owner, controller)
+    }
+}
+
+/// Owns a standalone Environment and its Host-only mount controller.
+/// Use [`Self::close`] to wait for cleanup; dropping the session revokes its views.
+pub struct EnvironmentSession {
+    owner: EnvironmentOwner,
+    controller: EnvironmentController,
+}
+
+impl EnvironmentSession {
+    #[must_use]
+    pub fn environment(&self) -> Environment {
+        self.owner.view()
+    }
+
+    #[must_use]
+    pub fn controller(&self) -> &EnvironmentController {
+        &self.controller
+    }
+
+    /// Revokes all views, then waits for cleanup up to the given deadline.
+    pub async fn close(self, deadline: tokio::time::Instant) -> Vec<EnvironmentError> {
+        self.owner.revoke();
+        self.owner.close(deadline).await
+    }
+}
+
+impl Drop for EnvironmentSession {
+    fn drop(&mut self) {
+        self.owner.revoke();
     }
 }
 
@@ -530,16 +589,18 @@ impl EnvironmentOwner {
             .collect()
     }
 
-    pub(crate) fn freeze(&self) {
-        {
-            let mut table = self.lock();
-            table.closed = true;
-            for entry in table.mounts.values() {
-                if let Status::Preparing(flight, _) = &entry.status {
-                    flight.cancel();
-                }
+    fn revoke(&self) {
+        let mut table = self.lock();
+        table.closed = true;
+        for entry in table.mounts.values() {
+            if let Status::Preparing(flight, _) = &entry.status {
+                flight.cancel();
             }
         }
+    }
+
+    pub(crate) fn freeze(&self) {
+        self.revoke();
         let result = self.snapshot();
         self.lock().frozen = Some(result);
     }

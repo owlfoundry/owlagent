@@ -72,6 +72,7 @@ struct Provider {
     shell_process: bool,
     fail_close: bool,
     fail_open: bool,
+    state_error: Option<EnvironmentError>,
     write_error: Option<EnvironmentError>,
     portable: Option<PortableState>,
     exporting: Option<Arc<ExportPause>>,
@@ -110,6 +111,7 @@ impl Provider {
             shell_process: false,
             fail_close: false,
             fail_open: false,
+            state_error: None,
             write_error: None,
             portable: None,
             exporting: None,
@@ -142,6 +144,9 @@ impl EnvironmentSource for Provider {
         self.descriptor.clone()
     }
     fn validate_state(&self, _: &EnvironmentBinding, state: Option<&PortableState>) -> Result<()> {
+        if let Some(error) = &self.state_error {
+            return Err(error.clone());
+        }
         if state.is_none_or(|state| state.version == 7) {
             Ok(())
         } else {
@@ -464,6 +469,94 @@ async fn call(view: Environment, action: Action, operands: Value) -> Result<Valu
         .pin(false)?
         .run(CancellationToken::new())
         .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn standalone_session_revokes_cloned_views_before_cleanup_finishes() {
+    let mut provider = Provider::new("work", &[Action::Stat]);
+    let cleanup = Pause::new();
+    provider.closing = Some(cleanup.clone());
+    let session = MountCatalog::new([], None).unwrap().open_session();
+    session.controller().mount(provider.mount("work")).unwrap();
+    session.controller().set_default(Some("work")).unwrap();
+    let view = session.environment();
+    let stat = || call(view.clone(), Action::Stat, json!({"path":"file"}));
+    assert!(stat().await.is_ok());
+
+    let (issues, ()) = tokio::join!(
+        session.close(tokio::time::Instant::now() + Duration::from_secs(5)),
+        async {
+            cleanup.reached().await;
+            assert_eq!(stat().await, Err(EnvironmentError::Stale));
+            cleanup.resume();
+        },
+    );
+    assert_eq!(issues, []);
+    assert_eq!(stat().await, Err(EnvironmentError::Stale));
+    assert_eq!(*provider.record.closes.lock().unwrap(), ["work"]);
+    assert_eq!(provider.record.snapshots.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn standalone_session_surfaces_validation_failure_without_opening_the_mount() {
+    let mut provider = Provider::new("work", &[Action::Stat]);
+    provider.state_error = Some(EnvironmentError::State);
+    let session = MountCatalog::new([provider.mount("work")], None)
+        .unwrap()
+        .open_session();
+    assert_eq!(
+        call(session.environment(), Action::Stat, json!({"path":"file"})).await,
+        Err(EnvironmentError::State)
+    );
+    assert_eq!(provider.record.starts.load(SeqCst), 0);
+    assert_eq!(
+        session
+            .close(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await,
+        []
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn standalone_session_close_and_drop_cancel_inflight_preparation() {
+    for close_explicitly in [true, false] {
+        let mut provider = Provider::new("work", &[Action::Stat]);
+        let started = Arc::new(Semaphore::new(0));
+        provider.await_open_cancel = Some(started.clone());
+        let session = MountCatalog::new([provider.mount("work")], None)
+            .unwrap()
+            .open_session();
+        let view = session.environment();
+        let pending = tokio::spawn(call(view.clone(), Action::Stat, json!({"path":"file"})));
+        tokio::time::timeout(Duration::from_secs(5), started.acquire())
+            .await
+            .expect("initial mount must enter preparation")
+            .unwrap()
+            .forget();
+
+        if close_explicitly {
+            assert_eq!(
+                session
+                    .close(tokio::time::Instant::now() + Duration::from_secs(5))
+                    .await,
+                []
+            );
+        } else {
+            drop(session);
+        }
+        assert_eq!(
+            call(view, Action::Stat, json!({"path":"file"})).await,
+            Err(EnvironmentError::Stale)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), pending)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(provider.record.open_cancellations.load(SeqCst), 1);
+    }
 }
 
 #[tokio::test]

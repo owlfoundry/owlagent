@@ -24,8 +24,8 @@ mod tools;
 
 pub use accessibility::{AccessibilityMutationResult, AccessibilityRequest};
 pub use catalog::{
-    Environment, EnvironmentController, EnvironmentMount, EnvironmentOutline, MountCatalog,
-    MountId, MountOutline, Selector,
+    Environment, EnvironmentController, EnvironmentMount, EnvironmentOutline, EnvironmentSession,
+    MountCatalog, MountId, MountOutline, Selector,
 };
 pub use computer::ComputerCapability;
 pub use direct_local::FilesystemScope;

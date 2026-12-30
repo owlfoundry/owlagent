@@ -85,12 +85,14 @@ pub use owlagent_harness::mcp::{
     McpProtocol, McpRunInput, McpToolPolicy, McpTransport, McpUse, StdioBinding,
 };
 #[cfg(feature = "acp")]
-pub use owlagent_harness::subagents::acp::ConfigValue;
+pub use owlagent_harness::subagents::acp::{
+    AuthMethod, ConfigValue, ForkOutcome, SessionFork, SessionSetup,
+};
 pub use owlagent_harness::{
     environment::{
         Environment, EnvironmentBinding, EnvironmentCapability, EnvironmentFileRef,
-        EnvironmentMount, EnvironmentSource, FilesystemScope, MountCatalog, MountId, ReadScope,
-        Selector,
+        EnvironmentMount, EnvironmentSession, EnvironmentSource, FilesystemScope, MountCatalog,
+        MountId, ReadScope, Selector,
         direct_local::{
             LocalEnvironmentSource, ProtectedFilesGuard, protect_local_dirs, protect_local_files,
         },

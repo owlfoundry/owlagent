@@ -241,7 +241,7 @@ sequenceDiagram
     H->>R: Open transport and bind Thread/configuration
     R->>A: initialize
     A-->>R: Protocol and capabilities
-    R->>A: session/new, session/resume, or session/load
+    R->>A: session/new, session/resume, session/load, or session/fork
     A-->>R: Session selection
     H->>R: Prompt with fresh authority
     R->>A: session/prompt
@@ -251,14 +251,27 @@ sequenceDiagram
 ```
 
 Initialize each connection with numeric `protocolVersion: 1`. Verify the peer's selected
-version, capabilities, required authentication and any negotiated extension profile before
-session use. An incompatible version or missing requirement fails setup. Only a fresh admission
-without a saved association requests `session/new`. With a saved session, prefer
-`session/resume` when supported and use `session/load` when load is the advertised recovery
-path. Neither absent support nor a failed negotiated recovery quietly creates a new session.
-Updates replayed by `session/load` remain historical and are excluded from the new prompt's live
+version, capabilities, required authentication and negotiated extension profile before session
+use. The client validates advertised authentication offers and exposes them to the Host even
+when authentication or session setup subsequently fails. Only an advertised in-band Agent
+method can be selected for `authenticate`.
+
+With a saved association, prefer `session/resume` when supported and use `session/load` when
+load is the advertised recovery path. Missing support or a failed recovery ends setup. Updates
+replayed by `session/load` remain historical and are excluded from the new prompt's live
 observations. The Host records a peer session association independently of `HarnessState` and
 checks Thread, peer, and configuration compatibility when restoring it.
+
+A fresh admission uses `session/new` unless the Host requests a fork. A negotiated `session/fork`
+requires a valid source ID and returns a distinct valid session ID. The client exposes a confirmed
+fork or an explicit peer refusal. A requested fork falls back to `session/new` only when the
+`fork` capability is absent (omitted or `null`) and the Host permits fallback. A refusal or
+malformed capability never triggers fallback. A fallback session ID must differ from the source.
+
+The Host can supply absolute additional directories and an appended system prompt for setup.
+The peer must advertise the corresponding session capabilities for requested values. The same
+options apply when creating, loading, resuming, or forking a session. Directory declarations do
+not grant callback authority; the Host still maps and authorizes each callback.
 
 A resident connection serves one Thread and configuration association at a time. Bind each
 prompt to its connection incarnation, native session, outstanding `session/prompt` request and
@@ -281,8 +294,8 @@ the Host supplies a connected channel and its lifetime contract.
 
 ### Session configuration
 
-On `session/new`, `session/resume` and `session/load`, the client adopts the peer's
-`configOptions`; a null current select value is represented as an empty string. If the standard
+On `session/new`, `session/resume`, `session/load`, and `session/fork`, the client adopts the
+peer's `configOptions`; a null current select value is represented as an empty string. If the standard
 field is absent, advertised legacy models and modes become select options. Root session updates
 replace the option list, update the corresponding legacy selection, or signal completed
 compaction. Updates for a different session or stale prompt do not change the association.

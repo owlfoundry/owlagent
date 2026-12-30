@@ -160,6 +160,8 @@ pub struct ModelSettingsPatch {
     /// Sampling temperature for Gemini Live (0 through 2).
     pub temperature: Option<serde_json::Number>,
     pub max_output_tokens: Option<u64>,
+    /// Codex service tier; the model adapter validates the value and provider support.
+    pub service_tier: Option<String>,
 }
 impl ModelSettingsPatch {
     pub(crate) fn apply(self, to: &mut owlagent_model::RequestSettings) {
@@ -183,6 +185,9 @@ impl ModelSettingsPatch {
         }
         if let Some(v) = self.max_output_tokens {
             to.max_output_tokens = Some(v);
+        }
+        if let Some(v) = self.service_tier {
+            to.service_tier = Some(v);
         }
     }
 }
@@ -369,4 +374,25 @@ pub(crate) fn valid_selector(model: &ModelSelector) -> bool {
 
 pub(crate) fn binding_failure(code: &str, message: &str) -> SafeFailure {
     failure(ErrorKind::InputOrBinding, code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_tier_patch_overrides_a_value_and_inherits_when_omitted() {
+        let mut settings = owlagent_model::RequestSettings::default();
+        for tier in ["auto", "priority"] {
+            ModelSettingsPatch {
+                service_tier: Some(tier.into()),
+                ..ModelSettingsPatch::default()
+            }
+            .apply(&mut settings);
+            assert_eq!(settings.service_tier.as_deref(), Some(tier));
+        }
+        ModelSettingsPatch::default().apply(&mut settings);
+        assert_eq!(settings.service_tier.as_deref(), Some("priority"));
+        assert_eq!(settings.openai_service_tier, None);
+    }
 }
