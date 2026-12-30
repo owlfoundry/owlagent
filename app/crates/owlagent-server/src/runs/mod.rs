@@ -23,7 +23,8 @@ mod native;
 mod recovery;
 mod request;
 
-pub(crate) use control::{cancel, persist_acp_steering, steer};
+use control::steer;
+pub(crate) use control::{cancel, persist_acp_steering, steer_child};
 pub use control::{native_steering, steer_mailbox, stop_orphaned_goal};
 pub(crate) use native::{model_settings, permissions};
 pub use recovery::recover;

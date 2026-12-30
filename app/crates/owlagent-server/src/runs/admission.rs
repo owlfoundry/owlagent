@@ -500,6 +500,7 @@ async fn admit_acp(
     let composition =
         tokio::task::spawn_blocking(move || cas.store(Kind::Composition, &raw)).await??;
     let cancel = CancellationToken::new();
+    let cancel_on_error = cancel.clone().drop_guard();
     let s = &prepared.selection;
     let run = s.writer_run.as_str().to_owned();
     let broker = Arc::new(acp::AcpApprovalBroker::new(
@@ -546,6 +547,7 @@ async fn admit_acp(
     let key = id.clone();
     let rid = run.clone();
     app.tasks.spawn(async move {
+        let _cancel_on_exit = cancel_on_error;
         let result = turn.drive(&state).await;
         let terminal = match result {
             Ok((StopReason::EndTurn, reply, marker)) => Terminal {

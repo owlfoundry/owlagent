@@ -89,17 +89,24 @@ impl FlushHandle {
     }
 
     // A closed or failed sink leaves approval available; a live sink must acknowledge the barrier.
-    pub async fn flush(&self) -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let (ack, received) = oneshot::channel();
-            if self.0.send(ack).await.is_ok() {
-                let _ = received.await;
-            }
-        })
-        .await
-        .context("ACP display flush barrier")?;
-        Ok(())
+    pub async fn flush(&self) {
+        let (ack, received) = oneshot::channel();
+        if self.0.send(ack).await.is_ok() {
+            let _ = received.await;
+        }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn permission_barrier_waits_for_a_slow_display_commit() {
+    let (flush, mut receiver) = FlushHandle::channel();
+    let requester = tokio::spawn(async move { flush.flush().await });
+    let ack = receiver.recv().await.unwrap();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert!(!requester.is_finished());
+    ack.send(()).unwrap();
+    requester.await.unwrap();
 }
 
 pub(crate) async fn due(deadline: Option<Instant>) {
@@ -556,7 +563,7 @@ pub(crate) fn window_sql(cursor: bool) -> String {
         ORDER BY h.run_ordinal DESC")
 }
 
-const WINDOW_PAGES: &str = "SELECT p.run_id,p.digest_sha256
+pub(crate) const WINDOW_PAGES: &str = "SELECT p.run_id,p.digest_sha256
     FROM json_each(?1) ids JOIN display_pages p ON p.run_id=ids.value
     ORDER BY p.run_id,p.page_index";
 

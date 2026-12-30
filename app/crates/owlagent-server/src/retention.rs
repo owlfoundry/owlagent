@@ -1,6 +1,8 @@
 //! Scheduled family lifecycle and post-commit cleanup. Projects are not owned by Threads.
 mod gc;
 #[cfg(test)]
+pub(crate) use gc::{BLOB_PIN_ROOT, cas_root_sql};
+#[cfg(test)]
 mod tests;
 
 use crate::{
@@ -207,6 +209,7 @@ async fn cleanup(app: &Shared, id: String) -> Result<()> {
         app.acp.cleanup_thread(&id).await,
         "ACP peer cleanup still pending"
     );
+    app.objects.remove_deleted(&app.root, &id).await?;
     for base in ["threads", "acp_tmp"] {
         match tokio::fs::remove_dir_all(app.root.join(base).join(&id)).await {
             Ok(()) => (),

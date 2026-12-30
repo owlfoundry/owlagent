@@ -137,28 +137,36 @@ pub(crate) fn canonical_workspace_path(path: &Path) -> std::io::Result<PathBuf> 
     path.canonicalize().map(workspace_path)
 }
 
-pub(crate) fn workspace(roots: Vec<String>) -> Result<Vec<String>> {
+pub(crate) fn workspace_paths(roots: Vec<String>) -> Result<Vec<(PathBuf, PathBuf)>> {
     require((1..=65).contains(&roots.len()), Code::UNPROCESSABLE_ENTITY)?;
+    roots
+        .into_iter()
+        .map(|root| {
+            let configured = workspace_path(PathBuf::from(root));
+            require(
+                configured.is_absolute() && configured.is_dir(),
+                Code::UNPROCESSABLE_ENTITY,
+            )?;
+            let canonical = canonical_workspace_path(&configured)
+                .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
+            Ok((configured, canonical))
+        })
+        .collect()
+}
+
+pub(crate) fn workspace(roots: Vec<String>) -> Result<Vec<String>> {
     let mut seen = HashSet::new();
-    let mut paths = Vec::new();
-    for root in roots {
-        let path = Path::new(&root);
-        require(
-            path.is_absolute() && path.is_dir(),
-            Code::UNPROCESSABLE_ENTITY,
-        )?;
-        let canonical =
-            canonical_workspace_path(path).map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
-        if seen.insert(canonical.clone()) {
-            paths.push(
+    workspace_paths(roots)?
+        .into_iter()
+        .filter_map(|(_, canonical)| {
+            seen.insert(canonical.clone()).then(|| {
                 canonical
                     .into_os_string()
                     .into_string()
-                    .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?,
-            );
-        }
-    }
-    Ok(paths)
+                    .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn environment(external: bool, profile: &str) -> Result<()> {

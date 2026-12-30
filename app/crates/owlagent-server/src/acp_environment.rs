@@ -1,6 +1,6 @@
 //! Standalone root ACP file callbacks use the same directory-scoped providers as Native.
 use crate::{acp::AcpApprovalBroker, checkpoint, http::Shared, threads};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use owlagent::{
     BoxFuture, EnvironmentBinding, EnvironmentMount, EnvironmentSource, LocalEnvironmentSource,
     MountCatalog,
@@ -16,7 +16,7 @@ use owlagent::{
 use rusqlite::params;
 use serde_json::json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -38,9 +38,17 @@ impl Workspace {
         let mut routes = Vec::new();
         let mut mounts = Vec::new();
         let ceiling = BTreeSet::from([Action::Stat, Action::Read, Action::Write]);
-        for (i, root) in crate::acp_scope::workspace(roots)?.into_iter().enumerate() {
-            let alias = format!("workspace_{i}");
-            let source = Arc::new(LocalEnvironmentSource::new(&root, &root, None)?);
+        let mut aliases = BTreeMap::<PathBuf, String>::new();
+        for (configured, canonical) in crate::acp_scope::workspace_paths(roots)? {
+            // Component matching normalizes separators and interior dots. Keep `..`:
+            // collapsing it across a symlink could shadow an unrelated canonical mount.
+            if let Some(alias) = aliases.get(&canonical) {
+                routes.push((configured, alias.clone()));
+                continue;
+            }
+            let alias = format!("workspace_{}", mounts.len());
+            let path = canonical.to_str().context("invalid workspace directory")?;
+            let source = Arc::new(LocalEnvironmentSource::new(path, path, None)?);
             let target = source.descriptor().target;
             let granted = ceiling.clone();
             mounts.push(EnvironmentMount {
@@ -57,7 +65,9 @@ impl Workspace {
                 },
                 source,
             });
-            routes.push((PathBuf::from(root), alias));
+            routes.push((configured, alias.clone()));
+            routes.push((canonical.clone(), alias.clone()));
+            aliases.insert(canonical, alias);
         }
         Ok(Some(Self {
             catalog: MountCatalog::new(mounts, None)?,
@@ -137,10 +147,11 @@ impl EnvironmentHost for FileHost {
         if use_ == PathUse::Terminal {
             return None;
         }
+        let path = crate::acp_scope::strip_windows_verbatim(path);
         self.roots
             .iter()
             .filter_map(|(root, alias)| {
-                let suffix = Path::new(path).strip_prefix(root).ok()?;
+                let suffix = Path::new(path.as_ref()).strip_prefix(root).ok()?;
                 Some((
                     root.components().count(),
                     EnvironmentFileRef {

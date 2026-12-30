@@ -7,7 +7,6 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use axum::{
-    Json,
     extract::{Path, State},
     http::StatusCode as Code,
 };
@@ -616,16 +615,17 @@ impl SubagentOperator for Operator {
                 &serde_json::to_vec(&(&caller.lineage, &caller.call))
                     .map_err(|_| rejected("child_steer_unavailable"))?,
             );
-            let Json(value) = runs::steer(
-                State(self.app.clone()),
-                Path((id, run)),
-                Json(Steer {
+            let value = runs::steer_child(
+                &self.app,
+                id,
+                run,
+                Steer {
                     submission_id: format!("child_{key}"),
                     input_id: format!("child_{key}"),
                     parts: vec![request.text.into()],
                     mode,
                     consume_draft_revision: None,
-                }),
+                },
             )
             .await
             .map_err(|_| rejected("child_steer_unavailable"))?;

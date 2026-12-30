@@ -302,14 +302,15 @@ async fn work(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Js
         serde_json::from_slice(&bytes).map_err(anyhow::Error::from)?,
     ))
 }
+pub(crate) const USAGE_SQL: &str =
+    "SELECT thread_id, run_id, started_at, usage_summary_json FROM runs
+    WHERE usage_summary_json IS NOT NULL ORDER BY started_at DESC,run_id DESC LIMIT 500";
+
 async fn usage(State(app): State<Shared>) -> ApiResult<Json<Vec<Value>>> {
     Ok(Json(
         app.db
             .read(|c| {
-                let mut q = c.prepare(
-                    "SELECT thread_id, run_id, started_at, usage_summary_json FROM runs WHERE
-                     usage_summary_json IS NOT NULL ORDER BY started_at DESC LIMIT 500",
-                )?;
+                let mut q = c.prepare_cached(USAGE_SQL)?;
                 let mut rows = q.query([])?;
                 let mut out = vec![];
                 while let Some(r) = rows.next()? {

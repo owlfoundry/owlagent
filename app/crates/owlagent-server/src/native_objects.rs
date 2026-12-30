@@ -54,6 +54,28 @@ impl ObjectCatalogs {
         catalogs.push_back((thread.into(), store.clone()));
         Ok(store)
     }
+
+    /// Only after permanent Thread deletion, with its cleanup gate held. Admission
+    /// is fenced by the deleted Thread row, so new opens cannot race this removal.
+    pub async fn remove_deleted(&self, root: &Path, thread: &str) -> anyhow::Result<()> {
+        let cached = {
+            let mut catalogs = self.0.lock().await;
+            if let Some(position) = catalogs.iter().position(|(key, _)| key == thread) {
+                anyhow::ensure!(
+                    Arc::strong_count(&catalogs[position].1) == 1,
+                    "object catalog still in use"
+                );
+                catalogs.remove(position).map(|(_, store)| store)
+            } else {
+                None
+            }
+        };
+        if let Some(store) = cached {
+            store.close().await;
+        }
+        LocalDirObjectStore::remove_namespace(root, &checkpoint::hash(thread.as_bytes())).await?;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]

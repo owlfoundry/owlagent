@@ -284,10 +284,16 @@ impl ThreadBus {
             };
             let _gate = app.thread_bus.lock(id).await;
             let key = id.to_owned();
-            let (thread, active, messages, mut next_goal) = app
+            let Some((thread, active, messages, mut next_goal)) = app
                 .db
                 .read(move |db| {
+                    if explicit {
+                        threads::require_root(db, &key)?;
+                    }
                     let thread = threads::find(db, &key)?;
+                    if thread.kind != ThreadKind::Root {
+                        return Ok(None);
+                    }
                     let active = db
                         .query_row(
                             "SELECT run_id,status FROM runs WHERE thread_id=? AND ended_at IS NULL",
@@ -304,9 +310,12 @@ impl ThreadBus {
                     } else {
                         crate::goal::next(db, &thread)?
                     };
-                    Ok((thread, active, pending(db, &key)?, goal))
+                    Ok(Some((thread, active, pending(db, &key)?, goal)))
                 })
-                .await?;
+                .await?
+            else {
+                return Ok(queued);
+            };
             if let Some(root) = thread
                 .goal
                 .as_ref()

@@ -994,6 +994,7 @@ impl Turn {
         self,
         app: &Shared,
     ) -> Result<(StopReason, String, Option<crate::goal::Marker>)> {
+        let _cancel_on_exit = self.cancel.clone().drop_guard();
         let thread = self.scope.thread_id.as_str().to_owned();
         let run = self.run.as_str().to_owned();
         let budget = self
@@ -1047,10 +1048,10 @@ impl Turn {
                     if let Some(limits) = self.child_limits {
                         surface.network = surface.network.min(limits.private_network_access);
                     }
-                    let (prompt_bridge, http_prompt) = window
+                    let prompt_bridge = window
                         .wait(async {
                             if surface.specs().is_empty() {
-                                return Ok((None, None));
+                                return Ok(None);
                             }
                             let memory = if surface.file_memory {
                                 crate::native::file_memory(
@@ -1079,17 +1080,11 @@ impl Turn {
                                     None
                                 },
                             });
-                            let http_prompt = peer
-                                .bridge
-                                .as_ref()
-                                .map(|carrier| {
-                                    carrier.activate(&session, surface, dispatcher.clone())
-                                })
-                                .transpose()?;
-                            Ok((
-                                Some(bridge::prompt_bridge(surface, dispatcher)?),
-                                http_prompt,
-                            ))
+                            Ok(Some(bridge::prompt_bridge(
+                                surface,
+                                dispatcher,
+                                peer.bridge.as_ref(),
+                            )?))
                         })
                         .await?;
                     let timeout = window.remaining()?;
@@ -1127,6 +1122,8 @@ impl Turn {
                             None,
                         )
                     };
+                    let host_server = (prompt_bridge.is_some() && peer.bridge.is_some())
+                        .then(|| bridge::SERVER.to_owned());
                     let prompt = Prompt {
                         content: self.content,
                         timeout,
@@ -1134,7 +1131,6 @@ impl Turn {
                         bridge: prompt_bridge,
                         observations,
                     };
-                    let host_server = http_prompt.is_some().then(|| bridge::SERVER.to_owned());
                     let observe = observe(
                         app,
                         &mut sink,
@@ -1151,7 +1147,6 @@ impl Turn {
                     );
                     let (result, (stream, answer, marker)) =
                         tokio::join!(peer.client.prompt(prompt, self.controls), observe);
-                    drop(http_prompt);
                     // The SDK finishes callbacks before returning a successful prompt.
                     // Failed prompts keep the session on the retiring peer until SDK cleanup.
                     let result = match result {
@@ -1200,6 +1195,7 @@ impl Turn {
         {
             app.acp.put(peer, self.plan.generation).await;
         } else {
+            self.cancel.cancel();
             app.acp.retire(peer).await;
         }
         result
@@ -1378,114 +1374,130 @@ async fn observe(
     let mut observing = true;
     let mut offering = true;
     let mut flush_open = true;
+    let mut flush = None::<(usize, oneshot::Sender<()>)>;
     let mut prefix = allow_silent.then(|| (String::new(), Vec::<Observation>::new()));
     let timer = tokio::time::sleep(Duration::from_mins(10));
     tokio::pin!(timer);
     let mut reminder = None;
     while observing || !pending.is_empty() {
-        let deadline = if projecting { sink.deadline() } else { None };
-        let item = tokio::select! {
-            biased;
-            () = crate::display::due(deadline) => {
-                if sink.flush(app).await.is_err() {
+        let ready = if let Some((remaining, _)) = &mut flush {
+            // A visible permission ends the silent prefix. Drain only the observations
+            // already queued at the barrier; later peer output cannot delay its ACK.
+            if let Some((_, buffered)) = prefix.take() {
+                buffered
+            } else if *remaining != 0 {
+                *remaining -= 1;
+                vec![receive.try_recv().expect("frozen observation prefix")]
+            } else {
+                let (_, ack) = flush.take().expect("active flush barrier");
+                if projecting && sink.flush(app).await.is_err() {
                     projecting = false;
                     sink.reset(app);
                 }
+                let _ = ack.send(());
                 continue;
             }
-            Some((offer, evidence)) = pending.next(), if !pending.is_empty() => {
-                let result = async {
-                    let SteeringEvidence::Acknowledged(ack) = evidence else { return Err(fail(Code::CONFLICT)); };
-                    let delivered = steering_outcome(&ack).map_or(ack["accepted"] == true, |outcome| outcome == "injected");
-                    let value = json!(owlagent_protocol::SteeringReceipt::Acp {
-                        submission_id: offer.submission.clone(), acp_acknowledgement: ack,
-                    });
-                    if !delivered { return Ok(value); }
-                    // The receipt and draft must commit before the accepted text becomes observable.
-                    crate::runs::persist_acp_steering(app, thread.clone(), run.clone(), offer.submission, offer.revision, &value).await?;
-                    if projecting && let Some(text) = offer.text.as_deref()
-                        && sink.write(app, messages.interrupt(), &[], vec![], Some(text)).await.is_err()
-                    {
+        } else {
+            let deadline = if projecting { sink.deadline() } else { None };
+            let item = tokio::select! {
+                biased;
+                ack = flushes.recv(), if flush_open => {
+                    if let Some(ack) = ack {
+                        flush = Some((receive.len(), ack));
+                    } else {
+                        flush_open = false;
+                    }
+                    continue;
+                }
+                () = crate::display::due(deadline) => {
+                    if sink.flush(app).await.is_err() {
                         projecting = false;
                         sink.reset(app);
                     }
-                    Ok(value)
-                }.await;
-                let _ = offer.reply.send(result);
-                continue;
-            }
-            offer = steering.receive.recv(), if observing && offering => {
-                if let Some(mut offer) = offer {
-                    let peer = &steering.peer;
-                    pending.push(Box::pin(async move {
-                        let evidence = peer.send(std::mem::take(&mut offer.content)).await;
-                        (offer, evidence)
-                    }));
-                } else {
-                    offering = false;
+                    continue;
                 }
-                continue;
-            }
-            () = &mut timer, if observing && inbox_reminder => {
-                inbox_reminder = false;
-                reminder = Some(Box::pin(steering.peer.send(vec![json!({"type":"text", "text":crate::collaboration::INBOX_REMINDER})])));
-                continue;
-            }
-            () = async { let _ = reminder.as_mut().expect("scheduled reminder").await; }, if reminder.is_some() => {
-                reminder = None;
-                continue;
-            }
-            item = receive.recv(), if observing => item,
-            ack = flushes.recv(), if flush_open => {
-                if let Some(ack) = ack {
-                    if projecting && sink.flush(app).await.is_err() {
-                        projecting = false;
-                        sink.reset(app);
+                Some((offer, evidence)) = pending.next(), if !pending.is_empty() => {
+                    let result = async {
+                        let SteeringEvidence::Acknowledged(ack) = evidence else { return Err(fail(Code::CONFLICT)); };
+                        let delivered = steering_outcome(&ack).map_or(ack["accepted"] == true, |outcome| outcome == "injected");
+                        let value = json!(owlagent_protocol::SteeringReceipt::Acp {
+                            submission_id: offer.submission.clone(), acp_acknowledgement: ack,
+                        });
+                        if !delivered { return Ok(value); }
+                        // The receipt and draft must commit before the accepted text becomes observable.
+                        crate::runs::persist_acp_steering(app, thread.clone(), run.clone(), offer.submission, offer.revision, &value).await?;
+                        if projecting && let Some(text) = offer.text.as_deref()
+                            && sink.write(app, messages.interrupt(), &[], vec![], Some(text)).await.is_err()
+                        {
+                            projecting = false;
+                            sink.reset(app);
+                        }
+                        Ok(value)
+                    }.await;
+                    let _ = offer.reply.send(result);
+                    continue;
+                }
+                offer = steering.receive.recv(), if observing && offering => {
+                    if let Some(mut offer) = offer {
+                        let peer = &steering.peer;
+                        pending.push(Box::pin(async move {
+                            let evidence = peer.send(std::mem::take(&mut offer.content)).await;
+                            (offer, evidence)
+                        }));
+                    } else {
+                        offering = false;
                     }
-                    let _ = ack.send(());
-                } else {
-                    flush_open = false;
+                    continue;
                 }
-                continue;
-            }
-        };
-        let ready = if let Some(item) = item {
-            if let Some((mut text, mut buffered)) = prefix.take() {
-                if let Some(chunk) = root_text(&item, &session) {
-                    text.push_str(chunk);
-                    buffered.push(item);
-                    if text.len() <= 128
-                        && ("[FINISH_SILENTLY]".starts_with(text.trim_start())
-                            || text.trim() == "[FINISH_SILENTLY]")
+                () = &mut timer, if observing && inbox_reminder => {
+                    inbox_reminder = false;
+                    reminder = Some(Box::pin(steering.peer.send(vec![json!({"type":"text", "text":crate::collaboration::INBOX_REMINDER})])));
+                    continue;
+                }
+                () = async { let _ = reminder.as_mut().expect("scheduled reminder").await; }, if reminder.is_some() => {
+                    reminder = None;
+                    continue;
+                }
+                item = receive.recv(), if observing => item,
+            };
+            if let Some(item) = item {
+                if let Some((mut text, mut buffered)) = prefix.take() {
+                    if let Some(chunk) = root_text(&item, &session) {
+                        text.push_str(chunk);
+                        buffered.push(item);
+                        if text.len() <= 128
+                            && ("[FINISH_SILENTLY]".starts_with(text.trim_start())
+                                || text.trim() == "[FINISH_SILENTLY]")
+                        {
+                            prefix = Some((text, buffered));
+                            continue;
+                        }
+                        buffered
+                    } else if !buffered.is_empty()
+                        && is_root(&item, &session)
+                        && item.update["sessionUpdate"] == "tool_call"
                     {
+                        buffered.push(item);
+                        buffered
+                    } else {
+                        // Usage, mode and other sessions do not end a root text prefix.
                         prefix = Some((text, buffered));
-                        continue;
+                        vec![item]
                     }
-                    buffered
-                } else if !buffered.is_empty()
-                    && is_root(&item, &session)
-                    && item.update["sessionUpdate"] == "tool_call"
-                {
-                    buffered.push(item);
-                    buffered
                 } else {
-                    // Usage, mode and other sessions do not end a root text prefix.
-                    prefix = Some((text, buffered));
                     vec![item]
                 }
             } else {
-                vec![item]
+                observing = false;
+                steering.receive.close();
+                prefix.take().map_or_else(Vec::new, |(text, buffered)| {
+                    if text.trim() == "[FINISH_SILENTLY]" {
+                        vec![]
+                    } else {
+                        buffered
+                    }
+                })
             }
-        } else {
-            observing = false;
-            steering.receive.close();
-            prefix.take().map_or_else(Vec::new, |(text, buffered)| {
-                if text.trim() == "[FINISH_SILENTLY]" {
-                    vec![]
-                } else {
-                    buffered
-                }
-            })
         };
         for item in ready {
             if let Some(chunk) = root_text(&item, &session) {
@@ -1838,9 +1850,9 @@ pub(crate) async fn fork_workspace(
             tx.execute("UPDATE threads SET history_revision=1 WHERE thread_id=?", [dest])?;
             tx.execute("UPDATE thread_configs SET acp_options_json=? WHERE thread_id=?", params![overrides, dest])?;
             tx.execute(
-                "INSERT INTO acp_sessions(thread_id,agent_id,config_digest,peer_session_id,options_json,updated_at,delivered_context_json)
-                 SELECT ?1,?2,?3,?4,?5,?6,delivered_context_json FROM acp_sessions WHERE thread_id=?7",
-                params![dest, association.key.peer, association.key.configuration, association.session_id, options, now()?, source.thread_id],
+                "INSERT INTO acp_sessions(thread_id,agent_id,config_digest,peer_session_id,options_json,updated_at)
+                 VALUES(?,?,?,?,?,?)",
+                params![dest, association.key.peer, association.key.configuration, association.session_id, options, now()?],
             )?;
             threads::find(tx, dest)
         }).await
@@ -2057,19 +2069,16 @@ async fn options(
             let _admission = app.thread_bus.lock(&id).await;
             let _guard = app.acp.lock(&id).await;
             let tid = id.clone();
-            let mutating = update.is_some();
             let mut thread = app
                 .db
                 .read(move |db| {
-                    let t = threads::find_visible(db, &tid)?;
+                    threads::require_root(db, &tid)?;
+                    let t = threads::find(db, &tid)?;
                     require(
                         t.config.agent_runtime == AgentRuntime::Acp,
                         Code::UNPROCESSABLE_ENTITY,
                     )?;
                     threads::idle(db, &tid)?;
-                    if mutating {
-                        threads::require_root(db, &tid)?;
-                    }
                     Ok(t)
                 })
                 .await?;

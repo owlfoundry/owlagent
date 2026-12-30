@@ -77,27 +77,27 @@ fn stream_script(thread: usize, count: usize) -> (Vec<Step>, Vec<StepBarrier>) {
     (steps, waits)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one transaction constructs the SQL and CAS fixture"
-)]
-fn seed(root: &Path) -> Vec<String> {
+fn sealed_pages(
+    thread: &str,
+    run: &str,
+    count: usize,
+) -> Vec<Arc<owlagent::stream_protocol::display::SealedDisplayPage>> {
     use owlagent::stream_protocol::display::{
         DisplayFold, DisplayIdentity, FrameCorrelation, FramePosition,
     };
     let mut display = DisplayFold::new(DisplayIdentity {
-        thread: owlagent::ThreadId::new(SINGLE),
-        run: owlagent::RunId::new("load-single"),
+        thread: owlagent::ThreadId::new(thread),
+        run: owlagent::RunId::new(run),
         producer_incarnation: "load-fixture".into(),
         audience: "owner".into(),
         processor_version: "1".into(),
         retention_version: "1".into(),
     });
-    for pos in 1..=(PAGE_COUNT * 64 + 2) {
+    for pos in 1..=(count * 64 + 2) {
         let event = if pos == 1 {
-            json!({"type":"RUN_STARTED","threadId":SINGLE,"runId":"load-single","protocolVersion":"1.0"})
+            json!({"type":"RUN_STARTED","threadId":thread,"runId":run,"protocolVersion":"1.0"})
         } else {
-            json!({"type":"CUSTOM","name":"load.note","value":{"ordinal":pos,"text":"x".repeat(80)}})
+            json!({"type":"CUSTOM","name":"load.note","value":{"ordinal":pos,"text":"x".repeat(80),"run":run}})
         };
         display
             .apply(
@@ -108,8 +108,19 @@ fn seed(root: &Path) -> Vec<String> {
             .unwrap();
     }
     let pages = display.export_paged_snapshot().sealed_pages;
-    assert_eq!(pages.len(), PAGE_COUNT);
-    for page in &pages {
+    assert_eq!(pages.len(), count);
+    pages
+}
+
+fn seed(root: &Path) -> Vec<String> {
+    let pages = sealed_pages(SINGLE, "load-single", PAGE_COUNT);
+    let distributed = (1..=PAGE_COUNT)
+        .map(|index| {
+            let run = format!("load-turn-{:04}", index * (TURNS / PAGE_COUNT));
+            sealed_pages(HISTORY, &run, 1).pop().unwrap()
+        })
+        .collect::<Vec<_>>();
+    for page in pages.iter().chain(&distributed) {
         let path = root.join(format!(
             "data/cas/display_pages/{}.json",
             page.digest_sha256
@@ -141,17 +152,19 @@ fn seed(root: &Path) -> Vec<String> {
         let mut run = tx.prepare("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,input_excerpt,started_at,ended_at)
             VALUES(?1,?2,'load-fixture',?3,'fixture','completed','Real display history',?4,?4)").unwrap();
         let mut head = tx.prepare("INSERT INTO display_runs(run_id,thread_id,run_ordinal,producer_incarnation,watermark,
-            sealed_page_count,active_tail_json,continuation_json,updated_at) VALUES(?1,?2,?3,'load-fixture',66,?4,'[]','null',?5)").unwrap();
+            sealed_page_count,active_tail_json,continuation_json,updated_at) VALUES(?1,?2,?3,'load-fixture',?4,?5,'[]','null',?6)").unwrap();
         let mut reference = tx.prepare("INSERT INTO display_pages(run_id,page_index,first_ordinal,last_ordinal,digest_sha256)
             VALUES(?1,?2,?3,?4,?5)").unwrap();
         for ordinal in 1..=TURNS {
             let has_page = ordinal % (TURNS / PAGE_COUNT) == 0;
             let id = format!("load-turn-{ordinal:04}");
             run.execute(params![id, HISTORY, ordinal, now]).unwrap();
-            head.execute(params![id, HISTORY, ordinal, usize::from(has_page), now])
+            let count = usize::from(has_page);
+            head.execute(params![id, HISTORY, ordinal, count * 66, count, now])
                 .unwrap();
             if has_page {
-                let page = &pages[ordinal / (TURNS / PAGE_COUNT) - 1];
+                let page = &distributed[ordinal / (TURNS / PAGE_COUNT) - 1];
+                assert_eq!(page.page_index, 0);
                 reference
                     .execute(params![
                         id,
@@ -164,8 +177,15 @@ fn seed(root: &Path) -> Vec<String> {
             }
         }
         run.execute(params!["load-single", SINGLE, 1, now]).unwrap();
-        head.execute(params!["load-single", SINGLE, 1, PAGE_COUNT, now])
-            .unwrap();
+        head.execute(params![
+            "load-single",
+            SINGLE,
+            1,
+            PAGE_COUNT * 64 + 2,
+            PAGE_COUNT,
+            now
+        ])
+        .unwrap();
         for page in &pages {
             reference
                 .execute(params![
@@ -179,8 +199,8 @@ fn seed(root: &Path) -> Vec<String> {
         }
     }
     tx.commit().unwrap();
-    pages
-        .iter()
+    distributed
+        .into_iter()
         .map(|page| page.digest_sha256.clone())
         .collect()
 }
@@ -347,7 +367,7 @@ async fn scenario(threads: usize, period_ms: usize) {
         stop_monitor.cancel();
         (traffic, drained)
     };
-    let ((traffic, drained), (peak_wal, peak_rss)) = tokio::join!(workload, sample);
+    let (((http, ws_reconnect), drained), (peak_wal, peak_rss)) = tokio::join!(workload, sample);
     let offered = threads * count;
     let mode = WRITER_SYNCHRONOUS.load(Ordering::Relaxed);
     assert_eq!(
@@ -355,7 +375,7 @@ async fn scenario(threads: usize, period_ms: usize) {
         "benchmark must report the real writer's FULL setting"
     );
     println!(
-        "threads={threads} rate={} source_events/s offered={offered} drained={drained} http={traffic} peak_wal_bytes={peak_wal} peak_rss_kib={peak_rss} synchronous={mode} (writer FULL)",
+        "threads={threads} rate={} source_events/s offered={offered} drained={drained} http={http} ws_reconnect={ws_reconnect} peak_wal_bytes={peak_wal} peak_rss_kib={peak_rss} synchronous={mode} (writer FULL)",
         1000.0 / f64::from(u32::try_from(period_ms).unwrap())
     );
     let samples = SAMPLES.lock().unwrap().take().unwrap();
@@ -407,7 +427,11 @@ while IFS= read -r line; do
             printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"load","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Load approval"}}}}'
             printf '%s\n' '{"jsonrpc":"2.0","id":"approval","method":"session/request_permission","params":{"sessionId":"load","toolCall":{"toolCallId":"load","title":"Load approval"},"options":[{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}'
             ;;
-        *'"id":"approval"'*'"optionId":"deny"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
+        *'"id":"approval"'*'"optionId":"deny"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"load","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Approval "}}}}'
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"load","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"denied."}}}}'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt"
+            ;;
         *) exit 8 ;;
     esac
 done
@@ -509,7 +533,7 @@ async fn open_loop_http(
     mut approvals: VecDeque<ApprovalOffer>,
     digests: &[String],
     start: Instant,
-) -> usize {
+) -> (usize, usize) {
     let mut jobs = JoinSet::new();
     for tick in 0..(SECONDS * 20) {
         let at = schedule(start, tick, 50);
@@ -561,7 +585,10 @@ async fn open_loop_http(
         if tick % 4 == 0 {
             let approval = approvals.pop_front().unwrap();
             let request = server.post(&approval.path, &approval.body);
-            jobs.spawn(finish_approval(approval, request, at));
+            jobs.spawn(async move {
+                finish_approval(approval, request, at).await;
+                false
+            });
         }
         if tick % 20 == 0 {
             let file = server.file.clone();
@@ -572,19 +599,24 @@ async fn open_loop_http(
                 send(&mut ws, json!({"op":"subscribe","stream":"focus","channel":"focus","thread_id":"load_root_00000"})).await;
                 until(&mut ws, "focus.ready").await;
                 measure("reconnect_us", at.elapsed());
+                true
             });
         }
     }
     assert!(approvals.is_empty());
-    let mut finished = 0;
+    let mut http = 0;
+    let mut reconnect = 0;
     while let Some(result) = jobs.join_next().await {
-        result.unwrap();
-        finished += 1;
+        if result.unwrap() {
+            reconnect += 1;
+        } else {
+            http += 1;
+        }
     }
-    finished
+    (http, reconnect)
 }
 
-fn offer(work: &mut JoinSet<()>, at: Instant, class: &'static str, request: RequestBuilder) {
+fn offer(work: &mut JoinSet<bool>, at: Instant, class: &'static str, request: RequestBuilder) {
     work.spawn(async move {
         let response = request.send().await.unwrap();
         let status = response.status();
@@ -595,6 +627,7 @@ fn offer(work: &mut JoinSet<()>, at: Instant, class: &'static str, request: Requ
             String::from_utf8_lossy(&payload)
         );
         measure(class, at.elapsed());
+        false
     });
 }
 

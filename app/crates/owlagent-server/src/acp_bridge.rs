@@ -14,7 +14,7 @@ use owlagent::{
         capability::file_memory::FileMemoryMounts,
         run::RunLimits,
         subagents::acp::{
-            CallbackError, CallbackScope, PromptBridge,
+            CallbackError, PromptBridge,
             bridge::{Bridge, DispatchTool, ToolCall, ToolDispatcher, ToolSpec},
         },
         web::WebAccess,
@@ -22,10 +22,7 @@ use owlagent::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-};
+use std::{net::SocketAddr, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -160,7 +157,7 @@ impl ToolDispatcher for Dispatcher {
                 "acp/host/ask_user_question" => {
                     let answer = self
                         .broker
-                        .question(string("question")?, || tool.admit())
+                        .question(string("question")?, tool.revocation())
                         .await
                         .map_err(|_| CallbackError::Denied)?;
                     json!({"answer":answer.as_deref().unwrap_or("cancelled")})
@@ -212,18 +209,23 @@ impl ToolDispatcher for Dispatcher {
 pub fn prompt_bridge(
     surface: Surface,
     dispatcher: Arc<Dispatcher>,
+    carrier: Option<&HttpBridge>,
 ) -> Result<PromptBridge, owlagent::harness::subagents::acp::bridge::BridgeError> {
     let prepared = surface.specs();
+    let bridge = if let Some(carrier) = carrier {
+        carrier.state.bridge.clone()
+    } else {
+        Arc::new(Bridge::new(prepared.clone())?)
+    };
     Ok(PromptBridge {
-        bridge: Arc::new(Bridge::new(prepared.clone())?),
+        bridge,
         prepared,
         dispatcher,
     })
 }
 
 struct HttpState {
-    bridge: Bridge,
-    scope: Mutex<Option<CallbackScope>>,
+    bridge: Arc<Bridge>,
     token: String,
     host: String,
 }
@@ -244,8 +246,7 @@ impl HttpBridge {
             Uuid::new_v4().simple()
         );
         let state = Arc::new(HttpState {
-            bridge: Bridge::new(surface.specs())?,
-            scope: Mutex::new(None),
+            bridge: Arc::new(Bridge::new(surface.specs())?),
             token,
             host: addr.to_string(),
         });
@@ -265,48 +266,11 @@ impl HttpBridge {
     pub fn entry(&self) -> Value {
         json!({"name":SERVER,"type":"http","url":format!("http://{}/mcp", self.addr),"headers":[{"name":"Authorization","value":self.state.token}]})
     }
-
-    pub fn activate(
-        &self,
-        session: &str,
-        surface: Surface,
-        dispatcher: Arc<Dispatcher>,
-    ) -> anyhow::Result<HttpPrompt> {
-        let scope = CallbackScope {
-            incarnation: Uuid::new_v4(),
-            session_id: session.into(),
-            prompt_request: 0,
-            scope_id: Uuid::new_v4(),
-        };
-        self.state
-            .bridge
-            .activate(scope.clone(), surface.specs(), dispatcher)?;
-        *self.state.scope.lock().unwrap() = Some(scope.clone());
-        Ok(HttpPrompt {
-            state: self.state.clone(),
-            scope,
-        })
-    }
 }
 
 impl Drop for HttpBridge {
     fn drop(&mut self) {
         self.task.abort();
-    }
-}
-
-pub struct HttpPrompt {
-    state: Arc<HttpState>,
-    scope: CallbackScope,
-}
-
-impl Drop for HttpPrompt {
-    fn drop(&mut self) {
-        self.state.bridge.revoke(&self.scope);
-        let mut active = self.state.scope.lock().unwrap();
-        if active.as_ref() == Some(&self.scope) {
-            *active = None;
-        }
     }
 }
 
@@ -349,7 +313,7 @@ async fn rpc(
     if !id.is_number() && !id.is_string() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let scope = state.scope.lock().unwrap().clone();
+    let scope = state.bridge.active_scope();
     let result = match input.method.as_str() {
         "initialize" => {
             let protocol = input.params["protocolVersion"]

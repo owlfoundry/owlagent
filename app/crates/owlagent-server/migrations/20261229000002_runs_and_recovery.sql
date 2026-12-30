@@ -81,7 +81,6 @@ CREATE TABLE acp_sessions (
     config_digest TEXT NOT NULL,
     peer_session_id TEXT NOT NULL,
     options_json TEXT NOT NULL DEFAULT '{}',
-    delivered_context_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL
 );
 

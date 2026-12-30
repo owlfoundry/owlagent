@@ -231,6 +231,9 @@ fn ownership_checks_and_hot_indexes_match_the_baseline() -> Result<()> {
 
 #[test]
 fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
+    use crate::cas::Kind;
+    use crate::retention::{BLOB_PIN_ROOT, cas_root_sql};
+
     fn details(db: &Connection, sql: &str, binds: impl rusqlite::Params) -> Result<String> {
         Ok(db
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
@@ -257,6 +260,35 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
         params!["thread_deep", 20, 50],
     )?;
     assert!(display.contains("run_ordinal<?"), "{display}");
+    let pages = details(&db, crate::display::WINDOW_PAGES, [r#"["run_deep"]"#])?;
+    assert!(
+        pages.contains("SEARCH p USING") && pages.contains("run_id=?"),
+        "{pages}"
+    );
+    let usage = details(&db, crate::executions::USAGE_SQL, [])?;
+    assert!(
+        usage.contains("idx_runs_usage") && !usage.contains("TEMP B-TREE"),
+        "{usage}"
+    );
+    for (kind, indexes) in [
+        (
+            Kind::Checkpoint,
+            &["idx_threads_selected_checkpoint", "idx_runs_checkpoint"][..],
+        ),
+        (Kind::Composition, &["idx_runs_composition"][..]),
+        (Kind::DisplayPage, &["idx_display_digest"][..]),
+    ] {
+        let roots = details(&db, cas_root_sql(kind), ["digest"])?;
+        for index in indexes {
+            assert!(roots.contains(index), "missing {index}: {roots}");
+        }
+    }
+    let computer = details(&db, cas_root_sql(Kind::Computer), ["digest"])?;
+    assert!(computer.contains("computer_head"), "{computer}"); // singleton table
+    let pins = details(&db, BLOB_PIN_ROOT, params!["pin", "cut"])?;
+    for index in ["idx_threads_selected_pin", "idx_runs_latest_cut"] {
+        assert!(pins.contains(index), "missing {index}: {pins}");
+    }
     let delete = details(
         &db,
         "DELETE FROM threads WHERE thread_id=?",

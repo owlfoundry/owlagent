@@ -484,6 +484,22 @@ impl LocalDirObjectStore {
         .map(Self)
     }
 
+    /// Removes the local namespace for a retired catalog. A missing namespace is success.
+    /// The host must exclude new opens for this catalog until removal finishes.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Busy`] if the catalog still has an owner, or a safe
+    /// storage error if the namespace cannot be validated or removed.
+    pub async fn remove_namespace(
+        root: impl AsRef<Path>,
+        catalog_id: &str,
+    ) -> Result<(), StoreError> {
+        let namespace = Directory::namespace(root.as_ref(), "objects", catalog_id)?;
+        tokio::task::spawn_blocking(move || Directory::remove_unowned(&namespace))
+            .await
+            .map_err(|_| StoreError::Io)?
+    }
+
     /// Finishes queued work ahead of this close and releases the namespace lock.
     pub async fn close(&self) {
         self.0.close().await;
@@ -572,6 +588,34 @@ mod tests {
                 ..ObjectLimits::default()
             },
         }
+    }
+
+    #[tokio::test]
+    async fn retired_catalog_removal_requires_no_owner_and_is_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let config = config();
+        let path = Directory::namespace(&root, "objects", &config.catalog_id).unwrap();
+        let store = LocalDirObjectStore::open(&root, config.clone())
+            .await
+            .unwrap();
+        store
+            .put(Bytes::from_static(b"payload"), "binary", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            LocalDirObjectStore::remove_namespace(&root, &config.catalog_id).await,
+            Err(StoreError::Busy)
+        );
+        assert!(path.is_dir());
+        store.close().await;
+        LocalDirObjectStore::remove_namespace(&root, &config.catalog_id)
+            .await
+            .unwrap();
+        assert!(!path.exists());
+        LocalDirObjectStore::remove_namespace(&root, &config.catalog_id)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

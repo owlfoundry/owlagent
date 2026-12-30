@@ -1019,6 +1019,34 @@ async fn ordinary_role_does_not_grant_root_privileges_to_other_kinds() {
         db.execute("INSERT INTO thread_configs(thread_id,agent_id,environment_profile_id) VALUES(?,'default','default')", [kind]).unwrap();
         let path = format!("threads/{kind}");
         let response = server.get(&path).send().await.unwrap();
+        for (request, route) in [
+            (server.post(&format!("{path}/runs/run/steer"), &json!({"submission_id":"steer","input_id":"input","parts":["steer"],"mode":"queued"})), "steer"),
+            (server.get(&format!("{path}/acp/options")), "acp/options"),
+            (server.post(&format!("{path}/mailbox/drain"), &json!({})), "mailbox/drain"),
+        ] {
+            assert_eq!(request.send().await.unwrap().status(), reqwest::StatusCode::CONFLICT, "{kind}: {route}");
+        }
+        if kind != "async_child" {
+            for (op, body) in [
+                ("runs/run/cancel", json!({})),
+                (
+                    "runs/run/approvals",
+                    json!({"expected_approval_revision":1,"decision":"approve"}),
+                ),
+                ("interactions/request/respond", json!({"action":"cancel"})),
+            ] {
+                assert_eq!(
+                    server
+                        .post(&format!("{path}/{op}"), &body)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    reqwest::StatusCode::NOT_FOUND,
+                    "{kind}: {op}"
+                );
+            }
+        }
         if kind == "async_child" {
             let thread: Value = response.error_for_status().unwrap().json().await.unwrap();
             assert_eq!(thread["kind"], "async_child");
@@ -1116,5 +1144,76 @@ async fn a_trailing_native_delta_flushes_while_the_provider_is_still_open() {
             break;
         }
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn deleting_a_native_thread_closes_and_removes_its_object_catalog() {
+    use owlagent::storage::object::ObjectStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("owlagent.yaml"),
+        "pricing: {auto_refresh: false}\ncapabilities: {media: {enabled: true}}\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(Arc::new(ScriptedModel::from_steps([done()])));
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let root = dir.path().join("data");
+    let catalogs = crate::native_objects::ObjectCatalogs::default();
+    let catalog = catalogs.get(&root, id).await.unwrap();
+    let object = catalog
+        .put(
+            axum::body::Bytes::from_static(b"owned by the Thread"),
+            "text/plain",
+            None,
+        )
+        .await
+        .unwrap();
+    catalog.store(&object.reference).await.unwrap();
+    let namespace = fs::read_dir(root.join("objects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    catalog.close().await;
+    drop(catalogs);
+    let mut focus = server.focus(id).await;
+    data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Complete a Native run"]}),
+    ))
+    .await;
+    segment(&mut focus, "completed").await;
+    assert!(namespace.is_dir());
+    let latest = data(server.get(&format!("threads/{id}"))).await;
+    let deleted = server
+        .client
+        .delete(server.url(&format!(
+            "threads/{id}?expected_metadata_version={}",
+            latest["metadata_version"]
+        )))
+        .bearer_auth(&server.file.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(!namespace.exists());
+    let db = rusqlite::Connection::open(root.join("state.db")).unwrap();
+    let tombstones: usize = db
+        .query_row(
+            "SELECT count(*) FROM thread_cleanup WHERE thread_id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tombstones, 0);
     server.stop().await;
 }

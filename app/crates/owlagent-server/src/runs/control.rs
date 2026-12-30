@@ -63,6 +63,7 @@ pub(super) async fn require_prompt_owner(
     let key = id.to_owned();
     let run = run.to_owned();
     let root: Option<String> = app.db.read(move |db| {
+        threads::find_visible(db, &key)?;
         Ok(db.query_row("SELECT json_extract(goal_json,'$.prompt_run_id') FROM runs WHERE thread_id=? AND run_id=?
             AND json_extract(goal_json,'$.status') IN ('running','waiting')",
             [&key, &run], |r| r.get(0)).optional()?.flatten())
@@ -171,13 +172,23 @@ pub(crate) async fn steer(
     Json(s): Json<Steer>,
 ) -> ApiResult<Json<Value>> {
     require(!s.submission_id.starts_with("mailbox:"), Code::BAD_REQUEST)?;
+    let key = id.clone();
+    app.db
+        .read(move |db| threads::require_root(db, &key))
+        .await?;
+    Ok(Json(steer_detached(&app, id, run, s).await?))
+}
+
+pub(crate) async fn steer_child(app: &Shared, id: String, run: String, s: Steer) -> Result<Value> {
+    steer_detached(app, id, run, s).await
+}
+
+async fn steer_detached(app: &Shared, id: String, run: String, s: Steer) -> Result<Value> {
     let state = app.clone();
-    let receipt = app
-        .tasks
+    app.tasks
         .spawn(async move { submit(&state, id, run, s).await })
         .await
-        .context("steer")??;
-    Ok(Json(receipt))
+        .context("steer")?
 }
 
 pub async fn steer_mailbox(

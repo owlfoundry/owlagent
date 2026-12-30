@@ -1,5 +1,5 @@
 //! Immutable CAS files and SDK-managed blob pins have separate ownership.
-use super::{BATCH, page};
+use super::BATCH;
 use crate::{
     cas::{Cas, Key, Kind},
     db::Db,
@@ -10,6 +10,8 @@ use owlagent::storage::state::{PinId, StateBlobStore};
 use rusqlite::{Connection, params};
 use std::{collections::HashMap, fs::Metadata, path::Path, time::SystemTime};
 use time::OffsetDateTime;
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 const KINDS: [Kind; 4] = [
     Kind::Checkpoint,
@@ -19,8 +21,8 @@ const KINDS: [Kind; 4] = [
 ];
 const GRACE: time::Duration = time::Duration::hours(1);
 
-fn referenced(db: &Connection, key: &Key) -> Result<bool> {
-    let sql = match key.kind {
+pub(crate) const fn cas_root_sql(kind: Kind) -> &'static str {
+    match kind {
         Kind::Checkpoint => {
             "SELECT EXISTS(SELECT 1 FROM threads WHERE selected_checkpoint_digest=?1
             UNION ALL SELECT 1 FROM runs WHERE latest_checkpoint_digest=?1
@@ -29,9 +31,16 @@ fn referenced(db: &Connection, key: &Key) -> Result<bool> {
         Kind::Composition => "SELECT EXISTS(SELECT 1 FROM runs WHERE composition_digest=?1)",
         Kind::DisplayPage => "SELECT EXISTS(SELECT 1 FROM display_pages WHERE digest_sha256=?1)",
         Kind::Computer => "SELECT EXISTS(SELECT 1 FROM computer_head WHERE display_digest=?1)",
-    };
+    }
+}
+
+pub(crate) const BLOB_PIN_ROOT: &str =
+    "SELECT EXISTS(SELECT 1 FROM threads WHERE selected_state_pin_id=?1
+    UNION ALL SELECT 1 FROM runs WHERE latest_cut_id=?2 AND latest_checkpoint_digest IS NOT NULL)";
+
+fn referenced(db: &Connection, key: &Key) -> Result<bool> {
     Ok(db
-        .prepare_cached(sql)?
+        .prepare_cached(cas_root_sql(key.kind))?
         .query_row([&key.digest], |r| r.get(0))?)
 }
 
@@ -226,27 +235,11 @@ pub(super) async fn prune_checkpoints(app: &Shared) -> Result<()> {
 }
 
 pub(super) async fn retire_blobs(app: &Shared) -> Result<()> {
-    // Native Run/restore, fork and Working State hold shared ownership across blob use.
-    let Ok(_exclusive) = app.blob_users.try_write() else {
-        return Ok(());
-    };
-    let mut after = String::new();
-    while !app.stop.is_cancelled() {
-        let pins = page(
-            app,
-            "SELECT pin_id FROM blob_pin_retirements WHERE pin_id>?1 ORDER BY pin_id LIMIT ?2",
-            &after,
-        )
-        .await?;
-        for pin in &pins {
-            retire_blob(&app.db, app.blobs.as_ref(), pin).await?;
-        }
-        let Some(last) = pins.into_iter().last() else {
-            break;
-        };
-        after = last;
-    }
-    if !app.stop.is_cancelled() {
+    let idle = retire_outbox(&app.db, app.blobs.as_ref(), &app.blob_users, &app.stop).await?;
+    if idle
+        && !app.stop.is_cancelled()
+        && let Ok(_exclusive) = app.blob_users.try_write()
+    {
         app.blobs
             .sweep_unreferenced()
             .await
@@ -255,28 +248,86 @@ pub(super) async fn retire_blobs(app: &Shared) -> Result<()> {
     Ok(())
 }
 
-async fn retire_blob(db: &Db, store: &dyn StateBlobStore, pin: &str) -> Result<()> {
-    let key = pin.to_owned();
-    let cut = pin.strip_prefix("owlagent.checkpoint:").map(str::to_owned);
-    let referenced = db.read(move |db| {
-        Ok(db.prepare_cached("SELECT EXISTS(SELECT 1 FROM threads WHERE selected_state_pin_id=?1
-            UNION ALL SELECT 1 FROM runs WHERE latest_cut_id=?2 AND latest_checkpoint_digest IS NOT NULL)")?
-            .query_row(params![key, cut], |r| r.get::<_, bool>(0))?)
-    }).await?;
-    if !referenced {
-        match store.release_pin(&PinId::new(pin)).await {
-            Ok(()) => {
-                let key = pin.to_owned();
-                db.write(move |tx| {
-                    tx.execute("DELETE FROM blob_pin_retirements WHERE pin_id=?", [key])?;
-                    Ok(())
-                })
-                .await?;
+async fn retire_outbox(
+    db: &Db,
+    store: &dyn StateBlobStore,
+    users: &RwLock<()>,
+    stop: &CancellationToken,
+) -> Result<bool> {
+    let mut after = String::new();
+    while !stop.is_cancelled() {
+        let cursor = after.clone();
+        let pins = db.read(move |c| {
+            Ok(c.prepare_cached("SELECT pin_id FROM blob_pin_retirements WHERE pin_id>? ORDER BY pin_id LIMIT 4")?
+                .query_map([cursor], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        }).await?;
+        if pins.is_empty() {
+            return Ok(true);
+        }
+        let mut released = Vec::new();
+        let mut idle = true;
+        for pin in pins {
+            if stop.is_cancelled() {
+                idle = false;
+                break;
             }
-            Err(error) => eprintln!("owlagent: blob pin retirement deferred: {error}"),
+            // Give admission and existing consumers a chance between pins. Hold
+            // exclusion only for the root recheck and the SDK release itself.
+            let Ok(exclusive) = users.try_write() else {
+                idle = false;
+                break;
+            };
+            let release = release_blob_pin(db, store, &pin).await;
+            drop(exclusive);
+            after.clone_from(&pin);
+            if release? {
+                released.push(pin);
+            }
+            tokio::task::yield_now().await;
+        }
+        delete_outbox(db, released).await?;
+        if !idle {
+            return Ok(false);
         }
     }
+    Ok(false)
+}
+
+async fn delete_outbox(db: &Db, released: Vec<String>) -> Result<()> {
+    if !released.is_empty() {
+        db.write(move |tx| {
+            let mut delete =
+                tx.prepare_cached("DELETE FROM blob_pin_retirements WHERE pin_id=?")?;
+            for pin in released {
+                delete.execute([pin])?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
     Ok(())
+}
+
+async fn release_blob_pin(db: &Db, store: &dyn StateBlobStore, pin: &str) -> Result<bool> {
+    let key = pin.to_owned();
+    let cut = pin.strip_prefix("owlagent.checkpoint:").map(str::to_owned);
+    let referenced = db
+        .read(move |db| {
+            Ok(db
+                .prepare_cached(BLOB_PIN_ROOT)?
+                .query_row(params![key, cut], |r| r.get::<_, bool>(0))?)
+        })
+        .await?;
+    if referenced {
+        return Ok(false);
+    }
+    match store.release_pin(&PinId::new(pin)).await {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            eprintln!("owlagent: blob pin retirement deferred: {error}");
+            Ok(false)
+        }
+    }
 }
 
 #[test]
@@ -345,7 +396,7 @@ async fn outbox_keeps_rebound_pin_until_its_last_reference_is_gone() -> Result<(
         tx.execute("UPDATE threads SET selected_state_pin_id=NULL WHERE thread_id='original'", [])?;
         Ok(())
     }).await?;
-    retire_blob(&db, &store, PIN).await?;
+    retire_outbox(&db, &store, &RwLock::new(()), &CancellationToken::new()).await?;
     assert_eq!(store.sweep_unreferenced().await?, 0);
     assert_eq!(store.load(&blob).await?.as_ref(), b"retained payload");
     db.write(|tx| {
@@ -362,8 +413,8 @@ async fn outbox_keeps_rebound_pin_until_its_last_reference_is_gone() -> Result<(
         Ok(())
     })
     .await?;
-    retire_blob(&db, &store, PIN).await?;
-    retire_blob(&db, &store, PIN).await?;
+    retire_outbox(&db, &store, &RwLock::new(()), &CancellationToken::new()).await?;
+    retire_outbox(&db, &store, &RwLock::new(()), &CancellationToken::new()).await?;
     assert_eq!(store.sweep_unreferenced().await?, 1);
     assert!(store.load(&blob).await.is_err());
     assert_eq!(
@@ -441,6 +492,86 @@ async fn cascades_and_collector_respect_a_reader_selecting_from_the_old_snapshot
     drop(leased);
     attempt(key, cas).await?;
     assert!(!path.exists());
+    drop(db);
+    writer.join().await
+}
+
+#[tokio::test]
+async fn retirement_releases_the_gate_between_pins_for_a_waiting_native_consumer() -> Result<()> {
+    use owlagent::storage::{
+        reference::LocalDirStateBlobStore,
+        state::{StateOperation, StateStoreConfig},
+    };
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir()?;
+    let (db, writer) = Db::open(&dir.path().join("state.db"))?;
+    let (entered, first) = tokio::sync::oneshot::channel();
+    let (resume, resume_release) = std::sync::mpsc::channel();
+    let pause = Mutex::new(Some((entered, resume_release)));
+    let store = Arc::new(
+        LocalDirStateBlobStore::open(
+            dir.path().join("blobs"),
+            StateStoreConfig {
+                scope: "fixture".into(),
+                authorize: Arc::new(move |_, action| {
+                    if matches!(action, StateOperation::ReleasePin(_))
+                        && let Some((entered, resume)) = pause.lock().unwrap().take()
+                    {
+                        let _ = entered.send(());
+                        resume.recv().unwrap();
+                    }
+                    true
+                }),
+            },
+        )
+        .await?,
+    );
+    let users = Arc::new(RwLock::new(()));
+    db.write(|tx| {
+        for index in 0..(BATCH * 2) {
+            tx.execute(
+                "INSERT INTO blob_pin_retirements VALUES (?)",
+                [format!("fixture_{index:04}")],
+            )?;
+        }
+        Ok(())
+    })
+    .await?;
+    let consumer = users.read().await;
+    assert!(!retire_outbox(&db, store.as_ref(), &users, &CancellationToken::new()).await?);
+    drop(consumer);
+    let worker = {
+        let db = db.clone();
+        let store = store.clone();
+        let users = users.clone();
+        tokio::spawn(async move {
+            retire_outbox(&db, store.as_ref(), &users, &CancellationToken::new()).await
+        })
+    };
+    first.await?;
+    let mut waiting = Box::pin(users.read());
+    assert!(
+        futures_util::poll!(&mut waiting).is_pending(),
+        "release must exclude an active pin consumer"
+    );
+    resume.send(())?;
+    let _consumer = waiting.await;
+    assert!(
+        !worker.await??,
+        "queued Native admission must interrupt the sweep"
+    );
+    let left = db
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT count(*) FROM blob_pin_retirements", [], |r| {
+                    r.get::<_, usize>(0)
+                })?,
+            )
+        })
+        .await?;
+    assert_eq!(left, BATCH * 2 - 1);
+    store.close().await;
     drop(db);
     writer.join().await
 }
