@@ -161,7 +161,7 @@ fn available(db: &Connection, id: &str) -> Result<ShareGrant> {
 fn ensure_target(db: &Connection, app: &Shared, scope: ShareScope, target: &str) -> Result<()> {
     let valid = match scope {
         ShareScope::Thread => db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND kind='root')",
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND kind='root' AND memory_scope IS NULL)",
             [target],
             |r| r.get(0),
         )?,
@@ -183,7 +183,7 @@ pub(crate) fn in_scope(
     root_only: bool,
 ) -> Result<bool> {
     Ok(db.query_row("WITH RECURSIVE chain(id, parent, kind, coordinator) AS (
-        SELECT thread_id,parent_thread_id,kind,coordinator_thread_id FROM threads WHERE thread_id=?1
+        SELECT thread_id,parent_thread_id,kind,coordinator_thread_id FROM threads WHERE thread_id=?1 AND memory_scope IS NULL
             AND (kind='root' OR (NOT ?2 AND kind='async_child'))
         UNION
         SELECT t.thread_id,t.parent_thread_id,t.kind,t.coordinator_thread_id FROM threads t

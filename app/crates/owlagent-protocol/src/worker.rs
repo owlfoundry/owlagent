@@ -83,11 +83,22 @@ pub enum Method {
         kwargs: Value,
     },
     #[serde(rename = "host.start_sleep")]
-    StartSleep { monty_call_id: u32, seconds: f64 },
+    StartSleep {
+        monty_call_id: u32,
+        #[serde(deserialize_with = "sleep_seconds")]
+        seconds: f64,
+    },
     #[serde(rename = "host.await_futures")]
     AwaitFutures { monty_call_ids: Vec<u32> },
     #[serde(rename = "host.submit_output")]
     SubmitOutput { name: String, kwargs: Value },
+}
+
+// The untagged RPC envelope buffers numbers when arbitrary-precision JSON is enabled.
+fn sleep_seconds<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    serde_json::Number::deserialize(deserializer)?
+        .as_f64()
+        .ok_or_else(|| serde::de::Error::custom("sleep seconds must be finite"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,4 +163,25 @@ pub fn encode(id: u64, body: Body, limit: usize) -> io::Result<Vec<u8>> {
 fn reject_truncated_and_oversized_frames() {
     assert!(read(&b"Content-Length: 999999999\r\n\r\n"[..], 40).is_err());
     assert!(read(&b"Content-Length: 3\r\n\r\n{}"[..], 40).is_err());
+}
+
+#[test]
+fn sleep_frame_accepts_fractional_seconds() {
+    let bytes = encode(
+        1,
+        Body::Request(Method::StartSleep {
+            monty_call_id: 0,
+            seconds: 0.25,
+        }),
+        512,
+    )
+    .unwrap();
+    let rpc = read(bytes.as_slice(), 512).unwrap();
+    assert!(matches!(
+        rpc.body,
+        Body::Request(Method::StartSleep {
+            monty_call_id: 0,
+            seconds: 0.25
+        })
+    ));
 }

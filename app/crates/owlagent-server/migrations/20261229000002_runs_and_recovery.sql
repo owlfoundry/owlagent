@@ -71,7 +71,7 @@ CREATE TABLE auxiliary_jobs (
     job_id TEXT PRIMARY KEY NOT NULL,
     thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,
     source_run_id TEXT NOT NULL,
-    purpose TEXT NOT NULL CHECK(purpose IN ('input_prediction','chat_title')),
+    purpose TEXT NOT NULL CHECK(purpose IN ('input_prediction','chat_title','memory_organize')),
     status TEXT NOT NULL CHECK(status IN ('running','completed','skipped','failed','cancelled')),
     model_id TEXT NOT NULL,
     generation INTEGER NOT NULL,
@@ -98,6 +98,9 @@ CREATE TABLE subagent_executions (
     child_run_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
     resumed_from TEXT REFERENCES subagent_executions(execution_id) ON DELETE SET NULL,
+    source TEXT NOT NULL DEFAULT 'declared' CHECK (source IN ('declared','dynamic','builtin','markdown')),
+    definition_digest TEXT,
+    role_label TEXT,
     answer_excerpt TEXT,
     detail_expired_at TEXT,
     created_at TEXT NOT NULL,
@@ -118,6 +121,8 @@ CREATE TABLE inline_subagent_claims (
     parent_lineage_id TEXT NOT NULL,
     call_key_json TEXT NOT NULL,
     previous_cut_id TEXT,
+    parent_run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL,
+    inline_run_id TEXT UNIQUE,
     PRIMARY KEY (parent_lineage_id, call_key_json),
     UNIQUE (parent_lineage_id, previous_cut_id)
 );
@@ -131,8 +136,18 @@ CREATE TABLE acp_sessions (
     control_baseline_json TEXT NOT NULL DEFAULT '{}',
     supports_compact INTEGER NOT NULL DEFAULT 0 CHECK(supports_compact IN (0,1)),
     context_json TEXT,
+    usage_high_water_json TEXT NOT NULL DEFAULT '{}',
+    memory_state_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE acp_memory_effects (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    tool_id TEXT NOT NULL,
+    operands_digest TEXT NOT NULL,
+    result_json TEXT,
+    PRIMARY KEY (run_id,tool_id)
+) STRICT;
 
 CREATE TABLE pending_interactions (
     interaction_id TEXT NOT NULL PRIMARY KEY,
@@ -168,6 +183,7 @@ CREATE TABLE usage_delta_receipts (
     after_sequence INTEGER NOT NULL,
     through_sequence INTEGER NOT NULL CHECK (through_sequence > after_sequence),
     writer_run TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    reported_writer TEXT NOT NULL,
     digest TEXT NOT NULL,
     records_json TEXT NOT NULL,
     PRIMARY KEY (usage_id, after_sequence, through_sequence)
@@ -175,7 +191,44 @@ CREATE TABLE usage_delta_receipts (
 
 CREATE INDEX idx_usage_writer ON usage_delta_receipts(writer_run);
 
+CREATE TABLE usage_facts (
+    usage_id TEXT NOT NULL,
+    contribution_key TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    writer_run TEXT NOT NULL,
+    day_utc TEXT NOT NULL,
+    project_id TEXT,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('chat','input_prediction','title','compaction','memory_organize')),
+    actor TEXT NOT NULL CHECK (actor IN ('root','subagent')),
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read INTEGER,
+    cache_write INTEGER,
+    reasoning INTEGER,
+    amount TEXT,
+    currency TEXT,
+    valuation TEXT NOT NULL,
+    PRIMARY KEY (usage_id, contribution_key),
+    CHECK ((amount IS NULL) = (currency IS NULL))
+) STRICT;
+
+CREATE INDEX idx_usage_day ON usage_facts(day_utc, project_id, provider, model, actor, kind);
+
+CREATE TABLE quota_cache (
+    source_key TEXT NOT NULL PRIMARY KEY,
+    login_revision INTEGER NOT NULL,
+    generation TEXT NOT NULL,
+    checked_at INTEGER,
+    observed_at INTEGER,
+    snapshot_json TEXT,
+    status TEXT NOT NULL CHECK (status IN ('available','stale','unavailable')),
+    cooldown_until INTEGER
+) STRICT;
+
 CREATE INDEX idx_inline_parent ON inline_subagent_claims(parent_thread_id);
+CREATE INDEX idx_inline_parent_run ON inline_subagent_claims(parent_run_id);
 
 CREATE TABLE blob_pin_retirements (
     pin_id TEXT NOT NULL PRIMARY KEY
@@ -237,12 +290,14 @@ CREATE TABLE thread_mailbox (
     to_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     from_thread_id TEXT,
     from_run_id TEXT,
-    kind TEXT NOT NULL CHECK (kind IN ('task', 'report', 'lifecycle')),
+    kind TEXT NOT NULL CHECK (kind IN ('task', 'report', 'lifecycle','subagent_progress','subagent_terminal')),
     body TEXT NOT NULL,
     meta_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     delivered_at TEXT,
-    delivered_run_id TEXT
+    delivered_run_id TEXT,
+    delivery_key TEXT UNIQUE,
+    recipient_lineage_id TEXT
 );
 CREATE INDEX idx_mailbox_thread ON thread_mailbox(to_thread_id);
 CREATE INDEX idx_thread_mailbox_delivered_run

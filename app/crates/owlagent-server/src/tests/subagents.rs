@@ -380,7 +380,7 @@ async fn native_async_child_inherits_explicit_parent_run_model_without_a_registr
     assert_eq!(child, 1);
 
     let children = data(server.get(&format!("threads/{id}/subagents"))).await;
-    let child = children.as_array().unwrap()[0].as_str().unwrap();
+    let child = children["items"][0]["thread_id"].as_str().unwrap();
     let state = data(server.get(&format!("threads/{child}"))).await;
     assert_eq!(state["config"]["default_model_id"], "gateway/async-picked");
     let runs = data(server.get("runs")).await;

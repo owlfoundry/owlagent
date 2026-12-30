@@ -247,7 +247,13 @@ impl Plan {
             sticky_controls: BTreeMap::new(),
             effective_controls: BTreeMap::new(),
             surface: Surface {
-                file_memory: snapshot.resolved.root.capabilities.file_memory,
+                file_memory: snapshot.resolved.root.memory.enabled
+                    && snapshot.resolved.root.capabilities.file_memory
+                    && agent
+                        .capabilities
+                        .as_ref()
+                        .and_then(|patch| patch.file_memory)
+                        .unwrap_or(true),
                 questions: snapshot.resolved.root.capabilities.user_interaction,
                 web: snapshot.resolved.root.capabilities.web.enabled,
                 network: agent.private_network_access.unwrap_or_default(),

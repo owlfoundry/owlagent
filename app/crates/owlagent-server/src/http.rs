@@ -84,6 +84,7 @@ pub struct App {
     pub executions: Arc<crate::mcp::supervision::Runtime>,
     pub tasks: tokio_util::task::TaskTracker,
     pub(crate) auxiliary: crate::auxiliary::Jobs,
+    pub(crate) organizer: crate::memory_organizer::Organizer,
     pub config: watch::Receiver<Config>,
     pub status: Status,
     pub stop: CancellationToken,
@@ -148,6 +149,16 @@ impl Auth {
     pub fn matches(&self, key: &str) -> bool {
         self.key
             .is_some_and(|hash| bool::from(hash.ct_eq(&Sha256::digest(key))))
+    }
+
+    pub(crate) fn owner_webui(&self, headers: &HeaderMap) -> bool {
+        !headers.contains_key(header::AUTHORIZATION)
+            && (self.valid_session(headers)
+                || (self.key.is_none()
+                    && headers
+                        .get("x-owlagent-csrf")
+                        .is_some_and(|value| value == "1")
+                    && headers.contains_key(header::ORIGIN)))
     }
 
     fn valid_session(&self, headers: &HeaderMap) -> bool {
@@ -293,7 +304,12 @@ async fn owner_guard(State(app): State<Shared>, req: Request, next: Next) -> Res
     }
     let exchange = path == "/api/v1/auth/session";
     if !exchange && !app.auth.owner_socket(req.headers()) {
-        return Code::UNAUTHORIZED.into_response();
+        return if path.starts_with("/api/v1/memory/") {
+            Code::FORBIDDEN
+        } else {
+            Code::UNAUTHORIZED
+        }
+        .into_response();
     }
     if (exchange || !req.headers().contains_key(header::AUTHORIZATION))
         && let Err(code) = browser_origin(&app, &req)
@@ -459,6 +475,8 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
                 .merge(crate::upgrade::routes::routes())
                 .merge(crate::executions::routes())
                 .merge(crate::sources::routes())
+                .merge(crate::subagent_import::routes())
+                .merge(crate::content_plugins::routes())
                 .merge(crate::runs::routes())
                 .merge(crate::thread_bus::routes())
                 .merge(crate::inbox::routes())
@@ -466,6 +484,7 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
                 .merge(crate::side::routes())
                 .merge(crate::acp::routes())
                 .merge(crate::mcp::routes())
+                .merge(crate::memory::routes())
                 .merge(crate::realtime::routes())
                 .merge(crate::display::routes())
                 .merge(crate::drafts::routes())

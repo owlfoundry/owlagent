@@ -1,4 +1,4 @@
-use super::{CredentialRegistry, Server, data, recv, segment};
+use super::{CredentialRegistry, Server, data, recv, segment, until};
 use owlagent_protocol::{AcpOptionValue, AcpOptionsUpdate};
 use serde_json::json;
 use std::fs;
@@ -10,6 +10,12 @@ log=$1
 mcp_entry=$2
 prompt_id=
 model=first
+read_memory() {
+  printf '%s\n' '{"jsonrpc":"2.0","id":"mem1","method":"_mcp/tools/call","params":{"sessionId":"durable-peer","name":"memory_file_read","arguments":{"mount":"global","path":"MEMENTO.md"}}}'
+}
+usage() {
+  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"durable-peer","update":{"sessionUpdate":"usage_update","tokens":{"inputTokens":%s},"cost":{"amount":"%s","currency":"USD"}}}}\n' "$1" "$2"
+}
 options() {
   printf '[{"id":"peer-model","category":"model","name":"Model","type":"select","currentValue":"%s","options":[{"value":"first","name":"First"},{"value":"second","name":"Second"}]}]' "$model"
 }
@@ -36,12 +42,26 @@ while IFS= read -r line; do
       printf '%s\n' changed >> "$log"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$(options)"
       ;;
+    *'"method":"session/prompt"'*'"text":"/compact"'*)
+      usage 15 0.3
+      usage 15 0.3
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
     *'"method":"session/prompt"'*'"sessionId":"durable-peer"'*)
       [ -z "$prompt_id" ] || exit 8
       printf '%s\n' prompt >> "$log"
       prompt_id=$id
-      printf '%s\n' '{"jsonrpc":"2.0","id":"mem1","method":"_mcp/tools/call","params":{"sessionId":"durable-peer","name":"memory_file_read","arguments":{"mount":"global","path":"MEMENTO.md"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"durable-peer","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact context"}]}}}'
+      usage 10 0.1
+      if [ "$(grep -c '^prompt$' "$log")" -eq 1 ]; then
+        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"durable-peer","update":{"sessionUpdate":"tool_call","toolCallId":"memory-anchor","title":"Save memory"}}}'
+        printf '%s\n' '{"jsonrpc":"2.0","id":"memwrite","method":"_mcp/tools/call","params":{"sessionId":"durable-peer","name":"memory_file_create","arguments":{"mount":"global","path":"bridge.md","text":"Bridge revision"},"_meta":{"owlagent":{"toolCallId":"memory-anchor"}}}}'
+      else
+        read_memory
+      fi
       ;;
+    *'"id":"memwrite"'*'"result":'*) read_memory ;;
+    *'"id":"memwrite"'*) printf '%s\n' "$line" >> "$log"; exit 9 ;;
     *'"id":"mem1"'*'bridge-fixture-note'*)
       printf '%s\n' host_tool >> "$log"
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"durable-peer","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Peer answer"}}}}'
@@ -241,6 +261,32 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
             usize::from(run_number == 3)
         );
     }
+    let client = owlagent_client::Client::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    let revisions = client
+        .memory_revisions("global", "bridge.md", None, None)
+        .await
+        .unwrap();
+    assert_eq!(revisions.items.len(), 1);
+    assert_eq!(
+        revisions.items[0].content.as_deref(),
+        Some("Bridge revision")
+    );
+    let mut focus = server.focus(id).await;
+    let compact = data(server.post(&format!("threads/{id}/compact"), &json!({}))).await;
+    loop {
+        let state = until(&mut focus, "focus.approval_state").await;
+        if state["run_id"] == compact["run_id"] && state["status"] != "running" {
+            assert_eq!(state["status"], "completed", "{state}");
+            break;
+        }
+    }
+    let ledger = client.usage_ledger(7, None).await.unwrap();
+    assert_eq!(ledger.by_kind["chat"].input_tokens, Some(10));
+    assert_eq!(ledger.by_kind["compaction"].input_tokens, Some(5));
+    assert_eq!(ledger.by_kind["compaction"].currency_totals["USD"], "0.2");
+
     let patch = |version, field: serde_json::Value| {
         let mut body = json!({"expected_config_version":version});
         body.as_object_mut()

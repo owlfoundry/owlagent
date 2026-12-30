@@ -1016,8 +1016,8 @@ async fn inspect(client: &Client, generation: u64, kind: &str, id: Option<&str>)
             serde_json::json!(client.model_controls(thread()?, None).await?),
         ),
         "usage" => (
-            "Recent usage — up to 500 Run summaries, not lifetime totals",
-            serde_json::json!(client.recent_usage().await?),
+            "Usage — last 30 UTC days",
+            serde_json::json!(client.usage_ledger(30, None).await?),
         ),
         "ps" => {
             let active = client.active_runs().await?;

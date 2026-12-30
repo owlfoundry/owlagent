@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode as Code,
     routing::{get, post},
 };
@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 pub fn routes() -> Router<Shared> {
     Router::new()
-        .route("/usage", get(usage))
+        .route("/usage/recent", get(usage))
+        .route("/usage", get(crate::usage_ledger::get))
         .route("/threads/{id}/work", get(work))
         .route("/threads/{id}/subagents", get(children))
         .route("/threads/{id}/executions", get(list))
@@ -267,17 +268,13 @@ async fn respond(
 async fn children(
     State(app): State<Shared>,
     Path(id): Path<String>,
-) -> ApiResult<Json<Vec<String>>> {
+    Query(query): Query<crate::subagents::PageQuery>,
+) -> ApiResult<Json<owlagent_protocol::SubagentPage>> {
     Ok(Json(
         app.db
-            .read(move |c| {
-                threads::find_visible(c, &id)?;
-                let mut q = c.prepare(
-                    "SELECT thread_id FROM threads WHERE parent_thread_id=? AND
-                     kind='async_child' ORDER BY created_at",
-                )?;
-                Ok(q.query_map([id], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?)
+            .read(move |db| {
+                threads::find_visible(db, &id)?;
+                crate::subagents::page(db, &id, query)
             })
             .await?,
     ))

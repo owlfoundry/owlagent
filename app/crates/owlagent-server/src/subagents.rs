@@ -44,6 +44,54 @@ const SELECT: &str = "SELECT e.execution_id, e.child_thread_id, e.admitted_run_i
     JOIN threads t ON t.thread_id=e.child_thread_id
     WHERE e.parent_thread_id=?1 AND e.parent_lineage_id=?2";
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PageQuery {
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(crate) fn page(
+    db: &Connection,
+    parent: &str,
+    query: PageQuery,
+) -> Result<owlagent_protocol::SubagentPage> {
+    use owlagent_protocol::{SubagentItem, SubagentPage, SubagentSource};
+    let cursor = query.cursor.unwrap_or_default();
+    let limit = query.limit.unwrap_or(50);
+    require(
+        (1..=100).contains(&limit) && cursor.len() <= 128,
+        Code::BAD_REQUEST,
+    )?;
+    let mut stmt = db.prepare("SELECT e.execution_id,e.child_thread_id,e.child_run_id,r.status,e.source,e.definition_digest,e.role_label
+        FROM subagent_executions e JOIN runs r ON r.run_id=e.child_run_id
+        WHERE e.parent_thread_id=?1 AND e.execution_id>?2 AND e.parent_lineage_id=(SELECT lineage_id FROM threads WHERE thread_id=?1)
+        ORDER BY e.execution_id LIMIT ?3")?;
+    let mut items = stmt
+        .query_map(params![parent, cursor, limit + 1], |r| {
+            Ok(SubagentItem {
+                execution_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                run_id: r.get(2)?,
+                status: r.get(3)?,
+                source: match r.get::<_, String>(4)?.as_str() {
+                    "dynamic" => SubagentSource::Dynamic,
+                    "builtin" => SubagentSource::Builtin,
+                    "markdown" => SubagentSource::Markdown,
+                    _ => SubagentSource::Declared,
+                },
+                definition_digest: r.get(5)?,
+                role_label: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next_cursor = (items.len() > limit).then(|| {
+        items.pop();
+        items[limit - 1].execution_id.clone()
+    });
+    Ok(SubagentPage { items, next_cursor })
+}
+
 pub struct Admission {
     plan: SubagentPlan,
     generation: String,
@@ -52,6 +100,8 @@ pub struct Admission {
     pub predecessor: Option<Predecessor>,
     pub limits: PlanLimits,
     operands_digest: String,
+    source: &'static str,
+    max_concurrent: usize,
 }
 
 impl Admission {
@@ -87,12 +137,19 @@ impl Admission {
         timestamp: &str,
     ) -> Result<()> {
         let parent = &self.plan.parent;
+        let active: usize = tx.query_row(
+            "SELECT count(*) FROM subagent_executions e JOIN runs r ON r.run_id=e.child_run_id
+            WHERE e.parent_thread_id=? AND e.parent_lineage_id=? AND r.ended_at IS NULL",
+            params![parent.thread.as_str(), parent.lineage.as_str()],
+            |r| r.get(0),
+        )?;
+        require(active < self.max_concurrent, Code::TOO_MANY_REQUESTS)?;
         tx.execute("INSERT INTO subagent_executions(execution_id,parent_thread_id,parent_lineage_id,parent_run_id,
-            call_key_json,operation,operands_digest,generation,limits_json,child_thread_id,admitted_run_id,child_run_id,agent_id,resumed_from,created_at)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14)", params![self.execution,parent.thread.as_str(),parent.lineage.as_str(),
+            call_key_json,operation,operands_digest,generation,limits_json,child_thread_id,admitted_run_id,child_run_id,agent_id,resumed_from,created_at,source,definition_digest,role_label)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17)", params![self.execution,parent.thread.as_str(),parent.lineage.as_str(),
             parent.run.as_str(),serde_json::to_string(&parent.call)?,operation(self.predecessor.is_some()),self.operands_digest,
             self.generation,serde_json::to_string(&self.limits)?,self.thread.thread_id,run,self.plan.definition.id,
-            self.predecessor.as_ref().map(|p| p.execution.as_str()),timestamp])?;
+            self.predecessor.as_ref().map(|p| p.execution.as_str()),timestamp,self.source,self.plan.definition.compatibility.definition,self.plan.name])?;
         tx.execute(
             "UPDATE runs SET parent_execution_id=? WHERE run_id=?",
             params![self.execution, run],
@@ -335,6 +392,7 @@ fn terminal(status: &ExecutionStatus) -> bool {
     )
 }
 
+#[derive(Clone)]
 pub struct Operator {
     pub app: Shared,
     pub snapshot: Config,
@@ -344,12 +402,248 @@ pub struct Operator {
     pub roster: BTreeMap<String, ChildEdge>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpawnArgs {
+    name: String,
+    prompt: String,
+    model: Option<String>,
+    thinking: Option<owlagent_protocol::Thinking>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SendParentTool(pub Shared, pub crate::thread_bus::Source);
+
+impl owlagent::harness::tools::ToolAdapter for SendParentTool {
+    fn validate(
+        &self,
+        args: serde_json::Value,
+    ) -> Result<owlagent::harness::tools::ValidatedInvocation, SafeFailure> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Message {
+            message: String,
+        }
+        let Message { message } =
+            serde_json::from_value(args.clone()).map_err(|_| rejected("invalid_parent_message"))?;
+        if message.trim().is_empty() || message.len() > 16_384 {
+            return Err(rejected("invalid_parent_message"));
+        }
+        let Self(app, source) = self.clone();
+        Ok(owlagent::harness::tools::ValidatedInvocation::local(
+            args,
+            move |call| {
+                Box::pin(async move {
+                    if call.is_cancelled() {
+                        return Err(rejected("child_cancelled"));
+                    }
+                    let call_key = serde_json::to_string(&call.occurrence().call)
+                        .map_err(|_| rejected("invalid_parent_message"))?;
+                    let parent = app
+                        .db
+                        .write(move |tx| {
+                            let parent = notify_parent(
+                                tx,
+                                &source.thread,
+                                &source.run,
+                                &call_key,
+                                "subagent_progress",
+                                &message,
+                            )?;
+                            parent.ok_or_else(|| fail(Code::FORBIDDEN))
+                        })
+                        .await
+                        .map_err(|_| rejected("parent_message_unavailable"))?;
+                    app.hub.invalidate("thread", &parent);
+                    crate::thread_bus::ThreadBus::schedule(&app, parent);
+                    Ok(vec![owlagent::Content::Text(
+                        "Message queued for the parent.".into(),
+                    )])
+                })
+            },
+        ))
+    }
+}
+
+pub(crate) fn terminal_message(
+    tx: &Connection,
+    child: &str,
+    run: &str,
+    status: &str,
+    answer: Option<&str>,
+) -> Result<Option<String>> {
+    let body = serde_json::json!({"status":status,"answer":answer}).to_string();
+    notify_parent(tx, child, run, "terminal", "subagent_terminal", &body)
+}
+
+fn notify_parent(
+    tx: &Connection,
+    child: &str,
+    run: &str,
+    key: &str,
+    kind: &str,
+    body: &str,
+) -> Result<Option<String>> {
+    let row = tx.query_row("SELECT e.execution_id,e.parent_thread_id,e.parent_lineage_id FROM subagent_executions e
+        JOIN threads parent ON parent.thread_id=e.parent_thread_id AND parent.lineage_id=e.parent_lineage_id
+        JOIN threads child ON child.thread_id=e.child_thread_id AND child.parent_thread_id=parent.thread_id
+        JOIN runs r ON r.run_id=e.child_run_id AND r.thread_id=child.thread_id AND r.writer_epoch=child.writer_epoch
+        WHERE r.run_id=?1 AND child.thread_id=?2 AND ((?3='subagent_progress' AND r.ended_at IS NULL AND r.status IN ('running','waiting_approval'))
+          OR (?3='subagent_terminal' AND r.ended_at IS NOT NULL)) AND parent.archived=0", params![run,child,kind],
+        |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
+    let Some((execution, parent, lineage)) = row else {
+        return Ok(None);
+    };
+    let delivery_key = format!("{execution}:{kind}:{key}");
+    let changed = tx.execute("INSERT INTO thread_mailbox(message_id,to_thread_id,from_thread_id,from_run_id,kind,body,meta_json,created_at,delivery_key,recipient_lineage_id)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(delivery_key) DO NOTHING", params![new_id("message"),parent,child,run,kind,body,serde_json::json!({"execution_id":execution}).to_string(),now()?,delivery_key,lineage])?;
+    if changed == 0 {
+        let previous: String = tx.query_row(
+            "SELECT body FROM thread_mailbox WHERE delivery_key=?",
+            [delivery_key],
+            |r| r.get(0),
+        )?;
+        require(previous == body, Code::CONFLICT)?;
+    }
+    Ok(Some(parent))
+}
+
+#[derive(Clone)]
+pub(crate) struct SpawnTool {
+    pub operator: Arc<Operator>,
+    pub identity: owlagent::RunIdentity,
+    pub limits: RunLimits,
+}
+
+impl owlagent::harness::tools::ToolAdapter for SpawnTool {
+    fn validate(
+        &self,
+        args: serde_json::Value,
+    ) -> Result<owlagent::harness::tools::ValidatedInvocation, SafeFailure> {
+        let raw = args.clone();
+        let args: SpawnArgs =
+            serde_json::from_value(args).map_err(|_| rejected("invalid_dynamic_child"))?;
+        let adapter = self.clone();
+        Ok(owlagent::harness::tools::ValidatedInvocation::local(
+            raw,
+            move |call| {
+                Box::pin(async move {
+                    if call.is_cancelled() {
+                        return Err(rejected("child_cancelled"));
+                    }
+                    let parent = ParentCall::new(&adapter.identity, call.occurrence().call.clone());
+                    let result = adapter
+                        .operator
+                        .spawn_leaf(args, adapter.limits, parent)
+                        .await
+                        .map_err(|_| rejected("child_preflight_rejected"))?;
+                    let text = serde_json::to_string(&result)
+                        .map_err(|_| rejected("child_output_invalid"))?;
+                    Ok(vec![owlagent::Content::Text(text)])
+                })
+            },
+        ))
+    }
+}
+
 impl Operator {
+    async fn spawn_leaf(
+        &self,
+        args: SpawnArgs,
+        mut limits: RunLimits,
+        parent: ParentCall,
+    ) -> Result<AdmissionOutcome> {
+        let model = args.model.as_deref().unwrap_or(&self.parent_model);
+        let allowed = |root: &crate::config::RootConfig| {
+            root.subagents.dynamic.enabled
+                && root
+                    .subagents
+                    .dynamic
+                    .allowed_models
+                    .iter()
+                    .any(|id| id == model)
+        };
+        require(
+            allowed(&self.snapshot.resolved.root)
+                && allowed(&self.app.config.borrow().resolved.root),
+            Code::FORBIDDEN,
+        )?;
+        require(
+            args.name.len() <= 64
+                && !args.name.is_empty()
+                && args
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            Code::BAD_REQUEST,
+        )?;
+        let digest =
+            crate::checkpoint::hash(&serde_json::to_vec(&(&args.name, model, args.thinking))?);
+        let id = format!("dynamic_{}", &digest[..32]);
+        let mut operator = self.clone();
+        let root = &mut Arc::make_mut(&mut operator.snapshot.resolved).root;
+        // Dynamic children start with no workspace or host tools. The child-only
+        // progress tool is bound independently to their durable execution.
+        root.agents.insert(
+            id.clone(),
+            crate::config::AgentConfig {
+                imported_from: Some("dynamic".into()),
+                model: Some(model.to_owned()),
+                private_network_access: limits.private_network_access,
+                model_controls: owlagent_protocol::ModelControls {
+                    thinking: args.thinking.map(Some),
+                    ..Default::default()
+                },
+                tools: Some(vec!["send_parent_message".into()]),
+                capabilities: Some(crate::config::AgentCapabilitiesPatch {
+                    working_state: Some(false),
+                    handoff: Some(false),
+                    compaction: Some(false),
+                    runtime_context: Some(false),
+                    file_context: Some(false),
+                    workspace_outline: Some(false),
+                    skills: Some(false),
+                    file_memory: Some(false),
+                    record_memory: Some(false),
+                    web: Some(false),
+                    media: Some(false),
+                    codeact: Some(false),
+                    documents: Some(false),
+                    user_interaction: Some(false),
+                    inbox: Some(false),
+                    detect_loops: Some(false),
+                }),
+                ..Default::default()
+            },
+        );
+        limits.budget.requests = Some(limits.budget.requests.unwrap_or(16).min(16));
+        limits.deadline = Some(
+            limits
+                .deadline
+                .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(600))
+                .min(std::time::Instant::now() + std::time::Duration::from_secs(600)),
+        );
+        let definition = Agent::builder(id).build()?.definition().clone();
+        let edge = ChildEdge::new(
+            args.name,
+            definition,
+            CheckpointCompatibility {
+                definition: digest,
+                output: "text".into(),
+            },
+            "owner",
+        );
+        let delegate = Delegate::for_leaf(edge.clone(), args.prompt, limits, parent)
+            .map_err(|_| fail(Code::BAD_REQUEST))?;
+        operator.roster.insert(edge.name.clone(), edge);
+        Ok(operator.delegate(delegate).await)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "keep admission and exact receipt reconciliation in one flow"
     )]
-    async fn admit(
+    async fn admit_resolved(
         &self,
         request: SubagentPlan,
         predecessor: Option<Predecessor>,
@@ -383,7 +677,23 @@ impl Operator {
             .clone()
             .ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
         let captured = generation.clone();
-        let agent = &self.snapshot.resolved.root.agents[&request.definition.id];
+        let root = &self.snapshot.resolved.root;
+        let agent = &root.agents[&request.definition.id];
+        let source = if agent.imported_from.as_deref() == Some("dynamic") {
+            "dynamic"
+        } else if agent.imported_from.is_some() {
+            "markdown"
+        } else if root
+            .defaults
+            .builtin_subagents
+            .iter()
+            .any(|builtin| builtin.id() == request.definition.id)
+        {
+            "builtin"
+        } else {
+            "declared"
+        };
+        let max_concurrent = root.subagents.max_concurrent;
         let runtime = agent.runtime();
         if runtime == AgentRuntime::Acp
             && (limits.tool_calls.is_some()
@@ -449,15 +759,21 @@ impl Operator {
                     environment_profile_id: base.config.environment_profile_id,
                     // Native children can filter inheritance using their own model profile.
                     // ACP peers configure the controls they advertise for the child agent.
-                    model_controls: if runtime == AgentRuntime::Native {
+                    model_controls: if source == "dynamic" {
+                        agent.model_controls.clone()
+                    } else if runtime == AgentRuntime::Native {
                         base.config.model_controls
                     } else {
                         owlagent_protocol::ModelControls::default()
                     },
-                    workspace_roots: self
-                        .workspace_roots
-                        .clone()
-                        .unwrap_or(base.config.workspace_roots),
+                    workspace_roots: if source == "dynamic" {
+                        Vec::new()
+                    } else {
+                        self.workspace_roots
+                            .clone()
+                            .unwrap_or(base.config.workspace_roots)
+                    },
+                    mcp_servers: (source == "dynamic").then(Vec::new),
                     ..ThreadConfig::default()
                 },
                 touched_at: timestamp,
@@ -491,6 +807,8 @@ impl Operator {
                 predecessor: predecessor.clone(),
                 limits,
                 operands_digest: operands_digest.clone(),
+                source,
+                max_concurrent,
             },
             self.snapshot.clone(),
             prompt,
@@ -558,7 +876,7 @@ impl SubagentOperator for Operator {
             if request.definition.id() != request.plan.definition.id {
                 return AdmissionOutcome::Conflict;
             }
-            self.admit(request.plan, None)
+            self.admit_resolved(request.plan, None)
                 .await
                 .unwrap_or_else(admission_error)
         })
@@ -568,7 +886,7 @@ impl SubagentOperator for Operator {
             if request.definition.id() != request.plan.definition.id {
                 return AdmissionOutcome::Conflict;
             }
-            self.admit(request.plan, Some(request.predecessor))
+            self.admit_resolved(request.plan, Some(request.predecessor))
                 .await
                 .unwrap_or_else(admission_error)
         })
@@ -719,18 +1037,21 @@ impl InlineHost for Inline {
     }
     fn claim(&self, invocation: &InlineInvocation) -> BoxFuture<'_, Result<(), SafeFailure>> {
         let parent = invocation.parent.clone();
+        let child_run = invocation.child.run_id.clone();
         let previous = invocation.previous.as_ref().map(|cut| cut.cut_id().clone());
         Box::pin(async move {
             self.db
                 .write(move |db| {
                     parent_active(db, &parent)?;
                     let changed = db.execute(
-                        "INSERT OR IGNORE INTO inline_subagent_claims(parent_thread_id,parent_lineage_id,call_key_json,previous_cut_id) VALUES(?,?,?,?)",
+                        "INSERT OR IGNORE INTO inline_subagent_claims(parent_thread_id,parent_lineage_id,call_key_json,previous_cut_id,parent_run_id,inline_run_id) VALUES(?,?,?,?,?,?)",
                         params![
                             parent.thread.as_str(),
                             parent.lineage.as_str(),
                             serde_json::to_string(&parent.call)?,
-                            previous.as_ref().map(CutId::as_str)
+                            previous.as_ref().map(CutId::as_str),
+                            parent.run.as_str(),
+                            child_run.as_str(),
                         ],
                     )?;
                     require(changed == 1, Code::CONFLICT)
@@ -758,6 +1079,10 @@ fn child_model<'a>(agent: &'a crate::config::AgentConfig, parent: &'a str) -> &'
     agent.model.as_deref().unwrap_or(parent)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolve declared and imported children into one SDK roster"
+)]
 pub fn roster(
     app: &Shared,
     snapshot: &Config,
@@ -765,6 +1090,7 @@ pub fn roster(
     parent_model: &str,
     scope: &ThreadId,
     mount: Option<MountId>,
+    project: Option<&str>,
 ) -> Result<(Operator, Inline)> {
     let root = &snapshot.resolved.root;
     let config = &root.agents[&parent.agent_id];
@@ -776,9 +1102,33 @@ pub fn roster(
         default: Some(id),
         actions: readers,
     });
-    for name in &config.subagents {
-        let name = name.as_str();
+    let mut names = config
+        .subagents
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    names.extend(
+        root.agents
+            .iter()
+            .filter(|(_, agent)| {
+                agent.import_parent.as_deref() == Some(&parent.agent_id)
+                    && agent
+                        .import_project
+                        .as_deref()
+                        .is_none_or(|id| Some(id) == project)
+            })
+            .map(|(id, _)| id.as_str()),
+    );
+    require(names.len() <= 64, Code::UNPROCESSABLE_ENTITY)?;
+    for name in names {
         let agent = &root.agents[name];
+        if agent
+            .import_project
+            .as_deref()
+            .is_some_and(|id| Some(id) != project)
+        {
+            continue;
+        }
         // ACP definitions describe identity for the SDK roster only. They never run as Native children.
         let mut builder = Agent::builder(name).instructions(&agent.instructions);
         let model_id = child_model(agent, parent_model);

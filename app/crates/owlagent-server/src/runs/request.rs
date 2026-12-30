@@ -59,7 +59,7 @@ pub(super) async fn list(
                 };
                 let mut q = db.prepare_cached(&format!(
                     "SELECT run_id, thread_id, status, approval_revision, latest_cut_id, goal_json
-                     FROM runs r JOIN threads t USING(thread_id) WHERE t.kind IN ('root','async_child') AND r.purpose!='fork_projection' {filter_sql}"
+                     FROM runs r JOIN threads t USING(thread_id) WHERE t.kind IN ('root','async_child') AND t.memory_scope IS NULL AND r.purpose!='fork_projection' {filter_sql}"
                 ))?;
                 Ok(q.query_map(rusqlite::params_from_iter(filter.run_id), |r| {
                     Ok(Run {
@@ -311,6 +311,9 @@ async fn start_with_rewind(
     } else {
         None
     };
+    let organize = guest.is_none()
+        && app.auth.owner_webui(&headers)
+        && (!start.parts.is_empty() || draft.is_some());
     let (prompt, excerpt) = input(&app, id.clone(), new_id("input"), start.parts.clone()).await?;
     let goal = if start.mode == Some(RunMode::Goal) {
         let mut goal = goal::start(input_text(&prompt), start.max_iterations)?;
@@ -365,6 +368,9 @@ async fn start_with_rewind(
         ..Offer::default()
     };
     let run = spawn(app.clone(), id.clone(), plan).await?;
+    if organize {
+        crate::memory_organizer::try_offer(&app, id.clone(), run.run_id.clone());
+    }
     if editing {
         app.side.cleanup(&app, &id).await;
     }

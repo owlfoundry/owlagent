@@ -39,6 +39,10 @@ pub(crate) fn guest_routes(state: Shared) -> Router<Shared> {
     Router::new()
         .route("/logout", post(logout))
         .route("/access", get(access))
+        .route(
+            "/memory/{*rest}",
+            axum::routing::any(|| async { Code::FORBIDDEN }),
+        )
         .route("/threads", get(list_threads).post(create_thread))
         .route("/threads/{id}", get(thread))
         .route("/threads/{id}/subagents", get(children))
@@ -245,7 +249,7 @@ async fn list_threads(
                 }
                 let mut stmt = db.prepare(
                     "SELECT t.thread_id FROM threads t JOIN thread_configs c USING(thread_id)
-            WHERE t.kind='root' AND t.archived=0 AND (?1 IS NULL OR t.coordinator_thread_id=?1)
+            WHERE t.kind='root' AND t.memory_scope IS NULL AND t.archived=0 AND (?1 IS NULL OR t.coordinator_thread_id=?1)
             AND (NOT ?2 OR t.coordinator_thread_id IS NULL) AND (?3 IS NULL OR c.project_id=?3)
             ORDER BY t.touched_at DESC,t.thread_id DESC LIMIT ?4",
                 )?;
@@ -300,13 +304,28 @@ async fn children(
     State(app): State<Shared>,
     Extension(guest): Extension<GuestSession>,
     Path((_, id)): Path<(String, String)>,
-) -> ApiResult<Json<Vec<String>>> {
+    Query(query): Query<crate::subagents::PageQuery>,
+) -> ApiResult<Json<owlagent_protocol::GuestSubagentPage>> {
     let auth = app.clone();
-    Ok(Json(app.db.read(move |db| {
-        guest.thread(db, &auth, &id, false, false)?;
-        let mut stmt = db.prepare("SELECT thread_id FROM threads WHERE parent_thread_id=? AND kind='async_child' ORDER BY created_at,thread_id")?;
-        Ok(stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
-    }).await?))
+    Ok(Json(
+        app.db
+            .read(move |db| {
+                guest.thread(db, &auth, &id, false, false)?;
+                let page = crate::subagents::page(db, &id, query)?;
+                Ok(owlagent_protocol::GuestSubagentPage {
+                    items: page
+                        .items
+                        .into_iter()
+                        .map(|item| owlagent_protocol::GuestSubagentItem {
+                            thread_id: item.thread_id,
+                            status: item.status,
+                        })
+                        .collect(),
+                    next_cursor: page.next_cursor,
+                })
+            })
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]

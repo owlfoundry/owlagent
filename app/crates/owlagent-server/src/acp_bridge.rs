@@ -11,7 +11,6 @@ use owlagent::{
     BoxFuture,
     core::PrivateNetworkAccess,
     harness::{
-        capability::file_memory::FileMemoryMounts,
         run::RunLimits,
         subagents::acp::{
             CallbackError, PromptBridge,
@@ -95,13 +94,26 @@ pub struct Dispatcher {
     pub writer: String,
     pub epoch: u64,
     pub run_cancel: CancellationToken,
-    pub memory: Option<FileMemoryMounts>,
+    pub memory: Option<Arc<crate::acp_memory::Session>>,
+    pub peer: String,
     pub broker: Arc<AcpApprovalBroker>,
     pub web: Option<Arc<dyn owlagent::WebProvider>>,
     pub network: PrivateNetworkAccess,
 }
 
 impl Dispatcher {
+    pub(crate) fn memory_fence(&self) -> crate::acp_memory::Fence {
+        crate::acp_memory::Fence {
+            app: self.app.clone(),
+            thread: self.thread.clone(),
+            writer: self.writer.clone(),
+            epoch: self.epoch,
+            peer: self.peer.clone(),
+            cancelled: self.run_cancel.clone(),
+            revocation: None,
+        }
+    }
+
     async fn allowed(&self, tool: &DispatchTool) -> Result<(), CallbackError> {
         let thread = self.thread.clone();
         let writer = self.writer.clone();
@@ -132,27 +144,13 @@ impl ToolDispatcher for Dispatcher {
             let result = match tool.target.identity.as_str() {
                 "acp/host/memory_file_list" | "acp/host/memory_file_read" => {
                     let name = string("mount")?;
-                    let mount = self
-                        .memory
-                        .as_ref()
-                        .and_then(|mounts| mounts.0.iter().find(|mount| mount.name == name))
-                        .ok_or(CallbackError::Denied)?;
-                    if tool.target.identity.ends_with("_list") {
-                        let mut files = mount
-                            .store
-                            .list()
-                            .await
-                            .map_err(|_| CallbackError::Denied)?;
-                        files.truncate(32);
-                        json!(files)
+                    let memory = self.memory.as_ref().ok_or(CallbackError::Denied)?;
+                    let path = if tool.target.identity.ends_with("_list") {
+                        None
                     } else {
-                        let view = mount
-                            .store
-                            .read(string("path")?, 8192)
-                            .await
-                            .map_err(|_| CallbackError::Denied)?;
-                        json!(view)
-                    }
+                        Some(string("path")?)
+                    };
+                    memory.read_compat(name, path).await?
                 }
                 "acp/host/ask_user_question" => {
                     let answer = self
@@ -175,6 +173,13 @@ impl ToolDispatcher for Dispatcher {
                     let text =
                         std::str::from_utf8(&page.data).map_err(|_| CallbackError::Denied)?;
                     json!({"source":page.source,"untrusted":true,"data":text.chars().take(8000).collect::<String>()})
+                }
+                identity if identity.starts_with("acp/host/memory_file_") => {
+                    let memory = self.memory.as_ref().ok_or(CallbackError::Denied)?;
+                    let name = identity
+                        .strip_prefix("acp/host/")
+                        .ok_or(CallbackError::Denied)?;
+                    memory.call(name, &tool, self.memory_fence()).await?
                 }
                 identity => {
                     let name = identity
@@ -211,7 +216,10 @@ pub fn prompt_bridge(
     dispatcher: Arc<Dispatcher>,
     carrier: Option<&HttpBridge>,
 ) -> Result<PromptBridge, owlagent::harness::subagents::acp::bridge::BridgeError> {
-    let prepared = surface.specs();
+    let mut prepared = surface.specs();
+    if let Some(memory) = &dispatcher.memory {
+        prepared.extend(memory.declarations());
+    }
     let bridge = if let Some(carrier) = carrier {
         carrier.state.bridge.clone()
     } else {

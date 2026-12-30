@@ -234,6 +234,55 @@ impl Client {
     pub async fn thread(&self, id: &str) -> Result<Thread> {
         read(self.endpoint(Method::GET, &["threads", id])?).await
     }
+    pub async fn subagents(
+        &self,
+        thread: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<owlagent_protocol::SubagentPage> {
+        read(
+            self.endpoint(Method::GET, &["threads", thread, "subagents"])?
+                .query(&[("cursor", cursor)])
+                .query(&[("limit", limit)]),
+        )
+        .await
+    }
+    pub async fn preview_subagent_import(
+        &self,
+        source: &owlagent_protocol::ImportSubagents,
+    ) -> Result<owlagent_protocol::SubagentImportPreview> {
+        read(
+            self.endpoint(Method::POST, &["subagents", "import", "preview"])?
+                .json(source),
+        )
+        .await
+    }
+    pub async fn apply_subagent_import(
+        &self,
+        request: &owlagent_protocol::ApplySubagentImport,
+    ) -> Result<owlagent_protocol::SubagentImportPreview> {
+        read(
+            self.endpoint(Method::POST, &["subagents", "import", "apply"])?
+                .json(request),
+        )
+        .await
+    }
+    pub async fn content_plugins(&self) -> Result<Vec<owlagent_protocol::ContentPlugin>> {
+        read(self.endpoint(Method::GET, &["content-plugins"])?).await
+    }
+    pub async fn install_content_plugin(
+        &self,
+        request: &owlagent_protocol::InstallContentPlugin,
+    ) -> Result<owlagent_protocol::ContentPlugin> {
+        read(
+            self.endpoint(Method::POST, &["content-plugins", "install"])?
+                .json(request),
+        )
+        .await
+    }
+    pub async fn remove_content_plugin(&self, id: &str) -> Result<()> {
+        submit(self.endpoint(Method::DELETE, &["content-plugins", id])?).await
+    }
     pub async fn delete(&self, thread: &Thread) -> Result<()> {
         submit(
             self.endpoint(Method::DELETE, &["threads", &thread.thread_id])?
@@ -459,7 +508,86 @@ impl Client {
         read(self.endpoint(Method::GET, &["threads", id, "executions"])?).await
     }
     pub async fn recent_usage(&self) -> Result<Vec<Value>> {
-        read(self.endpoint(Method::GET, &["usage"])?).await
+        read(self.endpoint(Method::GET, &["usage", "recent"])?).await
+    }
+    pub async fn usage_ledger(
+        &self,
+        days: u16,
+        project_id: Option<&str>,
+    ) -> Result<owlagent_protocol::UsageLedger> {
+        let request = self
+            .endpoint(Method::GET, &["usage"])?
+            .query(&[("days", days)]);
+        read(if let Some(project) = project_id {
+            request.query(&[("project_id", project)])
+        } else {
+            request
+        })
+        .await
+    }
+    pub async fn memory_scopes(&self) -> Result<Vec<owlagent_protocol::MemoryScope>> {
+        read(self.endpoint(Method::GET, &["memory", "scopes"])?).await
+    }
+    pub async fn memory_files(
+        &self,
+        scope: &str,
+        path: Option<&str>,
+    ) -> Result<Vec<owlagent_protocol::MemoryFile>> {
+        read(
+            self.endpoint(Method::GET, &["memory", scope, "files"])?
+                .query(&[("path", path)]),
+        )
+        .await
+    }
+    pub async fn memory_history(
+        &self,
+        scope: &str,
+        before: Option<i64>,
+        limit: Option<u32>,
+    ) -> Result<owlagent_protocol::MemoryRevisionPage> {
+        read(
+            self.endpoint(Method::GET, &["memory", scope, "history"])?
+                .query(&[("before", before)])
+                .query(&[("limit", limit)]),
+        )
+        .await
+    }
+    pub async fn memory_revisions(
+        &self,
+        scope: &str,
+        path: &str,
+        before: Option<i64>,
+        limit: Option<u32>,
+    ) -> Result<owlagent_protocol::MemoryRevisionPage> {
+        read(
+            self.endpoint(Method::GET, &["memory", scope, "revisions"])?
+                .query(&[("path", path)])
+                .query(&[("before", before)])
+                .query(&[("limit", limit)]),
+        )
+        .await
+    }
+    pub async fn write_memory_file(
+        &self,
+        scope: &str,
+        request: &owlagent_protocol::MemoryWrite,
+    ) -> Result<owlagent_protocol::MemoryFile> {
+        read(
+            self.endpoint(Method::PUT, &["memory", scope, "files"])?
+                .json(request),
+        )
+        .await
+    }
+    pub async fn restore_memory_file(
+        &self,
+        scope: &str,
+        request: &owlagent_protocol::MemoryRestore,
+    ) -> Result<owlagent_protocol::MemoryFile> {
+        read(
+            self.endpoint(Method::POST, &["memory", scope, "restore"])?
+                .json(request),
+        )
+        .await
     }
     pub async fn runs(&self) -> Result<Vec<Run>> {
         read(self.endpoint(Method::GET, &["runs"])?).await
@@ -558,6 +686,45 @@ impl Client {
     }
     pub async fn accounts(&self) -> Result<Accounts> {
         read(self.endpoint(Method::GET, &["auth", "accounts"])?).await
+    }
+    pub async fn quotas(&self) -> Result<owlagent_protocol::QuotaList> {
+        read(self.endpoint(Method::GET, &["auth", "quotas"])?).await
+    }
+    pub async fn refresh_quotas(&self) -> Result<owlagent_protocol::QuotaList> {
+        read(self.endpoint(Method::POST, &["auth", "quotas", "refresh"])?).await
+    }
+    pub async fn copilot_sources(&self) -> Result<owlagent_protocol::CopilotSources> {
+        read(self.endpoint(Method::GET, &["auth", "accounts", "copilot", "sources"])?).await
+    }
+    pub async fn select_copilot_source(
+        &self,
+        request: &owlagent_protocol::CopilotSelection,
+    ) -> Result<()> {
+        submit(
+            self.endpoint(Method::PUT, &["auth", "accounts", "copilot", "selection"])?
+                .json(request),
+        )
+        .await
+    }
+    pub async fn unbind_copilot_source(&self) -> Result<()> {
+        submit(self.endpoint(
+            Method::DELETE,
+            &["auth", "accounts", "copilot", "selection"],
+        )?)
+        .await
+    }
+    pub async fn sign_out_shared_copilot_file(
+        &self,
+        request: &owlagent_protocol::CopilotSharedSignOut,
+    ) -> Result<()> {
+        submit(
+            self.endpoint(
+                Method::POST,
+                &["auth", "accounts", "copilot", "sign-out-shared-file"],
+            )?
+            .json(request),
+        )
+        .await
     }
     pub async fn import_account(&self, provider: &str) -> Result<Account> {
         read(self.endpoint(Method::POST, &["auth", "import", provider])?).await

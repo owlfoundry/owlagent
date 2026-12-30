@@ -609,7 +609,7 @@ async fn maintain(app: &Shared, collector: &mut gc::Collector, now: OffsetDateTi
             let roots = page(
                 app,
                 "SELECT thread_id FROM threads WHERE thread_id>?1 AND kind='root'
-                AND coordinator_thread_id IS NULL ORDER BY thread_id LIMIT ?2",
+                AND memory_scope IS NULL AND coordinator_thread_id IS NULL ORDER BY thread_id LIMIT ?2",
                 &after,
             )
             .await?;

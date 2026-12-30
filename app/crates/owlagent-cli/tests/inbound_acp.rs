@@ -1104,6 +1104,10 @@ async fn mcp_form_and_eof_settlement() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise the peer cycle and mailbox in one live prompt"
+)]
 async fn native_async_child_retains_workspace_and_refuses_ancestor_peer() {
     let directory = tempfile::tempdir().unwrap();
     let a_path = directory.path().join("a");
@@ -1117,7 +1121,7 @@ async fn native_async_child_retains_workspace_and_refuses_ancestor_peer() {
     let b = Daemon::start(&b_path, json!({"pricing":{"auto_refresh":false},
         "defaults":{"agent":"peer","environment_profile":"local"}, "agents":{"peer":peer(&a_path)}})).await;
     let mut model = Provider::start().await;
-    let a = Daemon::start(&a_path, json!({"pricing":{"auto_refresh":false},
+    let a = Daemon::start(&a_path, json!({"pricing":{"auto_refresh":false},"auto_chat_title":false,
         "defaults":{"model":"fixture/example","environment_profile":"local"},
         "providers":{"fixture":{"kind":"openai_compatible","base_url":model.endpoint,"allow_loopback":true}},
         "agents":{"default":{"private_network_access":"allow_local","subagents":["child"]},"child":peer(&b_path)}})).await;
@@ -1150,7 +1154,7 @@ async fn native_async_child_retains_workspace_and_refuses_ancestor_peer() {
             &json!({"name":"child","task":"Check the fixture"}),
         ))
         .unwrap();
-    let (_, followup) = model.next().await;
+    let (followup_body, followup) = model.next().await;
     let runs = a.client.runs().await.unwrap();
     let parent = a
         .client
@@ -1196,10 +1200,107 @@ async fn native_async_child_retains_workspace_and_refuses_ancestor_peer() {
             .len(),
         1
     );
-    text(followup, "parent done");
+    if followup_body.to_string().contains("subagent_terminal") {
+        text(followup, "parent done");
+    } else {
+        text(followup, "waiting for child report");
+        let (terminal, reply) = model.next().await;
+        assert!(terminal.to_string().contains("subagent_terminal"));
+        text(reply, "parent done");
+    }
     assert_eq!(acp.result(3).await["stopReason"], "end_turn");
     acp.finish().await;
     b.stop().await;
     a.stop().await;
+    model.task.abort();
+}
+
+#[tokio::test]
+async fn empty_roster_spawns_a_task_only_child_and_delivers_parent_messages() {
+    let root = tempfile::tempdir().unwrap();
+    let mut model = Provider::start().await;
+    let daemon = Daemon::start(root.path(), json!({
+        "auto_chat_title":false, "pricing":{"auto_refresh":false},
+        "defaults":{"model":"fixture/example", "builtin_subagents":[]},
+        "providers":{"fixture":{"kind":"openai_compatible","base_url":model.endpoint,"allow_loopback":true}},
+        "agents":{"default":{"instructions":"private-parent-instructions","subagents":[],"private_network_access":"allow_local"}},
+        "subagents":{"dynamic":{"enabled":true,"allowed_models":["fixture/example"]}}
+    })).await;
+    daemon
+        .client
+        .set_key(
+            "fixture",
+            &KeyInput {
+                api_key: "provider-fixture-key".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut acp = StdioAcp::spawn(root.path(), &[]);
+    acp.initialize().await;
+    acp.request(2, "session/new", json!({"cwd":root.path()}))
+        .await;
+    let id = acp.result(2).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    acp.prompt(3, &id, "private-parent-history").await;
+    let (body, parent) = model.next().await;
+    let tool_names = |body: &Value| body["tools"].to_string();
+    assert!(tool_names(&body).contains("spawn_subagent"));
+    assert!(!tool_names(&body).contains("delegate_async"));
+    parent
+        .send(tool_delta(
+            "spawn_subagent",
+            &json!({"name":"leaf","prompt":"isolated-child-task"}),
+        ))
+        .unwrap();
+
+    let first = model.next().await;
+    let second = model.next().await;
+    let ((child_body, child), parent) = if tool_names(&first.0).contains("send_parent_message") {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let tools = child_body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1, "{tools:?}");
+    assert!(tool_names(&child_body).contains("send_parent_message"));
+    let child_body = child_body.to_string();
+    assert!(child_body.contains("isolated-child-task"));
+    assert!(!child_body.contains("private-parent-"));
+    child
+        .send(tool_delta(
+            "send_parent_message",
+            &json!({"message":"child progress fixture"}),
+        ))
+        .unwrap();
+    let (child_body, child) = model.next().await;
+    assert!(tool_names(&child_body).contains("send_parent_message"));
+    text(child, "child terminal fixture");
+    let (mut parent_body, mut reply) = parent;
+    let (mut progress, mut terminal) = (false, false);
+    for _ in 0..3 {
+        let body = parent_body.to_string();
+        progress |= body.contains("subagent_progress") && body.contains("child progress fixture");
+        terminal |= body.contains("subagent_terminal") && body.contains("child terminal fixture");
+        text(reply, "parent acknowledges child");
+        if progress && terminal {
+            break;
+        }
+        (parent_body, reply) = model.next().await;
+    }
+    assert!(progress && terminal);
+    assert_eq!(acp.result(3).await["stopReason"], "end_turn");
+    let children = daemon.client.subagents(&id, None, 10).await.unwrap();
+    assert_eq!(children.items.len(), 1);
+    assert_eq!(
+        children.items[0].source,
+        owlagent_protocol::SubagentSource::Dynamic
+    );
+    assert_eq!(children.items[0].role_label.as_deref(), Some("leaf"));
+    assert!(children.items[0].definition_digest.is_some());
+    acp.finish().await;
+    daemon.stop().await;
     model.task.abort();
 }

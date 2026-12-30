@@ -106,7 +106,14 @@ pub fn protect(root: &Path) -> io::Result<[ProtectedFilesGuard; 2]> {
     ]
     .map(|name| root.join(name));
     let dirs = [
-        "auth", "blobs", "memory", "objects", "cas", "threads", "updates",
+        "auth",
+        "blobs",
+        "memory",
+        "objects",
+        "cas",
+        "threads",
+        "updates",
+        "content-plugins",
     ]
     .map(|name| root.join(name));
     for dir in &dirs {

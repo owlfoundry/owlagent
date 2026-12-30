@@ -21,6 +21,7 @@ CREATE TABLE threads (
     unread INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1)),
     read_state_version INTEGER NOT NULL DEFAULT 0 CHECK (read_state_version >= 0),
     first_human_completed INTEGER NOT NULL DEFAULT 0 CHECK(first_human_completed IN (0,1)),
+    memory_scope TEXT,
     prediction_generation INTEGER NOT NULL DEFAULT 0 CHECK(prediction_generation>=0),
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     archived_at TEXT,
@@ -54,7 +55,35 @@ CREATE TABLE threads (
 
 CREATE INDEX idx_threads_nav ON threads(kind, archived, touched_at DESC, thread_id DESC);
 CREATE INDEX idx_threads_unread ON threads(unread, touched_at DESC, thread_id DESC)
-    WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1;
+    WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1 AND memory_scope IS NULL;
+CREATE UNIQUE INDEX idx_memory_scope ON threads(memory_scope) WHERE memory_scope IS NOT NULL;
+
+CREATE TABLE memory_organizer (
+    scope TEXT NOT NULL PRIMARY KEY,
+    manifest_json TEXT NOT NULL DEFAULT '{}',
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    last_outcome TEXT,
+    last_run_id TEXT,
+    successful_snapshot TEXT
+) STRICT;
+
+CREATE TABLE memory_revisions (
+    seq INTEGER PRIMARY KEY,
+    scope TEXT NOT NULL,
+    path TEXT NOT NULL,
+    version TEXT,
+    prior_version TEXT,
+    content TEXT,
+    operation TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    CHECK ((version IS NULL) = (content IS NULL))
+) STRICT;
+CREATE INDEX idx_memory_history ON memory_revisions(scope,path,seq DESC);
+
+CREATE TABLE memory_mutation_intents (
+    scope TEXT NOT NULL PRIMARY KEY,
+    intent_json TEXT NOT NULL
+) STRICT;
 CREATE INDEX idx_threads_parent ON threads(parent_thread_id);
 
 CREATE TABLE thread_configs (

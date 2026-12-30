@@ -1,5 +1,6 @@
 //! Only SDK subscriptions cross this boundary. Each clone shares the SDK's
 //! single rotation owner with all model adapters and account discovery calls.
+mod copilot_file;
 mod import;
 pub(crate) mod login;
 mod metadata;
@@ -19,7 +20,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode as Code,
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use owlagent::{
     ModelBinding, ModelProfile, ThreadId,
@@ -50,6 +51,8 @@ use owlagent_protocol::{
 };
 pub(crate) use pool::unavailable_model;
 use pool::{PoolScheduler, PoolScope};
+mod quotas;
+pub(crate) use quotas::hydrate as hydrate_quotas;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -72,6 +75,17 @@ fn invalid() -> anyhow::Error {
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/auth/accounts", get(accounts))
+        .route("/auth/quotas", get(quotas::list))
+        .route("/auth/quotas/refresh", post(quotas::force))
+        .route("/auth/accounts/copilot/sources", get(copilot_file::list))
+        .route(
+            "/auth/accounts/copilot/selection",
+            put(copilot_file::select).delete(copilot_file::unbind),
+        )
+        .route(
+            "/auth/accounts/copilot/sign-out-shared-file",
+            post(copilot_file::sign_out),
+        )
         .route("/auth/accounts/{account_id}", patch(patch_account))
         .route(
             "/auth/keys/{key}",
@@ -128,6 +142,8 @@ pub struct CredentialRegistry {
     files: Mutex<StateFiles>,
     client: OAuthClient,
     scheduler: Arc<PoolScheduler>,
+    quota_refresh: quotas::Refreshes,
+    copilot_binding: Mutex<copilot_file::Binding>,
     sessions: Mutex<BTreeMap<String, login::Session>>,
     pub(crate) accounts_changed: watch::Sender<()>,
     #[cfg(test)]
@@ -238,6 +254,11 @@ impl CredentialRegistry {
         if changed {
             store::write(&path, &index)?;
         }
+        let copilot_binding = copilot_file::Binding::open(&root, &client)?;
+        if let Some((external, _)) = copilot_binding.external() {
+            scheduler.reset(&external);
+        }
+        scheduler.select_copilot(copilot_binding.mode());
         Ok(Self {
             root,
             files: Mutex::new(StateFiles {
@@ -247,6 +268,8 @@ impl CredentialRegistry {
             }),
             client,
             scheduler,
+            quota_refresh: quotas::Refreshes::default(),
+            copilot_binding: Mutex::new(copilot_binding),
             sessions: Mutex::default(),
             accounts_changed: watch::Sender::new(()),
             #[cfg(test)]
@@ -366,6 +389,7 @@ impl CredentialRegistry {
         )?;
         store::write(&self.root.join("oauth_accounts.json"), &index)?;
         files.index = index;
+        self.scheduler.enabled(id, false);
         self.accounts_changed.send_replace(());
         let (account, _) = files.accounts.remove(id).context("account")?;
         account.logout()
@@ -378,6 +402,32 @@ impl CredentialRegistry {
         pool: &SubscriptionPoolConfig,
         thread: Option<&ThreadId>,
     ) -> Vec<(AccountMeta, Subscription)> {
+        let selected = if kind == COPILOT {
+            let binding = self.copilot_binding.lock().unwrap();
+            match binding.mode() {
+                copilot_file::BindingMode::Selected(selection)
+                    if selection.source == owlagent_protocol::CopilotSource::CopilotCliFile =>
+                {
+                    return binding
+                        .external()
+                        .filter(|(meta, _)| {
+                            self.scheduler
+                                .health(meta, time::OffsetDateTime::now_utc())
+                                .0
+                                == owlagent_protocol::AccountHealth::Healthy
+                        })
+                        .into_iter()
+                        .collect();
+                }
+                copilot_file::BindingMode::Selected(selection) => {
+                    Some(selection.account_id.clone())
+                }
+                copilot_file::BindingMode::Unbound => return Vec::new(),
+                copilot_file::BindingMode::Legacy => None,
+            }
+        } else {
+            None
+        };
         let f = self.files.lock().unwrap();
         let eligible = |a: &&AccountMeta| {
             a.provider.storage_kind() == kind
@@ -385,7 +435,14 @@ impl CredentialRegistry {
                     .get(&a.account_id)
                     .is_some_and(|(a, _)| a.status() != "retired")
         };
-        let candidates = if pool.accounts.is_empty() {
+        let candidates = if let Some(id) = &selected {
+            f.index
+                .accounts
+                .get(id)
+                .into_iter()
+                .filter(eligible)
+                .collect()
+        } else if pool.accounts.is_empty() {
             let mut all: Vec<_> = f.index.accounts.values().filter(eligible).collect();
             all.sort_by_key(|a| (&a.registered_at, &a.account_id));
             all
@@ -406,6 +463,31 @@ impl CredentialRegistry {
             )
             .into_iter()
             .map(|a| (a.clone(), f.accounts[&a.account_id].1.clone()))
+            .collect()
+    }
+
+    fn grouped_subscriptions(
+        &self,
+        id: &str,
+        model: &str,
+        kind: &str,
+        group: &crate::config::SubscriptionGroup,
+    ) -> Vec<(AccountMeta, Subscription)> {
+        let files = self.files.lock().unwrap();
+        let candidates = group
+            .accounts
+            .iter()
+            .filter_map(|member| {
+                let meta = files.index.accounts.get(&member.account)?;
+                let (account, _) = files.accounts.get(&member.account)?;
+                (meta.provider.storage_kind() == kind && account.status() == "current")
+                    .then_some((meta, member.weight))
+            })
+            .collect();
+        self.scheduler
+            .group(id, model, group, candidates)
+            .into_iter()
+            .map(|meta| (meta.clone(), files.accounts[&meta.account_id].1.clone()))
             .collect()
     }
 
@@ -461,10 +543,11 @@ impl CredentialRegistry {
             meta.enabled = enabled;
         }
         meta.updated_at = crate::now()?;
-        let result = self.account_view(meta);
+        let meta = meta.clone();
         store::write(&self.root.join("oauth_accounts.json"), &index)?;
         files.index = index;
-        Ok(result)
+        self.scheduler.enabled(id, meta.enabled);
+        Ok(self.account_view(&meta))
     }
 
     pub fn secret(&self, reference: &SecretRef) -> Result<String> {
@@ -543,13 +626,32 @@ impl CredentialRegistry {
         let config = &root.providers[id];
         let limits = TransportLimits::default();
         if let Some((kind, pool)) = pool(config) {
-            let candidates = self.subscriptions(id, kind, pool, Some(thread));
+            let group = preset
+                .and_then(|preset| preset.subscription_group.as_deref())
+                .map(|name| {
+                    root.subscription_groups
+                        .get(name)
+                        .map(|group| (name, group))
+                        .ok_or_else(invalid)
+                })
+                .transpose()?;
+            let candidates = if let Some((group_id, group)) = group {
+                self.grouped_subscriptions(group_id, name, kind, group)
+            } else {
+                self.subscriptions(id, kind, pool, Some(thread))
+            };
             require(!candidates.is_empty(), Code::SERVICE_UNAVAILABLE)?;
             let scope = PoolScope {
                 provider: id.into(),
                 thread: thread.clone(),
-                strategy: pool.strategy,
-                cooldown_seconds: pool.cooldown_seconds,
+                strategy: if group.is_some() {
+                    crate::config::PoolStrategy::Ordered
+                } else {
+                    pool.strategy
+                },
+                cooldown_seconds: group
+                    .map_or(pool.cooldown_seconds, |(_, group)| group.cooldown_seconds),
+                group_credits: group.map(|(_, group)| group.allow_credits),
             };
             return candidates
                 .into_iter()
@@ -981,6 +1083,7 @@ async fn logout(
     })
     .await
     .context("logout")??;
+    quotas::forget(&app, changed.clone()).await?;
     app.hub.invalidate("account", &changed);
     Ok(Code::NO_CONTENT)
 }

@@ -312,6 +312,7 @@ impl Job {
                 VALUES(?,?,?,?,'running',?,?,?) ON CONFLICT(thread_id,purpose,source_run_id) DO NOTHING",
                 params![job.id,job.source.thread,job.source.run,job.purpose.label(),job.model,job.source.generation,now()?])? == 1)
         }).await? { return Ok(()); }
+        let started = time::OffsetDateTime::now_utc();
         let mut watcher = app.config.clone();
         let inference = self.infer(app, &config, prefix);
         tokio::pin!(inference);
@@ -340,8 +341,10 @@ impl Job {
             "failed"
         };
         let mut usage = None;
+        let mut evidence = None;
         if let Some(Ok(Some((result, private)))) = result {
-            usage = result.evidence.map(|e| {
+            evidence = result.evidence;
+            usage = evidence.as_ref().map(|e| {
                 json!({"requests":e.request_count(),"tokens":e.usage,
                 "dispatch":e.dispatch,"price_context":e.price_context,"served_id":e.served_id})
                 .to_string()
@@ -372,10 +375,51 @@ impl Job {
                 }
             }
         }
-        let id = self.id.clone();
+        self.finish(app, status, usage, evidence, started).await
+    }
+
+    async fn finish(
+        &self,
+        app: &Shared,
+        status: &'static str,
+        usage: Option<String>,
+        evidence: Option<owlagent::model::GenerationEvidence>,
+        started: time::OffsetDateTime,
+    ) -> Result<()> {
+        use owlagent::core::ModelCostInput;
+        let job = self.clone();
+        let response_at = time::OffsetDateTime::now_utc();
+        let catalog = app.prices.handle().current_catalog();
+        let priced = evidence.filter(|e| e.request_count() > 0).map(|e| {
+            let route = &e.binding.route;
+            let input = ModelCostInput {
+                selected_model_id: Some(job.model.clone()),
+                provider: route.origin.adapter.clone(),
+                model: e
+                    .served_id
+                    .clone()
+                    .unwrap_or_else(|| route.model_id.clone()),
+                origin: route.origin.clone(),
+                request_start: started,
+                response_at,
+                usage: e.usage.usage.counts,
+                price_context: e.price_context,
+            };
+            let quote = catalog.evaluate(&input);
+            (e.binding.contribution, input, quote)
+        });
         app.db.write(move |tx| {
-            tx.execute("UPDATE auxiliary_jobs SET status=?,usage_json=?,ended_at=? WHERE job_id=? AND status='running'",
-                params![status,usage,now()?,id])?;
+            let changed = tx.execute("UPDATE auxiliary_jobs SET status=?,usage_json=?,ended_at=? WHERE job_id=? AND status='running'",
+                params![status,usage,now()?,job.id])?;
+            if changed == 1 && let Some((key, input, quote)) = priced {
+                let attribution = crate::usage_ledger::Attribution {
+                    day_utc: started.date().to_string(), project: job.source.project,
+                    actor: "root",
+                    kind: match job.purpose { Purpose::Prediction => "input_prediction", Purpose::Title => "title" },
+                };
+                crate::usage_ledger::Fact { writer: &job.id, provider: &input.provider, model: &input.model,
+                    revision: 1, counts: input.usage }.publish_quote(tx, &attribution, &key, &quote)?;
+            }
             Ok(())
         }).await
     }

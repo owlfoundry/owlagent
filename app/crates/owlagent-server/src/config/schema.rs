@@ -22,18 +22,79 @@ pub struct RootConfig {
     pub chat_title_instructions: String,
     pub tools: ToolSettings,
     pub providers: BTreeMap<String, ProviderConfig>,
+    pub subscription_groups: BTreeMap<String, SubscriptionGroup>,
     pub models: BTreeMap<String, ModelPreset>,
     pub agents: BTreeMap<String, AgentConfig>,
     pub mcp: BTreeMap<String, McpServerConfig>,
     pub projects: BTreeMap<String, ProjectConfig>,
     pub devices: BTreeMap<String, DeviceConfig>,
     pub capabilities: CapabilitiesConfig,
+    pub memory: MemoryConfig,
+    pub subagents: SubagentsConfig,
+    pub content_plugins: Vec<String>,
     pub security: SecurityConfig,
     pub retention: RetentionConfig,
     pub pricing: PricingConfig,
     pub webui: WebUiConfig,
     pub envd: Option<LocalDeviceConfig>,
     pub computer: Option<ComputerConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubagentsConfig {
+    pub max_concurrent: usize,
+    pub dynamic: DynamicSubagents,
+}
+
+impl Default for SubagentsConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 8,
+            dynamic: DynamicSubagents::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DynamicSubagents {
+    pub enabled: bool,
+    pub allowed_models: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryConfig {
+    pub enabled: bool,
+    pub auto_organize: MemoryOrganize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_organize: MemoryOrganize::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryOrganize {
+    pub enabled: bool,
+    pub model: Option<String>,
+    pub instructions: String,
+}
+
+impl Default for MemoryOrganize {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: None,
+            instructions: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -307,10 +368,51 @@ pub enum PoolStrategy {
     RoundRobin,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupProvider {
+    Codex,
+    Grok,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupStrategy {
+    #[default]
+    Ordered,
+    Weighted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeightedAccount {
+    pub account: String,
+    pub weight: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionGroup {
+    pub name: Option<String>,
+    pub provider: GroupProvider,
+    #[serde(default)]
+    pub strategy: GroupStrategy,
+    pub accounts: Vec<WeightedAccount>,
+    #[serde(default)]
+    pub allow_credits: bool,
+    #[serde(default = "group_cooldown")]
+    pub cooldown_seconds: u64,
+}
+
+fn group_cooldown() -> u64 {
+    60
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelPreset {
     pub route: String,
+    pub subscription_group: Option<String>,
     pub display_name: Option<String>,
     pub description: Option<String>,
     pub thinking: Option<String>,
@@ -335,6 +437,9 @@ pub struct PromptCacheSetting {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub name: Option<String>,
+    pub imported_from: Option<String>,
+    pub import_project: Option<String>,
+    pub import_parent: Option<String>,
     pub description: Option<String>,
     pub runtime: Option<AgentRuntime>,
     pub instructions: String,

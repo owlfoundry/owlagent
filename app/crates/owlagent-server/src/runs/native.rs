@@ -478,7 +478,19 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
         .or_else(|| snapshot.default_model(&conf.agent_id, p.thread.project_id.as_deref()))
         .or_else(|| app.credentials.fixture_model_id())
         .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
-    let mcp = mcp::selected(app, &snapshot, &p.thread, agent).await?;
+    require(
+        agent
+            .import_project
+            .as_ref()
+            .is_none_or(|project| p.thread.project_id.as_ref() == Some(project)),
+        Code::FORBIDDEN,
+    )?;
+    let dynamic_child = agent.imported_from.as_deref() == Some("dynamic");
+    let mcp = if dynamic_child {
+        Vec::new()
+    } else {
+        mcp::selected(app, &snapshot, &p.thread, agent).await?
+    };
     let mcp_config: BTreeMap<_, _> = mcp.iter().map(mcp::Selected::revision).collect();
     let controls = match &p.model_controls {
         Some(controls) => controls.clone(),
@@ -526,20 +538,24 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
             .is_none_or(|d| d == composition.digest()),
         Code::CONFLICT,
     )?;
-    let mounts = app
-        .envd
-        .mounts(
-            app.db.clone(),
-            &snapshot,
-            &p.thread,
-            p.workspace_roots.as_deref(),
-        )
-        .await?;
+    let mounts = if dynamic_child {
+        None
+    } else {
+        app.envd
+            .mounts(
+                app.db.clone(),
+                &snapshot,
+                &p.thread,
+                p.workspace_roots.as_deref(),
+            )
+            .await?
+    };
     let file_memory = crate::native::file_memory(
-        &app.root,
+        app,
         p.thread.project_id.as_deref(),
-        &snapshot.resolved.root.capabilities,
+        &snapshot.resolved.root,
         agent,
+        p.thread.kind == owlagent_protocol::ThreadKind::Bot,
     )
     .await?;
     let mut context = crate::native::request_context(
@@ -715,7 +731,17 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
         offer.silent.clone(),
     ));
     enable!(working_state, WorkingStateCapability);
-    enable!(user_interaction, UserInteractionCapability::default());
+    if p.thread.kind == owlagent_protocol::ThreadKind::AsyncChild {
+        use owlagent::harness::tools::{Tool, ToolDeclaration};
+        builder = builder.tool(Tool::adapted(
+            ToolDeclaration::new("send_parent_message", json!({"type":"object","properties":{"message":{"type":"string","maxLength":16384}},"required":["message"],"additionalProperties":false}))
+                .description("Send a progress update to the parent that started this execution."),
+            subagents::SendParentTool(app.clone(), thread_bus::Source { thread: p.thread.thread_id.clone(), run: s.writer_run.as_str().to_owned() }),
+        ));
+    }
+    if p.thread.kind != owlagent_protocol::ThreadKind::AsyncChild {
+        enable!(user_interaction, UserInteractionCapability::default());
+    }
     enable!(handoff, HandoffCapability::default());
     if patch
         .and_then(|patch| patch.runtime_context)
@@ -910,16 +936,35 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
         model_id,
         &s.scope.thread_id,
         borrowed_mount,
+        p.thread.project_id.as_deref(),
     )?;
     subagents.acp_ancestry.clone_from(&p.acp_ancestry);
     subagents.workspace_roots.clone_from(&p.workspace_roots);
-    if !subagents.roster.is_empty() {
-        for edge in subagents.roster.values() {
+    let dynamic_spawn =
+        p.thread.kind == owlagent_protocol::ThreadKind::Root && root.subagents.dynamic.enabled;
+    let operator = Arc::new(subagents);
+    if dynamic_spawn {
+        use owlagent::harness::tools::{Tool, ToolDeclaration};
+        builder = builder.tool(Tool::adapted(
+            ToolDeclaration::new("spawn_subagent", json!({"type":"object","properties":{"name":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},"prompt":{"type":"string","maxLength":16384},"model":{"type":"string","enum":root.subagents.dynamic.allowed_models},"thinking":{"enum":["off","minimal","low","medium","high","xhigh"]}},"required":["name","prompt"],"additionalProperties":false}))
+                .description("Start an independent, task-only child on an allowlisted model."),
+            subagents::SpawnTool {
+                operator: operator.clone(),
+                identity: RunIdentity { history: s.scope.clone(), run_id: s.writer_run.clone(), principal: "owner".into() },
+                limits: subagents::run_limits(p.limits.as_ref(), agent.private_network_access),
+            },
+        ));
+    }
+    if !operator.roster.is_empty() {
+        for edge in operator.roster.values() {
             builder = builder.subagent_edge(edge.clone());
         }
-        bindings = bindings
-            .with_inline_host(Arc::new(inline))
-            .with_subagent_operator(Arc::new(subagents));
+        if p.thread.role != owlagent_protocol::ThreadRole::Worker {
+            bindings = bindings.with_inline_host(Arc::new(inline));
+        }
+    }
+    if dynamic_spawn || !operator.roster.is_empty() {
+        bindings = bindings.with_subagent_operator(operator);
     }
     let agent = builder
         .tool_permissions(permissions)

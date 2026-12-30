@@ -90,6 +90,7 @@ async fn display_app(root: &Path) -> (Shared, Writer) {
         interactions: crate::mcp::interactions::McpInteractionBroker::default(),
         tasks: tokio_util::task::TaskTracker::new(),
         auxiliary: crate::auxiliary::Jobs::default(),
+        organizer: crate::memory_organizer::Organizer::default(),
         db,
         config: watch::channel(crate::config::Config::default()).1,
         status,

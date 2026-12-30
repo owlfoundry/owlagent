@@ -115,7 +115,7 @@ async fn post_inbox(
 
 pub(crate) fn summary(db: &Connection) -> Result<Summary> {
     let threads_unread = db.query_row(
-        "SELECT count(*) FROM threads INDEXED BY idx_threads_unread WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1",
+        "SELECT count(*) FROM threads INDEXED BY idx_threads_unread WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1 AND memory_scope IS NULL",
         [],
         |row| row.get(0),
     )?;

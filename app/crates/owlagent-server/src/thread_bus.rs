@@ -516,7 +516,8 @@ impl Pending {
 
 pub fn pending(db: &Connection, id: &str) -> Result<Vec<Pending>> {
     let mut query = db.prepare("SELECT message_id,kind,from_thread_id,from_run_id,body,meta_json
-        FROM thread_mailbox WHERE to_thread_id=? AND delivered_at IS NULL ORDER BY created_at,rowid")?;
+        FROM thread_mailbox WHERE to_thread_id=?1 AND delivered_at IS NULL
+          AND (recipient_lineage_id IS NULL OR recipient_lineage_id=(SELECT lineage_id FROM threads WHERE thread_id=?1)) ORDER BY created_at,rowid")?;
     let mut rows = query.query([id])?;
     let mut pending = vec![];
     while let Some(r) = rows.next()? {

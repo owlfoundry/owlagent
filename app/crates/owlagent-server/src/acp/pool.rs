@@ -36,6 +36,7 @@ pub(super) struct Peer {
     pub(super) scope: PeerScope,
     pub(super) bridge: Option<HttpBridge>,
     pub(super) environment: Option<EnvironmentSession>,
+    pub(super) file_memory: Option<std::sync::Arc<crate::acp_memory::Session>>,
     #[cfg(windows)]
     child: Option<tokio::process::Child>,
 }
@@ -73,6 +74,7 @@ impl Peer {
             scope: scope.clone(),
             bridge: None,
             environment: None,
+            file_memory: None,
             #[cfg(windows)]
             child: Some(child),
         })

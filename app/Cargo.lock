@@ -2658,6 +2658,7 @@ dependencies = [
  "tokio-stream",
  "tokio-tungstenite",
  "tokio-util",
+ "toml_edit",
  "url",
  "uuid",
  "windows-spawn",

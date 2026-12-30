@@ -10,6 +10,7 @@ use owlagent_client::{Client as AppClient, RealtimeSession};
 use owlagent_protocol::{Frame, Position};
 mod conversation_power;
 mod drafts;
+mod memory_ledger;
 mod sharing;
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};

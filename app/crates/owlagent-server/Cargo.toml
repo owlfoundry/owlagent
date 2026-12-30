@@ -16,7 +16,7 @@ yrs.workspace = true
 anyhow.workspace = true
 owlagent-protocol.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tokio.workspace = true
 tokio-stream = { version = "0.1", features = ["sync"]  }
 tokio-util = { workspace = true, features = ["codec"] }
@@ -46,6 +46,7 @@ hayro-syntax = { version = "0.10", default-features = false, features = ["std"] 
 quick-xml = "0.41"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tempfile.workspace = true
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse"] }
 ring = "0.17"
 semver = { version = "1", features = ["serde"] }
 

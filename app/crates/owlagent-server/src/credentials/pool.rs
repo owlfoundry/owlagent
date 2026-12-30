@@ -1,5 +1,5 @@
-use super::{AccountMeta, metadata};
-use crate::config::{ModelPreset, PoolStrategy};
+use super::{AccountMeta, copilot_file::BindingMode, metadata};
+use crate::config::{GroupStrategy, ModelPreset, PoolStrategy, SubscriptionGroup};
 use owlagent::{
     Model, ModelBinding, ModelProfile, SafeFailure, ThreadId,
     core::{ErrorKind, PrivateNetworkAccess},
@@ -22,9 +22,18 @@ enum Health {
     Cooldown(OffsetDateTime),
 }
 
-#[derive(Default)]
 pub(super) struct PoolScheduler {
     state: Mutex<State>,
+    salt: uuid::Uuid,
+}
+
+impl Default for PoolScheduler {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            salt: uuid::Uuid::new_v4(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -32,6 +41,9 @@ struct State {
     cursors: HashMap<String, usize>,
     sticky: HashMap<(String, ThreadId), String>,
     health: HashMap<String, (u64, Health)>,
+    enabled: HashMap<String, bool>,
+    quota_exhausted: HashMap<String, (u64, i64)>,
+    copilot: BindingMode<String>,
 }
 
 impl State {
@@ -40,8 +52,20 @@ impl State {
         account: &AccountMeta,
         now: OffsetDateTime,
     ) -> (AccountHealth, Option<OffsetDateTime>) {
-        if !account.enabled {
+        if !self
+            .enabled
+            .get(&account.account_id)
+            .copied()
+            .unwrap_or(account.enabled)
+        {
             return (AccountHealth::Disabled, None);
+        }
+        if self
+            .health
+            .get(&account.account_id)
+            .is_some_and(|(revision, _)| *revision != account.login_revision)
+        {
+            return (AccountHealth::ReauthRequired, None);
         }
         match self.health.get(&account.account_id) {
             Some((revision, health)) if *revision == account.login_revision => match health {
@@ -51,6 +75,14 @@ impl State {
             },
             _ => (AccountHealth::Healthy, None),
         }
+    }
+
+    fn exhausted(&self, account: &AccountMeta, now: OffsetDateTime) -> bool {
+        self.quota_exhausted
+            .get(&account.account_id)
+            .is_some_and(|(revision, until)| {
+                *revision == account.login_revision && *until > now.unix_timestamp()
+            })
     }
 }
 
@@ -78,13 +110,94 @@ impl PoolScheduler {
 
     pub fn reset(&self, account: &AccountMeta) {
         // Keep this fence after logout: an old Run can still report health for its binding.
-        self.state.lock().unwrap().health.insert(
+        let mut state = self.state.lock().unwrap();
+        state
+            .enabled
+            .insert(account.account_id.clone(), account.enabled);
+        state.quota_exhausted.remove(&account.account_id);
+        state.health.insert(
             account.account_id.clone(),
             (
                 account.login_revision,
                 Health::Cooldown(OffsetDateTime::UNIX_EPOCH),
             ),
         );
+    }
+
+    pub fn select_copilot(&self, binding: BindingMode<&owlagent_protocol::CopilotSelection>) {
+        self.state.lock().unwrap().copilot = match binding {
+            BindingMode::Legacy => BindingMode::Legacy,
+            BindingMode::Unbound => BindingMode::Unbound,
+            BindingMode::Selected(selection) => BindingMode::Selected(selection.account_id.clone()),
+        };
+    }
+
+    pub fn enabled(&self, account: &str, enabled: bool) {
+        self.state
+            .lock()
+            .unwrap()
+            .enabled
+            .insert(account.into(), enabled);
+    }
+
+    pub fn quota(&self, account: &AccountMeta, exhausted_until: Option<i64>) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .health
+            .get(&account.account_id)
+            .is_some_and(|(rev, _)| *rev == account.login_revision)
+        {
+            if let Some(until) = exhausted_until {
+                state
+                    .quota_exhausted
+                    .insert(account.account_id.clone(), (account.login_revision, until));
+            } else {
+                state.quota_exhausted.remove(&account.account_id);
+            }
+        }
+    }
+
+    pub fn group<'a>(
+        &self,
+        id: &str,
+        model: &str,
+        group: &SubscriptionGroup,
+        accounts: Vec<(&'a AccountMeta, u16)>,
+    ) -> Vec<&'a AccountMeta> {
+        let state = self.state.lock().unwrap();
+        let now = OffsetDateTime::now_utc();
+        let mut candidates: Vec<_> = accounts
+            .into_iter()
+            .filter_map(|(account, weight)| {
+                let exhausted = state.exhausted(account, now);
+                if state.health(account, now).0 != AccountHealth::Healthy
+                    || exhausted && !group.allow_credits
+                {
+                    return None;
+                }
+                let score = if group.strategy == GroupStrategy::Weighted {
+                    let digest = crate::checkpoint::hash(
+                        format!(
+                            "{}\0{id}\0{model}\0{}\0{}",
+                            self.salt, account.account_id, account.login_revision
+                        )
+                        .as_bytes(),
+                    );
+                    let sample =
+                        u32::from_str_radix(&digest[..8], 16).expect("digest is hexadecimal");
+                    let uniform = (f64::from(sample) + 1.0) / (f64::from(u32::MAX) + 2.0);
+                    -uniform.ln() / f64::from(weight)
+                } else {
+                    0.0
+                };
+                Some((account, exhausted, score))
+            })
+            .collect();
+        candidates.sort_by(|left, right| left.1.cmp(&right.1).then(left.2.total_cmp(&right.2)));
+        candidates
+            .into_iter()
+            .map(|(account, _, _)| account)
+            .collect()
     }
 
     fn record(&self, account: &AccountMeta, health: Health) {
@@ -200,6 +313,7 @@ pub(super) struct PoolScope {
     pub thread: ThreadId,
     pub strategy: PoolStrategy,
     pub cooldown_seconds: u64,
+    pub group_credits: Option<bool>,
 }
 
 struct Tracked {
@@ -234,6 +348,24 @@ impl Model for Tracked {
         cancel: CancellationToken,
     ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
         Box::pin(async move {
+            let eligible = {
+                let state = self.pool.state.lock().unwrap();
+                let now = OffsetDateTime::now_utc();
+                state.health(&self.account, now).0 == AccountHealth::Healthy
+                    && (self.account.provider != owlagent_protocol::SubscriptionKind::Copilot
+                        || match &state.copilot {
+                            BindingMode::Legacy => true,
+                            BindingMode::Unbound => false,
+                            BindingMode::Selected(id) => id == &self.account.account_id,
+                        })
+                    && (self.scope.group_credits != Some(false)
+                        || !state.exhausted(&self.account, now))
+            };
+            if !eligible {
+                return UnavailableModel(self.profile.clone())
+                    .stream(request, admission, cancel)
+                    .await;
+            }
             let result = self.model.stream(request, admission, cancel).await;
             match &result {
                 Ok(_) if self.scope.strategy == PoolStrategy::RoundRobin => {

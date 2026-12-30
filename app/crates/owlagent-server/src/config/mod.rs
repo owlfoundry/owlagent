@@ -20,8 +20,9 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-const DIRS: [&str; 6] = [
+const DIRS: [&str; 7] = [
     "providers",
+    "subscription_groups",
     "agents",
     "projects",
     "devices",
@@ -224,7 +225,9 @@ struct McpServersFile {
 
 pub fn source_extension(kind: &str, extension: Option<&str>) -> bool {
     match kind {
-        "providers" | "projects" | "devices" => matches!(extension, Some("yaml" | "yml")),
+        "providers" | "subscription_groups" | "projects" | "devices" => {
+            matches!(extension, Some("yaml" | "yml"))
+        }
         "agents" => matches!(extension, Some("yaml" | "yml" | "md")),
         "mcp" => matches!(extension, Some("yaml" | "yml" | "json")),
         _ => false,
@@ -236,6 +239,9 @@ pub fn text_source(key: &str, path: &Path, text: &str) -> Result<()> {
         "AGENTS.md" | "skills" => (),
         "providers" => {
             typed::<ProviderConfig>(path, text)?;
+        }
+        "subscription_groups" => {
+            typed::<SubscriptionGroup>(path, text)?;
         }
         "agents" => {
             agent(path, text)?;
@@ -315,6 +321,12 @@ fn read(path: &Path) -> Result<ResolvedConfig> {
             let root = &mut resolved.root;
             match kind {
                 "providers" => insert(&mut root.providers, kind, id, typed(&file, &text)?)?,
+                "subscription_groups" => insert(
+                    &mut root.subscription_groups,
+                    kind,
+                    id,
+                    typed(&file, &text)?,
+                )?,
                 "agents" => insert(&mut root.agents, kind, id, agent(&file, &text)?)?,
                 "projects" => insert(&mut root.projects, kind, id, typed(&file, &text)?)?,
                 "devices" => insert(&mut root.devices, kind, id, typed(&file, &text)?)?,
@@ -404,10 +416,12 @@ fn validate(root: &RootConfig) -> Result<()> {
         .agents
         .keys()
         .chain(root.providers.keys())
+        .chain(root.subscription_groups.keys())
         .chain(root.models.keys())
         .chain(root.projects.keys())
         .chain(root.devices.keys())
         .chain(root.mcp.keys())
+        .chain(root.content_plugins.iter())
     {
         ensure!(valid_id(id), "invalid resource ID");
     }
@@ -440,6 +454,28 @@ fn validate(root: &RootConfig) -> Result<()> {
     env(&root.defaults.environment_profile)?;
     model(root.defaults.model.as_deref())?;
     model(root.input_prediction.model.as_deref())?;
+    model(root.memory.auto_organize.model.as_deref())?;
+    ensure!(
+        (1..=64).contains(&root.subagents.max_concurrent),
+        "subagents.max_concurrent must be 1..=64"
+    );
+    let allowed = &root.subagents.dynamic.allowed_models;
+    ensure!(
+        allowed.len() <= 64
+            && allowed
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == allowed.len(),
+        "subagents.dynamic.allowed_models must contain at most 64 unique models"
+    );
+    for id in allowed {
+        model(Some(id))?;
+    }
+    ensure!(
+        root.memory.auto_organize.instructions.len() <= 65_536,
+        "memory organizer instructions exceed 65536 bytes"
+    );
     model(root.chat_title_model.as_deref())?;
     ensure!(
         root.chat_title_instructions.len() <= 16 * 1024,
@@ -459,9 +495,38 @@ fn validate(root: &RootConfig) -> Result<()> {
         );
     }
     servers(&root.defaults.mcp_servers)?;
+    for (id, group) in &root.subscription_groups {
+        let mut accounts = BTreeSet::new();
+        ensure!(
+            (1..=256).contains(&group.accounts.len())
+                && group.accounts.iter().all(|member| valid_id(&member.account)
+                    && (1..=1000).contains(&member.weight)
+                    && accounts.insert(&member.account)),
+            "subscription group {id}: expected 1 to 256 unique accounts with weights 1 to 1000"
+        );
+        ensure!(
+            group.cooldown_seconds <= 86_400,
+            "subscription group {id}: invalid cooldown"
+        );
+    }
     for (id, preset) in &root.models {
         let (provider, _, _) = root.route(id)?;
-        validate_preset(id, preset, &root.providers[provider])?;
+        let provider = &root.providers[provider];
+        if let Some(group_id) = &preset.subscription_group {
+            let group = root
+                .subscription_groups
+                .get(group_id)
+                .with_context(|| format!("model {id}: unknown subscription group {group_id}"))?;
+            ensure!(
+                matches!(
+                    (provider, group.provider),
+                    (ProviderConfig::Codex(_), GroupProvider::Codex)
+                        | (ProviderConfig::Grok(_), GroupProvider::Grok)
+                ),
+                "model {id}: subscription group provider must match the model route"
+            );
+        }
+        validate_preset(id, preset, provider)?;
         crate::model_controls::validate_layer(&preset.model_controls)
             .with_context(|| format!("model {id}: model_controls"))?;
     }
@@ -482,7 +547,32 @@ fn validate(root: &RootConfig) -> Result<()> {
         model(project.model.as_deref())?;
         servers(project.mcp_servers.as_deref().unwrap_or_default())?;
     }
+    ensure!(
+        root.content_plugins.len() <= 256,
+        "too many enabled content plugins"
+    );
     for (id, agent) in &root.agents {
+        ensure!(
+            agent.imported_from.as_deref().is_none_or(|source| matches!(
+                source,
+                "claude-code" | "cursor" | "codex" | "markdown"
+            )),
+            "agent {id}: invalid import source"
+        );
+        ensure!(
+            agent
+                .import_project
+                .as_ref()
+                .is_none_or(|project| root.projects.contains_key(project)),
+            "agent {id}: unknown import project"
+        );
+        ensure!(
+            agent.import_parent.as_ref().is_none_or(|parent| root
+                .agents
+                .get(parent)
+                .is_some_and(|p| p.imported_from.is_none() && p.runtime() == AgentRuntime::Native)),
+            "agent {id}: invalid import parent"
+        );
         crate::model_controls::validate_layer(&agent.model_controls)
             .with_context(|| format!("agent {id}: model_controls"))?;
         match agent.runtime() {
