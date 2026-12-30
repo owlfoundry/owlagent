@@ -8,6 +8,7 @@ use owlagent::model::{
 use owlagent::stream_protocol::display::{ItemList, ItemPatch};
 use owlagent_client::{Client as AppClient, RealtimeSession};
 use owlagent_protocol::{Frame, Position};
+mod automation;
 mod conversation_power;
 mod drafts;
 mod memory_ledger;
@@ -965,13 +966,17 @@ async fn ordinary_role_does_not_grant_root_privileges_to_other_kinds() {
     let root = data(server.post("threads", &json!({}))).await;
     let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
-    for kind in ["async_child", "bot", "computer"] {
+    for (kind, id) in [
+        ("async_child", "test_child"),
+        ("bot", "thread_bot"),
+        ("computer", "thread_computer"),
+    ] {
         let parent = (kind == "async_child").then(|| root["thread_id"].as_str().unwrap());
         db.execute("INSERT INTO threads(thread_id,lineage_id,kind,role,parent_thread_id,auto_followup,
-            created_at,updated_at,activity_at,touched_at) VALUES(?1,?1,?1,'ordinary',?2,0,'now','now','now','now')",
-            rusqlite::params![kind, parent]).unwrap();
-        db.execute("INSERT INTO thread_configs(thread_id,agent_id,environment_profile_id) VALUES(?,'default','default')", [kind]).unwrap();
-        let path = format!("threads/{kind}");
+            created_at,updated_at,activity_at,touched_at) VALUES(?1,?1,?2,'ordinary',?3,0,'now','now','now','now')",
+            rusqlite::params![id, kind, parent]).unwrap();
+        db.execute("INSERT INTO thread_configs(thread_id,agent_id,environment_profile_id) VALUES(?,'default','default')", [id]).unwrap();
+        let path = format!("threads/{id}");
         let response = server.get(&path).send().await.unwrap();
         for (request, route) in [
             (server.post(&format!("{path}/runs/run/steer"), &json!({"submission_id":"steer","input_id":"input","parts":["steer"],"mode":"queued"})), "steer"),

@@ -70,3 +70,17 @@ CREATE TABLE share_grants (
 
 CREATE INDEX idx_share_thread ON share_grants(thread_target);
 CREATE INDEX idx_share_active ON share_grants(scope, target_id, created_at DESC, share_id) WHERE revoked_at IS NULL;
+
+CREATE TABLE push_subscriptions (
+    subscription_id TEXT PRIMARY KEY,
+    browser_id TEXT NOT NULL,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK(scope IN ('all','bot','inbox')),
+    locale TEXT NOT NULL CHECK(locale IN ('en','zh-CN')),
+    last_active_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_push_updated ON push_subscriptions(updated_at);
+CREATE INDEX idx_push_browser ON push_subscriptions(browser_id);

@@ -63,7 +63,11 @@ pub(super) async fn require_prompt_owner(
     let key = id.to_owned();
     let run = run.to_owned();
     let root: Option<String> = app.db.read(move |db| {
-        threads::find_visible(db, &key)?;
+        if key == crate::bot::ID {
+            require(db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=? AND run_id=?)",[&key,&run],|row|row.get::<_,bool>(0))?,Code::NOT_FOUND)?;
+        } else {
+            threads::find_visible(db, &key)?;
+        }
         Ok(db.query_row("SELECT json_extract(goal_json,'$.prompt_run_id') FROM runs WHERE thread_id=? AND run_id=?
             AND json_extract(goal_json,'$.status') IN ('running','waiting')",
             [&key, &run], |r| r.get(0)).optional()?.flatten())
@@ -361,6 +365,8 @@ async fn submit(
         .write(move |tx| {
             if let Some(guest) = guest {
                 guest.thread(tx, &authority, &tid, true, true)?;
+                let privileged: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=?1 AND run_id=?2 AND ended_at IS NULL AND schedule_authority!='none')",params![tid,rid],|r|r.get(0))?;
+                if privileged { return Err(crate::http::ApiError(Code::FORBIDDEN,Some("guest_cannot_steer_privileged_run")).into()); }
             }
             let previous = tx
                 .query_row(

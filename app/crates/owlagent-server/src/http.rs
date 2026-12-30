@@ -68,6 +68,9 @@ pub struct App {
     pub hub: Arc<crate::realtime::LiveThreadHub>,
     pub(crate) display_cache: Arc<crate::display::PageCache>,
     pub runs: crate::runs::RunSupervisor,
+    pub(crate) scheduler: tokio::sync::Notify,
+    pub(crate) bot: tokio::sync::Notify,
+    pub(crate) push: crate::push::Sender,
     pub thread_bus: crate::thread_bus::ThreadBus,
     pub side: crate::side::SideSessionManager,
     pub acp: crate::acp::AcpSessionPool,
@@ -93,6 +96,7 @@ pub struct App {
 }
 
 pub struct Auth {
+    automation_bypass: bool,
     key: Option<[u8; 32]>,
     bound: SocketAddr,
     sessions: Mutex<SessionState>,
@@ -106,6 +110,13 @@ struct SessionState {
 }
 
 const SESSION_TTL: Duration = Duration::from_hours(168);
+
+#[derive(Serialize, Deserialize)]
+struct PersistedSessions {
+    key_hash: Option<[u8; 32]>,
+    generated: bool,
+    cookies: Vec<([u8; 32], i64)>,
+}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SessionHandoff {
@@ -129,10 +140,46 @@ impl Auth {
     pub fn new(key: Option<&str>, bound: SocketAddr) -> Self {
         Self {
             key: key.map(|s| Sha256::digest(s).into()),
+            automation_bypass: false,
             bound,
             sessions: Mutex::default(),
             guests: crate::sharing::GuestSessions::default(),
         }
+    }
+
+    pub(crate) fn loopback_bypass(mut self, enabled: bool) -> Self {
+        self.automation_bypass = enabled && self.bound.ip().is_loopback();
+        self
+    }
+
+    pub(crate) async fn management(app: &Shared, headers: &HeaderMap) -> Result<(), Code> {
+        if !valid_origin(app, headers) {
+            return Err(Code::FORBIDDEN);
+        }
+        if app.auth.guests.authenticates(headers) {
+            return Err(Code::FORBIDDEN);
+        }
+        let bearer =
+            header(headers, header::AUTHORIZATION).and_then(|value| value.strip_prefix("Bearer "));
+        if let Some(key) = bearer {
+            if app.auth.matches(key) {
+                return Ok(());
+            }
+            if crate::sharing::is_guest_key(app, key)
+                .await
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+            {
+                return Err(Code::FORBIDDEN);
+            }
+            return Err(Code::UNAUTHORIZED);
+        }
+        if app.auth.automation_bypass
+            && !headers.contains_key(header::AUTHORIZATION)
+            && cookie(headers).is_none()
+        {
+            return Ok(());
+        }
+        Err(Code::UNAUTHORIZED)
     }
 
     pub(crate) fn sharing_enabled(&self) -> bool {
@@ -170,17 +217,13 @@ impl Auth {
             return false;
         };
         let cookie: [u8; 32] = Sha256::digest(cookie).into();
-        let frozen = sessions.frozen;
         sessions
             .entries
-            .retain(|(_, time)| now.duration_since(*time) < SESSION_TTL);
-        let Some((_, last)) = sessions.entries.iter_mut().find(|(id, _)| *id == cookie) else {
-            return false;
-        };
-        if !frozen {
-            *last = now;
-        }
-        true
+            .retain(|(_, issued)| now.duration_since(*issued) < SESSION_TTL);
+        sessions
+            .entries
+            .iter()
+            .any(|(id, _)| bool::from(id.ct_eq(&cookie)))
     }
 
     pub(crate) fn restore(&self, handoff: SessionHandoff) {
@@ -202,6 +245,79 @@ impl Auth {
                 Some((id, now.checked_sub(age)?))
             })
             .collect();
+    }
+
+    pub(crate) fn save_sessions(
+        &self,
+        root: &std::path::Path,
+        generated: bool,
+    ) -> anyhow::Result<()> {
+        if self.key.is_none() {
+            return Ok(());
+        }
+        let sessions = self.sessions.lock().expect("session mutex");
+        let now = Instant::now();
+        let unix = time::OffsetDateTime::now_utc().unix_timestamp();
+        let cookies = sessions
+            .entries
+            .iter()
+            .filter_map(|(id, issued)| {
+                let remaining = SESSION_TTL
+                    .checked_sub(now.duration_since(*issued))?
+                    .as_secs();
+                Some((*id, unix + i64::try_from(remaining).ok()?))
+            })
+            .collect();
+        crate::credentials::store::write(
+            &root.join("auth/sessions.json"),
+            &PersistedSessions {
+                key_hash: if generated { None } else { self.key },
+                generated,
+                cookies,
+            },
+        )
+    }
+
+    pub(crate) fn load_sessions(
+        &self,
+        root: &std::path::Path,
+        generated: bool,
+    ) -> anyhow::Result<()> {
+        let path = root.join("auth/sessions.json");
+        let saved: PersistedSessions = match crate::credentials::store::read(&path) {
+            Ok(saved) => saved,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        // Consume the graceful-shutdown snapshot once. A later crash cannot revive a logged-out session.
+        std::fs::remove_file(path)?;
+        if self.key.is_none()
+            || saved.generated != generated
+            || (!generated && saved.key_hash != self.key)
+        {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let unix = time::OffsetDateTime::now_utc().unix_timestamp();
+        self.sessions.lock().expect("session mutex").entries = saved
+            .cookies
+            .into_iter()
+            .take(64)
+            .filter_map(|(id, expiry)| {
+                let remaining = u64::try_from(expiry.checked_sub(unix)?).ok()?;
+                if remaining == 0 {
+                    return None;
+                }
+                let age = SESSION_TTL.checked_sub(Duration::from_secs(remaining))?;
+                Some((id, now.checked_sub(age)?))
+            })
+            .collect();
+        Ok(())
     }
 
     fn freeze_for_shutdown(
@@ -273,23 +389,31 @@ fn common(app: &App, req: &Request) -> Result<(), Code> {
     Ok(())
 }
 
+pub(crate) fn valid_origin(app: &App, headers: &HeaderMap) -> bool {
+    if !headers.contains_key(header::ORIGIN) {
+        return true;
+    }
+    let Some(origin) = header(headers, header::ORIGIN) else {
+        return false;
+    };
+    header(headers, header::HOST).is_some_and(|host| origin == format!("http://{host}"))
+        || app
+            .config
+            .borrow()
+            .origins
+            .iter()
+            .any(|url| url.origin().ascii_serialization() == origin)
+}
+
 pub(crate) fn browser_origin(app: &App, req: &Request) -> Result<(), Code> {
     let h = req.headers();
     let mutate = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if mutate || h.contains_key(header::UPGRADE) {
-        let host = header(h, header::HOST).ok_or(Code::FORBIDDEN)?;
-        let origin = header(h, header::ORIGIN).ok_or(Code::FORBIDDEN)?;
-        if !(origin == format!("http://{host}")
-            || app
-                .config
-                .borrow()
-                .origins
-                .iter()
-                .any(|url| url.origin().ascii_serialization() == origin))
-            || (mutate && h.get("x-owlagent-csrf").is_none_or(|v| v != "1"))
-        {
-            return Err(Code::FORBIDDEN);
-        }
+    if (mutate || h.contains_key(header::UPGRADE))
+        && (!h.contains_key(header::ORIGIN)
+            || !valid_origin(app, h)
+            || (mutate && h.get("x-owlagent-csrf").is_none_or(|v| v != "1")))
+    {
+        return Err(Code::FORBIDDEN);
     }
     Ok(())
 }
@@ -301,6 +425,9 @@ fn guest_forbidden_resource(path: &str) -> bool {
         "/api/v1/auth/accounts/copilot",
         "/api/v1/subagents/import",
         "/api/v1/content-plugins",
+        "/api/v1/bot",
+        "/api/v1/schedules",
+        "/api/v1/push",
     ]
     .iter()
     .any(|base| {
@@ -322,7 +449,17 @@ async fn owner_guard(State(app): State<Shared>, req: Request, next: Next) -> Res
         return if path.starts_with("/api/v1/memory/")
             || (guest_forbidden_resource(path)
                 && app.auth.sharing_enabled()
-                && app.auth.guests.authenticates(req.headers()))
+                && (app.auth.guests.authenticates(req.headers()) || {
+                    if let Some(key) = header(req.headers(), header::AUTHORIZATION)
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                    {
+                        crate::sharing::is_guest_key(&app, key)
+                            .await
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                }))
         {
             Code::FORBIDDEN
         } else {
@@ -351,7 +488,7 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
         HeaderValue::from_static("nosniff"),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"));
+    h.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"));
     response
 }
 
@@ -387,7 +524,9 @@ async fn session(
         Code::NO_CONTENT,
         [(
             header::SET_COOKIE,
-            format!("owlagent_session={id}; HttpOnly; SameSite=Lax; Path=/api{secure}"),
+            format!(
+                "owlagent_session={id}; Max-Age=604800; HttpOnly; SameSite=Lax; Path=/api{secure}"
+            ),
         )],
     )
         .into_response())
@@ -472,9 +611,8 @@ async fn status(State(app): State<Shared>) -> Json<Status> {
     Json(status)
 }
 
-pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
-    let stop = app.stop.clone();
-    let owner = Router::new()
+pub(crate) fn owner_routes() -> Router<Shared> {
+    Router::new()
         .route("/api/v1/status", get(status))
         .route("/api/v1/openapi.json", get(async || Json(api::openapi())))
         .route(
@@ -499,6 +637,9 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
                 .merge(crate::runs::routes())
                 .merge(crate::thread_bus::routes())
                 .merge(crate::inbox::routes())
+                .merge(crate::schedules::routes())
+                .merge(crate::bot::routes())
+                .merge(crate::push::routes())
                 .merge(crate::skills::routes())
                 .merge(crate::side::routes())
                 .merge(crate::acp::routes())
@@ -513,9 +654,17 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
                 .merge(crate::browser::routes())
                 .merge(crate::envd::routes()),
         )
-        .route_layer(middleware::from_fn_with_state(app.clone(), owner_guard));
+}
+
+pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
+    let stop = app.stop.clone();
+    let owner =
+        owner_routes().route_layer(middleware::from_fn_with_state(app.clone(), owner_guard));
     let routes: Router = Router::new()
         .merge(owner)
+        .merge(crate::pwa::routes())
+        .merge(crate::dictation::routes(app.clone()))
+        .merge(crate::automation_mcp::routes(app.clone()))
         .nest(
             "/api/v1/guest/{share_id}",
             crate::sharing::guest_routes(app.clone()),

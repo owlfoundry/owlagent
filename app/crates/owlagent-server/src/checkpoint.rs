@@ -102,6 +102,7 @@ pub(crate) fn receipt_insert(
 #[derive(Clone)]
 pub struct Owner {
     pub db: Db,
+    pub app: std::sync::Weak<crate::http::App>,
     pub selection: PublicationSelection,
     pub composition: String,
     pub revoked: CancellationToken,
@@ -162,6 +163,14 @@ impl Owner {
         reconcile: bool,
     ) -> Publication {
         let cas = self.db.cas.clone();
+        let pending_external = cut.state().execution.entries.iter().any(|entry| {
+            entry.producing_run == self.selection.writer_run
+                && matches!(
+                    entry.admission.owner,
+                    owlagent::harness::tools::EffectOwner::External { .. }
+                )
+                && entry.owner == owlagent::harness::tools::ExecutionOwner::Runtime
+        });
         let close_after_commit = self.closing && cut.kind() == BoundaryKind::ReadyForModel;
         let owner = self.clone();
         let copy = cut.clone();
@@ -204,6 +213,28 @@ impl Owner {
                 owner.select_cut(tx, &cut, &digest, revision + 1, &instance)
             })
             .await;
+        if pending_external
+            && !reconcile
+            && matches!(result, Ok(Publication::Committed(_)))
+            && let Some(app) = self.app.upgrade()
+        {
+            let thread = self.selection.scope.thread_id.as_str();
+            let run = self.selection.writer_run.as_str();
+            if let Ok(state) = crate::automation_wait::inspect(&app, run).await
+                && state.human_input
+            {
+                app.hub.invalidate("run", thread);
+                let key = thread.to_owned();
+                if app
+                    .db
+                    .read(move |db| crate::push::human_eligible(db, &key))
+                    .await
+                    .unwrap_or(false)
+                {
+                    app.push.offer(crate::push::Event::run(thread, run, true));
+                }
+            }
+        }
         if close_after_commit && matches!(result, Ok(Publication::Committed(_))) {
             self.revoked.cancel();
         }

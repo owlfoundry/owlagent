@@ -52,7 +52,14 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent admission facts checked at commit"
+)]
 pub(super) struct Offer {
+    pub(super) interactive_schedule: bool,
+    pub(super) schedule: Option<crate::schedules::Origin>,
+    pub(super) bot_input: Option<String>,
     pub(super) run_id: Option<String>,
     pub(super) acp_ancestry: Option<Vec<String>>,
     pub(super) workspace_roots: Option<Vec<String>>,
@@ -496,13 +503,14 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
         let _blob_use = blob_use;
         let terminal = Box::pin(drive(&state, stream, projection)).await;
         cancel.cancel();
+        let quiet = silent.load(std::sync::atomic::Ordering::Acquire);
         let terminal = terminal.map(|mut result| {
-            if silent.load(std::sync::atomic::Ordering::Acquire) {
+            if quiet {
                 result.output = None;
             }
             result
         });
-        finish(&state, key, rid, old, model, terminal).await;
+        finish(&state, key, rid, old, model, terminal, quiet).await;
     });
     Ok(running(id, run, goal))
 }
@@ -649,6 +657,7 @@ async fn admit_acp(
         prepared.acp_ancestry.as_deref().unwrap_or_default(),
     )
     .await?;
+    plan.set_bot_reports(offer.guest.is_none());
     let root = &prepared.snapshot.resolved.root;
     let sticky = crate::model_controls::resolve(root, &prepared.thread.config, None, None)?;
     let effective = match &prepared.model_controls {
@@ -917,6 +926,13 @@ async fn reserve(
                 } else {
                     offer.authored.as_ref().map(|_| run.to_owned())
                 };
+                let inherited = previous.or(offer.goal_predecessor.as_deref());
+                let inherited = inherited.map(|source|tx.query_row(
+                    "SELECT schedule_authority,schedule_id,schedule_occurrence_id,schedule_name_snapshot FROM runs WHERE thread_id=?1 AND run_id=?2",
+                    params![id,source], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?.zip(r.get::<_,Option<String>>(2)?).zip(r.get::<_,Option<String>>(3)?)))
+                )).transpose()?;
+                let authority = if offer.schedule.is_some() {"scheduled"} else if let Some((authority,_))=&inherited { authority.as_str() } else if offer.interactive_schedule {"interactive"} else {"none"};
+                let schedule=offer.schedule.or_else(||inherited.as_ref().and_then(|(_,s)|s.clone()).map(|((schedule,occurrence),name)|crate::schedules::Origin { schedule,occurrence,name }));
                 let segment = reserve_segment(tx, id, approval, offer.recovery, &now, prepared.closing)?;
                 let current = threads::find(tx, id)?;
                 require(
@@ -991,8 +1007,8 @@ async fn reserve(
                 )?;
                 tx.execute(
                     "INSERT INTO runs(run_id, thread_id, segment_index, instance_id, writer_epoch,
-                     composition_digest, predecessor_cut_id, status, started_at, input_json, input_excerpt, goal_json, history_revision, purpose,turn_key)
-                     VALUES(?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)",
+                     composition_digest, predecessor_cut_id, status, started_at, input_json, input_excerpt, goal_json, history_revision, purpose,turn_key,schedule_authority,schedule_id,schedule_occurrence_id,schedule_name_snapshot)
+                     VALUES(?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         run,
                         id,
@@ -1007,9 +1023,16 @@ async fn reserve(
                         offer.goal.as_ref().map(serde_json::to_string).transpose()?,
                         current.history_revision + u64::from(edited.is_some()),
                         if maintenance { "manual_compact" } else { "chat" },
-                        turn_key,
+                        turn_key, authority,
+                        schedule.as_ref().map(|s|s.schedule.as_str()),
+                        schedule.as_ref().map(|s|s.occurrence.as_str()),
+                        schedule.as_ref().map(|s|s.name.as_str()),
                     ],
                 )?;
+                if let Some(origin)=&schedule { crate::schedules::attach(tx,origin,id,run)?; }
+                if let Some(input)=offer.bot_input {
+                    crate::bot::admit(tx,&input,run)?;
+                }
                 for msg in &offer.mailbox {
                     thread_bus::claim(tx, id, run, msg, &now)?;
                 }

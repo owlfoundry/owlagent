@@ -1,0 +1,561 @@
+//! Durable occurrence claims and the daemon's event-driven schedule driver.
+mod capability;
+mod cron;
+pub(crate) use capability::ScheduleCapability;
+mod routes;
+pub(crate) use routes::routes;
+
+use crate::{
+    http::{Shared, fail, require},
+    threads,
+};
+use anyhow::Result;
+use axum::http::StatusCode as Code;
+use owlagent_protocol::{
+    CreateThread, Run, Steer, SteerMode, SteeringOutcome, SteeringReceipt,
+    automation::{Schedule, ScheduleInput, ScheduleOccurrence, ScheduleRule, ScheduleTarget},
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::time::Duration;
+
+pub(crate) fn timestamp() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+#[derive(Clone)]
+pub(crate) struct Origin {
+    pub schedule: String,
+    pub occurrence: String,
+    pub name: String,
+}
+
+const FIELDS: &str = "schedule_id,version,name,prompt,target_mode,target_thread_id,target_project_id,rule_json,enabled,expires_at,max_runs,max_lateness_seconds,next_at,run_count,created_by_thread_id,paused_reason";
+const OCC_FIELDS: &str =
+    "occurrence_id,schedule_id,scheduled_at,status,outcome,thread_id,run_id,unread";
+const SCHEDULE_LIMIT: u32 = 50;
+
+fn decode_error(index: usize, e: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
+}
+fn row(r: &Row<'_>) -> rusqlite::Result<Schedule> {
+    let target = if r.get::<_, String>(4)? == "thread" {
+        ScheduleTarget::Thread {
+            thread_id: r.get(5)?,
+        }
+    } else {
+        ScheduleTarget::NewThread {
+            project_id: r.get(6)?,
+        }
+    };
+    Ok(Schedule {
+        schedule_id: r.get(0)?,
+        version: r.get(1)?,
+        schedule: ScheduleInput {
+            name: r.get(2)?,
+            prompt: r.get(3)?,
+            target,
+            rule: serde_json::from_str(&r.get::<_, String>(7)?).map_err(|e| decode_error(7, e))?,
+            enabled: r.get(8)?,
+            expires_at: r.get(9)?,
+            max_runs: r.get(10)?,
+            max_lateness_seconds: r.get(11)?,
+        },
+        next_at: r.get(12)?,
+        run_count: r.get(13)?,
+        created_by_thread_id: r.get(14)?,
+        paused_reason: r.get(15)?,
+    })
+}
+fn occurrence_row(r: &Row<'_>) -> rusqlite::Result<ScheduleOccurrence> {
+    Ok(ScheduleOccurrence {
+        occurrence_id: r.get(0)?,
+        schedule_id: r.get(1)?,
+        scheduled_at: r.get(2)?,
+        status: serde_json::from_value(serde_json::Value::String(r.get(3)?))
+            .map_err(|e| decode_error(3, e))?,
+        outcome: r.get(4)?,
+        thread_id: r.get(5)?,
+        run_id: r.get(6)?,
+        unread: r.get(7)?,
+    })
+}
+fn find(db: &Connection, id: &str) -> Result<Schedule> {
+    db.query_row(
+        &format!(
+            "SELECT {FIELDS} FROM schedules WHERE schedule_id=? AND delete_requested_at IS NULL"
+        ),
+        [id],
+        row,
+    )
+    .optional()?
+    .ok_or_else(|| fail(Code::NOT_FOUND))
+}
+fn occurrence(db: &Connection, id: &str, occ: &str) -> Result<ScheduleOccurrence> {
+    db.query_row(
+        &format!("SELECT {OCC_FIELDS} FROM schedule_runs WHERE schedule_id=? AND occurrence_id=?"),
+        [id, occ],
+        occurrence_row,
+    )
+    .optional()?
+    .ok_or_else(|| fail(Code::NOT_FOUND))
+}
+
+fn next(rule: &ScheduleRule, after: i64) -> Result<Option<i64>> {
+    require(
+        jiff::Timestamp::from_second(after).is_ok(),
+        Code::BAD_REQUEST,
+    )?;
+    match rule {
+        ScheduleRule::Cron {
+            expression,
+            timezone,
+        } => cron::Cron::parse(expression, timezone)
+            .and_then(|cron| cron.next(after))
+            .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY)),
+        ScheduleRule::Interval { seconds } => {
+            require(*seconds >= 60, Code::UNPROCESSABLE_ENTITY)?;
+            Ok(after.checked_add(i64::from(*seconds)))
+        }
+        ScheduleRule::Once { at } => {
+            require(
+                jiff::Timestamp::from_second(*at).is_ok(),
+                Code::UNPROCESSABLE_ENTITY,
+            )?;
+            Ok((*at > after).then_some(*at))
+        }
+    }
+}
+
+fn write_limits(db: &Connection, id: &str, target: Option<&str>) -> Result<()> {
+    let (total, attached): (u32, u32) = db.query_row(
+        "SELECT count(*),count(CASE WHEN coalesce(target_thread_id,created_by_thread_id)=?1 THEN 1 END)
+        FROM schedules WHERE enabled=1 AND schedule_id!=?2", params![target,id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    require(total < SCHEDULE_LIMIT && attached < 10, Code::CONFLICT)
+}
+
+async fn put(
+    app: &Shared,
+    id: String,
+    version: Option<u64>,
+    input: ScheduleInput,
+    creator: Option<capability::Caller>,
+) -> Result<Schedule> {
+    require(
+        (1..=160).contains(&input.name.trim().len())
+            && (1..=64 * 1024).contains(&input.prompt.trim().len())
+            && input.max_runs != Some(0),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
+    require(
+        creator.is_none()
+            || !matches!(input.rule, ScheduleRule::Interval { .. })
+            || input.max_runs.is_some()
+            || input.expires_at.is_some(),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
+    let now = timestamp();
+    let next_at = next(&input.rule, now)?;
+    require(
+        !input.enabled || (next_at.is_some() && input.expires_at.is_none_or(|t| t > now)),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
+    let kind = match input.rule {
+        ScheduleRule::Cron { .. } => "cron",
+        ScheduleRule::Interval { .. } => "interval",
+        ScheduleRule::Once { .. } => "once",
+    };
+    let (mode, target, project) = match &input.target {
+        ScheduleTarget::Thread { thread_id } => ("thread", Some(thread_id.clone()), None),
+        ScheduleTarget::NewThread { project_id } => ("new_thread", None, project_id.clone()),
+    };
+    require(
+        project
+            .as_ref()
+            .is_none_or(|id| app.config.borrow().resolved.root.projects.contains_key(id)),
+        Code::NOT_FOUND,
+    )?;
+    let state = app.clone();
+    let notify = app.clone();
+    app.db.publish(move |tx| {
+        if let Some(caller) = &creator {
+            let thread = caller.authorize(tx)?;
+            require(target.as_ref().map_or(project == thread.project_id, |id| id == &thread.thread_id), Code::FORBIDDEN)?;
+        }
+        let creator = creator.as_ref().map(|caller| caller.thread.as_str());
+        if let Some(thread) = &target {
+            if thread == crate::bot::ID {
+                require(state.config.borrow().resolved.root.webui.bot.enabled && threads::find(tx, thread).is_ok(), Code::NOT_FOUND)?;
+            } else {
+                threads::require_root(tx,thread)?;
+                require(!input.enabled || !threads::find(tx,thread)?.archived, Code::CONFLICT)?;
+            }
+        }
+        if input.enabled { write_limits(tx,&id,target.as_deref().or(creator))?; }
+        let rule = serde_json::to_string(&input.rule)?;
+        if let Some(version) = version {
+            let prior = find(tx,&id)?;
+            require(prior.version == version && creator.is_none_or(|c| prior.created_by_thread_id.as_deref() == Some(c)), Code::CONFLICT)?;
+            require(!input.enabled || input.max_runs.is_none_or(|n| n > prior.run_count), Code::CONFLICT)?;
+            tx.execute("UPDATE schedules SET name=?2,prompt=?3,target_mode=?4,target_thread_id=?5,target_project_id=?6,
+                rule_kind=?7,rule_json=?8,enabled=?9,next_at=?10,expires_at=?11,max_runs=?12,max_lateness_seconds=?13,
+                version=version+1,paused_reason=NULL,updated_at=?14 WHERE schedule_id=?1",
+                params![id,input.name,input.prompt,mode,target,project,kind,rule,input.enabled,next_at,input.expires_at,input.max_runs,input.max_lateness_seconds,now])?;
+        } else {
+            tx.execute("INSERT INTO schedules(schedule_id,name,prompt,target_mode,target_thread_id,target_project_id,
+                rule_kind,rule_json,enabled,next_at,expires_at,max_runs,max_lateness_seconds,created_at,updated_at,created_by_thread_id)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?15)",
+                params![id,input.name,input.prompt,mode,target,project,kind,rule,input.enabled,next_at,input.expires_at,input.max_runs,input.max_lateness_seconds,now,creator])?;
+        }
+        find(tx,&id)
+    }, move |schedule| changed(&notify,&schedule.schedule_id)).await
+}
+
+pub(crate) fn pause_on_archive(db: &Connection, thread: &str) -> Result<()> {
+    db.execute("UPDATE schedules SET enabled=0,version=version+1,paused_reason='target_archived',updated_at=?2
+        WHERE target_thread_id=?1 AND enabled=1", params![thread,timestamp()])?;
+    Ok(())
+}
+fn changed(app: &Shared, id: &str) {
+    app.scheduler.notify_one();
+    app.hub.invalidate("schedule", id);
+}
+
+fn claim(db: &Connection, schedule: Schedule, manual: bool, now: i64) -> Result<Claim> {
+    let id = &schedule.schedule_id;
+    let (enabled, count, at) = (
+        schedule.schedule.enabled,
+        schedule.run_count,
+        schedule.next_at.unwrap_or(now),
+    );
+    let input = &schedule.schedule;
+    require(
+        input.expires_at.is_none_or(|limit| limit > now)
+            && input.max_runs.is_none_or(|max| count < max),
+        Code::CONFLICT,
+    )?;
+    let active: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=? AND ended_at IS NULL)",
+        [id],
+        |r| r.get(0),
+    )?;
+    require(!manual || !active, Code::CONFLICT)?;
+    let late = !manual && now.saturating_sub(at) > i64::from(input.max_lateness_seconds);
+    let skip = if active {
+        Some("occurrence_active")
+    } else if late {
+        Some("too_late")
+    } else {
+        None
+    };
+    let next_at = if manual {
+        schedule.next_at
+    } else {
+        next(&input.rule, now)?
+    };
+    let increment = u32::from(skip.is_none());
+    let enabled =
+        enabled && next_at.is_some() && input.max_runs.is_none_or(|max| count + increment < max);
+    db.execute("UPDATE schedules SET next_at=?2,enabled=?3,run_count=run_count+?4,updated_at=?5 WHERE schedule_id=?1",
+        params![id,next_at,enabled,increment,now])?;
+    let occ = threads::new_id("occ");
+    let scheduled_at = if manual { now } else { at };
+    db.execute("INSERT INTO schedule_runs(occurrence_id,schedule_id,trigger,scheduled_at,status,outcome,created_at,ended_at,unread)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![occ,id,if manual {"manual"} else {"timer"},scheduled_at,
+        if skip.is_some() {"skipped"} else {"dispatching"},skip,now,skip.map(|_|now),skip.is_some()])?;
+    let value = occurrence(db, id, &occ)?;
+    Ok(Claim {
+        schedule,
+        occurrence: value,
+        dispatch: skip.is_none(),
+    })
+}
+
+struct Claim {
+    schedule: Schedule,
+    occurrence: ScheduleOccurrence,
+    dispatch: bool,
+}
+
+async fn dispatch(app: &Shared, claim: Claim) -> Result<()> {
+    if !claim.dispatch {
+        return Ok(());
+    }
+    let occ = claim.occurrence.occurrence_id;
+    let origin = Origin {
+        schedule: claim.schedule.schedule_id.clone(),
+        occurrence: occ.clone(),
+        name: claim.schedule.schedule.name,
+    };
+    let result = dispatch_run(
+        app,
+        origin,
+        claim.schedule.schedule.target,
+        claim.schedule.schedule.prompt,
+    )
+    .await;
+    if let Err(e) = result {
+        let code = crate::http::ApiError::from(e).0;
+        let (state, reason) = if code == Code::CONFLICT {
+            ("skipped", "target_busy")
+        } else {
+            ("failed", "admission_failed")
+        };
+        let id = claim.schedule.schedule_id;
+        let app2 = app.clone();
+        app.db.publish(move |db| {
+            db.execute("UPDATE schedule_runs SET status=?2,outcome=?3,ended_at=?4,unread=1 WHERE occurrence_id=?1 AND status='dispatching'", params![occ,state,reason,timestamp()])?;
+            Ok(id)
+        }, move |id|changed(&app2,id)).await?;
+    }
+    Ok(())
+}
+
+async fn dispatch_run(
+    app: &Shared,
+    origin: Origin,
+    target: ScheduleTarget,
+    prompt: String,
+) -> Result<()> {
+    let id = match target {
+        ScheduleTarget::Thread { thread_id } => thread_id,
+        ScheduleTarget::NewThread { project_id } => {
+            threads::create_root_origin(
+                app,
+                CreateThread {
+                    title: Some(origin.name.clone()),
+                    project_id,
+                    ..Default::default()
+                },
+                None,
+                None,
+                Some(origin.clone()),
+                None,
+                true,
+            )
+            .await?
+            .0
+            .thread_id
+        }
+    };
+    if id == crate::bot::ID {
+        let key = id.clone();
+        let active=app.db.read(move |db| Ok(db.query_row("SELECT run_id FROM runs WHERE thread_id=? AND status='running' AND ended_at IS NULL",[key],|r|r.get::<_,String>(0)).optional()?)).await?;
+        if let Some(run) = active {
+            require(
+                !crate::automation_wait::human_needed(app, &run).await?,
+                Code::CONFLICT,
+            )?;
+            let submission = threads::new_id("input");
+            let evidence: SteeringReceipt = serde_json::from_value(
+                crate::runs::steer_detached(
+                    app,
+                    id.clone(),
+                    run.clone(),
+                    Steer {
+                        submission_id: submission.clone(),
+                        input_id: submission,
+                        mode: SteerMode::Queued,
+                        parts: vec![serde_json::json!(prompt)],
+                        draft: None,
+                    },
+                    None,
+                )
+                .await?,
+            )?;
+            require(
+                evidence.outcome() == SteeringOutcome::Accepted,
+                Code::CONFLICT,
+            )?;
+            let occ = origin.occurrence;
+            app.db.write(move |db| {
+                db.execute("UPDATE schedule_runs SET status='succeeded',outcome='steered',thread_id=?2,run_id=?3,ended_at=?4,unread=1 WHERE occurrence_id=?1 AND status='dispatching'",params![occ,id,run,timestamp()])?;
+                Ok(())
+            }).await?;
+            changed(app, &origin.schedule);
+            return Ok(());
+        }
+    }
+    let _: Run = crate::runs::start_automation(app, id, prompt, Some(origin), None).await?;
+    Ok(())
+}
+
+/// Attach the exact Run in the same transaction as its admission.
+pub(crate) fn attach(db: &Connection, origin: &Origin, thread: &str, run: &str) -> Result<()> {
+    let n=db.execute("UPDATE schedule_runs SET status='running',thread_id=?2,run_id=?3 WHERE occurrence_id=?1 AND ended_at IS NULL",params![origin.occurrence,thread,run])?;
+    require(n == 1, Code::CONFLICT)
+}
+
+pub(crate) fn settle(db: &Connection, run: &str, status: &str) -> Result<Option<String>> {
+    let state = match status {
+        "completed" => "succeeded",
+        "cancelled" => "cancelled",
+        "failed" => "failed",
+        "interrupted" | "provider_suspended" => "interrupted",
+        _ => return Ok(None),
+    };
+    Ok(db.query_row("UPDATE schedule_runs SET status=?2,outcome=?3,ended_at=?4,unread=1 WHERE run_id=?1 AND ended_at IS NULL RETURNING schedule_id",
+        params![run,state,status,timestamp()],|r|r.get(0)).optional()?)
+}
+
+/// A failed approval successor can leave the preceding selected cut current.
+pub(crate) fn restore_approval(db: &Connection, old: &str, successor: &str) -> Result<()> {
+    db.execute(
+        "UPDATE schedule_runs SET run_id=?1 WHERE run_id=?2 AND ended_at IS NULL
+        AND occurrence_id=(SELECT schedule_occurrence_id FROM runs WHERE run_id=?1)",
+        params![old, successor],
+    )?;
+    Ok(())
+}
+
+pub(crate) async fn recover(app: &Shared) -> Result<()> {
+    app.db.write(reconcile).await?;
+    retain(app).await
+}
+
+fn reconcile(db: &rusqlite::Transaction<'_>) -> Result<()> {
+    // Run recovery has selected the exact readable approval cut. Preserve its
+    // occurrence fence even if an interrupted successor briefly owned it.
+    db.execute("UPDATE schedule_runs AS o SET run_id=r.run_id,thread_id=r.thread_id,status='running'
+            FROM runs r JOIN threads t ON t.thread_id=r.thread_id
+            WHERE o.ended_at IS NULL AND r.schedule_occurrence_id=o.occurrence_id
+            AND r.ended_at IS NULL AND r.status='waiting_approval' AND r.latest_cut_id=t.selected_cut_id", [])?;
+    let active=db.prepare("SELECT o.occurrence_id,o.run_id,r.status,r.ended_at FROM schedule_runs o LEFT JOIN runs r USING(run_id) WHERE o.ended_at IS NULL")?
+            .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (occ, run, state, ended) in active {
+        if state.as_deref() == Some("waiting_approval") && ended.is_none() {
+            continue;
+        }
+        if let (Some(run), Some(state), Some(_)) = (run, state, ended)
+            && settle(db, &run, &state)?.is_some()
+        {
+            continue;
+        }
+        db.execute("UPDATE schedule_runs SET status='interrupted',outcome='daemon_restart',ended_at=?2,unread=1 WHERE occurrence_id=?1",params![occ,timestamp()])?;
+    }
+    Ok(())
+}
+
+async fn retain(app: &Shared) -> Result<()> {
+    let limit = app
+        .config
+        .borrow()
+        .resolved
+        .root
+        .webui
+        .schedules
+        .retention_limit;
+    let stale=app.db.write(move |db| {
+        db.execute("DELETE FROM schedules WHERE delete_requested_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=schedules.schedule_id AND ended_at IS NULL)",[])?;
+        db.execute("DELETE FROM schedule_runs WHERE occurrence_id IN (SELECT occurrence_id FROM
+            (SELECT occurrence_id,row_number() OVER(PARTITION BY schedule_id ORDER BY created_at DESC,occurrence_id DESC) n
+             FROM schedule_runs WHERE ended_at IS NOT NULL) WHERE n>?1)", [limit.max(200)])?;
+        Ok(db.prepare("SELECT thread_id,metadata_version FROM (SELECT thread_id,metadata_version,
+            row_number() OVER(PARTITION BY schedule_id ORDER BY touched_at DESC,thread_id DESC) n
+            FROM threads INDEXED BY idx_threads_schedule WHERE schedule_id IS NOT NULL)
+            WHERE n>?1 LIMIT 100")?.query_map([limit],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }).await?;
+    for (id, version) in stale {
+        crate::retention::prune_scheduled(app, id, version).await;
+    }
+    Ok(())
+}
+
+async fn tick(app: &Shared) -> Result<Option<i64>> {
+    let now = timestamp();
+    let (due,wake)=app.db.write(move |db| {
+        db.execute("UPDATE schedules SET enabled=0,version=version+1,paused_reason='expired',updated_at=?1 WHERE enabled=1 AND expires_at<=?1",[now])?;
+        let due=db.prepare(&format!("SELECT {FIELDS} FROM schedules WHERE enabled=1 AND next_at<=?1 ORDER BY next_at,schedule_id"))?
+            .query_map([now],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let claims=due.into_iter().map(|schedule|claim(db,schedule,false,now)).collect::<Result<Vec<_>>>()?;
+        let wake=db.query_row("SELECT min(next) FROM (SELECT min(next_at) next FROM schedules WHERE enabled=1 AND next_at IS NOT NULL
+            UNION ALL SELECT min(expires_at) FROM schedules WHERE enabled=1 AND expires_at IS NOT NULL)",[],|r|r.get::<_,Option<i64>>(0))?;
+        Ok((claims,wake))
+    }).await?;
+    for claim in due {
+        app.hub.invalidate("schedule", &claim.schedule.schedule_id);
+        let state = app.clone();
+        app.tasks.spawn(async move {
+            if let Err(e) = dispatch(&state, claim).await {
+                eprintln!("owlagent: schedule dispatch accounting: {e}");
+            }
+        });
+    }
+    retain(app).await?;
+    Ok(wake)
+}
+
+pub(crate) async fn drive(app: Shared) {
+    let mut config = app.config.clone();
+    while !app.stop.is_cancelled() {
+        let wake = match tick(&app).await {
+            Ok(wake) => wake,
+            Err(e) => {
+                eprintln!("owlagent: schedule driver: {e}");
+                Some(timestamp() + 30)
+            }
+        };
+        let timer = async move {
+            if let Some(at) = wake {
+                tokio::time::sleep(Duration::from_secs(
+                    u64::try_from(at.saturating_sub(timestamp())).unwrap_or(0),
+                ))
+                .await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            ()=app.stop.cancelled()=>break,
+            ()=app.scheduler.notified()=>{},
+            ()=timer=>{},
+            change=config.changed()=>{ if change.is_err() { break; } }
+        }
+    }
+}
+
+#[test]
+fn timer_coalesces_missed_slots_and_restart_does_not_replay_the_claim() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Connection::open(dir.path().join("schedule.db"))?;
+    crate::migrations::apply(&mut db)?;
+    let id = threads::new_id("sch");
+    db.execute("INSERT INTO schedules(schedule_id,name,prompt,target_mode,rule_kind,rule_json,enabled,next_at,max_lateness_seconds,created_at,updated_at)
+        VALUES(?1,'test','work','new_thread','interval',?2,1,100,600,1,1)", params![id,serde_json::to_string(&ScheduleRule::Interval {seconds:60})?])?;
+    let claimed = {
+        let tx = db.transaction()?;
+        let result = claim(&tx, find(&tx, &id)?, false, 400)?;
+        tx.commit()?;
+        result
+    };
+    assert!(claimed.dispatch);
+    assert_eq!(claimed.occurrence.scheduled_at, 100);
+    assert_eq!(find(&db, &id)?.next_at, Some(460));
+    assert_eq!(find(&db, &id)?.run_count, 1);
+    let skipped = claim(&db, find(&db, &id)?, false, 460)?;
+    assert!(!skipped.dispatch);
+    assert_eq!(
+        skipped.occurrence.outcome.as_deref(),
+        Some("occurrence_active")
+    );
+    assert_eq!(find(&db, &id)?.next_at, Some(520));
+    {
+        let tx = db.transaction()?;
+        reconcile(&tx)?;
+        tx.commit()?;
+    }
+    let recovered = occurrence(&db, &id, &claimed.occurrence.occurrence_id)?;
+    assert_eq!(recovered.outcome.as_deref(), Some("daemon_restart"));
+    assert_eq!(find(&db, &id)?.next_at, Some(520));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM schedule_runs WHERE schedule_id=?",
+            [&id],
+            |row| row.get::<_, usize>(0)
+        )?,
+        2
+    );
+    let next = claim(&db, find(&db, &id)?, false, 520)?;
+    assert!(next.dispatch);
+    assert_eq!(next.occurrence.scheduled_at, 520);
+    Ok(())
+}

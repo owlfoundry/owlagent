@@ -239,6 +239,9 @@ impl Turn {
                                 peer: session.clone(),
                                 broker: self.broker.clone(),
                                 network: surface.network,
+                                bot_reports: surface
+                                    .collaboration
+                                    .is_some_and(|access| access.bot_reports),
                                 web: if surface.web {
                                     Some(crate::native_web::ServerWebProvider::bind(app, None)?)
                                 } else {

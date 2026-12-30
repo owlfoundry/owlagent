@@ -34,7 +34,7 @@ const PROMPT_TARGET: &str = "((g.scope='project' AND g.target_id=c.project_id)
         AND EXISTS(SELECT 1 FROM threads owner WHERE owner.thread_id=g.target_id AND owner.role='coordinator')))))";
 
 pub(crate) fn has_prompt_share(db: &Connection, thread: &str) -> Result<bool> {
-    Ok(db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM threads t JOIN thread_configs c USING(thread_id)
+    Ok(db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM ordinary_visible_roots t JOIN thread_configs c USING(thread_id)
         JOIN share_grants g ON {PROMPT_TARGET} WHERE t.thread_id=? AND g.permission='prompt' AND {ACTIVE})"),
         params![thread,timestamp()],|r|r.get(0))?)
 }
@@ -65,6 +65,18 @@ impl GuestSessions {
             .unwrap()
             .iter()
             .any(|(session, created)| session.digest == digest && created.elapsed() < SESSION_TTL)
+    }
+
+    pub(crate) fn session(&self, headers: &axum::http::HeaderMap) -> Option<GuestSession> {
+        let digest: DigestBytes = Sha256::digest(routes::guest_cookie(headers)?).into();
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(session, created)| {
+                (session.digest == digest && created.elapsed() < SESSION_TTL)
+                    .then(|| session.clone())
+            })
     }
 
     fn insert(&self, session: GuestSession) {
@@ -130,6 +142,41 @@ impl GuestSession {
     }
 }
 
+pub(crate) async fn is_guest_key(app: &Shared, key: &str) -> Result<bool> {
+    let digest: DigestBytes = Sha256::digest(key).into();
+    app.db
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM share_grants WHERE key_digest=?1)",
+                [digest.as_slice()],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+}
+
+/// Authorization reserved for the single shared dictation route. Other Guest
+/// surfaces still require a scoped browser session.
+pub(crate) fn dictation_key(
+    db: &Connection,
+    app: &Shared,
+    digest: DigestBytes,
+) -> Result<ShareGrant> {
+    require(app.auth.sharing_enabled(), Code::UNAUTHORIZED)?;
+    let id: String = db
+        .query_row(
+            "SELECT share_id FROM share_grants WHERE key_digest=?",
+            [digest.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| fail(Code::UNAUTHORIZED))?;
+    let grant = available(db, &id)?;
+    ensure_target(db, app, grant.scope, &grant.target_id)?;
+    require(grant.permission == SharePermission::Prompt, Code::FORBIDDEN)?;
+    Ok(grant)
+}
+
 fn timestamp() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
@@ -174,7 +221,7 @@ fn available(db: &Connection, id: &str) -> Result<ShareGrant> {
 fn ensure_target(db: &Connection, app: &Shared, scope: ShareScope, target: &str) -> Result<()> {
     let valid = match scope {
         ShareScope::Thread => db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND kind='root' AND memory_scope IS NULL)",
+            "SELECT EXISTS(SELECT 1 FROM ordinary_visible_roots WHERE thread_id=?)",
             [target],
             |r| r.get(0),
         )?,
@@ -202,8 +249,9 @@ pub(crate) fn in_scope(
         SELECT t.thread_id,t.parent_thread_id,t.kind,t.coordinator_thread_id FROM threads t
             JOIN chain c ON t.thread_id=c.parent WHERE t.kind IN ('root','async_child')
         ) SELECT EXISTS(SELECT 1 FROM chain c JOIN thread_configs f ON f.thread_id=c.id
-        WHERE c.kind='root' AND (CASE ?3 WHEN 'project' THEN f.project_id=?4 ELSE c.id=?4 OR
-            (c.coordinator=?4 AND EXISTS(SELECT 1 FROM threads WHERE thread_id=?4 AND kind='root' AND role='coordinator')) END))",
+        JOIN ordinary_visible_roots visible ON visible.thread_id=c.id
+        WHERE (CASE ?3 WHEN 'project' THEN f.project_id=?4 ELSE c.id=?4 OR
+            (c.coordinator=?4 AND EXISTS(SELECT 1 FROM ordinary_visible_roots WHERE thread_id=?4 AND role='coordinator')) END))",
         params![id, root_only, grant.scope.as_str(), grant.target_id], |r| r.get(0))?)
 }
 
@@ -284,7 +332,7 @@ fn activated_prompt(
     let affected = tx
         .prepare(&format!(
             "UPDATE threads SET prediction_generation=prediction_generation+1
-        WHERE thread_id IN (SELECT t.thread_id FROM share_grants g JOIN threads t ON t.kind='root'
+        WHERE thread_id IN (SELECT t.thread_id FROM share_grants g CROSS JOIN ordinary_visible_roots t
             JOIN thread_configs c ON c.thread_id=t.thread_id WHERE g.share_id=? AND {PROMPT_TARGET})
         RETURNING thread_id,prediction_generation"
         ))?

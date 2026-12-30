@@ -124,7 +124,8 @@ impl McpInteractionBroker {
         }
         let scope = scope.clone();
         let group_for_db = group.clone();
-        let hub = app.hub.clone();
+        let state = app.clone();
+        let has_input = !rows.is_empty();
         app.db.publish(move |tx| {
             require(scope.lease.is_current(), Code::CONFLICT)?;
             let retained = retained_owner(tx, &thread, &run, &scope)?;
@@ -136,9 +137,11 @@ impl McpInteractionBroker {
                 tx.execute("INSERT INTO pending_interactions(interaction_id,thread_id,run_id,scope_digest,execution_id,metadata_json,expires_at) VALUES(?,?,?,?,?,?,?)",
                     params![id,thread,run,group_for_db,retained,payload,expiry])?;
             }
-            Ok((thread.clone(), focus(tx, &thread, None)?))
-        }, move |(thread, update)| {
-            if let Some(update) = update { hub.focus(thread, update.clone()); }
+            Ok((thread.clone(), run.clone(), focus(tx, &thread, None)?, has_input && crate::push::human_eligible(tx, &thread)?))
+        }, move |(thread, run, update, push)| {
+            if let Some(update) = update { state.hub.focus(thread, update.clone()); }
+            state.hub.invalidate("run",thread);
+            if *push { state.push.offer(crate::push::Event::run(thread,run,true)); }
         }).await?;
         let mut current = self.entries.lock().unwrap();
         current.retain(|_, entry| entry.group != group);

@@ -1,0 +1,209 @@
+//! Owner automation, notifications, and dictation wire values.
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ScheduleRule {
+    Cron {
+        expression: String,
+        timezone: String,
+    },
+    Interval {
+        seconds: u32,
+    },
+    Once {
+        at: i64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ScheduleTarget {
+    Thread { thread_id: String },
+    NewThread { project_id: Option<String> },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleInput {
+    pub name: String,
+    pub prompt: String,
+    pub target: ScheduleTarget,
+    pub rule: ScheduleRule,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub expires_at: Option<i64>,
+    pub max_runs: Option<u32>,
+    #[serde(default = "lateness_default")]
+    pub max_lateness_seconds: u32,
+}
+fn yes() -> bool {
+    true
+}
+fn lateness_default() -> u32 {
+    3600
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleUpdate {
+    pub version: u64,
+    pub schedule: ScheduleInput,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct Schedule {
+    pub schedule_id: String,
+    pub version: u64,
+    pub schedule: ScheduleInput,
+    pub next_at: Option<i64>,
+    pub run_count: u32,
+    pub created_by_thread_id: Option<String>,
+    pub paused_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OccurrenceStatus {
+    Dispatching,
+    Running,
+    Succeeded,
+    Failed,
+    Interrupted,
+    Skipped,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct ScheduleOccurrence {
+    pub occurrence_id: String,
+    pub schedule_id: String,
+    pub scheduled_at: i64,
+    pub status: OccurrenceStatus,
+    pub outcome: Option<String>,
+    pub thread_id: Option<String>,
+    pub run_id: Option<String>,
+    pub unread: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulePreview {
+    pub rule: ScheduleRule,
+    pub after: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct BotStatus {
+    pub enabled: bool,
+    pub paused: bool,
+    pub introduced: bool,
+    pub unread: u32,
+    pub queued: u32,
+    pub last_heartbeat_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct BotMessage {
+    pub message_id: String,
+    pub run_id: Option<String>,
+    pub text: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct BotInputReceipt {
+    pub input_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct BotNote {
+    pub thread_id: String,
+    pub text: String,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BotText {
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PushScope {
+    All,
+    Bot,
+    Inbox,
+}
+impl PushScope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Bot => "bot",
+            Self::Inbox => "inbox",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema)]
+pub enum PushLocale {
+    #[serde(rename = "en")]
+    En,
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+}
+impl PushLocale {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::ZhCn => "zh-CN",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PushSubscriptionInput {
+    pub browser_id: String,
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+    pub scope: PushScope,
+    pub locale: PushLocale,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct PushConfiguration {
+    pub public_key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct PushSubscriptionId {
+    pub subscription_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DictationRequest {
+    pub wav_base64: String,
+    pub thread_id: Option<String>,
+    pub project_id: Option<String>,
+    pub locale: Option<String>,
+    pub context: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationWarning {
+    CleanupFailed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct DictationResponse {
+    pub text: String,
+    pub warning: Option<DictationWarning>,
+}

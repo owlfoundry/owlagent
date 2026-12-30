@@ -107,6 +107,7 @@ pub struct Dispatcher {
     pub broker: Arc<AcpApprovalBroker>,
     pub web: Option<Arc<dyn owlagent::WebProvider>>,
     pub network: PrivateNetworkAccess,
+    pub bot_reports: bool,
 }
 
 impl Dispatcher {
@@ -206,6 +207,7 @@ impl ToolDispatcher for Dispatcher {
                         name,
                         tool.arguments.clone(),
                         stable_id,
+                        self.bot_reports,
                     )
                     .await
                     .map_err(|_| CallbackError::Denied)?

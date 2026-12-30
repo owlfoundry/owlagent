@@ -85,6 +85,7 @@ pub(super) async fn finish(
     old: Option<String>,
     model: String,
     outcome: Result<RunResult<String>>,
+    quiet: bool,
 ) {
     let mut approvals = json!([]);
     let mut usage = None;
@@ -133,6 +134,7 @@ pub(super) async fn finish(
             error,
             model: Some(model),
             prefix,
+            quiet,
         },
     )
     .await;
@@ -221,6 +223,7 @@ pub(super) struct Terminal {
     pub(super) approvals: Value,
     pub(super) usage: Option<String>,
     pub(super) reply: Option<String>,
+    pub(super) quiet: bool,
     pub(super) marker: Option<goal::Marker>,
     pub(super) error: Option<String>,
     pub(super) model: Option<String>,
@@ -234,6 +237,7 @@ impl Terminal {
             approvals: json!([]),
             usage: None,
             reply: None,
+            quiet: false,
             marker: None,
             error: None,
             model: None,
@@ -298,6 +302,7 @@ async fn settle(
         approvals,
         usage,
         reply,
+        quiet,
         marker,
         error,
         model,
@@ -330,7 +335,7 @@ async fn settle(
     } else {
         None
     };
-    let (settled_thread, settled_run, _, _, _, _, coordinator, deferred, _, deadline, _, auxiliary, reopened) = app.db
+    let (settled_thread, settled_run, _, _, _, _, coordinator, deferred, _, deadline, _, auxiliary, reopened, _, _, _) = app.db
         .publish(
             move |tx| {
                 let timestamp = now()?;
@@ -371,6 +376,7 @@ async fn settle(
                         params![old, id], |row| row.get::<_, Option<i64>>(0),
                     ).optional()? {
                         subagents::continue_execution(tx, &id, &old)?;
+                        crate::schedules::restore_approval(tx, &old, &run)?;
                         reopened_approval = deadline.filter(|deadline| *deadline <= time::OffsetDateTime::now_utc().unix_timestamp()).map(|deadline| (old, deadline));
                     }
                 if let Some(answer) = &reply {
@@ -423,13 +429,22 @@ async fn settle(
                     |r| Ok((r.get(0)?,r.get(1)?)),
                 )?;
                 let interactions = crate::mcp::interactions::pending(tx, &id)?;
-                Ok((id, run, approvals, latest, revision, interactions, coordinator, deferred, completed.then(|| crate::inbox::summary(tx)).transpose()?, deadlines.map(|(soft, _)| soft), prediction, auxiliary, reopened_approval))
+                let notify:bool=(!maintenance && (waiting || !matches!(status,"cancelled") && !quiet && reply.as_deref().is_none_or(|text| text.trim()!="[FINISH_SILENTLY]")))
+                    && tx.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=?1 AND archived=0 AND (kind='root' AND role!='worker' AND memory_scope IS NULL OR kind='bot' AND ?2))",params![id,waiting],|r|r.get(0))?;
+                let schedule=crate::schedules::settle(tx,&run,status)?;
+                let bot=if id==crate::bot::ID && status=="completed" && !quiet { crate::bot::record(tx,&run,reply.as_deref())? } else { false };
+                Ok((id, run, approvals, latest, revision, interactions, coordinator, deferred, completed.then(|| crate::inbox::summary(tx)).transpose()?, deadlines.map(|(soft, _)| soft), prediction, auxiliary, reopened_approval, schedule, bot, notify))
             },
-            move |(id, run, approvals, latest, revision, interactions, coordinator, _, counts, deadline, prediction, _, _)| {
+            move |(id, run, approvals, latest, revision, interactions, coordinator, _, counts, deadline, prediction, _, _, schedule, bot, notify)| {
                 if let Some(prediction) = prediction { prediction.publish(&state.hub); }
                 drop(draft_guard);
                 state.runs.remove(id, run);
                 state.interactions.clear_run(run);
+                state.scheduler.notify_one();
+                if let Some(id)=schedule { state.hub.invalidate("schedule",id); }
+                if id==crate::bot::ID { state.bot.notify_one(); }
+                if *bot { state.hub.invalidate("bot",crate::bot::ID); state.push.offer(crate::push::Event::bot(run)); }
+                if *notify { state.push.offer(crate::push::Event::run(id,run,waiting)); }
                 state.hub.invalidate_with("run", id, counts.map(|counts| json!(counts)));
                 if let Some(coordinator) = coordinator {
                     state.hub.invalidate("thread", coordinator);

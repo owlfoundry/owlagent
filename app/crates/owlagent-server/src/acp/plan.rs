@@ -144,6 +144,11 @@ pub(crate) fn preserve_association(
 }
 
 impl Plan {
+    pub(crate) fn set_bot_reports(&mut self, allowed: bool) {
+        if let Some(surface) = &mut self.surface.collaboration {
+            surface.bot_reports = allowed;
+        }
+    }
     pub async fn prepare(app: &Shared, snapshot: &Config, thread: &Thread) -> Result<Self> {
         Self::prepare_scoped(app, snapshot, thread, None, None, &[]).await
     }
@@ -181,6 +186,7 @@ impl Plan {
         plan.surface.collaboration = Some(crate::collaboration::Surface {
             kind: thread.kind,
             role: thread.role,
+            bot_reports: false,
             inbox: agent
                 .capabilities
                 .as_ref()

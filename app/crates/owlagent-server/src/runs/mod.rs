@@ -37,7 +37,7 @@ pub(crate) use drive::SETTLE_HANDOFFS;
 pub(crate) use native::{model_settings, permissions};
 pub use recovery::recover;
 pub(crate) use request::reserved_run;
-pub(crate) use request::start_authorized;
+pub(crate) use request::{start_authorized, start_automation};
 pub use request::{start_child, start_mailbox};
 
 pub fn routes() -> Router<Shared> {

@@ -69,19 +69,21 @@ pub async fn publish(
 ) -> Result<InboxItem> {
     require(
         !entry.title.trim().is_empty()
-            && entry.title.len() <= 240
+            && entry.title.chars().count() <= 240
             && !entry.message.trim().is_empty()
             && entry.message.len() <= 16_384,
         Code::BAD_REQUEST,
     )?;
-    let hub = app.hub.clone();
+    let state = app.clone();
     let (item, _) = app.db.publish(move |db| {
         let (project, run, call) = if let Some((source, call)) = invocation {
             let thread = source.authorize(db)?;
             require(source.thread == id, Code::FORBIDDEN)?;
             (thread.project_id, Some(source.run), Some(call))
         } else {
-            threads::require_root(db, &id)?;
+            if id != crate::bot::ID {
+                threads::require_root(db, &id)?;
+            }
             (threads::find(db, &id)?.project_id, None, None)
         };
         let key = new_id("inbox");
@@ -96,7 +98,8 @@ pub async fn publish(
         Ok((stored, if n == 1 { Some(summary(db)?) } else { None }))
     }, move |(item, snapshot)| {
         if let Some(snapshot) = snapshot {
-            hub.invalidate_with("inbox", &item.item_id, Some(json!({
+            state.push.offer(crate::push::Event::inbox(&item.item_id));
+            state.hub.invalidate_with("inbox", &item.item_id, Some(json!({
                 "thread_id": item.thread_id, "kind": item.entry.kind, "title": item.entry.title,
                 "counts": snapshot.counts,
             })));
@@ -115,7 +118,7 @@ async fn post_inbox(
 
 pub(crate) fn summary(db: &Connection) -> Result<Summary> {
     let threads_unread = db.query_row(
-        "SELECT count(*) FROM threads INDEXED BY idx_threads_unread WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1 AND memory_scope IS NULL",
+        "SELECT count(*) FROM ordinary_visible_roots WHERE role!='worker' AND archived=0 AND unread=1",
         [],
         |row| row.get(0),
     )?;

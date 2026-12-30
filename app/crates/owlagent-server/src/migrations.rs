@@ -207,7 +207,7 @@ fn ownership_checks_and_hot_indexes_match_the_baseline() -> Result<()> {
             "subagent_owner_page",
         ),
         (
-            "SELECT thread_id FROM threads WHERE kind='root' AND archived=0 ORDER BY touched_at DESC,thread_id DESC LIMIT 100",
+            "SELECT thread_id FROM ordinary_visible_roots WHERE archived=0 ORDER BY touched_at DESC,thread_id DESC LIMIT 100",
             "idx_threads_nav",
         ),
         (
@@ -215,7 +215,7 @@ fn ownership_checks_and_hot_indexes_match_the_baseline() -> Result<()> {
             "idx_threads_parent",
         ),
         (
-            "SELECT count(*) FROM threads INDEXED BY idx_threads_unread WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1 AND memory_scope IS NULL",
+            "SELECT count(*) FROM threads INDEXED BY idx_threads_unread WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1 AND schedule_id IS NULL AND memory_scope IS NULL",
             "idx_threads_unread",
         ),
         (
@@ -483,5 +483,54 @@ fn run_lookup_and_recovery_use_point_queries() -> Result<()> {
         exact.contains("run_id=?") && !exact.contains("TEMP B-TREE"),
         "{exact}"
     );
+    Ok(())
+}
+
+#[test]
+fn automation_hot_queries_use_the_baseline_indexes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Connection::open(dir.path().join("state.db"))?;
+    apply(&mut db)?;
+    for (sql, index) in [
+        (
+            "SELECT schedule_id FROM schedules WHERE enabled=1 AND next_at IS NOT NULL AND next_at<=1 ORDER BY next_at",
+            "idx_schedules_due",
+        ),
+        (
+            "SELECT expires_at FROM schedules WHERE enabled=1 AND expires_at IS NOT NULL ORDER BY expires_at LIMIT 1",
+            "idx_schedules_expires",
+        ),
+        (
+            "SELECT occurrence_id FROM schedule_runs WHERE schedule_id='sch_a' AND ended_at IS NULL",
+            "idx_schedule_runs_one_active",
+        ),
+        (
+            "SELECT occurrence_id FROM schedule_runs WHERE schedule_id='sch_a' AND scheduled_at=1 AND trigger='timer'",
+            "idx_schedule_runs_timer_slot",
+        ),
+        (
+            "SELECT occurrence_id FROM schedule_runs WHERE schedule_id='sch_a' ORDER BY created_at DESC,occurrence_id DESC LIMIT 20",
+            "idx_schedule_runs_recent",
+        ),
+        (
+            "SELECT occurrence_id FROM schedule_runs WHERE run_id='run_a' AND ended_at IS NULL",
+            "idx_schedule_runs_active_run",
+        ),
+        (
+            "SELECT thread_id FROM threads WHERE schedule_id='sch_a' ORDER BY touched_at DESC,thread_id DESC LIMIT 20",
+            "idx_threads_schedule",
+        ),
+        (
+            "SELECT thread_id FROM threads WHERE schedule_occurrence_id='occ_a'",
+            "idx_threads_schedule_occ",
+        ),
+        (
+            "DELETE FROM push_subscriptions WHERE updated_at<1",
+            "idx_push_updated",
+        ),
+    ] {
+        let plan = details(&db, sql, [])?;
+        assert!(plan.contains(index), "{sql}: {plan}");
+    }
     Ok(())
 }

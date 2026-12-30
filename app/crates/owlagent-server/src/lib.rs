@@ -6,7 +6,10 @@ mod acp_environment;
 mod acp_memory;
 pub mod acp_scope;
 mod acp_side_fork;
+mod automation_mcp;
+mod automation_wait;
 mod auxiliary;
+mod bot;
 mod browser;
 mod cas;
 mod checkpoint;
@@ -14,12 +17,15 @@ pub mod codeact;
 mod config;
 mod content_plugins;
 mod presence;
+mod push;
+mod pwa;
 pub use config::{
     validate_file as validate_configuration, validate_file_at as validate_configuration_at,
 };
 mod collaboration;
 mod credentials;
 mod db;
+mod dictation;
 mod display;
 mod drafts;
 mod envd;
@@ -42,6 +48,7 @@ mod native_web;
 mod realtime;
 mod retention;
 mod runs;
+mod schedules;
 pub mod service;
 mod sharing;
 mod side;
@@ -141,7 +148,7 @@ fn resolve_key(
 /// # Errors
 /// Rejects unsafe startup settings, unavailable storage or a failed transport.
 pub async fn serve(options: Options) -> Result<()> {
-    serve_with(options, credentials::CredentialRegistry::open).await
+    Box::pin(serve_with(options, credentials::CredentialRegistry::open)).await
 }
 
 async fn serve_with(
@@ -171,13 +178,13 @@ pub struct ManagedStartup {
 /// # Errors
 /// Returns an error if the supervisor or active transaction denies startup, or serving fails.
 pub async fn serve_managed(options: Options, startup: ManagedStartup) -> Result<()> {
-    serve_inner(
+    Box::pin(serve_inner(
         options,
         Some(startup),
         credentials::CredentialRegistry::open,
         #[cfg(test)]
         None,
-    )
+    ))
     .await
 }
 
@@ -408,10 +415,12 @@ async fn listen(
         .overlay(overlay)
         .open()
         .await?;
-    let auth = http::Auth::new(key.as_deref(), addr);
+    let auth = http::Auth::new(key.as_deref(), addr).loopback_bypass(skip_permissions);
+    auth.load_sessions(&root, generated)?;
     if let Some(handoff) = handoff {
         auth.restore(handoff);
     }
+    let (push, push_rx) = push::Sender::new();
     let app = Arc::new(http::App {
         root,
         sources,
@@ -427,6 +436,9 @@ async fn listen(
         envd: envd::LocalEnvdManager::default(),
         browsers: browser::BrowserRegistry::default(),
         runs: runs::RunSupervisor::default(),
+        scheduler: tokio::sync::Notify::new(),
+        bot: tokio::sync::Notify::new(),
+        push,
         thread_bus: thread_bus::ThreadBus::default(),
         side: side::SideSessionManager::default(),
         acp: acp::AcpSessionPool::default(),
@@ -477,6 +489,7 @@ async fn listen(
             Ok(())
         }).await?;
         runs::recover(&app).await?;
+        schedules::recover(&app).await?;
         let planned_restart = match std::fs::remove_file(app.root.join("planned-restart")) {
             Ok(()) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
@@ -486,6 +499,10 @@ async fn listen(
         files::publish(&path, &serde_json::to_vec(&runtime)?)?;
         app.tasks.spawn(acp::AcpSessionPool::maintain(app.clone()));
         app.tasks.spawn(retention::run(app.clone()));
+        app.tasks.spawn(schedules::drive(app.clone()));
+        app.tasks.spawn(bot::drive(app.clone()));
+        let pushing=app.clone();
+        app.tasks.spawn(async move { if let Err(e)=push::drive(pushing,push_rx).await { eprintln!("owlagent: push driver: {e}"); } });
         if let Some(tx) = ready {
             let _ = tx.send(addr);
         }
@@ -496,7 +513,7 @@ async fn listen(
                 println!("{}", runtime.url);
             }
         }
-        let mut serve = Box::pin(http::serve(app, listener));
+        let mut serve = Box::pin(http::serve(app.clone(), listener));
         tokio::select! {
             res = &mut serve => res?,
             () = signal() => {
@@ -504,6 +521,7 @@ async fn listen(
                 serve.await?;
             }
         }
+        app.auth.save_sessions(&app.root,generated)?;
         Ok::<_, anyhow::Error>(())
     }
     .await;

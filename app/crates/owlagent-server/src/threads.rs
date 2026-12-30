@@ -196,6 +196,13 @@ fn sample_row(r: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
     })
 }
 
+pub(crate) fn ordinary_select() -> String {
+    SELECT.replace(
+        "FROM threads JOIN",
+        "FROM ordinary_visible_roots AS threads JOIN",
+    )
+}
+
 pub(crate) fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
     sample_row(r)?.decode()
 }
@@ -238,7 +245,7 @@ pub fn idle(c: &Connection, id: &str) -> Result<()> {
 pub(crate) fn require_root(db: &Connection, id: &str) -> Result<()> {
     require(
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND kind='root' AND memory_scope IS NULL)",
+            "SELECT EXISTS(SELECT 1 FROM ordinary_visible_roots WHERE thread_id=?)",
             [id],
             |row| row.get(0),
         )?,
@@ -317,7 +324,8 @@ pub(crate) fn list_sql(order: &str, archive_filter: &str, cursor: bool) -> Strin
     } else {
         String::new()
     };
-    format!("{SELECT} WHERE threads.kind='root' AND memory_scope IS NULL {archive_filter} AND (?1 IS NULL OR project_id=?1)
+    let select = ordinary_select();
+    format!("{select} WHERE 1=1 {archive_filter} AND (?1 IS NULL OR project_id=?1)
         AND (?2 IS NULL OR instr(lower(coalesce(title, '')||' '||coalesce(latest_input_excerpt, '')), lower(?2))>0)
         {seek} ORDER BY {order} DESC, threads.thread_id DESC LIMIT ?3")
 }
@@ -344,7 +352,7 @@ async fn list(
                 if let Some(before) = filter.before {
                     let time = db
                         .prepare_cached(&format!(
-                            "SELECT {order} FROM threads WHERE thread_id=? AND kind='root' AND memory_scope IS NULL"
+                            "SELECT {order} FROM ordinary_visible_roots WHERE thread_id=?"
                         ))?
                         .query_row([&before], |r| r.get::<_, String>(0))
                         .optional()?;
@@ -461,15 +469,27 @@ pub(crate) async fn create_root(
     create_root_authorized(app, input, spawn, None).await
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one root creation and authorization commit"
-)]
 pub(crate) async fn create_root_authorized(
     app: &Shared,
     input: CreateThread,
     spawn: Option<Spawn>,
     guest: Option<crate::sharing::GuestSession>,
+) -> Result<(Thread, Option<String>)> {
+    create_root_origin(app, input, spawn, guest, None, None, false).await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one root creation and authorization commit"
+)]
+pub(crate) async fn create_root_origin(
+    app: &Shared,
+    input: CreateThread,
+    spawn: Option<Spawn>,
+    guest: Option<crate::sharing::GuestSession>,
+    schedule: Option<crate::schedules::Origin>,
+    agent_override: Option<String>,
+    explicit_project: bool,
 ) -> Result<(Thread, Option<String>)> {
     let snapshot = app.config.borrow().resolved.clone();
     let authorize = app.clone();
@@ -502,7 +522,7 @@ pub(crate) async fn create_root_authorized(
                         Some(owner.project_id.ok_or_else(|| fail(Code::CONFLICT))?)
                     } else {
                         input.project_id.or_else(|| {
-                            (input.workspace.is_none()
+                            (!explicit_project && input.workspace.is_none()
                                 && input
                                     .consume_draft_scope
                                     .as_ref()
@@ -530,6 +550,7 @@ pub(crate) async fn create_root_authorized(
                     let agent = spawn
                         .as_ref()
                         .and_then(|spawn| spawn.agent.as_ref())
+                        .or(agent_override.as_ref())
                         .or_else(|| input.workspace.as_ref().and_then(|s| s.agent_id.as_ref()))
                         .or_else(|| project.and_then(|p| p.agent.as_ref()))
                         .unwrap_or(&cfg.defaults.agent);
@@ -575,8 +596,8 @@ pub(crate) async fn create_root_authorized(
                     let owner = spawn.as_ref().filter(|s| s.worker).map(|s| &s.owner);
                     tx.execute(
                         "INSERT INTO threads(thread_id, lineage_id, kind, title, created_at,
-             updated_at, activity_at, touched_at, role, coordinator_thread_id, auto_followup, title_source)
-             VALUES(?1, ?2, 'root', ?3, ?4, ?4, ?4, ?4, ?5, ?6, ?7, CASE WHEN ?3 IS NULL THEN 'auto' ELSE 'manual' END)",
+             updated_at, activity_at, touched_at, role, coordinator_thread_id, auto_followup, title_source,schedule_id,schedule_occurrence_id)
+             VALUES(?1, ?2, 'root', ?3, ?4, ?4, ?4, ?4, ?5, ?6, ?7, CASE WHEN ?3 IS NULL THEN 'auto' ELSE 'manual' END,?8,?9)",
                         params![
                             id,
                             new_id("lineage"),
@@ -588,7 +609,9 @@ pub(crate) async fn create_root_authorized(
                                 "ordinary"
                             },
                             owner.map(SpawnOwner::thread),
-                            roots.is_empty()
+                            roots.is_empty(),
+                            schedule.as_ref().map(|origin|origin.schedule.as_str()),
+                            schedule.as_ref().map(|origin|origin.occurrence.as_str()),
                         ],
                     )?;
                     tx.execute(
@@ -734,12 +757,13 @@ async fn metadata(
                 ],
             )?;
             require(n == 1, Code::CONFLICT)?;
-            let cleared = if m.archived == Some(true) { Some(crate::drafts::clear_prediction(tx,format!("thread:{id}"))?) } else { None };
+            let cleared = if m.archived == Some(true) { { crate::schedules::pause_on_archive(tx, &id)?; Some(crate::drafts::clear_prediction(tx,format!("thread:{id}"))?) } } else { None };
             let generation = tx.query_row("SELECT prediction_generation FROM threads WHERE thread_id=?",[&id],|r|r.get(0))?;
             Ok((find(tx, &id)?, crate::inbox::summary(tx)?, cleared, generation))
         }, move |(thread, counts, cleared, generation)| {
             if cancel_title { state.auxiliary.cancel_title(&thread.thread_id); }
             if let Some(cleared) = cleared {
+                state.scheduler.notify_one();
                 state.auxiliary.cancel_before(&thread.thread_id,*generation);
                 if let Some(effect) = cleared { effect.publish(&state.hub); }
             }

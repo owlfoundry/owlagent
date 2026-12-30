@@ -577,10 +577,6 @@ fn rejected() -> SafeFailure {
     )
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the unary call owns admission, stream folding and accounting together"
-)]
 async fn standalone(
     binding: ModelBinding<'_>,
     admission: &Admission,
@@ -589,6 +585,31 @@ async fn standalone(
     instruction: String,
     transcript: String,
 ) -> Result<TextReplayResult> {
+    standalone_parts(
+        resolve_standalone(binding)?,
+        admission,
+        run,
+        token,
+        vec![Content::Text(format!(
+            "{instruction}\n\nTranscript (JSON string per line):\n{transcript}"
+        ))],
+        StandaloneUse::Auxiliary,
+    )
+    .await
+}
+
+pub(crate) enum StandaloneUse {
+    Auxiliary,
+    Dictation,
+}
+
+pub(crate) type StandaloneModel = (
+    owlagent::model::ModelAdapter,
+    owlagent::model::ModelProfile,
+    String,
+);
+
+pub(crate) fn resolve_standalone(binding: ModelBinding<'_>) -> Result<StandaloneModel> {
     let selector = binding.default_selector();
     let (adapter, profile) = binding
         .resolve(
@@ -599,6 +620,26 @@ async fn standalone(
             &ModelProfileOverride::default(),
         )
         .map_err(|f| anyhow::anyhow!("{}", f.code))?;
+    Ok((adapter, profile, selector.id))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the unary call owns admission, stream folding and accounting together"
+)]
+pub(crate) async fn standalone_parts(
+    model: StandaloneModel,
+    admission: &dyn GenerationAdmission,
+    run: RunId,
+    token: CancellationToken,
+    content: Vec<Content>,
+    purpose: StandaloneUse,
+) -> Result<TextReplayResult> {
+    let (source, reason, max_tokens, allow_empty) = match purpose {
+        StandaloneUse::Auxiliary => ("auxiliary", NewGenerationReason::Prediction, 512, false),
+        StandaloneUse::Dictation => ("dictation", NewGenerationReason::Media, 8192, true),
+    };
+    let (adapter, profile, selector_id) = model;
     let id = run.as_str().to_owned();
     let history = CanonicalHistory {
         scope: HistoryScope {
@@ -609,12 +650,10 @@ async fn standalone(
             annotations: std::collections::BTreeMap::new(),
             parts: vec![RequestPart::UserInput {
                 input: InputKey {
-                    source: InputSource::new("auxiliary"),
+                    source: InputSource::new(source),
                     input_id: InputId::new(id.clone()),
                 },
-                content: vec![Content::Text(format!(
-                    "{instruction}\n\nTranscript (JSON string per line):\n{transcript}"
-                ))],
+                content,
                 annotations: std::collections::BTreeMap::new(),
             }],
         })],
@@ -623,10 +662,10 @@ async fn standalone(
         &history,
         &profile,
         ProjectionOptions {
-            requested_id: selector.id,
+            requested_id: selector_id,
             settings: RequestSettings {
                 tool_choice: Some(ToolChoice::None),
-                max_output_tokens: Some(512),
+                max_output_tokens: Some(max_tokens),
                 ..Default::default()
             },
             output: OutputRequirement::Text,
@@ -647,7 +686,7 @@ async fn standalone(
                 response_ordinal: 0,
             },
         },
-        path: GenerationPath::NewGeneration(NewGenerationReason::Prediction),
+        path: GenerationPath::NewGeneration(reason),
         limits: GenerationLimits::default(),
         authorize_reuse: None,
     };
@@ -673,6 +712,7 @@ async fn standalone(
                             && !candidate.invalid_structured_output =>
                     {
                         let mut text = String::new();
+                        let mut valid = true;
                         for part in candidate.parts {
                             match part {
                                 ResponsePart::Content(Content::Text(chunk)) => {
@@ -682,12 +722,12 @@ async fn standalone(
                                 | ResponsePart::PrivateReasoning(_)
                                 | ResponsePart::ThoughtSignature(_) => (),
                                 _ => {
-                                    text.clear();
+                                    valid = false;
                                     break;
                                 }
                             }
                         }
-                        if text.is_empty() {
+                        if !valid || (!allow_empty && text.is_empty()) {
                             Err(rejected())
                         } else {
                             Ok(text)

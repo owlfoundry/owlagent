@@ -20,7 +20,7 @@ use owlagent::{
     harness::{
         browser::{
             BrowserBinding, BrowserCatalog, BrowserError, BrowserRuntime, BrowserScope,
-            BrowserSource, CdpSendPermit, CdpTransport, Dispatch, TabAccess,
+            BrowserSource, CdpSendPermit, CdpTransport, ControlState, Dispatch, TabAccess,
         },
         checkpoint::CheckpointCandidate,
     },
@@ -124,6 +124,24 @@ impl CdpTransport for DesktopTransport {
             self.closed.cancel();
         })
     }
+}
+pub(crate) fn inventory(registry: &BrowserRegistry) -> Value {
+    let browsers = registry
+        .keys()
+        .into_iter()
+        .filter_map(|key| {
+            let runtime = registry.get(key).ok()?;
+            let control = match runtime.control_state() {
+                ControlState::Automated => "automated",
+                ControlState::Draining => "draining",
+                ControlState::Human => "human",
+                ControlState::Handback => "handback",
+                ControlState::Retired => "retired",
+            };
+            Some(json!({"browser_id":key,"control":control}))
+        })
+        .collect::<Vec<_>>();
+    json!({"browsers":browsers,"host_desktop":"unavailable"})
 }
 async fn attach(State(app): State<Shared>, ws: WebSocketUpgrade) -> Response {
     ws.max_message_size(16 * 1024 * 1024)

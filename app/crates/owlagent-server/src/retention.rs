@@ -173,7 +173,9 @@ pub(crate) async fn remove(
 ) -> Result<()> {
     let state = app.clone();
     app.tasks
-        .spawn(async move { remove_owned(&state, id, version, stop_active, cascade_workers).await })
+        .spawn(async move {
+            remove_owned(&state, id, version, stop_active, cascade_workers, false).await
+        })
         .await?
 }
 
@@ -190,18 +192,26 @@ fn check_family(
         params![id,version,cascade_workers],|r|r.get(0))?,Code::CONFLICT)
 }
 
+pub(crate) async fn prune_scheduled(app: &Shared, id: String, version: u64) {
+    let _ = remove_owned(app, id, version, false, false, true).await;
+}
+
 async fn remove_owned(
     app: &Shared,
     id: String,
     version: u64,
     stop_active: bool,
     cascade_workers: bool,
+    scheduled: bool,
 ) -> Result<()> {
     let key = id.clone();
     let ids = app
         .db
         .read(move |db| {
-            threads::require_root(db, &key)?;
+            if scheduled {
+                require(db.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND schedule_id IS NOT NULL)",[&key],|r|r.get(0))?,Code::NOT_FOUND)?;
+                require(!protected(db,&key)?,Code::CONFLICT)?;
+            } else { threads::require_root(db, &key)?; }
             family(db, &key)
         })
         .await?;
@@ -478,6 +488,7 @@ async fn apply_family(app: &Shared, root: String, policy: Policy) -> Result<()> 
                     metadata_version=metadata_version+1,prediction_generation=prediction_generation+1 WHERE thread_id=?1 AND archived=0",
                             params![id, policy.now],
                         )?;
+                        crate::schedules::pause_on_archive(tx,id)?;
                     }
                 }
                 None => return Ok(None),
@@ -485,6 +496,7 @@ async fn apply_family(app: &Shared, root: String, policy: Policy) -> Result<()> 
             Ok(Some((ids, crate::inbox::summary(tx)?)))
         }, move |change| {
             if let Some((ids, counts)) = change {
+                state.scheduler.notify_one();
                 for id in ids {
                     state.auxiliary.cancel_before(id, u64::MAX);
                     state.auxiliary.cancel_title(id);
@@ -604,14 +616,17 @@ async fn maintain(app: &Shared, collector: &mut gc::Collector, now: OffsetDateTi
     } else {
         None
     };
+    let unix = now.unix_timestamp();
+    app.db
+        .write(move |db| crate::push::expire(db, unix))
+        .await?;
     let policy = Policy::at(app, now)?;
     if policy.archive.is_some() || policy.delete.is_some() {
         let mut after = String::new();
         while !app.stop.is_cancelled() {
             let roots = page(
                 app,
-                "SELECT thread_id FROM threads WHERE thread_id>?1 AND kind='root'
-                AND memory_scope IS NULL AND coordinator_thread_id IS NULL ORDER BY thread_id LIMIT ?2",
+                "SELECT thread_id FROM ordinary_visible_roots WHERE thread_id>?1 AND coordinator_thread_id IS NULL ORDER BY thread_id LIMIT ?2",
                 &after,
             )
             .await?;

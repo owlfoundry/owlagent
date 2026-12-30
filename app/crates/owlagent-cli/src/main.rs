@@ -4,6 +4,7 @@ use std::io::IsTerminal;
 
 mod acp;
 mod auth;
+mod automation;
 mod tui;
 mod turn;
 mod upgrades;
@@ -116,6 +117,24 @@ enum Command {
     Threads(Threads),
     #[command(subcommand)]
     Inbox(Inbox),
+    /// Manage recurring and one-time assistant Runs.
+    #[command(subcommand)]
+    Schedules(automation::Schedule),
+    /// Use the instance-local personal assistant.
+    #[command(subcommand)]
+    Bot(automation::Bot),
+    /// Transcribe a PCM16 WAV file without starting a Run.
+    Dictation {
+        wav: PathBuf,
+        #[arg(long)]
+        locale: Option<String>,
+    },
+    /// Submit a JSON-RPC request to the owner management MCP endpoint.
+    AutomationRpc {
+        json: PathBuf,
+        #[arg(long, default_value = "2026-07-28")]
+        protocol: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -518,6 +537,14 @@ async fn dispatch(
             input.run_model_id = model;
             input.max_iterations = max_iterations;
             turn::run(&client, thread, project, input, json).await?;
+        }
+        Command::Schedules(command) => automation::schedule(&client, command).await?,
+        Command::Bot(command) => automation::bot(&client, command).await?,
+        Command::Dictation { wav, locale } => {
+            automation::dictation(&client, &wav, thread, project, locale).await?;
+        }
+        Command::AutomationRpc { json, protocol } => {
+            automation::rpc(&client, &json, &protocol).await?;
         }
         Command::Inbox(Inbox::List { limit, before }) => {
             print_json(&client.inbox_before(limit, before.as_deref()).await?)?;

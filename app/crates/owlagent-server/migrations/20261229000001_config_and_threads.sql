@@ -22,6 +22,8 @@ CREATE TABLE threads (
     read_state_version INTEGER NOT NULL DEFAULT 0 CHECK (read_state_version >= 0),
     first_human_completed INTEGER NOT NULL DEFAULT 0 CHECK(first_human_completed IN (0,1)),
     memory_scope TEXT,
+    schedule_id TEXT,
+    schedule_occurrence_id TEXT,
     prediction_generation INTEGER NOT NULL DEFAULT 0 CHECK(prediction_generation>=0),
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     archived_at TEXT,
@@ -48,6 +50,10 @@ CREATE TABLE threads (
     CHECK ((role = 'worker') = (coordinator_thread_id IS NOT NULL)),
     CHECK ((kind = 'async_child') = (parent_thread_id IS NOT NULL)),
     CHECK (kind = 'root' OR role = 'ordinary'),
+    CHECK ((kind = 'bot') = (thread_id = 'thread_bot')),
+    CHECK ((kind = 'computer') = (thread_id = 'thread_computer')),
+    CHECK ((schedule_id IS NULL) = (schedule_occurrence_id IS NULL)),
+    CHECK (schedule_id IS NULL OR (kind = 'root' AND role = 'ordinary' AND memory_scope IS NULL)),
     CHECK (kind != 'async_child' OR auto_followup = 0),
     CHECK (coordinator_thread_id != thread_id),
     CHECK (parent_thread_id != thread_id)
@@ -55,7 +61,12 @@ CREATE TABLE threads (
 
 CREATE INDEX idx_threads_nav ON threads(kind, archived, touched_at DESC, thread_id DESC);
 CREATE INDEX idx_threads_unread ON threads(unread, touched_at DESC, thread_id DESC)
-    WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1 AND memory_scope IS NULL;
+    WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1 AND memory_scope IS NULL AND schedule_id IS NULL;
+CREATE INDEX idx_threads_schedule ON threads(schedule_id,touched_at DESC,thread_id DESC) WHERE schedule_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_threads_schedule_occ ON threads(schedule_occurrence_id) WHERE schedule_occurrence_id IS NOT NULL;
+
+CREATE VIEW ordinary_visible_roots AS
+    SELECT * FROM threads WHERE kind='root' AND schedule_id IS NULL AND memory_scope IS NULL;
 CREATE UNIQUE INDEX idx_memory_scope ON threads(memory_scope) WHERE memory_scope IS NOT NULL;
 
 CREATE TABLE memory_organizer (
@@ -177,3 +188,55 @@ CREATE INDEX idx_inbox_done ON inbox_items(done_at DESC, item_id DESC) WHERE don
 CREATE INDEX idx_threads_selected_checkpoint ON threads(selected_checkpoint_digest) WHERE selected_checkpoint_digest IS NOT NULL;
 CREATE INDEX idx_threads_selected_pin ON threads(selected_state_pin_id) WHERE selected_state_pin_id IS NOT NULL;
 CREATE INDEX idx_inbox_thread ON inbox_items(thread_id);
+
+CREATE TABLE schedules (
+    schedule_id TEXT PRIMARY KEY CHECK (length(schedule_id)=36 AND substr(schedule_id,1,4)='sch_'),
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    target_mode TEXT NOT NULL CHECK(target_mode IN ('thread','new_thread')),
+    target_thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
+    target_project_id TEXT,
+    created_by_thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
+    rule_kind TEXT NOT NULL CHECK(rule_kind IN ('cron','interval','once')),
+    rule_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+    next_at INTEGER,
+    expires_at INTEGER,
+    max_runs INTEGER CHECK(max_runs > 0),
+    run_count INTEGER NOT NULL DEFAULT 0 CHECK(run_count >= 0),
+    max_lateness_seconds INTEGER NOT NULL CHECK(max_lateness_seconds >= 0),
+    version INTEGER NOT NULL DEFAULT 1,
+    paused_reason TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    delete_requested_at INTEGER,
+    CHECK ((target_mode='thread') = (target_thread_id IS NOT NULL))
+) STRICT;
+CREATE INDEX idx_schedules_due ON schedules(next_at) WHERE enabled=1 AND next_at IS NOT NULL;
+CREATE INDEX idx_schedules_expires ON schedules(expires_at) WHERE enabled=1 AND expires_at IS NOT NULL;
+CREATE INDEX idx_schedules_target ON schedules(target_thread_id);
+CREATE INDEX idx_schedules_creator ON schedules(created_by_thread_id);
+
+CREATE TABLE bot_state (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    introduced INTEGER NOT NULL DEFAULT 0 CHECK(introduced IN (0,1)),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
+    last_heartbeat_at INTEGER,
+    unread INTEGER NOT NULL DEFAULT 0 CHECK(unread >= 0)
+) STRICT;
+INSERT INTO bot_state(singleton) VALUES(1);
+
+CREATE TABLE bot_inbox (
+    envelope_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('heartbeat','message','intro','inbox')),
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX idx_bot_heartbeat ON bot_inbox(kind) WHERE kind='heartbeat';
+CREATE INDEX idx_bot_inbox_order ON bot_inbox(created_at,envelope_id);
+
+CREATE TABLE bot_notes (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+    note TEXT NOT NULL CHECK(length(CAST(note AS BLOB)) <= 16384),
+    updated_at INTEGER NOT NULL
+) STRICT;

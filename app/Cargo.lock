@@ -1716,6 +1716,7 @@ checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "jiff-tzdb",
  "log",
  "portable-atomic",
  "portable-atomic-util",
@@ -1742,6 +1743,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
 
 [[package]]
 name = "jiter"
@@ -2634,6 +2641,7 @@ dependencies = [
  "html5gum",
  "hyper",
  "hyper-util",
+ "jiff",
  "jsonschema",
  "monty-types",
  "nix 0.32.0",
@@ -2659,6 +2667,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "toml_edit",
+ "tower",
  "url",
  "uuid",
  "windows-spawn",

@@ -80,6 +80,17 @@ impl LocalEnvdManager {
         }
     }
     fn direct_mounts(&self, profile: &str, roots: &[String]) -> Result<Option<MountCatalog>> {
+        let mounts = self.direct_mount_entries(profile, roots)?;
+        if mounts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(MountCatalog::new(mounts, Some("workspace"))?))
+    }
+    pub(crate) fn direct_mount_entries(
+        &self,
+        profile: &str,
+        roots: &[String],
+    ) -> Result<Vec<EnvironmentMount>> {
         let mut mounts = vec![];
         let mut direct = self.direct.lock().unwrap();
         for (index, root) in roots.iter().enumerate() {
@@ -116,10 +127,7 @@ impl LocalEnvdManager {
             };
             mounts.push(mount(source, alias));
         }
-        if mounts.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(MountCatalog::new(mounts, Some("workspace"))?))
+        Ok(mounts)
     }
     pub async fn mounts(
         &self,
@@ -137,17 +145,23 @@ impl LocalEnvdManager {
             }) {
                 return self.direct_mounts(profile, roots);
             }
-            let roots = match &t.project_id {
-                Some(id) => config
-                    .projects
-                    .iter()
-                    .find(|p| &p.project_id == id)
-                    .ok_or_else(|| fail(Code::CONFLICT))?
-                    .roots
-                    .as_slice(),
-                None => &[],
+            let Some(id) = &t.project_id else {
+                return Ok(None);
             };
-            return self.direct_mounts(profile, roots);
+            let project = root.projects.get(id).ok_or_else(|| fail(Code::CONFLICT))?;
+            let mut mounts = self.direct_mount_entries(profile, &project.roots)?;
+            let aliases = project.mount_aliases();
+            for (index, remote) in project.remote_roots.iter().enumerate() {
+                let alias = aliases[project.roots.len() + index].clone();
+                mounts.push(self.project_remote_entry(db.clone(), t, root, remote, alias)?);
+            }
+            return Ok(Some(MountCatalog::new(
+                mounts,
+                project
+                    .default_environment
+                    .as_deref()
+                    .or_else(|| aliases.first().map(String::as_str)),
+            )?));
         }
         let (device, settings) = if profile == "envd" {
             (
@@ -173,14 +187,75 @@ impl LocalEnvdManager {
         };
         let device = device.ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
         let settings = settings.ok_or_else(|| fail(Code::CONFLICT))?;
-        Self::remote_mount(db, t, device, settings)
+        Ok(Some(MountCatalog::new(
+            [Self::remote_entry(
+                db,
+                t,
+                device,
+                settings,
+                "workspace".into(),
+            )?],
+            Some("workspace"),
+        )?))
     }
-    fn remote_mount(
+    fn project_device<'a>(
+        &self,
+        root: &'a crate::config::RootConfig,
+        remote: &crate::config::ProjectRemoteRoot,
+    ) -> Result<(Device, &'a crate::config::DeviceMountConfig)> {
+        let (profile, settings) = root
+            .devices
+            .get_key_value(&remote.device_id)
+            .or_else(|| {
+                root.devices
+                    .iter()
+                    .find(|(_, d)| d.device_id.as_ref() == Some(&remote.device_id))
+            })
+            .ok_or_else(|| fail(Code::CONFLICT))?;
+        let device = self
+            .remote
+            .lock()
+            .unwrap()
+            .get(profile)
+            .map(|(_, d)| d.clone())
+            .ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
+        require(
+            device.identity().id == settings.device_id.as_ref().unwrap_or(profile).as_str()
+                && device.identity().generation == settings.generation,
+            Code::CONFLICT,
+        )?;
+        Ok((device, &settings.mount))
+    }
+
+    pub(crate) fn project_device_online(
+        &self,
+        root: &crate::config::RootConfig,
+        remote: &crate::config::ProjectRemoteRoot,
+    ) -> bool {
+        self.project_device(root, remote).is_ok()
+    }
+
+    pub(crate) fn project_remote_entry(
+        &self,
+        db: Db,
+        thread: &Thread,
+        root: &crate::config::RootConfig,
+        remote: &crate::config::ProjectRemoteRoot,
+        alias: String,
+    ) -> Result<EnvironmentMount> {
+        let (device, config) = self.project_device(root, remote)?;
+        let mut entry = Self::remote_entry(db, thread, device, config, alias)?;
+        entry.working_directory = Some(remote.working_directory.clone());
+        Ok(entry)
+    }
+
+    fn remote_entry(
         db: Db,
         t: &Thread,
         device: Device,
         settings: &crate::config::DeviceMountConfig,
-    ) -> Result<Option<MountCatalog>> {
+        alias: String,
+    ) -> Result<EnvironmentMount> {
         let profile = &t.config.environment_profile_id;
         let policy = SessionPolicy {
             configuration: settings.configuration.clone(),
@@ -205,6 +280,7 @@ impl LocalEnvdManager {
         let key = hash(&serde_json::to_vec(&(
             &t.thread_id,
             profile,
+            &alias,
             settings,
             &target.target,
             &target.generation,
@@ -256,10 +332,7 @@ impl LocalEnvdManager {
                 })
             }),
         )?;
-        Ok(Some(MountCatalog::new(
-            [mount(Arc::new(source), "workspace".into())],
-            Some("workspace"),
-        )?))
+        Ok(mount(Arc::new(source), alias))
     }
 }
 fn mount(source: Arc<dyn EnvironmentSource>, alias: String) -> EnvironmentMount {

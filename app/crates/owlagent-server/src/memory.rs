@@ -609,3 +609,66 @@ async fn write_file(
         Some(input.text),
     )))
 }
+
+pub(crate) async fn automation(
+    app: &Shared,
+    scope: &str,
+    action: &str,
+    input: &serde_json::Value,
+) -> ApiResult<serde_json::Value> {
+    let scope = Scope::parse(app, scope)?;
+    let store = Store::open(app, &scope).await?;
+    if action == "delete" {
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| fail(Code::BAD_REQUEST))?;
+        let version = input["expected_version"]
+            .as_str()
+            .ok_or_else(|| fail(Code::BAD_REQUEST))?;
+        validate_path(path).map_err(store_failure)?;
+        let outcome = store
+            .mutate(
+                MutationOrigin {
+                    conversation: "owner",
+                    operation: "owner_delete",
+                },
+                &FileDependencies::new(),
+                FileMutation::Delete {
+                    path: path.into(),
+                    version: version.into(),
+                },
+            )
+            .await
+            .map_err(store_failure)?;
+        require(
+            matches!(outcome, FileMutationOutcome::Applied { .. }),
+            Code::CONFLICT,
+        )?;
+        return Ok(serde_json::Value::Null);
+    }
+    let query = input["query"]
+        .as_str()
+        .filter(|text| !text.is_empty() && text.len() <= 512)
+        .ok_or_else(|| fail(Code::BAD_REQUEST))?;
+    let mut hits = Vec::new();
+    let files = store.list().await.map_err(store_failure)?;
+    let mut truncated = files.len() > 128;
+    'files: for entry in files.into_iter().take(128) {
+        if let Some(file) = store
+            .read(&entry.path, DEFAULT_WRITE_BYTES)
+            .await
+            .map_err(store_failure)?
+        {
+            for (i, line) in file.text.lines().enumerate() {
+                if line.contains(query) {
+                    if hits.len() == 100 {
+                        truncated = true;
+                        break 'files;
+                    }
+                    hits.push(serde_json::json!({"path":entry.path,"line":i+1,"text":line.chars().take(512).collect::<String>()}));
+                }
+            }
+        }
+    }
+    Ok(serde_json::json!({"hits":hits,"truncated":truncated}))
+}

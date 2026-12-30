@@ -620,6 +620,113 @@ impl CredentialRegistry {
         self.key(id)
             .or_else(|_| self.secret(&SecretRef::Env { env: var.into() }))
     }
+    pub(crate) fn codex_transcription_accounts(
+        &self,
+        root: &RootConfig,
+        thread: &ThreadId,
+    ) -> Vec<Arc<Account>> {
+        let mut seen = std::collections::HashSet::new();
+        root.providers
+            .iter()
+            .filter_map(|(id, config)| {
+                let ProviderConfig::Codex(pool) = config else {
+                    return None;
+                };
+                Some(self.subscriptions(id, CODEX, pool, Some(thread)))
+            })
+            .flatten()
+            .filter_map(|(meta, _)| {
+                if !seen.insert(meta.account_id.clone()) {
+                    return None;
+                }
+                self.files
+                    .lock()
+                    .unwrap()
+                    .accounts
+                    .get(&meta.account_id)
+                    .map(|(account, _)| account.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) fn codex_transcription_request(
+        client: &reqwest::Client,
+        account: &Account,
+    ) -> Option<reqwest::RequestBuilder> {
+        let (token, subject) = account.codex_transcription_grant()?;
+        Some(
+            client
+                .post("https://chatgpt.com/backend-api/transcribe")
+                .bearer_auth(token)
+                .header("chatgpt-account-id", subject),
+        )
+    }
+
+    pub(crate) fn openai_transcription_request(
+        &self,
+        client: &reqwest::Client,
+        root: &RootConfig,
+        model: Option<&str>,
+    ) -> Option<(reqwest::RequestBuilder, String)> {
+        let selected = match model {
+            Some(model) => Some(root.route(model).ok()?),
+            None => None,
+        };
+        root.providers
+            .iter()
+            .filter_map(|(id, candidate)| {
+                if selected.is_some_and(|(provider, _, _)| provider != id) {
+                    return None;
+                }
+                let (provider, config) = api_provider(candidate)?;
+                if !matches!(
+                    provider,
+                    ApiProvider::OpenAi | ApiProvider::OpenAiCompatible
+                ) {
+                    return None;
+                }
+                let mut base = reqwest::Url::parse(
+                    config
+                        .base_url
+                        .as_deref()
+                        .unwrap_or("https://api.openai.com/v1"),
+                )
+                .ok()?;
+                if !base.username().is_empty()
+                    || base.password().is_some()
+                    || base.query().is_some()
+                    || base.fragment().is_some()
+                {
+                    return None;
+                }
+                if !(base.scheme() == "https"
+                    || (base.scheme() == "http"
+                        && config.allow_loopback
+                        && matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+                {
+                    return None;
+                }
+                let path = format!("{}/audio/transcriptions", base.path().trim_end_matches('/'));
+                base.set_path(&path);
+                let key = self.api_key(id, provider, config).ok()?;
+                let auth = self.model_headers(id, provider, config, &key).ok()?;
+                let mut request = client.post(base);
+                for (name, value) in auth.headers {
+                    request = request.header(name, value);
+                }
+                let chosen = selected.filter(|(selected, _, _)| id == selected);
+                Some((
+                    chosen.is_some(),
+                    request,
+                    chosen
+                        .map_or("gpt-transcribe", |(_, model, _)| model)
+                        .to_owned(),
+                ))
+            })
+            .max_by_key(|(chosen, _, _)| *chosen)
+            .map(|(_, request, model)| (request, model))
+    }
+
     pub fn price_overlay(&self, root: &RootConfig) -> Result<owlagent::prices::PriceOverlay> {
         let files = self.files.lock().unwrap();
         root.pricing.overlay(&root.providers, |family, id| {

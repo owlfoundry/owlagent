@@ -4,6 +4,8 @@ use serde_json::Value;
 use utoipa::{OpenApi, ToSchema};
 
 mod acp;
+pub mod automation;
+mod automation_openapi;
 mod collaboration;
 mod content;
 pub use content::*;
@@ -1292,7 +1294,37 @@ fn side_delete() {}
         unlink,
         side,
         side_cancel,
-        side_delete
+        side_delete,
+        automation_openapi::mcp,
+        automation_openapi::mcp_v1,
+        automation_openapi::schedules,
+        automation_openapi::create_schedule,
+        automation_openapi::preview_schedule,
+        automation_openapi::schedule,
+        automation_openapi::update_schedule,
+        automation_openapi::delete_schedule,
+        automation_openapi::run_schedule,
+        automation_openapi::occurrences,
+        automation_openapi::occurrence,
+        automation_openapi::read_occurrence,
+        automation_openapi::bot,
+        automation_openapi::bot_messages,
+        automation_openapi::send_bot,
+        automation_openapi::pause_bot,
+        automation_openapi::resume_bot,
+        automation_openapi::bot_heartbeat,
+        automation_openapi::read_bot,
+        automation_openapi::bot_notes,
+        automation_openapi::bot_note,
+        automation_openapi::write_bot_note,
+        automation_openapi::clear_bot_note,
+        automation_openapi::push_configuration,
+        automation_openapi::push_subscribe,
+        automation_openapi::push_unsubscribe,
+        automation_openapi::push_activity,
+        automation_openapi::push_test,
+        automation_openapi::dictation,
+        automation_openapi::guest_dictation,
     ),
     components(schemas(
         Control,
