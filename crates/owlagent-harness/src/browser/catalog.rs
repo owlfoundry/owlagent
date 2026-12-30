@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{
     BrowserError, BrowserFilePolicy, BrowserScope, BrowserTool, CdpTransport, ControlState,
-    Dispatch, HumanControlPolicy, WebSocketTransport,
+    Dispatch, HandbackNotice, HandbackRegistration, HumanControlPolicy, WebSocketTransport,
     cdp::{CdpClient, Command},
     human_control::Control,
     scope::{FrameTarget, Page, Pages},
@@ -123,6 +123,17 @@ impl BrowserRuntime {
     /// The runtime has not entered human control.
     pub fn handback(&self) -> Result<(), BrowserError> {
         self.control.handback()
+    }
+
+    /// Register once per Host thread and current closed control epoch. The callback
+    /// runs outside the control lock on handback and should queue work without blocking.
+    #[must_use]
+    pub fn register_handback_notice(
+        &self,
+        thread_id: &str,
+        notify: Arc<dyn Fn(HandbackNotice) + Send + Sync>,
+    ) -> HandbackRegistration {
+        self.control.register_current(thread_id, notify)
     }
 
     pub fn retire(&self) {

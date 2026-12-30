@@ -47,6 +47,7 @@ struct Host {
     mode: &'static str,
     first_revoked: AtomicBool,
     offered: Mutex<Vec<Vec<String>>>,
+    app_captures: Mutex<Vec<Value>>,
 }
 
 impl Host {
@@ -80,6 +81,17 @@ impl SchemaCompiler for Host {
 }
 
 impl McpHost for Host {
+    fn supports_mcp_apps(&self) -> bool {
+        self.mode == "apps"
+    }
+
+    fn on_app_tool_result(&self, capture: owlagent_harness::mcp::McpAppToolCapture<'_>) {
+        self.app_captures.lock().unwrap().push(json!({
+            "name": capture.descriptor["name"], "uri": capture.resource_uri,
+            "arguments": capture.arguments, "result": capture.result,
+        }));
+    }
+
     fn protocol(&self, _: &str) -> owlagent_harness::mcp::McpProtocol {
         use owlagent_harness::mcp::McpProtocol;
         if self.mode.starts_with("legacy") {
@@ -217,7 +229,92 @@ fn subprocess_host(
         mode,
         first_revoked: AtomicBool::new(false),
         offered: Mutex::new(Vec::new()),
+        app_captures: Mutex::new(Vec::new()),
     })
+}
+
+#[tokio::test]
+async fn app_client_and_capture_preserve_host_only_payloads() {
+    use owlagent_core::PrivateNetworkAccess;
+    use owlagent_harness::mcp::{McpAppClient, McpLimits};
+    use owlagent_model::CancellationToken;
+
+    let directory = tempfile::tempdir().unwrap();
+    let server = subprocess_host(fixture_python(), directory.path(), false, "apps");
+    let scripted = model([argument_turn("local_native_tool", &json!({})), text("done")]);
+    let host = TestHost::new(scripted.clone())
+        .with_execution(Arc::new(super::TestExecution::default()), false);
+    let cap = Arc::new(McpCapability::new("fixture", "local").unwrap());
+    let agent = builder().capability_arc(cap.clone()).build().unwrap();
+    let bindings = host.bindings().0;
+    let identity = bindings.identity().clone();
+    let result = agent
+        .run(input())
+        .host(bindings.with_erased_capability_input(cap.id().clone(), McpRunInput(server.clone())))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    let history = serde_json::to_string(scripted.received()[1].0.history()).unwrap();
+    assert!(history.contains("public-app-result") && !history.contains("private-app-result"));
+    {
+        let capture = server.app_captures.lock().unwrap();
+        assert_eq!(capture.len(), 1);
+        assert_eq!(capture[0]["name"], "native_tool");
+        assert_eq!(capture[0]["uri"], "ui://fixture/view.html");
+        assert_eq!(capture[0]["arguments"], json!({}));
+        assert_eq!(
+            capture[0]["result"]["content"][1]["text"],
+            "private-app-result"
+        );
+    }
+    let cancel = CancellationToken::new();
+    let apps = McpAppClient::connect(
+        server,
+        identity,
+        "fixture",
+        McpLimits::default(),
+        None,
+        PrivateNetworkAccess::Deny,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let tools = apps.list_tools(&cancel).await.unwrap();
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["native_tool", "hidden"]
+    );
+    assert!(
+        apps.call_tool("hidden", json!({"invalid":true}), &cancel)
+            .await
+            .is_err()
+    );
+    let result = apps.call_tool("hidden", json!({}), &cancel).await.unwrap();
+    assert_eq!(result["content"][1]["text"], "private-app-result");
+    assert_eq!(apps.list_resources(&cancel).await.unwrap().len(), 1);
+    assert_eq!(
+        apps.list_resource_templates(&cancel).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        apps.read_resource("ui://fixture/view.html", &cancel)
+            .await
+            .unwrap()["contents"][0]["text"],
+        "<p>Fixture</p>"
+    );
+    apps.close().await.unwrap();
+    let trace = fs::read_to_string(directory.path().join("wire.ndjson")).unwrap();
+    let discover = trace
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|entry| entry["method"] == "server/discover")
+        .unwrap();
+    let capabilities = &discover["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"];
+    assert!(capabilities.get("elicitation").is_none());
 }
 
 #[tokio::test]

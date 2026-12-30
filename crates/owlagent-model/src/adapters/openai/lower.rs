@@ -377,6 +377,14 @@ pub(super) fn responses(
     if let Some(value) = settings.reasoning.as_deref() {
         body["reasoning"] = json!({"effort": value});
     }
+    if let Some(mode) = settings.reasoning_mode {
+        body["reasoning"]["mode"] = json!(mode);
+    }
+    if prepared.profile().route.origin.api_family == "responses"
+        && let Some(tier) = &settings.service_tier
+    {
+        body["service_tier"] = json!(tier);
+    }
     match locator {
         Some(PrefixLocator::Predecessor(id)) => body["previous_response_id"] = json!(id),
         Some(PrefixLocator::Conversation(id)) => body["conversation"] = json!(id),
@@ -438,6 +446,9 @@ pub(super) fn chat(
     }
     if let Some(value) = settings.reasoning.as_deref() {
         body["reasoning_effort"] = json!(value);
+    }
+    if let Some(tier) = &settings.service_tier {
+        body["service_tier"] = json!(tier);
     }
     if let Some(value) = cache_key(prepared, options.prompt_cache_key) {
         body["prompt_cache_key"] = json!(value);

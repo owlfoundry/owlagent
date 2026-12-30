@@ -255,7 +255,12 @@ sequenceDiagram
 
 `initialize` verifies expected Device identity and learns the generation and capabilities
 without opening a Session. Only an explicit trusted registration workflow omits expected
-identity. `session.open` checks the verified Device/generation, exact required methods,
+identity. Hosts can call `Device::describe`, `metrics`, and `list_directory` before Session
+acquisition, over any authenticated carrier. `describe` verifies the returned descriptor's
+identity and generation. `metrics` sends and verifies both fields. `list_directory` sends both
+fields for the Device to check before listing; the EIP v1 page contains no identity fields.
+
+`session.open` checks the verified Device/generation, exact required methods,
 authorized configuration and resolved working directory. The host-facing path is native to the
 selected mount. Envd converts Windows drive and UNC paths to and from `/C:/…` and
 `/UNC/server/share/…` only at the EIP boundary. A configured Session directory is checked

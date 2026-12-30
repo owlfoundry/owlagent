@@ -175,6 +175,19 @@ pub enum ApprovalDecision {
         decision_ref: String,
     },
     Deny,
+    /// Deny without dispatch and return this untrusted text to the model as a tool result.
+    DenyWithReason {
+        reason: String,
+    },
+}
+
+impl ApprovalDecision {
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            Self::DenyWithReason { reason } => !reason.trim().is_empty() && reason.len() <= 4096,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -319,6 +332,11 @@ impl DeferredBatch {
         }
         for entry in entries {
             if !ids.insert(&entry.request_id) {
+                return Err(invalid());
+            }
+            if let DeferredFeedback::Approval(decision) = &entry.feedback
+                && !decision.valid()
+            {
                 return Err(invalid());
             }
             let request = &self

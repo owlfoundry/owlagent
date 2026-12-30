@@ -963,10 +963,17 @@ impl Environment {
     }
 
     #[cfg(feature = "realtime")]
-    pub(crate) fn desktop_available(&self, mount: MountId, action: Action) -> bool {
+    pub(crate) fn desktop_available(
+        &self,
+        mount: MountId,
+        action: Action,
+        require_grant: bool,
+    ) -> bool {
         self.desktop_selector(mount)
             .and_then(|selector| self.routes(&[(action, selector)], false))
-            .is_ok_and(|routes| routes[0].mount.id == mount && routes[0].authorize().is_ok())
+            .is_ok_and(|routes| {
+                routes[0].mount.id == mount && (!require_grant || routes[0].authorize().is_ok())
+            })
     }
 
     #[cfg(feature = "realtime")]

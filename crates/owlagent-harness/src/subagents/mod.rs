@@ -26,7 +26,9 @@ pub use inline::{
 };
 pub(crate) use inline::{ChildEvent, Children};
 pub use operator::*;
-pub(crate) use surface::{Command, DelegationCapability, DelegationRun, ID as DELEGATION_OWNER};
+pub(crate) use surface::{
+    Command, DelegationCapability, DelegationRun, ID as DELEGATION_OWNER, delegation_tools,
+};
 
 const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 const MAX_TASK_BYTES: usize = 16 * 1024;

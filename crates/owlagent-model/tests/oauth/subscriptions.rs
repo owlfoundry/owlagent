@@ -1117,6 +1117,113 @@ fn copilot_set(rotating: bool) -> CredentialSet {
 }
 
 #[tokio::test]
+async fn subscription_cache_policy_controls_automatic_responses_keys() {
+    use owlagent_model::adapters::openai::PromptCacheKeyPolicy;
+
+    let wire = Wire::new([turn("default"), turn("auto"), turn("disabled")]).await;
+    let grant = codex_set();
+    let subscription =
+        codex::connect(client(&wire), grant.scope().clone(), Sdk::new(grant)).unwrap();
+    for policy in [
+        None,
+        Some(PromptCacheKeyPolicy::Auto),
+        Some(PromptCacheKeyPolicy::Disabled),
+    ] {
+        let subscription = subscription.clone();
+        let subscription = match policy {
+            Some(policy) => subscription.with_prompt_cache_policy(policy),
+            None => subscription,
+        };
+        let model = subscription
+            .responses("demo", TransportLimits::default())
+            .unwrap();
+        let admission = Admission::default();
+        let result = model
+            .stream(
+                request_with(model.profile(), 1, &history(), options()),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_complete(&result, &admission, Transport::Http);
+    }
+    let trace = http(&wire);
+    assert!(trace[0].json().get("prompt_cache_key").is_none());
+    assert!(trace[1].json()["prompt_cache_key"].is_string());
+    assert!(trace[2].json().get("prompt_cache_key").is_none());
+    assert_eq!(
+        trace[0].headers["session-id"],
+        trace[1].headers["session-id"]
+    );
+    assert_eq!(
+        trace[1].headers["session-id"],
+        trace[2].headers["session-id"]
+    );
+}
+
+#[tokio::test]
+async fn quota_queries_keep_fixed_targets_and_access_only_never_refreshes() {
+    let wire = Wire::new([
+        ok(&json!({"plan_type":"plus","rate_limit":{"allowed":true,"limit_reached":false,
+            "primary_window":{"used_percent":20,"limit_window_seconds":18000,"reset_at":123}}})),
+        ok(&json!({"copilot_plan":"pro","quota_snapshots":{"premium_interactions":{"remaining":4}}})),
+        denial(json!({})),
+    ]).await;
+    let codex_grant = codex_set();
+    let codex = codex::connect(
+        client(&wire),
+        codex_grant.scope().clone(),
+        Sdk::new(codex_grant),
+    )
+    .unwrap();
+    let copilot_grant = copilot_set(false);
+    let copilot_source = Sdk::new(copilot_grant.clone());
+    let copilot = copilot::connect_access_only(
+        client(&wire),
+        copilot_grant.scope().clone(),
+        copilot_source.clone(),
+    )
+    .unwrap();
+    assert!(codex::query_usage(&copilot).await.is_err());
+    let quota = codex::query_usage(&codex).await.unwrap();
+    assert_eq!(
+        quota
+            .rate_limit
+            .unwrap()
+            .primary_window
+            .unwrap()
+            .limit_window_seconds
+            .get(),
+        18000
+    );
+    let quota = copilot::query_usage(&copilot).await.unwrap();
+    assert_eq!(
+        quota.quota_snapshots.unwrap()["premium_interactions"].remaining,
+        Some(4.0)
+    );
+    assert!(copilot::query_usage(&copilot).await.is_err());
+    assert!(copilot::query_usage(&copilot).await.is_err());
+    assert!(copilot_source.saves.lock().unwrap().is_empty());
+    let traffic = http(&wire);
+    assert_eq!(traffic.len(), 3);
+    assert!(traffic[0].line.starts_with("GET /backend-api/wham/usage "));
+    assert_eq!(traffic[0].headers["chatgpt-account-id"], ["account"]);
+    assert!(
+        traffic[1..]
+            .iter()
+            .all(|request| request.line.starts_with("GET /copilot_internal/user "))
+    );
+    assert_eq!(
+        traffic[1].headers["authorization"],
+        [format!("token {ACCESS_OLD}")]
+    );
+    assert!(traffic[1].headers.contains_key("x-github-api-version"));
+}
+
+#[tokio::test]
 async fn copilot_never_resends_an_exhausted_access_only_grant() {
     let wire = Wire::new([denial(json!({})), ok(&json!({"data":[]}))]).await;
     let set = copilot_set(false);

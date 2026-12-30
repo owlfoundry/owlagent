@@ -404,6 +404,10 @@ equivalent atomic transition. Concurrent contenders cannot both consume it. On a
 resolve the original claim and accepted payload: an identical submission observes its prior
 result; a conflict fails. Unresolved ownership blocks replacement dispatch.
 
+`Deny` and `DenyWithReason` both settle the original call as denied without dispatch.
+`DenyWithReason` accepts nonblank UTF-8 text up to 4,096 bytes. The text is untrusted
+content of the correlated tool return, not a user message or the machine-readable denial code.
+
 After acceptance, execute approved work under the
 [effect gate](06-execution-ownership-and-effect-recovery.md#before-effect-gate).
 A later failure preserves every consumed decision, sibling result and operation record. Resume

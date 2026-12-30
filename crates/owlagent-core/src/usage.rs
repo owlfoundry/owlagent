@@ -870,6 +870,12 @@ pub struct ContextItemUsage {
 #[serde(deny_unknown_fields)]
 pub struct ContextGroupUsage {
     pub characters: u64,
+    /// A subset of `characters`: projected visible reasoning text only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_reasoning_characters: Option<u64>,
+    /// Occurrences whose media payload is not included in the character measurement.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unmeasured_media: BTreeMap<UnmeasuredMedia, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub items: BTreeMap<String, ContextItemUsage>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -999,7 +1005,7 @@ impl ContextBreakdown {
                         ContextGroupUsage {
                             characters: item.characters,
                             items: BTreeMap::from([("total".into(), item)]),
-                            omitted_items: 0,
+                            ..ContextGroupUsage::default()
                         },
                     )
                 })

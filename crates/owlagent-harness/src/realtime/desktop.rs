@@ -56,6 +56,7 @@ pub type FrameDelivery = dyn Fn(OverlayTarget, Option<&DesktopShare>) -> bool + 
 /// Consumed by one live session. Native access requires an explicit display grant.
 pub struct LiveDesktopConfig {
     mode: DesktopMode,
+    control_capable: bool,
     share: Option<DesktopShare>,
     grant: Option<Arc<DesktopGrant>>,
     frame_delivery: Option<Arc<FrameDelivery>>,
@@ -66,10 +67,18 @@ impl LiveDesktopConfig {
     pub const fn new(mode: DesktopMode) -> Self {
         Self {
             mode,
+            control_capable: matches!(mode, DesktopMode::Control),
             share: None,
             grant: None,
             frame_delivery: None,
         }
+    }
+
+    /// Allow the prepared socket to declare native input tools even when it starts in Guide.
+    #[must_use]
+    pub const fn with_control_capable(mut self, capable: bool) -> Self {
+        self.control_capable = capable;
+        self
     }
 
     #[must_use]
@@ -109,11 +118,21 @@ impl InputReportSubscription {
     }
 }
 
+/// A JPEG admitted for the model on the same target as the overlay stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservedDesktopFrame {
+    pub target: OverlayTarget,
+    pub display: Option<String>,
+    pub image_size: [u32; 2],
+    pub sequence: u64,
+    pub jpeg: Bytes,
+}
+
 #[derive(Clone)]
 pub struct DesktopController(Arc<Desktop>);
 
 struct Desktop {
-    initial_mode: DesktopMode,
+    control_capable: bool,
     modes: watch::Sender<DesktopMode>,
     grant: Option<Arc<DesktopGrant>>,
     frame_delivery: Option<Arc<FrameDelivery>>,
@@ -121,6 +140,7 @@ struct Desktop {
     frames: Notify,
     selection: watch::Sender<OverlayTarget>,
     overlays: watch::Sender<Arc<OverlaySnapshot>>,
+    observed: watch::Sender<Option<ObservedDesktopFrame>>,
     reports: watch::Sender<Option<InputSettlement>>,
     input: Arc<tokio::sync::Mutex<()>>,
 }
@@ -295,6 +315,7 @@ fn same_basis(left: Option<&Basis>, right: Option<&Basis>) -> bool {
 pub(crate) struct FrameOffer {
     pub jpeg: Bytes,
     pub stamp: Stamp,
+    image_size: [u32; 2],
     basis_revision: u64,
     basis: Option<Basis>,
     digest: [u8; 32],
@@ -322,6 +343,7 @@ struct State {
     closed: bool,
     blocked: bool,
     revision: u64,
+    observed_sequence: u64,
     queued: Option<FrameOffer>,
     sending: bool,
     sending_basis: Option<Basis>,
@@ -425,13 +447,18 @@ impl State {
 impl DesktopController {
     pub(crate) fn new(config: LiveDesktopConfig) -> Self {
         let target = OverlayTarget::new();
+        let mode = if config.control_capable {
+            config.mode
+        } else {
+            DesktopMode::Guide
+        };
         Self(Arc::new(Desktop {
-            initial_mode: config.mode,
-            modes: watch::channel(config.mode).0,
+            control_capable: config.control_capable,
+            modes: watch::channel(mode).0,
             grant: config.grant,
             frame_delivery: config.frame_delivery,
             state: Mutex::new(State {
-                mode: config.mode,
+                mode,
                 connected: true,
                 awaiting_first_frame: false,
                 stamp: Stamp { target, epoch: 0 },
@@ -442,6 +469,7 @@ impl DesktopController {
                 closed: false,
                 blocked: false,
                 revision: 0,
+                observed_sequence: 0,
                 queued: None,
                 sending: false,
                 sending_basis: None,
@@ -460,6 +488,7 @@ impl DesktopController {
                 OverlayUpdate::default(),
             )))
             .0,
+            observed: watch::channel(None).0,
             reports: watch::channel(None).0,
             input: Arc::new(tokio::sync::Mutex::new(())),
         }))
@@ -485,6 +514,14 @@ impl DesktopController {
             snapshots: self.0.overlays.subscribe(),
             authorize,
         }
+    }
+
+    /// Subscribe to the same paced frame delivery used by the model. The Host owns
+    /// viewer authorization. Clone a frame and release the watch borrow before awaiting
+    /// or calling controller methods. Slow subscribers may miss intermediate frames.
+    #[must_use]
+    pub fn subscribe_frames(&self) -> watch::Receiver<Option<ObservedDesktopFrame>> {
+        self.0.observed.subscribe()
     }
 
     /// Observe input settlement independently of model result delivery.
@@ -514,11 +551,16 @@ impl DesktopController {
 
     pub(crate) fn offers(&self, environment: &Environment, action: Action) -> bool {
         let share = self.state().share.clone();
-        // The socket tool schema is stable for its lifetime. check_state enforces current mode.
-        (!action.is_computer_mutation() || self.0.initial_mode == DesktopMode::Control)
-            && share.as_ref().is_some_and(|share| {
-                self.granted(share, action) && environment.desktop_available(share.mount, action)
-            })
+        // Mutation declarations describe statically available input, not today's grant.
+        // Invocation still rechecks the grant, current mode and mount authority.
+        let mutation = action.is_computer_mutation();
+        share.as_ref().is_some_and(|share| {
+            (if mutation {
+                self.0.control_capable
+            } else {
+                self.granted(share, action)
+            }) && environment.desktop_available(share.mount, action, !mutation)
+        })
     }
 
     pub(crate) fn scope(&self) -> ControlScope {
@@ -552,6 +594,7 @@ impl DesktopController {
         state.stamp.target = OverlayTarget::new();
         state.share = share;
         state.stream = None;
+        self.0.observed.send_replace(None);
         self.publish(&mut state, OverlayUpdate::default());
         self.0.selection.send_replace(state.stamp.target);
     }
@@ -562,7 +605,38 @@ impl DesktopController {
         self.state().mode
     }
 
-    /// Observe a control downgrade independently of model delivery and display history.
+    /// Change the mode without changing the socket declaration. Input still requires
+    /// the current grant, mount, receipt, and (where applicable) a valid frame basis.
+    ///
+    /// # Errors
+    /// Returns `Closed` after shutdown or `Denied` when native input was not prepared.
+    pub fn set_mode(&self, mode: DesktopMode) -> Result<(), DesktopError> {
+        let mut state = self.state();
+        if state.closed {
+            return Err(DesktopError::Closed);
+        }
+        if state.mode == mode {
+            return Ok(());
+        }
+        if mode == DesktopMode::Control
+            && (!self.0.control_capable || state.share.is_none() || self.0.grant.is_none())
+        {
+            return Err(DesktopError::Denied);
+        }
+        state.mode = mode;
+        state.next_epoch();
+        self.publish(&mut state, OverlayUpdate::default());
+        self.0.selection.send_replace(state.stamp.target);
+        self.0.modes.send_replace(mode);
+        Ok(())
+    }
+
+    /// Revoke current automation input authority and continue in Guide.
+    pub fn yield_control(&self) {
+        let _ = self.set_mode(DesktopMode::Guide);
+    }
+
+    /// Observe mode changes independently of model delivery and display history.
     #[must_use]
     pub fn subscribe_mode(&self) -> watch::Receiver<DesktopMode> {
         self.0.modes.subscribe()
@@ -576,6 +650,7 @@ impl DesktopController {
         }
         state.next_epoch();
         state.awaiting_first_frame = true;
+        self.0.observed.send_replace(None);
         let mut downgraded = false;
         state.connected = match reset {
             RealtimeTransportReset::Disconnected => false,
@@ -589,7 +664,6 @@ impl DesktopController {
         };
         self.publish(&mut state, OverlayUpdate::default());
         self.0.selection.send_replace(state.stamp.target);
-        drop(state);
         if downgraded {
             self.0.modes.send_replace(DesktopMode::Guide);
         }
@@ -636,9 +710,9 @@ impl DesktopController {
                 state.mode = DesktopMode::Guide;
             }
             state.next_epoch();
+            self.0.observed.send_replace(None);
             self.publish(&mut state, OverlayUpdate::default());
             self.0.selection.send_replace(state.stamp.target);
-            drop(state);
             if downgraded {
                 self.0.modes.send_replace(DesktopMode::Guide);
             }
@@ -712,6 +786,7 @@ impl DesktopController {
         self.commit_capture(FrameOffer {
             jpeg,
             stamp,
+            image_size: size,
             basis_revision: revision,
             basis,
             digest,
@@ -850,6 +925,20 @@ impl DesktopController {
             {
                 state.invalidate_delivery();
             }
+            state.observed_sequence = state
+                .observed_sequence
+                .checked_add(1)
+                .expect("desktop frame sequence");
+            self.0.observed.send_replace(Some(ObservedDesktopFrame {
+                target: frame.stamp.target,
+                display: frame
+                    .basis
+                    .as_ref()
+                    .map(|basis| basis.geometry.display.clone()),
+                image_size: frame.image_size,
+                sequence: state.observed_sequence,
+                jpeg: frame.jpeg.clone(),
+            }));
             state.pending = Some(Pending {
                 frame,
                 receipt: receipt.clone(),
@@ -985,6 +1074,7 @@ impl DesktopController {
                     if state.stream == Some(stream_id) {
                         state.stream = None;
                         state.reset_input();
+                        self.0.observed.send_replace(None);
                     }
                 }
                 timeout(PORT_TIMEOUT, stream.close())
@@ -1051,6 +1141,85 @@ impl DesktopController {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn prepared_guide_advertises_input_and_shares_only_paced_model_frames() {
+        let (catalog, share) = crate::realtime::tests::native_capture_fixture();
+        let (owner, _) = catalog.bind();
+        owner.stage(&std::collections::BTreeMap::new()).unwrap();
+        owner.activate();
+        let environment = owner.view();
+        let desktop = DesktopController::new(
+            LiveDesktopConfig::new(DesktopMode::Guide)
+                .with_control_capable(true)
+                .native_share(
+                    share,
+                    Arc::new(|_, action| action == Action::ComputerObserve),
+                ),
+        );
+        let mutation = Action::ComputerClick;
+        assert!(desktop.offers(&environment, mutation));
+        assert_eq!(
+            desktop.scope().check(mutation, false),
+            Err(DesktopError::Denied)
+        );
+        desktop.set_mode(DesktopMode::Control).unwrap();
+        let control = desktop.scope();
+        desktop
+            .overlay_for(
+                control.stamp,
+                OverlayUpdate {
+                    virtual_cursor: Some(super::super::Point { x: 100, y: 100 }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(desktop.0.overlays.borrow().virtual_cursor.is_some());
+        desktop.yield_control();
+        assert_eq!(desktop.mode(), DesktopMode::Guide);
+        assert!(control.revoked.is_cancelled());
+        assert!(desktop.0.overlays.borrow().virtual_cursor.is_none());
+
+        // Drive synthetic capture bytes through the real model dispatch queue.
+        let mut observed = desktop.subscribe_frames();
+        for sequence in 1u8..=2 {
+            let jpeg = Bytes::from(vec![sequence]);
+            let stamp = desktop.stamp();
+            let basis_revision = desktop.begin_capture(stamp, None).unwrap().unwrap();
+            assert!(
+                desktop
+                    .commit_capture(FrameOffer {
+                        jpeg: jpeg.clone(),
+                        stamp,
+                        image_size: [20, 10],
+                        basis_revision,
+                        basis: None,
+                        digest: [sequence; 32],
+                    })
+                    .unwrap()
+            );
+            let started = Instant::now();
+            let frame = desktop.next_frame().await;
+            if sequence == 2 {
+                assert_eq!(started.elapsed(), FRAME_INTERVAL);
+            }
+            let receipt = InputReceipt::Item(sequence.to_string());
+            desktop.commit_frame(None, frame, &receipt, &mut || true);
+            let snapshot = observed.borrow_and_update().clone().unwrap();
+            assert_eq!(snapshot.jpeg, jpeg);
+            assert_eq!(snapshot.sequence, u64::from(sequence));
+            assert_eq!(snapshot.target, desktop.0.overlays.borrow().target);
+            desktop.acknowledge(&receipt);
+            desktop.frame_finished(stamp, false);
+        }
+        desktop.close();
+        assert!(observed.borrow().is_none());
+        owner.freeze();
+        assert_eq!(
+            owner.close(Instant::now() + Duration::from_secs(1)).await,
+            []
+        );
+    }
+
     #[tokio::test]
     async fn observing_a_new_layout_fences_old_input_ack_and_queued_frame_before_hashing() {
         let (catalog, share) = crate::realtime::tests::native_capture_fixture();
@@ -1100,6 +1269,7 @@ mod tests {
                 frame: FrameOffer {
                     jpeg: Bytes::new(),
                     stamp,
+                    image_size: [20, 10],
                     basis_revision: state.basis_revision,
                     basis: Some(old_basis),
                     digest: [1; 32],
@@ -1126,6 +1296,7 @@ mod tests {
                 .commit_capture(FrameOffer {
                     jpeg: Bytes::new(),
                     stamp,
+                    image_size: [20, 10],
                     basis_revision: revision,
                     basis: Some(new_basis),
                     digest: [2; 32],
@@ -1162,6 +1333,7 @@ mod tests {
             FrameOffer {
                 jpeg: Bytes::new(),
                 stamp: state.stamp,
+                image_size: [20, 10],
                 basis_revision: state.basis_revision,
                 basis: None,
                 digest: [1; 32],

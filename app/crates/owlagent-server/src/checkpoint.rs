@@ -136,9 +136,10 @@ impl Owner {
                 decision_ref,
                 authorized_override: None,
             }) => decision_ref == self.selection.writer_run.as_str(),
-            DeferredFeedback::Approval(ApprovalDecision::Deny) | DeferredFeedback::External(_) => {
-                true
-            }
+            DeferredFeedback::Approval(
+                ApprovalDecision::Deny | ApprovalDecision::DenyWithReason { .. },
+            )
+            | DeferredFeedback::External(_) => true,
             DeferredFeedback::Approval(_) => false,
         }
     }

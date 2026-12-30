@@ -382,6 +382,8 @@ pub struct RunResult<O> {
     pub unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
     pub post_run: Option<PostRunSession>,
     pub deferred: Option<crate::tools::DeferredToolRequests>,
+    /// Separate, opt-in private model context; not part of the public observation stream.
+    pub settled_text_prefix: Option<super::SettledTextPrefix>,
 }
 
 /// The settled disposition and its typed output or continuation evidence.

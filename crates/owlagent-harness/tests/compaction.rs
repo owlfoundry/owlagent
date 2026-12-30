@@ -617,6 +617,91 @@ async fn changed_prefix_is_stale_without_partial_replacement() {
 }
 
 #[tokio::test]
+async fn manual_compaction_commits_only_the_verified_summary_cut() {
+    for succeeds in [true, false] {
+        let model = Arc::new(ScriptedModel::from_steps([if succeeds {
+            turn("Short summary")
+        } else {
+            overflow()
+        }]));
+        let host = TestHost::new(model.clone());
+        let (mut state, mut manifest) = fixture_state("manual-summary", None);
+        let key = input("protected task").key;
+        manifest.push(key.clone());
+        state.history.messages.extend([
+            Message::Request(ModelRequest {
+                parts: vec![RequestPart::UserInput {
+                    input: key,
+                    content: vec![Content::Text("protected question".into())],
+                    annotations: BTreeMap::new(),
+                }],
+                annotations: BTreeMap::new(),
+            }),
+            Message::Response(ModelResponse {
+                id: ResponseId::new("protected-response"),
+                provider_response_id: None,
+                status: ResponseStatus::Accepted,
+                parts: vec![ResponsePart::Content(Content::Text(
+                    "protected answer".into(),
+                ))],
+                annotations: BTreeMap::new(),
+            }),
+        ]);
+        state.frontier = Frontier::Terminal {
+            disposition: RunDisposition::Completed,
+            cleanup: Vec::new(),
+        };
+        let cut = publish(&host, state, manifest).await;
+        let result = owlagent_harness::run::ManualCompaction {
+            cut: cut.clone(),
+            instruction: Some("Retain the decision date".into()),
+        }
+        .run(
+            agent().definition(),
+            host.successor_bindings(&cut)
+                .unwrap()
+                .0
+                .with_dependencies(())
+                .with_compaction(summary()),
+            owlagent_harness::run::RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+        assert!(result.output.is_none());
+        let requests = model.received();
+        assert_eq!(requests.len(), 1, "{:?}", result.outcome.disposition());
+        assert_eq!(requests[0].0.tools(), []);
+        assert!(format!("{:?}", requests[0].0.instructions()).contains("Retain the decision date"));
+        assert!(requests[0].0.history().messages.iter().all(|message| {
+            matches!(message, Message::Request(request) if request.parts.iter().all(|part| !matches!(part, RequestPart::UserInput { .. })))
+        }));
+        let head = host.checkpoints().head(&cut.state().history.scope).unwrap();
+        if succeeds {
+            assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+            assert_eq!(host.checkpoints().retained().len(), 2);
+            assert_eq!(head.kind(), BoundaryKind::Terminal);
+            assert_eq!(head.incorporated_inputs(), cut.incorporated_inputs());
+            assert_eq!(head.state().context.as_ref().unwrap().receipts.len(), 1);
+            assert_eq!(
+                head.state().history.messages.last(),
+                cut.state().history.messages.last()
+            );
+            assert_eq!(
+                result.usage_snapshot.records[0].source,
+                ModelUsageSource::Compaction
+            );
+        } else {
+            assert!(matches!(
+                result.outcome.disposition(),
+                RunDisposition::Failed(_)
+            ));
+            assert_eq!(host.checkpoints().retained().len(), 1);
+            assert_eq!(head.cut_id(), cut.cut_id());
+        }
+    }
+}
+
+#[tokio::test]
 async fn summary_uses_separate_admission_usage_and_observation_without_reply_text() {
     let (mut pause, waiter) = owlagent_model::testing::StepBarrier::pair();
     let mut summarize = vec![Step::Pause(waiter)];
@@ -2232,6 +2317,129 @@ async fn fallback_rebuilds_only_the_wire_projection_and_charges_the_serving_gene
     assert_ne!(first.binding.contribution, second.binding.contribution);
     assert_eq!(second.reason, NewGenerationReason::Fallback);
     assert_eq!(result.usage.requests, 1);
+}
+
+#[tokio::test]
+async fn fallback_reaches_third_route_after_two_predispatch_rejections() {
+    let rejecting = |id: &str| {
+        let mut profile = fixture_profile();
+        profile.route.model_id = id.into();
+        profile.route.origin.model = Some(id.into());
+        Arc::new(DirectModel {
+            profile,
+            sends: AtomicUsize::new(0),
+            repairs: AtomicUsize::new(0),
+            exact: false,
+            reject_again: true,
+            rejection: Rejection::Availability,
+            openai: None,
+        })
+    };
+    let a = rejecting("a");
+    let b = rejecting("b");
+    let mut profile = fixture_profile();
+    profile.route.model_id = "c".into();
+    profile.route.origin.model = Some("c".into());
+    let c = Arc::new(ScriptedModel::from_steps([turn("third")]).with_profile(profile));
+    let b_binding = ModelBinding::new(b.clone(), EgressPolicy::LocalOnly);
+    let c_binding = ModelBinding::new(c.clone(), EgressPolicy::LocalOnly);
+    let agent = AgentBuilder::new("multi-hop")
+        .model_requirements(ModelRequirements {
+            allowed_overrides: [b_binding.default_selector(), c_binding.default_selector()].into(),
+            ..Default::default()
+        })
+        .unpriced()
+        .build()
+        .unwrap();
+    let host = TestHost::new(a.clone());
+    let result = agent
+        .run(input("multi-hop"))
+        .host(
+            host.bindings()
+                .0
+                .with_fallback_model(b_binding)
+                .with_fallback_model(c_binding),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(a.sends.load(Ordering::SeqCst), 1);
+    assert_eq!(b.sends.load(Ordering::SeqCst), 1);
+    assert_eq!(c.received().len(), 1);
+    assert_eq!(result.usage.requests, 1);
+    let evidence = host.evidence();
+    assert_eq!(
+        evidence
+            .admissions
+            .iter()
+            .map(|entry| entry.binding.route.model_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+}
+
+#[tokio::test]
+async fn detached_text_replay_is_opt_in_and_separately_admitted() {
+    use owlagent_core::{PrivateNetworkAccess, RunId};
+    use owlagent_harness::run::TextReplayBindings;
+    use owlagent_model::ToolChoice;
+
+    let source = TestHost::new(Arc::new(ScriptedModel::from_steps([
+        turn("ordinary"),
+        turn("settled"),
+    ])));
+    let agent = agent();
+    let ordinary = agent
+        .run(input("ordinary request"))
+        .host(source.bindings().0)
+        .await
+        .unwrap();
+    assert!(ordinary.settled_text_prefix.is_none());
+    let settled = agent
+        .run(input("source request"))
+        .host(source.bindings().0.with_settled_text_prefix())
+        .await
+        .unwrap();
+    let replay_model = Arc::new(ScriptedModel::from_steps([turn("suggestion")]));
+    let replay_host = TestHost::new(replay_model.clone());
+    let replay = settled
+        .settled_text_prefix
+        .unwrap()
+        .replay(
+            "Predict the next input".into(),
+            TextReplayBindings {
+                run: RunId::new("prediction-run"),
+                model: ModelBinding::new(replay_model.clone(), EgressPolicy::LocalOnly),
+                admission: &replay_host,
+                cancellation: CancellationToken::new(),
+                allowed_hosts: None,
+                private_network_access: PrivateNetworkAccess::Deny,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.text.unwrap(), "suggestion");
+    assert!(replay.evidence.is_some());
+    let requests = replay_model.received();
+    let request = &requests[0].0;
+    assert_eq!(request.settings().tool_choice, Some(ToolChoice::None));
+    assert_eq!(request.tools(), []);
+    let history = format!("{:?}", request.history());
+    assert!(
+        history.contains("source request")
+            && history.contains("settled")
+            && history.contains("Predict the next input")
+    );
+    let evidence = replay_host.evidence();
+    assert_eq!(evidence.admissions.len(), 1);
+    assert_eq!(
+        evidence.admissions[0].reason,
+        NewGenerationReason::Prediction
+    );
+    assert_eq!(
+        evidence.admissions[0].binding.run,
+        RunId::new("prediction-run")
+    );
 }
 
 #[tokio::test]

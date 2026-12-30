@@ -60,54 +60,60 @@ pub(super) fn tool(
 
 impl ToolAdapter for MemoryAdapter {
     fn validate(&self, effective: Value) -> Result<ValidatedInvocation, SafeFailure> {
-        let schema = &self.schema;
-        let args = effective.as_object().ok_or_else(validation_failure)?;
-        let required = schema["required"]
-            .as_array()
-            .expect("memory argument schema");
-        if required
-            .iter()
-            .any(|key| !args.contains_key(key.as_str().expect("field name")))
-            || args.iter().any(
-                |(key, value)| match schema["properties"][key]["type"].as_str() {
-                    Some("string") => !value.is_string(),
-                    Some("integer") => value.as_u64().is_none(),
-                    Some("boolean") => !value.is_boolean(),
-                    _ => true,
-                },
-            )
-        {
-            return Err(validation_failure());
-        }
+        validate_arguments(&self.schema, &effective)?;
         let args = effective.clone();
         let invoke = self.invoke.clone();
         let cap = self.cap;
         Ok(ValidatedInvocation::handler(effective, move |_| {
             Box::pin(async move {
-                match invoke(args).await {
-                    Ok(mut result) => {
-                        if crate::json_size::compact_content_bytes(&result.content, cap).is_none() {
-                            result.error = Some(result_failure());
-                            result.content.clear();
-                            if result
-                                .evidence
-                                .as_ref()
-                                .is_some_and(|evidence| !evidence.own_write)
-                            {
-                                result.evidence = None;
-                            }
-                        }
-                        ToolResult::Memory(result)
-                    }
-                    Err(error) => ToolResult::Memory(MemoryResult {
+                ToolResult::Memory(match invoke(args).await {
+                    Ok(result) => bound_result(result, cap),
+                    Err(error) => MemoryResult {
                         content: Vec::new(),
                         error: Some(error),
                         evidence: None,
-                    }),
-                }
+                    },
+                })
             })
         }))
     }
+}
+
+pub(super) fn validate_arguments(schema: &Value, effective: &Value) -> Result<(), SafeFailure> {
+    let args = effective.as_object().ok_or_else(validation_failure)?;
+    let required = schema["required"]
+        .as_array()
+        .expect("memory argument schema");
+    if required
+        .iter()
+        .any(|key| !args.contains_key(key.as_str().expect("field name")))
+        || args.iter().any(
+            |(key, value)| match schema["properties"][key]["type"].as_str() {
+                Some("string") => !value.is_string(),
+                Some("integer") => value.as_u64().is_none(),
+                Some("boolean") => !value.is_boolean(),
+                _ => true,
+            },
+        )
+    {
+        return Err(validation_failure());
+    }
+    Ok(())
+}
+
+pub(super) fn bound_result(mut result: MemoryResult, cap: usize) -> MemoryResult {
+    if crate::json_size::compact_content_bytes(&result.content, cap).is_none() {
+        result.error = Some(result_failure());
+        result.content.clear();
+        if result
+            .evidence
+            .as_ref()
+            .is_some_and(|evidence| !evidence.own_write)
+        {
+            result.evidence = None;
+        }
+    }
+    result
 }
 
 pub(crate) const FILE_OWNER: &str = "owlagent.file_memory";
@@ -317,6 +323,22 @@ impl MemoryRuntime {
         context: &BindContext<'_>,
         mounts: impl Iterator<Item = (&'a str, &'a str, MemoryEgress)>,
     ) -> Result<Self, SafeFailure> {
+        Self::from_mounts(
+            context.owner().clone(),
+            &context.identity().history,
+            context.state(),
+            context.configuration().limits().allowed_hosts.as_ref(),
+            mounts,
+        )
+    }
+
+    pub(super) fn from_mounts<'a>(
+        owner: CapabilityId,
+        history: &HistoryScope,
+        namespace: Option<&Namespace>,
+        allowed_hosts: Option<&BTreeSet<String>>,
+        mounts: impl Iterator<Item = (&'a str, &'a str, MemoryEgress)>,
+    ) -> Result<Self, SafeFailure> {
         let mut identities = BTreeMap::new();
         let mut cursor_keys = BTreeSet::new();
         for (name, cursor_key, egress) in mounts {
@@ -336,7 +358,7 @@ impl MemoryRuntime {
                 }
                 MemoryEgress::RemoteHost(_) => return Err(binding_invalid()),
             };
-            if !policy.enforces(context.configuration().limits().allowed_hosts.as_ref()) {
+            if !policy.enforces(allowed_hosts) {
                 return Err(failure(
                     ErrorKind::InputOrBinding,
                     "memory_egress_denied",
@@ -347,8 +369,7 @@ impl MemoryRuntime {
         if identities.is_empty() {
             return Err(binding_invalid());
         }
-        let history = &context.identity().history;
-        let data = if let Some(namespace) = context.state() {
+        let data = if let Some(namespace) = namespace {
             let data = MemoryState::decode(namespace)?;
             if data.history != *history || data.mounts != identities {
                 return Err(failure(
@@ -371,7 +392,7 @@ impl MemoryRuntime {
             }
         };
         Ok(Self {
-            owner: context.owner().clone(),
+            owner,
             state: Mutex::new(data),
         })
     }
@@ -517,17 +538,28 @@ impl MemoryRuntime {
 
     pub fn accept(&self) -> Vec<crate::run::MemoryDelivery> {
         let mut state = self.lock();
+        let (blocks, delivered) = state.input.take().map_or_else(Default::default, |input| {
+            (input.blocks.unwrap_or_default(), input.delivered)
+        });
+        Self::deliver_blocks(&mut state, blocks, &delivered)
+    }
+
+    pub(super) fn accept_detached(
+        &self,
+        blocks: Vec<FrozenBlock>,
+        delivered: &BTreeSet<usize>,
+    ) -> Vec<crate::run::MemoryDelivery> {
+        Self::deliver_blocks(&mut self.lock(), blocks, delivered)
+    }
+
+    fn deliver_blocks(
+        state: &mut MemoryState,
+        blocks: Vec<FrozenBlock>,
+        delivered: &BTreeSet<usize>,
+    ) -> Vec<crate::run::MemoryDelivery> {
         for guards in state.guards.values_mut() {
             guards.active.append(&mut guards.pending);
         }
-        let Some(FirstInput {
-            blocks: Some(blocks),
-            delivered,
-            ..
-        }) = state.input.take()
-        else {
-            return Vec::new();
-        };
         blocks
             .into_iter()
             .enumerate()
@@ -557,6 +589,10 @@ impl MemoryRuntime {
                 }
             })
             .collect()
+    }
+
+    pub(super) fn reset_detached(&self) {
+        self.lock().reset();
     }
 
     pub fn sync_history(&self, generation: usize) {

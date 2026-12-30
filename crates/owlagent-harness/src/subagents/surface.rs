@@ -21,8 +21,8 @@ use crate::{
 
 use super::{
     AdmissionKey, AdmissionOperation, AdmissionOutcome, AppliedContext, ChildEdge, ChildEvent,
-    Children, Delegate, ExecutionStatus, Info, Operator, ParentCall, PlanLimits, Predecessor,
-    Query, Resume, Steering, SubagentPlan, SubagentWaitMode, WaitRequest,
+    Children, Delegate, ExecutionStatus, Info, Operator, ParentCall, Predecessor, Query, Resume,
+    Steering, SubagentPlan, SubagentWaitMode, WaitRequest,
     inline::{InlineRun, child_error, unknown_child_effect},
 };
 
@@ -66,72 +66,78 @@ impl crate::tools::BoundToolset for DelegationCapability {
         context: crate::capability::RunView<'a>,
     ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         let (inline, host) = context.subagent_support();
-        let mut set = Toolset::default();
-        let text = json!({"type":"string","minLength":1,"maxLength":16384});
-        let selector = json!({"type":"string","minLength":1,"maxLength":256});
-        let name = json!({"type":"string","minLength":1,"maxLength":64});
-        if inline {
-            set = tool(
-                set,
-                "delegate",
-                "Run a declared inline child and return its bounded result.",
-                &json!({"name":name,"task":text}),
-                &["name", "task"],
-            );
-            set = tool(
-                set,
-                "resume_subagent",
-                "Advance an inline child from the exact returned reference.",
-                &json!({"name":name,"task":text,"reference":selector}),
-                &["name", "task", "reference"],
-            );
-        }
-        if host {
-            set = tool(
-                set,
-                "delegate_async",
-                "Ask the Host to admit an independent child. Acceptance is not completion.",
-                &json!({"name":name,"task":text}),
-                &["name", "task"],
-            );
-            set = tool(
-                set,
-                "resume_subagent_async",
-                "Ask the Host to admit a linked execution from its exact retained cut.",
-                &json!({"name":name,"task":text,"execution":selector,"cut":selector}),
-                &["name", "task", "execution", "cut"],
-            );
-            set = tool(
-                set,
-                "subagent_info",
-                "Read one authorized child execution or a bounded page of child executions.",
-                &json!({"execution":selector,"cursor":selector,"limit":{"type":"integer","minimum":1,"maximum":50},"status":{"enum":["accepted","running","waiting","completed","failed","cancelled","lost"]}}),
-                &[],
-            );
-            set = tool(
-                set,
-                "subagent_wait",
-                "Observe up to sixteen children until any or all settle, or until the wait budget expires.",
-                &json!({"executions":{"type":"array","items":selector,"minItems":1,"maxItems":16,"uniqueItems":true},"mode":{"enum":["any","all"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}),
-                &["executions", "timeout_ms"],
-            );
-            set = tool(
-                set,
-                "subagent_steer",
-                "Offer new input to an independent child.",
-                &json!({"execution":selector,"text":text,"mode":{"enum":["queued","best_effort_preempt","strict_preempt"]}}),
-                &["execution", "text"],
-            );
-            set = tool(
-                set,
-                "subagent_cancel",
-                "Request cancellation of an independent child. ACK is not terminal.",
-                &json!({"execution":selector}),
-                &["execution"],
-            );
-        }
-        Box::pin(async move { Ok(set) })
+        Box::pin(async move { Ok(delegation_tools(inline, host, host)) })
     }
+}
+
+pub(crate) fn delegation_tools(inline: bool, declared_host: bool, host: bool) -> Toolset {
+    let mut set = Toolset::default();
+    let text = json!({"type":"string","minLength":1,"maxLength":16384});
+    let selector = json!({"type":"string","minLength":1,"maxLength":256});
+    let name = json!({"type":"string","minLength":1,"maxLength":64});
+    if inline {
+        set = tool(
+            set,
+            "delegate",
+            "Run a declared inline child and return its bounded result.",
+            &json!({"name":name,"task":text}),
+            &["name", "task"],
+        );
+        set = tool(
+            set,
+            "resume_subagent",
+            "Advance an inline child from the exact returned reference.",
+            &json!({"name":name,"task":text,"reference":selector}),
+            &["name", "task", "reference"],
+        );
+    }
+    if declared_host {
+        set = tool(
+            set,
+            "delegate_async",
+            "Ask the Host to admit an independent child. Acceptance is not completion.",
+            &json!({"name":name,"task":text}),
+            &["name", "task"],
+        );
+        set = tool(
+            set,
+            "resume_subagent_async",
+            "Ask the Host to admit a linked execution from its exact retained cut.",
+            &json!({"name":name,"task":text,"execution":selector,"cut":selector}),
+            &["name", "task", "execution", "cut"],
+        );
+    }
+    if host {
+        set = tool(
+            set,
+            "subagent_info",
+            "Read one authorized child execution or a bounded page of child executions.",
+            &json!({"execution":selector,"cursor":selector,"limit":{"type":"integer","minimum":1,"maximum":50},"status":{"enum":["accepted","running","waiting","completed","failed","cancelled","lost"]}}),
+            &[],
+        );
+        set = tool(
+            set,
+            "subagent_wait",
+            "Observe up to sixteen children until any or all settle, or until the wait budget expires.",
+            &json!({"executions":{"type":"array","items":selector,"minItems":1,"maxItems":16,"uniqueItems":true},"mode":{"enum":["any","all"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}),
+            &["executions", "timeout_ms"],
+        );
+        set = tool(
+            set,
+            "subagent_steer",
+            "Offer new input to an independent child.",
+            &json!({"execution":selector,"text":text,"mode":{"enum":["queued","best_effort_preempt","strict_preempt"]}}),
+            &["execution", "text"],
+        );
+        set = tool(
+            set,
+            "subagent_cancel",
+            "Request cancellation of an independent child. ACK is not terminal.",
+            &json!({"execution":selector}),
+            &["execution"],
+        );
+    }
+    set
 }
 
 fn tool(
@@ -498,23 +504,11 @@ impl DelegationRun {
 
 fn operator_plan(
     edge: Option<(ChildEdge, AppliedContext)>,
-    mut limits: crate::run::RunLimits,
+    limits: crate::run::RunLimits,
     parent: ParentCall,
 ) -> Result<(crate::AgentDefinition, SubagentPlan), SafeFailure> {
     let (edge, context) = edge.ok_or_else(|| child_error("child_edge_unavailable"))?;
-    limits.intersect(edge.definition.limits());
-    limits.intersect(&edge.limits);
-    Ok((
-        edge.definition.clone(),
-        SubagentPlan {
-            name: edge.name.clone(),
-            definition: edge.definition_identity(),
-            context,
-            authority: edge.authority,
-            limits: PlanLimits::from_limits(limits),
-            parent,
-        },
-    ))
+    Ok(SubagentPlan::resolve(edge, context, limits, parent))
 }
 
 async fn wait_executions(

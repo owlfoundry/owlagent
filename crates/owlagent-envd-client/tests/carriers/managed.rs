@@ -86,6 +86,57 @@ async fn initialize_on(client: Client, peer: &mut Peer) -> Device {
     device.unwrap()
 }
 
+#[tokio::test]
+async fn device_metadata_requires_no_session_and_fences_generation() {
+    let (raw, mut peer) = reverse_socket().await;
+    let device = initialize_on(raw, &mut peer).await;
+    for generation in [7, 8] {
+        let (description, ()) = tokio::join!(device.describe(), async {
+            let wire = request(&mut peer, "device.describe").await;
+            assert_eq!(wire["params"], json!({}));
+            assert!(wire.get("eip_session").is_none());
+            let mut descriptor = descriptor(None);
+            descriptor["generation"] = json!(generation);
+            peer.answer(&wire, json!({"descriptor":descriptor})).await;
+        });
+        let (metrics, ()) = tokio::join!(device.metrics(), async {
+            let wire = request(&mut peer, "device.metrics").await;
+            assert_eq!(
+                wire["params"],
+                json!({"expected_device_id":"device-fixture","expected_generation":7})
+            );
+            assert!(wire.get("eip_session").is_none());
+            peer.answer(&wire, json!({"device_id":"device-fixture","generation":generation,"sample_interval_ms":1000})).await;
+        });
+        let (page, ()) = tokio::join!(device.list_directory("/test", 2, 3), async {
+            let wire = request(&mut peer, "directory.list").await;
+            assert_eq!(
+                wire["params"],
+                json!({"expected_device_id":"device-fixture","expected_generation":7,"path":"/test","offset":2,"limit":3})
+            );
+            assert!(wire.get("eip_session").is_none());
+            if generation == 7 {
+                peer.answer(&wire, json!({"path":"/test","entries":[],"next_offset":5}))
+                    .await;
+            } else {
+                error(&mut peer, &wire, -32003, json!({"error_type":"protocol_incompatible","dispatch_stage":"pre_dispatch","retry_hint":"never"})).await;
+            }
+        });
+        if generation == 7 {
+            assert_eq!(description.unwrap()["generation"], 7);
+            assert_eq!(metrics.unwrap()["sample_interval_ms"], 1000);
+            assert_eq!(page.unwrap()["next_offset"], 5);
+        } else {
+            assert!(matches!(description, Err(SessionError::Policy)));
+            assert!(matches!(metrics, Err(SessionError::Policy)));
+            assert!(matches!(
+                page,
+                Err(SessionError::Transport(TransportError::Remote(_)))
+            ));
+        }
+    }
+}
+
 async fn request(peer: &mut Peer, method: &str) -> Value {
     let request = peer.control().await;
     assert_eq!(request["method"], method);

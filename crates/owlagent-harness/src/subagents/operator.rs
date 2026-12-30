@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AgentDefinition,
     checkpoint::CheckpointCompatibility,
-    run::{BudgetLimits, RunIdentity},
+    run::{BudgetLimits, RunIdentity, RunLimits},
     steering::{HandoffMode, SteeringReceipt},
 };
 
-use super::AppliedContext;
+use super::{AppliedContext, ChildEdge, ContextProjection, MAX_TASK_BYTES, valid_name};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum AdmissionOperation {
@@ -36,7 +36,9 @@ pub struct ParentCall {
 }
 
 impl ParentCall {
-    pub(crate) fn new(identity: &RunIdentity, call: CallKey) -> Self {
+    /// Correlate a Host tool's own invocation with an independent child operation.
+    #[must_use]
+    pub fn new(identity: &RunIdentity, call: CallKey) -> Self {
         Self {
             lineage: identity.history.lineage_id.clone(),
             thread: identity.history.thread_id.clone(),
@@ -112,6 +114,30 @@ pub struct SubagentPlan {
     pub parent: ParentCall,
 }
 
+impl SubagentPlan {
+    pub(crate) fn resolve(
+        edge: ChildEdge,
+        context: AppliedContext,
+        mut limits: RunLimits,
+        parent: ParentCall,
+    ) -> (AgentDefinition, Self) {
+        limits.intersect(edge.definition.limits());
+        limits.intersect(&edge.limits);
+        let definition = edge.definition_identity();
+        (
+            edge.definition,
+            Self {
+                name: edge.name,
+                definition,
+                context,
+                authority: edge.authority,
+                limits: PlanLimits::from_limits(limits),
+                parent,
+            },
+        )
+    }
+}
+
 #[non_exhaustive]
 pub struct Delegate {
     pub plan: SubagentPlan,
@@ -124,6 +150,32 @@ pub struct Delegate {
 }
 
 impl Delegate {
+    /// Plan task-only admission of a Host-approved leaf outside the authored roster.
+    /// The caller supplies effective parent limits; the operator still authorizes admission.
+    ///
+    /// # Errors
+    /// Rejects invalid edge or task metadata, non-leaves, and history-bearing projections.
+    pub fn for_leaf(
+        edge: ChildEdge,
+        task: String,
+        parent_limits: RunLimits,
+        parent: ParentCall,
+    ) -> Result<Self, SafeFailure> {
+        if !valid_name(&edge.name)
+            || edge.authority.trim().is_empty()
+            || !edge.compatibility.valid()
+            || edge.definition.child_edges().next().is_some()
+            || !matches!(edge.projection, ContextProjection::Task)
+            || task.trim().is_empty()
+            || task.len() > MAX_TASK_BYTES
+        {
+            return Err(super::inline::child_error("invalid_dynamic_child"));
+        }
+        let (definition, plan) =
+            SubagentPlan::resolve(edge, AppliedContext::Task { task }, parent_limits, parent);
+        Ok(Self::new(plan, definition))
+    }
+
     #[must_use]
     pub fn new(plan: SubagentPlan, definition: AgentDefinition) -> Self {
         Self {

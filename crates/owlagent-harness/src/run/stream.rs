@@ -57,6 +57,7 @@ pub(crate) enum RunStart {
     #[cfg(feature = "realtime")]
     RealtimeRestore(RestoreRequest, super::realtime::LiveStart),
     Restore(RestoreRequest),
+    ManualCompaction(super::ManualCompaction),
 }
 
 pub(super) enum Launch {
@@ -151,12 +152,16 @@ fn start_inner<O>(
             duplicate
         }
     };
+    let mut manual_compaction = None;
     let mode = match &start {
         #[cfg(feature = "realtime")]
         RunStart::Realtime(_, live) | RunStart::RealtimeRestore(_, live) => {
             live.check_binding(bindings.model.adapter())
         }
-        RunStart::Fresh(_) | RunStart::Restore(_) => bindings.model.adapter().unary().map(|_| ()),
+        RunStart::ManualCompaction(_) if bindings.compaction_operator.is_some() => Ok(()),
+        RunStart::Fresh(_) | RunStart::Restore(_) | RunStart::ManualCompaction(_) => {
+            bindings.model.adapter().unary().map(|_| ())
+        }
     };
     let launch = if let Err(error) = mode {
         Err(error)
@@ -189,6 +194,12 @@ fn start_inner<O>(
                 BindPlan::resolve(definition.clone(), bindings, overrides)
                     .map(|plan| Launch::Restore(Box::new(plan), request))
             }
+            RunStart::ManualCompaction(action) => {
+                let request = RestoreRequest::new(action.cut.clone());
+                manual_compaction = Some(action);
+                BindPlan::resolve(definition.clone(), bindings, overrides)
+                    .map(|plan| Launch::Restore(Box::new(plan), request))
+            }
         }
     };
     let steering = AdmissionOwner::new(
@@ -203,7 +214,7 @@ fn start_inner<O>(
     }
     let (tx, events) = mpsc::channel(QUEUE_CAPACITY);
     let (finish, terminal) = oneshot::channel();
-    let launch = RunDriver::new(
+    let mut launch = RunDriver::new(
         definition.clone(),
         identity,
         launch,
@@ -218,12 +229,11 @@ fn start_inner<O>(
         tx,
         finish,
     );
+    launch.manual_compaction = manual_compaction;
     #[cfg(feature = "realtime")]
-    let launch = {
-        let mut launch = launch;
+    {
         launch.live_start = realtime;
-        launch
-    };
+    }
     RunStream {
         launch: Some(Box::new(launch)),
         events,
@@ -325,6 +335,7 @@ impl<O> Stream for RunStream<O> {
             unresolved_primary,
             checkpoint,
             deferred,
+            settled_text_prefix,
             ..
         } = result;
         let post_run = outcome.delivered();
@@ -344,6 +355,7 @@ impl<O> Stream for RunStream<O> {
                 checkpoint,
                 post_run,
                 deferred,
+                settled_text_prefix,
             },
         }))))
     }

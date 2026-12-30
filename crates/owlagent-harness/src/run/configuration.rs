@@ -153,6 +153,7 @@ pub struct HostConfiguration {
 #[derive(Clone, Default, Debug, Eq, PartialEq)]
 pub struct ModelSettingsPatch {
     pub reasoning: Option<String>,
+    pub reasoning_mode: Option<owlagent_model::ReasoningMode>,
     pub thinking: Option<String>,
     pub parallel_tools: Option<bool>,
     pub tool_choice: Option<owlagent_model::ToolChoice>,
@@ -160,13 +161,16 @@ pub struct ModelSettingsPatch {
     /// Sampling temperature for Gemini Live (0 through 2).
     pub temperature: Option<serde_json::Number>,
     pub max_output_tokens: Option<u64>,
-    /// Codex service tier; the model adapter validates the value and provider support.
+    /// Provider-specific tier; the model adapter validates route and value.
     pub service_tier: Option<String>,
 }
 impl ModelSettingsPatch {
     pub(crate) fn apply(self, to: &mut owlagent_model::RequestSettings) {
         if let Some(v) = self.reasoning {
             to.reasoning = Some(v);
+        }
+        if let Some(v) = self.reasoning_mode {
+            to.reasoning_mode = Some(v);
         }
         if let Some(v) = self.thinking {
             to.thinking = Some(v);

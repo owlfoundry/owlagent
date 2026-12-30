@@ -444,7 +444,9 @@ impl RunDriver {
                     DeferredFeedback::Approval(ApprovalDecision::Approve { .. }) => {
                         otel.decision(Decision::Approve);
                     }
-                    DeferredFeedback::Approval(ApprovalDecision::Deny) => {
+                    DeferredFeedback::Approval(
+                        ApprovalDecision::Deny | ApprovalDecision::DenyWithReason { .. },
+                    ) => {
                         otel.decision(Decision::Deny);
                     }
                     _ => (),
@@ -1407,6 +1409,16 @@ fn external_or_denied(target: &DeferredTarget, entry: &DeferredToolEntry) -> Cal
     let call = &target.request.occurrence.call;
     match &entry.feedback {
         DeferredFeedback::Approval(ApprovalDecision::Deny) => denied_reply(call, "approval_denied"),
+        DeferredFeedback::Approval(ApprovalDecision::DenyWithReason { reason }) => {
+            CallReply::Return(owlagent_core::ToolReturnPart {
+                call: call.clone(),
+                disposition: CallDisposition::Denied {
+                    reason: "approval_denied".into(),
+                },
+                content: vec![owlagent_core::Content::Text(reason.clone())],
+                annotations: owlagent_core::Annotations::new(),
+            })
+        }
         DeferredFeedback::Cancelled
             if matches!(target.request.kind, DeferredRequestKind::Approval(_)) =>
         {

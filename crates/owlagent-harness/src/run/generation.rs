@@ -393,6 +393,17 @@ impl RunDriver {
             usage: recovery.lock().totals(),
             expected: Some(&expected),
         };
+        if run.capture_settled_text_prefix && matches!(purpose, GenerationPurpose::Primary(_)) {
+            self.settled_text_prefix = if matches!(path, GenerationPath::ProviderContinuation(_)) {
+                None
+            } else {
+                super::SettledTextPrefix::capture(
+                    &prepared,
+                    run.identity.run_id.clone(),
+                    model.selector.clone(),
+                )
+            };
+        }
         let request = ModelStreamRequest {
             prepared,
             binding: binding.clone(),
@@ -1291,6 +1302,13 @@ mod tests {
             Conversation, EnvironmentContext, Memory, Other, RuntimeState, Skills, System,
             ToolCalls, Tools,
         };
+        let media = [
+            UnmeasuredMedia::Audio,
+            UnmeasuredMedia::Image,
+            UnmeasuredMedia::Video,
+            UnmeasuredMedia::Document,
+            UnmeasuredMedia::Other,
+        ];
         let mut groups = BTreeMap::new();
         for group in [
             System,
@@ -1319,7 +1337,9 @@ mod tests {
                             result_characters: tool_calls.then_some(u64::MAX),
                         },
                     )]),
-                    omitted_items: 0,
+                    visible_reasoning_characters: (group == Conversation).then_some(u64::MAX),
+                    unmeasured_media: media.into_iter().map(|kind| (kind, u64::MAX)).collect(),
+                    ..ContextGroupUsage::default()
                 },
             );
         }

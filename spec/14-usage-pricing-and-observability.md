@@ -343,9 +343,13 @@ compact projected JSON once. Assign each occurrence to one group by provenance:
 reports `characters` and may carry item details and an `omitted_items` count. The measurement
 reports a `total` item per measured group, counting repeated occurrences separately from distinct
 versions. Tool-call details also report measured call counts and character counts for structured
-arguments and results. `unmeasured_content` is a set of media kinds: `audio`, `image`, `video`,
-`document`, or `other`. Measurements describe projected characters rather than provider tokens;
-they expose no prompt text, paths or source version identifiers.
+arguments and results. File memory details distinguish automatically projected material from
+explicit file reads by logical mount. `visible_reasoning_characters`, when present, is the subset
+of conversation characters from visible reasoning text. Private reasoning and opaque replay
+artifacts are excluded. `unmeasured_media` counts projected occurrences by kind in each group;
+`unmeasured_content` identifies kinds across the request (`audio`, `image`, `video`, `document`,
+or `other`). These measurements do not estimate provider tokens or expose prompt text, paths,
+media locations, or source version identifiers.
 
 ## OpenTelemetry
 

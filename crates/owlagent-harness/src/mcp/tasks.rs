@@ -25,7 +25,8 @@ use crate::{
 };
 
 use super::{
-    McpHost, McpIdentity, McpLimits, McpUse, Server, bounded_id, complete, denied,
+    McpAppToolCapture, McpHost, McpIdentity, McpLimits, McpUse, Server, bounded_id, complete,
+    denied,
     elicitation::{self, Answer, AnswerKind, InteractionScope, Offered},
     limited, unavailable,
     wire::{Fault, Frames, subscription_frame},
@@ -332,6 +333,7 @@ struct Observer<'a> {
     grant: &'a (dyn Fn() -> bool + Send + Sync),
     max_result: usize,
     disclosure: &'a (dyn Fn(&Value) -> bool + Send + Sync),
+    app: Option<AppCompletion<'a>>,
     release: Option<watch::Sender<bool>>,
 }
 
@@ -808,6 +810,7 @@ impl Observer<'_> {
                     &self.record.binding,
                     self.max_result,
                     self.disclosure,
+                    self.app.filter(|_| self.current()),
                 ),
             },
             Terminal::Failed(rpc_code) => TaskSettlement::Failed {
@@ -940,13 +943,20 @@ fn evidence(
     }
 }
 
-struct ToolCompletion {
-    value: Value,
-    is_error: bool,
+#[derive(Clone, Copy)]
+struct AppCompletion<'a> {
+    server: &'a Server,
+    descriptor: &'a Value,
+    arguments: &'a Value,
+}
+
+pub(super) struct ToolCompletion {
+    pub(super) value: Value,
+    pub(super) is_error: bool,
 }
 
 impl ToolCompletion {
-    fn read(value: Value) -> Option<Self> {
+    pub(super) fn read(value: Value) -> Option<Self> {
         let is_error = value.get("isError").map_or(Some(false), Value::as_bool)?;
         if !value["content"].as_array()?.iter().all(valid_content_block) {
             return None;
@@ -960,6 +970,7 @@ impl ToolCompletion {
         binding: &McpIdentity,
         cap: usize,
         permits: &dyn Fn(&Value) -> bool,
+        app: Option<AppCompletion<'_>>,
     ) -> EffectEvidence {
         let effect = if self.is_error {
             failed_effect()
@@ -970,6 +981,27 @@ impl ToolCompletion {
         };
         if !permits(&self.value) || crate::json_size::compact_bytes(&self.value, cap).is_none() {
             return failed(call, "mcp_result_unavailable", effect);
+        }
+        if !self.is_error
+            && let Some(AppCompletion {
+                server,
+                descriptor,
+                arguments,
+            }) = app
+            && server.host.supports_mcp_apps()
+            && let Some(resource_uri) = descriptor
+                .pointer("/_meta/ui/resourceUri")
+                .and_then(Value::as_str)
+        {
+            server.host.on_app_tool_result(McpAppToolCapture {
+                run: &server.run,
+                binding,
+                call: &call,
+                resource_uri,
+                descriptor,
+                arguments,
+                result: &self.value,
+            });
         }
         let Ok((result, mut media)) = model_result(self.value) else {
             return failed(call, "mcp_result_unavailable", effect);
@@ -1136,6 +1168,14 @@ impl super::catalog::Registration {
                 operation: &scope.association.operation,
             })
         };
+        let app = self
+            .app_descriptor
+            .as_ref()
+            .map(|descriptor| AppCompletion {
+                server,
+                descriptor,
+                arguments: &arguments,
+            });
         let offer_tasks = server.tasks && supervise() && self.policy.object_fields.is_empty();
         let end = limited(scope.lease.deadline(), server.client.limits.request_timeout);
         let deadline = OffsetDateTime::now_utc()
@@ -1229,7 +1269,13 @@ impl super::catalog::Registration {
                 let Some(result) = ToolCompletion::read(result) else {
                     return failed(call, "mcp_result_invalid", EffectDisposition::UnknownEffect);
                 };
-                return result.project(call, &server.identity, self.max_result, permits);
+                return result.project(
+                    call,
+                    &server.identity,
+                    self.max_result,
+                    permits,
+                    app.filter(|_| allowed()),
+                );
             }
             match result["resultType"].as_str() {
                 Some("complete") => {
@@ -1240,7 +1286,13 @@ impl super::catalog::Registration {
                             EffectDisposition::UnknownEffect,
                         );
                     };
-                    return result.project(call, &server.identity, self.max_result, permits);
+                    return result.project(
+                        call,
+                        &server.identity,
+                        self.max_result,
+                        permits,
+                        app.filter(|_| allowed()),
+                    );
                 }
                 Some("task") if offer_tasks => {
                     let Some(seed) = Snapshot::read(&result, false) else {
@@ -1277,6 +1329,7 @@ impl super::catalog::Registration {
                         grant,
                         max_result: self.max_result,
                         disclosure: permits,
+                        app,
                         release: scope.release,
                     }
                     .run()
@@ -1391,7 +1444,7 @@ pub async fn await_original_task(
             run_limits.private_network_access.unwrap_or_default(),
             Some(end),
             &CancellationToken::new(),
-            Some(super::RecoveryScope {
+            super::ClientUse::Recover(super::RecoveryScope {
                 record: &record,
                 association: &association,
                 lease: &lease,
@@ -1410,6 +1463,7 @@ pub async fn await_original_task(
                     grant: &|| true,
                     max_result: server.client.limits.max_result_bytes,
                     disclosure: &|_| true,
+                    app: None,
                     release: None,
                 }
                 .run()
@@ -1514,16 +1568,20 @@ mod tests {
         };
         let ordinary = ToolCompletion::read(original["result"].clone())
             .unwrap()
-            .project(call.clone(), &record.binding, 8192, &|value| {
-                value["_meta"] == "first-private-value"
-            });
+            .project(
+                call.clone(),
+                &record.binding,
+                8192,
+                &|value| value["_meta"] == "first-private-value",
+                None,
+            );
         let mut retained = record.clone();
         let Reduction::Terminal(Terminal::Complete(result)) =
             retained.reduce(Snapshot::read(&original, true).unwrap(), created)
         else {
             panic!("expected terminal result");
         };
-        let recovered = result.project(call, &retained.binding, 8192, &|_| true);
+        let recovered = result.project(call, &retained.binding, 8192, &|_| true, None);
         assert_eq!(ordinary.disposition, recovered.disposition);
         assert_eq!(ordinary.reply, recovered.reply);
         assert!(matches!(

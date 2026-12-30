@@ -130,6 +130,46 @@ pub fn connect(
 ) -> std::result::Result<Subscription, OAuthError> {
     Subscription::bind(client, scope, Store::Atomic(store), "copilot", None)
 }
+/// Bind a read-only external Copilot grant, without owning its rotation.
+///
+/// # Errors
+/// Rejects an incompatible account scope.
+pub fn connect_access_only(
+    client: OAuthClient,
+    scope: super::CredentialScope,
+    source: Arc<dyn super::AccessGrantSource>,
+) -> std::result::Result<Subscription, OAuthError> {
+    Subscription::bind_copilot_access_only(client, scope, source)
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct CopilotQuota {
+    pub quota_id: Option<String>,
+    pub entitlement: Option<f64>,
+    pub remaining: Option<f64>,
+    pub unlimited: Option<bool>,
+    pub overage_count: Option<f64>,
+    pub overage_permitted: Option<bool>,
+    pub percent_remaining: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct CopilotUsage {
+    pub copilot_plan: Option<String>,
+    pub quota_reset_date: Option<String>,
+    pub quota_snapshots: Option<std::collections::BTreeMap<String, CopilotQuota>>,
+}
+
+/// Read quota buckets from the fixed GitHub Copilot account endpoint.
+///
+/// # Errors
+/// Rejects other account scopes, denied responses, and invalid or oversized evidence.
+pub async fn query_usage(
+    account: &Subscription,
+) -> std::result::Result<CopilotUsage, crate::ConnectionError> {
+    account.quota(subscription::QuotaEndpoint::Copilot).await
+}
+
 /// # Errors
 /// Fails if the selected account cannot read the first catalog page.
 pub async fn discover_copilot_models(

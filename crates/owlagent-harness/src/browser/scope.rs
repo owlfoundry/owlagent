@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -1076,6 +1076,16 @@ fn clear_frame(state: &mut PageState, id: &str) {
     }
 }
 
+/// Process-local observation for the Host; target IDs alone grant no authority.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrowserScopeSnapshot {
+    pub selected_target_id: Option<String>,
+    pub owned_target_ids: BTreeSet<String>,
+    pub access: TabAccess,
+}
+
+pub(super) type Selection = Mutex<Option<Arc<Page>>>;
+
 /// A Host lifetime. Dropping a Run's catalog only drops its borrow of this scope.
 pub struct BrowserScope {
     pub(super) runtime: Arc<BrowserRuntime>,
@@ -1083,6 +1093,7 @@ pub struct BrowserScope {
     pub(super) id: Uuid,
     claims: Vec<String>,
     claimed: AtomicBool,
+    selection: Mutex<Weak<Selection>>,
     delegated: Option<(Arc<Self>, BTreeSet<String>)>,
     pub(super) closed: CancellationToken,
     closing: tokio::sync::Mutex<()>,
@@ -1122,12 +1133,53 @@ impl BrowserScope {
             claimed: AtomicBool::new(existing_targets.is_empty() || access == TabAccess::Global),
             claims: existing_targets,
             delegated: None,
+            selection: Mutex::default(),
             id: Uuid::new_v4(),
             activity: ScopeActivity::new(closed.clone(), None),
             closed,
             closing: tokio::sync::Mutex::new(()),
             uploads: Arc::default(),
         })
+    }
+
+    /// The selection is the most recently selected target in a live Run binding.
+    /// Borrowed and delegated targets do not appear in the owned set.
+    ///
+    /// # Panics
+    /// Panics if the internal browser state locks are poisoned.
+    #[must_use]
+    pub fn snapshot(&self) -> BrowserScopeSnapshot {
+        let selection = self
+            .selection
+            .lock()
+            .expect("browser scope selection lock")
+            .upgrade();
+        let selected =
+            selection.and_then(|selection| selection.lock().expect("selection lock").clone());
+        let selected_target_id = selected
+            .filter(|page| self.visible(page))
+            .map(|page| page.id.to_string());
+        let owned_target_ids = self
+            .runtime
+            .pages
+            .lock()
+            .expect("browser pages lock")
+            .targets
+            .values()
+            .filter_map(|page| {
+                let state = page.state.lock().expect("browser page lock");
+                (!state.dead && state.cleanup_owner == Some(self.id)).then(|| page.id.to_string())
+            })
+            .collect();
+        BrowserScopeSnapshot {
+            selected_target_id,
+            owned_target_ids,
+            access: self.access,
+        }
+    }
+
+    pub(super) fn observe_selection(&self, selection: &Arc<Selection>) {
+        *self.selection.lock().expect("browser scope selection lock") = Arc::downgrade(selection);
     }
 
     /// Borrow only the specified parent-visible targets under a new reference
@@ -1142,6 +1194,7 @@ impl BrowserScope {
             claims: Vec::new(),
             claimed: AtomicBool::new(true),
             delegated: Some((self.clone(), targets)),
+            selection: Mutex::default(),
             activity: ScopeActivity::new(closed.clone(), Some(self.activity.clone())),
             closed,
             closing: tokio::sync::Mutex::new(()),

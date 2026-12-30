@@ -19,8 +19,8 @@ pub use catalog::{
 };
 #[cfg(all(feature = "browser", feature = "envd"))]
 pub use envd::EnvdBrowserSource;
-pub use human_control::{ControlState, HandbackNotice, HumanControlPolicy};
-pub use scope::{BrowserScope, TabAccess};
+pub use human_control::{ControlState, HandbackNotice, HandbackRegistration, HumanControlPolicy};
+pub use scope::{BrowserScope, BrowserScopeSnapshot, TabAccess};
 pub use tools::BrowserTool;
 pub(crate) use tools::{
     Approve, BeginEffect, BrowserObservation, BrowserOutput, BrowserRun, BrowserWait, CallPolicy,

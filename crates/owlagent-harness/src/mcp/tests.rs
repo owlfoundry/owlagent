@@ -735,7 +735,7 @@ async fn mcp_codeact_requires_explicit_inline_policy_and_no_release() {
                 PrivateNetworkAccess::AllowLocal,
                 None,
                 &cancel,
-                None,
+                super::ClientUse::Model,
             )
             .await
             .unwrap(),
@@ -796,7 +796,7 @@ async fn original_task_recovers_after_owner_loss_without_replaying_call_or_uncer
             PrivateNetworkAccess::AllowLocal,
             None,
             &CancellationToken::new(),
-            None,
+            super::ClientUse::Model,
         )
         .await
         .unwrap(),

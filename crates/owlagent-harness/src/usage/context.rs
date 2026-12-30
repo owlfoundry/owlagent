@@ -68,30 +68,50 @@ pub(crate) fn measure(
             }
         }
     }
-    let structured = projection
-        .structured
-        .iter()
-        .map(|(group, text, version)| ContextOccurrence {
-            group: *group,
-            version: *version,
-            text: ContextTextKind::Text(text),
-        });
-    let mut report = ContextBreakdown::measure(
-        projection.borrowed.into_iter().chain(structured),
-        calls.len(),
-        projection.media,
-    )
-    .ok()?;
-    if projection.text_result_chars != 0 {
-        let total = report
-            .groups
-            .get_mut(&ContextGroup::ToolCalls)?
-            .items
-            .get_mut("total")?;
-        *total.result_characters.get_or_insert(0) += projection.text_result_chars;
+    projection.finish(calls.len())
+}
+
+impl Occurrences<'_> {
+    fn finish(self, calls: usize) -> Option<ContextBreakdown> {
+        let structured = self
+            .structured
+            .iter()
+            .map(|(group, text, version)| ContextOccurrence {
+                group: *group,
+                version: *version,
+                text: ContextTextKind::Text(text),
+            });
+        let mut report = ContextBreakdown::measure(
+            self.borrowed.into_iter().chain(structured),
+            calls,
+            self.media.keys().map(|(_, kind)| *kind),
+        )
+        .ok()?;
+        for ((group, kind), count) in self.media {
+            report
+                .groups
+                .entry(group)
+                .or_default()
+                .unmeasured_media
+                .insert(kind, count);
+        }
+        if let Some(characters) = self.visible_reasoning_characters {
+            report
+                .groups
+                .get_mut(&ContextGroup::Conversation)?
+                .visible_reasoning_characters = Some(characters);
+        }
+        if self.text_result_chars != 0 {
+            let total = report
+                .groups
+                .get_mut(&ContextGroup::ToolCalls)?
+                .items
+                .get_mut("total")?;
+            *total.result_characters.get_or_insert(0) += self.text_result_chars;
+        }
+        self.details.attach(&mut report)?;
+        Some(report)
     }
-    projection.details.attach(&mut report)?;
-    Some(report)
 }
 
 struct CallDetail {
@@ -103,7 +123,8 @@ struct CallDetail {
 struct Occurrences<'a> {
     borrowed: Vec<ContextOccurrence<'a>>,
     structured: Vec<(ContextGroup, String, Option<&'a str>)>,
-    media: Vec<UnmeasuredMedia>,
+    media: BTreeMap<(ContextGroup, UnmeasuredMedia), u64>,
+    visible_reasoning_characters: Option<u64>,
     details: Details,
     text_result_chars: u64,
 }
@@ -136,8 +157,10 @@ impl<'a> Occurrences<'a> {
                     version: None,
                     text: ContextTextKind::Text(text),
                 });
+                let length = chars(text);
+                *self.visible_reasoning_characters.get_or_insert(0) += length;
                 self.details
-                    .add(ContextGroup::Conversation, "reasoning", chars(text));
+                    .add(ContextGroup::Conversation, "reasoning", length);
             }
             _ => (),
         }
@@ -239,10 +262,10 @@ impl<'a> Occurrences<'a> {
             inner = Some(payload);
         }
         let memory = match tool {
-            "memory_file_view"
-            | "memory_file_grep"
-            | "memory_record_search"
-            | "memory_record_list" => inner
+            "memory_file_view" | "memory_file_grep" => inner
+                .and_then(|value| value["mount"].as_str())
+                .map(|mount| format!("file:mount:{mount}")),
+            "memory_record_search" | "memory_record_list" => inner
                 .and_then(|value| value["mount"].as_str())
                 .map(str::to_owned),
             _ => None,
@@ -305,13 +328,14 @@ impl<'a> Occurrences<'a> {
                     continue;
                 }
                 media => {
-                    self.media.push(match media {
+                    let kind = match media {
                         Content::Audio { .. } => UnmeasuredMedia::Audio,
                         Content::Image { .. } => UnmeasuredMedia::Image,
                         Content::Video { .. } => UnmeasuredMedia::Video,
                         Content::Document { .. } => UnmeasuredMedia::Document,
                         _ => UnmeasuredMedia::Other,
-                    });
+                    };
+                    *self.media.entry((group, kind)).or_default() += 1;
                     continue;
                 }
             };
@@ -345,7 +369,14 @@ fn source_label(group: ContextGroup, key: &str) -> Option<String> {
     if group == ContextGroup::Skills {
         return value["source"].as_str().map(str::to_owned);
     }
-    value.as_array()?.first()?.as_str().map(str::to_owned)
+    let owner = value.as_array()?.first()?.as_str()?;
+    Some(
+        if group == ContextGroup::Memory && owner == crate::capability::memory::FILE_OWNER {
+            "file:automatic".into()
+        } else {
+            owner.to_owned()
+        },
+    )
 }
 
 #[derive(Default)]
@@ -456,7 +487,7 @@ mod tests {
         );
         assert_eq!(calls.result_characters, Some(6));
         assert_eq!(
-            projection.details.0[&ContextGroup::Memory]["notes"].characters,
+            projection.details.0[&ContextGroup::Memory]["file:mount:notes"].characters,
             6
         );
         assert!(matches!(
@@ -467,6 +498,43 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn projected_reasoning_and_media_counts_do_not_expose_payloads() {
+        use owlagent_core::{MediaSource, ReasoningTextKind};
+        let mut projection = Occurrences::default();
+        let text = ResponsePart::Reasoning {
+            kind: ReasoningTextKind::Summary,
+            text: "🦉!".into(),
+            provenance: "fixture".into(),
+            annotations: BTreeMap::new(),
+        };
+        let media = Content::Image {
+            source: MediaSource::Url("https://fixture.test/private/image".into()),
+            media_type: "image/png".into(),
+            detail: None,
+        };
+        let images = [media.clone(), media];
+        projection
+            .response_part(&text, false, &mut BTreeMap::new())
+            .unwrap();
+        projection
+            .add(&images, ContextGroup::Memory, None, None)
+            .unwrap();
+        let report = projection.finish(0).unwrap();
+        assert_eq!(report.counted_input_characters, 2);
+        assert_eq!(
+            report.groups[&ContextGroup::Conversation].visible_reasoning_characters,
+            Some(2)
+        );
+        assert_eq!(report.groups[&ContextGroup::Memory].characters, 0);
+        assert_eq!(
+            report.groups[&ContextGroup::Memory].unmeasured_media[&UnmeasuredMedia::Image],
+            2
+        );
+        assert!(report.unmeasured_content.contains(&UnmeasuredMedia::Image));
+        assert!(!serde_json::to_string(&report).unwrap().contains("private"));
     }
 
     #[test]

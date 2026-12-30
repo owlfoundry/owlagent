@@ -348,26 +348,7 @@ fn scope_headers(
     owner: Arc<RotationOwner>,
     grant: &CredentialSet,
 ) -> Result<ScopedHeaders, SafeFailure> {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {}", grant.access_token()))
-            .map_err(|_| OAuthError::Incompatible)?,
-    );
-    if owner.is_subscription() {
-        match owner.scope().provider_family.as_str() {
-            "codex" => {
-                headers.insert(
-                    "chatgpt-account-id",
-                    HeaderValue::from_str(&owner.scope().account)
-                        .map_err(|_| OAuthError::Incompatible)?,
-                );
-                headers.insert("originator", HeaderValue::from_static("pydantic-ai"));
-            }
-            "copilot" => headers.extend(copilot::headers()),
-            _ => (),
-        }
-    }
+    let headers = grant_headers(&owner, grant)?;
     let mut scoped = ScopedHeaders::from_header_map(
         target,
         headers,
@@ -380,6 +361,27 @@ fn scope_headers(
         generation: grant.generation,
     });
     Ok(scoped)
+}
+
+fn grant_headers(owner: &RotationOwner, grant: &CredentialSet) -> Result<HeaderMap, OAuthError> {
+    let mut headers = HeaderMap::new();
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", grant.access_token()))
+        .map_err(|_| OAuthError::Incompatible)?;
+    bearer.set_sensitive(true);
+    headers.insert(AUTHORIZATION, bearer);
+    match owner.scope().provider_family.as_str() {
+        "codex" if owner.is_subscription() => {
+            headers.insert(
+                "chatgpt-account-id",
+                HeaderValue::from_str(&owner.scope().account)
+                    .map_err(|_| OAuthError::Incompatible)?,
+            );
+            headers.insert("originator", HeaderValue::from_static("pydantic-ai"));
+        }
+        "copilot" => headers.extend(copilot::headers()),
+        _ => (),
+    }
+    Ok(headers)
 }
 
 /// Adapter-only evidence: this exact authorization was actually presented on the wire.

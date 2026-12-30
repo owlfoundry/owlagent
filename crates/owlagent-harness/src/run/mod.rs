@@ -23,6 +23,7 @@ mod media;
 mod memory;
 mod output;
 mod pipeline;
+mod prediction;
 pub(crate) mod projection;
 #[cfg(feature = "realtime")]
 pub(crate) mod realtime;
@@ -35,7 +36,7 @@ pub use boundary::CheckpointBinding;
 #[cfg(feature = "realtime")]
 pub use builder::LiveRunBuilder;
 pub use builder::{BoundInvocation, RunBuilder};
-pub use compaction::{CompactionBinding, CompactionOperator, CompactionTarget};
+pub use compaction::{CompactionBinding, CompactionOperator, CompactionTarget, ManualCompaction};
 pub use context_recovery::ContextRecoveryOptions;
 pub use embedded::EmbeddedHost;
 pub use event::{
@@ -44,6 +45,7 @@ pub use event::{
     PublicReply, PublicResultPart, RunEvent, RunInput, RunObservation, RunResult, RunResultEvent,
     RunResultView,
 };
+pub use prediction::{SettledTextPrefix, TextReplayBindings, TextReplayResult};
 pub use projection::{
     CaptureRequestContext, ContextBlock, ContextBudget, ContextContribution, ContextRetention,
     EstimateRequestTokens, InstructionBlock, InstructionPlacement, RequestContext,

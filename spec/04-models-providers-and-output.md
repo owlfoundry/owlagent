@@ -81,9 +81,15 @@ no inferred capabilities or prices and never constrain model selection.
 
 Apply `ModelSettingsPatch` from the Agent, active capabilities in composition order and then
 `RunOverrides`. Host limits and profile support bound the result. This includes reasoning,
-thinking, parallel tool use, tool choice, maximum output tokens and `service_tier`. The model
-adapter validates the requested service tier for Codex; other turn-based routes reject it as
-`unsupported_service_tier`.
+thinking, parallel tool use, tool choice, maximum output tokens and `service_tier`. A profile
+with explicit support can lower `ReasoningMode::Standard` or `Pro` to `reasoning.mode` on direct
+OpenAI Responses. Codex never sends this field. Unsupported modes and reasoning efforts fail
+before dispatch; disabling reasoning never means requesting minimal reasoning.
+
+Codex retains header-aware tier routing. Direct OpenAI Responses, Chat Completions and Gemini
+GenerateContent lower tiers from their own allowlists. Anthropic Messages lowers `standard` or
+`fast` to `speed`. `ultrafast` is accepted only on direct OpenAI Responses. Other routes reject
+an explicit `service_tier` before dispatch.
 
 Function declarations carry strictness and deferred loading. A deferred function needs an active
 `deferral` setting supported by the serving profile. A native tool also requires a Host grant for
@@ -431,6 +437,14 @@ Production uses isolated HTTPS channels for login, key verification, refresh and
   requires a new authorization. Stateless Interactions replay signed thoughts and call IDs,
   and complete on `interaction.completed`. Only a classified one-minute burst refusal before
   streaming can reuse admission once, after 15–60 seconds within the original deadline.
+
+Codex and Copilot expose fixed-target quota queries. Each query uses the selected account's
+credential owner, provider headers and bounded typed response parsing. No query exposes the token
+or allows callers to choose a destination. An access-only Copilot binding reloads a Host-supplied
+external grant and never refreshes it. The Host can choose the subscription model's prompt-cache
+policy without changing login, refresh, inference endpoints or session routing. The explicit
+`Auto` policy derives a request-body key on supported Responses subscriptions. Routes without
+known cache-key support omit it, and an unset policy leaves existing behavior unchanged.
 
 ### Atomic rotation
 

@@ -148,6 +148,89 @@ async fn delete(store: &InMemoryFileStore, path: &str, version: String) {
     assert!(matches!(result, FileMutationOutcome::Applied { .. }));
 }
 
+#[tokio::test]
+async fn detached_session_keeps_delivery_and_version_guards() {
+    use owlagent_core::{HistoryScope, LineageId, ThreadId};
+    use owlagent_harness::capability::file_memory::FileMemorySession;
+
+    let store = Arc::new(InMemoryFileStore::default());
+    let original = write(&store, "a.md", ExpectedFile::Absent, "first").await;
+    let scope = HistoryScope {
+        thread_id: ThreadId::new("peer"),
+        lineage_id: LineageId::new("peer"),
+    };
+    let mut files = FileMemorySession::new(
+        &scope,
+        FileMemoryMounts(vec![FileMemoryMount {
+            name: "notes".into(),
+            cursor_key: "scope".into(),
+            access: MemoryAccess::ReadWrite,
+            always_load: vec!["a.md".into()],
+            store: store.clone(),
+        }]),
+        None,
+    )
+    .unwrap();
+    assert!(
+        files
+            .declarations()
+            .iter()
+            .any(|tool| tool.name == "memory_file_append")
+    );
+    let projection = files.project_context().await;
+    assert!(
+        projection
+            .blocks()
+            .any(|(_, _, text)| text.contains("first"))
+    );
+    drop(projection);
+    let projection = files.project_context().await;
+    let delivered: BTreeSet<_> = projection.blocks().map(|(index, _, _)| index).collect();
+    assert!(!delivered.is_empty());
+    let reports = projection.confirm_delivery(&delivered);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].mount, "notes");
+    assert!(files.project_context().await.blocks().next().is_none());
+
+    let view = json!({"mount":"notes","path":"a.md"});
+    files
+        .call("memory_file_view", view)
+        .await
+        .unwrap()
+        .confirm_delivery();
+    let projection = files.project_context().await;
+    let delivered = projection.blocks().map(|(index, _, _)| index).collect();
+    let _ = projection.confirm_delivery(&delivered);
+    write(
+        &store,
+        "a.md",
+        ExpectedFile::Version(original),
+        "concurrent",
+    )
+    .await;
+    let append = files
+        .call(
+            "memory_file_append",
+            json!({"mount":"notes","path":"a.md","text":"must not overwrite"}),
+        )
+        .await;
+    assert!(
+        append
+            .as_ref()
+            .map_or(true, |reply| reply.error().is_some())
+    );
+    drop(append);
+    assert!(
+        files
+            .call(
+                "memory_file_view",
+                json!({"mount":"notes","path":"../a.md"})
+            )
+            .await
+            .is_err()
+    );
+}
+
 fn trim_memory() -> RequestContext {
     RequestContext {
         capture: Some(Arc::new(|_, _| {

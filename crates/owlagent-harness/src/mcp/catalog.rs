@@ -64,6 +64,7 @@ pub(crate) struct Registration {
     validator: SchemaValidator,
     pub(crate) risk: Option<Risk>,
     pub(super) max_result: usize,
+    pub(super) app_descriptor: Option<Value>,
 }
 
 impl Registration {
@@ -164,14 +165,7 @@ impl BoundedPrefixToolset<'_> {
                 if !names.insert(name.to_owned()) {
                     return Err(denied());
                 }
-                if let Some(visibility) = entry.pointer("/_meta/ui/visibility")
-                    && !visibility.as_array().is_some_and(|values| {
-                        values
-                            .iter()
-                            .all(|v| matches!(v.as_str(), Some("model" | "app")))
-                            && values.iter().any(|v| v == "model")
-                    })
-                {
+                if !visible_to(entry, "model") {
                     continue;
                 }
                 let schema = &entry["inputSchema"];
@@ -266,6 +260,12 @@ impl BoundedPrefixToolset<'_> {
                     validator,
                     risk,
                     max_result: declaration.max_result_bytes,
+                    app_descriptor: (server.host.supports_mcp_apps()
+                        && entry
+                            .pointer("/_meta/ui/resourceUri")
+                            .and_then(Value::as_str)
+                            .is_some_and(super::app::resource_uri))
+                    .then(|| entry.clone()),
                 });
                 tools = tools.tool(crate::tools::Tool::adapted(
                     declaration,
@@ -290,6 +290,19 @@ impl BoundedPrefixToolset<'_> {
         }
         Err(denied())
     }
+}
+
+pub(super) fn visible_to(entry: &Value, audience: &str) -> bool {
+    entry
+        .pointer("/_meta/ui/visibility")
+        .is_none_or(|visibility| {
+            visibility.as_array().is_some_and(|values| {
+                values
+                    .iter()
+                    .all(|v| matches!(v.as_str(), Some("model" | "app")))
+                    && values.iter().any(|v| v == audience)
+            })
+        })
 }
 
 fn hints(
