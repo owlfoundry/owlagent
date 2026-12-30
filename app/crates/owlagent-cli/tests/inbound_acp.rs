@@ -674,7 +674,13 @@ async fn existing_daemons_propagate_recursive_ancestry() {
 #[tokio::test]
 async fn workspace_input_and_saved_session_status() {
     let directory = tempfile::tempdir().unwrap();
-    let daemon = Daemon::start(directory.path(), json!({"pricing":{"auto_refresh":false}})).await;
+    let project_root = directory.path().canonicalize().unwrap();
+    let daemon = Daemon::start(
+        directory.path(),
+        json!({"pricing":{"auto_refresh":false},
+        "projects":{"fixture":{"roots":[project_root]}}}),
+    )
+    .await;
     let mut acp = StdioAcp::spawn(directory.path(), &[]);
     acp.initialize().await;
     for (id, params) in [
@@ -707,6 +713,10 @@ async fn workspace_input_and_saved_session_status() {
             .is_empty()
     );
     let id = acp.new_session(directory.path(), json!([])).await;
+    let thread = daemon.client.thread(&id).await.unwrap();
+    assert_eq!(thread.project_id.as_deref(), Some("fixture"));
+    let root = &thread.config.workspace_roots[0];
+    assert!(!root.starts_with(r"\\?\"));
     acp.request(24, "session/prompt", json!({"sessionId":id,"prompt":[{"type":"image","mimeType":"image/png","data":"invalid!"}]})).await;
     assert_eq!(
         acp.until(|frame| frame["id"] == 24).await["error"]["code"],
@@ -730,10 +740,12 @@ async fn workspace_input_and_saved_session_status() {
     acp.request(
         28,
         "session/list",
-        json!({"archived":"only","cwd":directory.path()}),
+        json!({"archived":"only","cwd":project_root}),
     )
     .await;
-    assert_eq!(acp.result(28).await["sessions"][0]["sessionId"], id);
+    let listed = acp.result(28).await;
+    assert_eq!(listed["sessions"][0]["sessionId"], id);
+    assert_eq!(listed["sessions"][0]["cwd"], root.as_str());
     acp.request(29, "session/delete", json!({"sessionId":id}))
         .await;
     acp.result(29).await;

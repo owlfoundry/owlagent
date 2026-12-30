@@ -113,14 +113,13 @@ async fn resolve(
     Json(r): Json<ResolveCwd>,
 ) -> ApiResult<Json<Option<Project>>> {
     let cwd = FsPath::new(&r.cwd);
-    let canonical = cwd.canonicalize().ok();
+    let canonical = crate::acp_scope::canonical_workspace_path(cwd).ok();
     let config = app.config.borrow();
     let mut matches = config.projects.iter().filter(|p| {
         p.roots.first().is_some_and(|root| {
             FsPath::new(root) == cwd
                 || canonical.as_ref().is_some_and(|cwd| {
-                    FsPath::new(root)
-                        .canonicalize()
+                    crate::acp_scope::canonical_workspace_path(FsPath::new(root))
                         .as_ref()
                         .is_ok_and(|root| root == cwd)
                 })

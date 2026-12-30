@@ -3,7 +3,11 @@ use crate::http::{fail, require};
 use anyhow::{Context, Result, ensure};
 use axum::http::StatusCode as Code;
 use owlagent::harness::subagents::acp::Limits;
-use std::{collections::HashSet, path::Path};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 pub const CHAIN: &str = "OWLAGENT_ACP_CHAIN";
 const MAX_DEPTH: usize = 16;
@@ -103,6 +107,36 @@ pub fn saved_roots<'a>(
         .map_or(&[], |project| project.roots.as_slice())
 }
 
+/// Turn canonical Windows drive and UNC paths into ordinary native paths for
+/// ACP peers and the SDK. Leave other Windows namespaces and POSIX paths alone.
+#[must_use]
+pub fn strip_windows_verbatim(path: &str) -> Cow<'_, str> {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return Cow::Borrowed(path);
+    };
+    if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+        Cow::Borrowed(rest)
+    } else if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        Cow::Owned(format!(r"\\{unc}"))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+pub(crate) fn workspace_path(path: PathBuf) -> PathBuf {
+    if let Some(raw) = path.to_str() {
+        let normalized = strip_windows_verbatim(raw);
+        if normalized != raw {
+            return PathBuf::from(normalized.as_ref());
+        }
+    }
+    path
+}
+
+pub(crate) fn canonical_workspace_path(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize().map(workspace_path)
+}
+
 pub(crate) fn workspace(roots: Vec<String>) -> Result<Vec<String>> {
     require((1..=65).contains(&roots.len()), Code::UNPROCESSABLE_ENTITY)?;
     let mut seen = HashSet::new();
@@ -113,9 +147,8 @@ pub(crate) fn workspace(roots: Vec<String>) -> Result<Vec<String>> {
             path.is_absolute() && path.is_dir(),
             Code::UNPROCESSABLE_ENTITY,
         )?;
-        let canonical = path
-            .canonicalize()
-            .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
+        let canonical =
+            canonical_workspace_path(path).map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
         if seen.insert(canonical.clone()) {
             paths.push(
                 canonical
@@ -253,6 +286,46 @@ impl PeerScope {
             }
         }
         Ok(())
+    }
+}
+
+#[test]
+fn windows_verbatim_drive_and_unc_paths_use_standard_spelling() {
+    for (input, expected) in [
+        (r"\\?\C:\repo", r"C:\repo"),
+        (r"\\?\UNC\host\share\dir", r"\\host\share\dir"),
+        ("/work/repo", "/work/repo"),
+        (r"C:\repo", r"C:\repo"),
+        (r"\\?\Volume{fixture}\repo", r"\\?\Volume{fixture}\repo"),
+        (r"\\?\C:relative", r"\\?\C:relative"),
+    ] {
+        assert_eq!(strip_windows_verbatim(input), expected);
+    }
+}
+
+#[test]
+fn canonical_workspace_can_be_bound_by_direct_local() {
+    use owlagent::LocalEnvironmentSource;
+
+    let directory = tempfile::tempdir().unwrap();
+    let raw = directory.path().canonicalize().unwrap();
+    let raw = raw.to_str().unwrap();
+    let roots = workspace(vec![
+        directory.path().to_str().unwrap().to_owned(),
+        raw.to_owned(),
+    ])
+    .unwrap();
+    let [root] = roots.as_slice() else {
+        panic!("aliases must deduplicate to one root")
+    };
+    assert_eq!(root, strip_windows_verbatim(raw).as_ref());
+    assert!(LocalEnvironmentSource::new(root, root, None).is_ok());
+
+    #[cfg(windows)]
+    for verbatim in [r"\\?\C:\repo", r"\\?\UNC\host\share\dir"] {
+        assert!(LocalEnvironmentSource::new(verbatim, verbatim, None).is_err());
+        let normal = strip_windows_verbatim(verbatim);
+        assert!(LocalEnvironmentSource::new(&normal, &normal, None).is_ok());
     }
 }
 

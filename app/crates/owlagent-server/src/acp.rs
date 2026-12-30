@@ -51,7 +51,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    acp_scope::{PeerScope, peer_limits, steering_outcome},
+    acp_scope::{PeerScope, peer_limits, steering_outcome, strip_windows_verbatim, workspace_path},
     acp_side_fork::{Candidate, ForkSetup},
 };
 
@@ -239,8 +239,15 @@ impl Plan {
             cwd,
             executable,
             arguments,
-            scope,
+            mut scope,
         } = launch;
+        // Keep the association key for saved sessions; normalize the paths used by the peer.
+        for dir in &mut scope.directories {
+            let path = strip_windows_verbatim(dir);
+            if path != dir.as_str() {
+                *dir = path.into_owned();
+            }
+        }
         let mut environment = clean_environment();
         environment.insert(
             crate::acp_scope::CHAIN.into(),
@@ -267,7 +274,7 @@ impl Plan {
                 .generation
                 .clone()
                 .context("missing configuration generation")?,
-            cwd,
+            cwd: workspace_path(cwd),
             executable,
             arguments,
             environment,

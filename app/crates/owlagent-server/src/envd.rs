@@ -83,6 +83,8 @@ impl LocalEnvdManager {
         let mut mounts = vec![];
         let mut direct = self.direct.lock().unwrap();
         for (index, root) in roots.iter().enumerate() {
+            let root = crate::acp_scope::strip_windows_verbatim(root);
+            let root = root.as_ref();
             let key = format!("{profile}:{root}");
             let source = if let Some(cached) = direct.get(&key) {
                 cached.clone()

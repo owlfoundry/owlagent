@@ -4,7 +4,7 @@ use owlagent_protocol::{
     AcpOptionValue, AcpSessionSetup, AgentRuntime, ConfigPatch, CreateThread, MetadataPatch,
     ModelAuthStatus, Selectors, SessionWorkspace, Thread, ThreadRole,
 };
-use owlagent_server::acp_scope::saved_roots;
+use owlagent_server::acp_scope::{saved_roots, strip_windows_verbatim};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -225,7 +225,13 @@ fn modes(goal: bool) -> Value {
 }
 
 fn info(thread: &Thread, roots: &[String]) -> Value {
-    json!({"sessionId":thread.thread_id, "cwd":roots.first(), "additionalDirectories":roots.get(1..).unwrap_or_default(),
+    let cwd = roots.first().map(|root| strip_windows_verbatim(root));
+    let extra: Vec<_> = roots
+        .iter()
+        .skip(1)
+        .map(|root| strip_windows_verbatim(root))
+        .collect();
+    json!({"sessionId":thread.thread_id, "cwd":cwd, "additionalDirectories":extra,
         "title":thread.title, "updatedAt":thread.touched_at, "archived":thread.archived})
 }
 
@@ -631,7 +637,11 @@ impl Service {
                     .map_or_else(|| saved_roots(&thread, &projects), |s| s.roots.as_slice());
                 cursor = Some(thread.thread_id.clone());
                 if eligible(&thread, &projects)
-                    && cwd.as_ref().is_none_or(|cwd| roots.first() == Some(cwd))
+                    && cwd.as_ref().is_none_or(|cwd| {
+                        roots
+                            .first()
+                            .is_some_and(|root| strip_windows_verbatim(root) == cwd.as_str())
+                    })
                     && !active.iter().any(|r| r.thread_id == thread.thread_id)
                 {
                     sessions.push(info(&thread, roots));
