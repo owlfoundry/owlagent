@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use owlagent_client::{Client, RealtimeSession};
 use owlagent_protocol::{
     AcpOptionValue, AcpOptionsUpdate, Approval, ConfigPatch, CreateThread, Frame, McpTrust,
-    McpTrustRequest, SideEvent,
+    McpTrustRequest, SideEvent, SteeringOutcome, SteeringReceipt,
 };
 use picker::{Entry, Kind};
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Position};
@@ -442,7 +442,8 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
                 client
                     .steer(&run, &turn::steer(text.clone()))
                     .await
-                    .map(|_| None)
+                    .and_then(|receipt| accept_steering(&receipt))
+                    .map(|()| None)
             } else {
                 client
                     .admit(&id, &turn::prompt(text.clone()))
@@ -576,4 +577,16 @@ async fn configure(
             },
         )
         .await
+}
+
+fn accept_steering(receipt: &SteeringReceipt) -> Result<()> {
+    match receipt.outcome() {
+        SteeringOutcome::Accepted => Ok(()),
+        SteeringOutcome::Rejected => {
+            anyhow::bail!("Peer rejected steering; send the text in a new prompt")
+        }
+        SteeringOutcome::Uncertain => {
+            anyhow::bail!("Steering delivery is unconfirmed; do not retry automatically")
+        }
+    }
 }

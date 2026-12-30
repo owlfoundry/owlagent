@@ -984,8 +984,10 @@ async fn restart_repoints_async_execution_to_the_recovered_approval_segment() {
     tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at)
         SELECT 'earlier-child-run',thread_id,instance_id,0,composition_digest,'completed',started_at,started_at FROM runs WHERE run_id=?",
         [run]).unwrap();
+    tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at)
+        VALUES('parent-run',?,'fixture',1,'fixture','completed','0','0')", [parent]).unwrap();
     tx.execute("INSERT INTO subagent_executions(execution_id,parent_thread_id,parent_lineage_id,parent_run_id,call_key_json,operation,
-        operands_json,generation,limits_json,child_thread_id,admitted_run_id,child_run_id,agent_id,created_at)
+        operands_digest,generation,limits_json,child_thread_id,admitted_run_id,child_run_id,agent_id,created_at)
         SELECT 'execution',thread_id,lineage_id,'parent-run','{}','delegate','{}','fixture','{}',?,'earlier-child-run','earlier-child-run','default',created_at
         FROM threads WHERE thread_id=?", [child, parent]).unwrap();
     tx.execute("UPDATE runs SET parent_execution_id='execution',status='running',ended_at=NULL,pending_approvals_json=NULL WHERE run_id=?", [run]).unwrap();
@@ -1215,5 +1217,141 @@ async fn deleting_a_native_thread_closes_and_removes_its_object_catalog() {
         )
         .unwrap();
     assert_eq!(tombstones, 0);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn terminal_rollback_releases_the_live_slot_without_replaying_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut barrier, wait) = StepBarrier::pair();
+    let mut steps = vec![Step::Pause(wait)];
+    steps.extend(done());
+    let model = Arc::new(ScriptedModel::from_steps([steps]));
+    let server = Server::start(dir.path(), move |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(model);
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER rollback_terminal BEFORE UPDATE OF ended_at ON runs
+        WHEN OLD.ended_at IS NULL AND NEW.ended_at IS NOT NULL AND NEW.status='completed'
+        BEGIN SELECT RAISE(ROLLBACK, 'injected terminal rollback'); END;",
+    )
+    .unwrap();
+    let mut focus = server.focus(id).await;
+    let run = data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Produce output"]}),
+    ))
+    .await;
+    timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
+    assert!(barrier.release());
+    let (_, settled) = segment(&mut focus, "failed").await;
+    assert_eq!(settled["run_id"], run["run_id"]);
+    let (code, settled, count): (String, bool, u64) = db.query_row(
+        "SELECT json_extract(safe_failure_json,'$.code'),ended_at IS NOT NULL,(SELECT count(*) FROM runs)
+         FROM runs WHERE run_id=?", [run["run_id"].as_str().unwrap()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).unwrap();
+    assert_eq!(
+        (code.as_str(), settled, count),
+        ("terminal_settlement_failed", true, 1)
+    );
+    let api = AppClient::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    assert!(api.active_runs().await.unwrap().is_empty());
+    drop(focus);
+    drop(db);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn rollback_preserves_the_durable_native_approval_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), approval_fixture(dir.path())).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER rollback_waiting BEFORE UPDATE OF status ON runs
+        WHEN NEW.status='waiting_approval' AND NEW.usage_summary_json IS NOT NULL
+        BEGIN SELECT RAISE(ROLLBACK, 'injected waiting rollback'); END;",
+    )
+    .unwrap();
+    let mut focus = server.focus(id).await;
+    let path = format!("threads/{id}/runs");
+    let run = data(server.post(&path, &json!({"parts":["Write a note"]}))).await;
+    let (_, waiting) = segment(&mut focus, "waiting_approval").await;
+    assert_eq!(waiting["run_id"], run["run_id"]);
+    assert_eq!(waiting["approval_revision"], 1);
+    assert_eq!(waiting["pending_approvals"].as_array().unwrap().len(), 1);
+    let run = run["run_id"].as_str().unwrap();
+    data(server.post(
+        &format!("{path}/{run}/approvals"),
+        &json!({"expected_cut_id":waiting["latest_cut_id"],
+                "expected_approval_revision":waiting["approval_revision"],"decision":"approve"}),
+    ))
+    .await;
+    segment(&mut focus, "completed").await;
+    assert_eq!(
+        data(server.get(&format!("threads/{id}/work"))).await["notes"]["denied"],
+        "never"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn clear_context_retires_selected_ready_handoff_then_thread_delete_cascades() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let saved = data(server.post("threads", &json!({}))).await;
+    let id = saved["thread_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at,latest_cut_id)
+        VALUES('old-run',?,'i',1,'d','failed','now','now','cut')", [id]).unwrap();
+    db.execute(
+        "UPDATE threads SET selected_cut_id='cut' WHERE thread_id=?",
+        [id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO restart_handoffs VALUES('old-run','i','ready','now')",
+        [],
+    )
+    .unwrap();
+    data(server.post(
+        &format!("threads/{id}/clear-context"),
+        &json!({"expected_cut_id":"cut","writer_epoch":0}),
+    ))
+    .await;
+    let state: String = db
+        .query_row(
+            "SELECT state FROM restart_handoffs WHERE run_id='old-run'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "consumed");
+    response(
+        server
+            .client
+            .delete(server.url(&format!("threads/{id}?expected_metadata_version=1")))
+            .bearer_auth(&server.file.api_key),
+    )
+    .await;
+    assert!(
+        !db.prepare("SELECT 1 FROM restart_handoffs")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    drop(db);
     server.stop().await;
 }

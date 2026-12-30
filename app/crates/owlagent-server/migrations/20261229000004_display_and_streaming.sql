@@ -1,6 +1,6 @@
 CREATE TABLE display_runs (
-    run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
-    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL PRIMARY KEY,
+    thread_id TEXT NOT NULL,
     run_ordinal INTEGER NOT NULL,
     producer_incarnation TEXT NOT NULL,
     watermark INTEGER NOT NULL DEFAULT 0,
@@ -9,6 +9,7 @@ CREATE TABLE display_runs (
     continuation_json TEXT NOT NULL,        -- DisplayContinuation
     updated_at TEXT NOT NULL,
     open_calls_json TEXT NOT NULL DEFAULT '{}',
+    FOREIGN KEY (run_id, thread_id) REFERENCES runs(run_id, thread_id) ON DELETE CASCADE,
     UNIQUE (thread_id, run_ordinal)
 );
 

@@ -286,6 +286,7 @@ impl Owner {
         let (input_tokens, context_limit) = context(cut);
         let pin = format!("owlagent.checkpoint:{cid}");
         crate::retention::retire_pin(tx, id, Some(&pin))?;
+        retire_selected_handoff(tx, id)?;
         tx.execute(
             "UPDATE threads
              SET selected_cut_id=?, selected_checkpoint_digest=?, selected_state_pin_id=?,
@@ -299,14 +300,6 @@ impl Owner {
              WHERE run_id=?",
             params![cid, digest, format!("{:?}", cut.kind()), run],
         )?;
-        tx.execute(
-            "UPDATE restart_handoffs SET state='consumed' WHERE batch_id=?
-             OR batch_id=(SELECT run_id FROM publication_receipts WHERE cut_id=?)",
-            params![
-                run,
-                selection.predecessor_cut_id.as_ref().map(CutId::as_str)
-            ],
-        )?;
         if !self.closing
             && (cut.kind() == BoundaryKind::ReadyForModel
                 || cut
@@ -315,10 +308,10 @@ impl Owner {
                     .as_ref()
                     .is_some_and(|b| b.accepted.is_some()))
         {
-            let entry = serde_json::json!({"thread_id":id,"cut_id":cid});
             tx.execute(
-                "INSERT OR REPLACE INTO restart_handoffs(batch_id,instance_id,state,entries_json,updated_at) VALUES(?,?,'watching',?,?)",
-                params![run, instance, entry.to_string(), now()?],
+                "INSERT INTO restart_handoffs(run_id,instance_id,state,updated_at) VALUES(?,?,'watching',?)
+                 ON CONFLICT(run_id) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at",
+                params![run, instance, now()?],
             )?;
         }
         Ok(Publication::Committed(PublicationReceipt::for_cut(
@@ -326,6 +319,17 @@ impl Owner {
         )))
     }
 }
+pub(crate) const RETIRE_SELECTED_HANDOFF: &str =
+    "UPDATE restart_handoffs SET state='consumed' WHERE state!='consumed' AND run_id IN (
+     SELECT r.run_id FROM runs r WHERE r.thread_id=?1 AND r.latest_cut_id =
+     (SELECT selected_cut_id FROM threads WHERE thread_id=?1))";
+
+/// Retire the handoff for the cut being replaced, before changing the selected head.
+pub(crate) fn retire_selected_handoff(db: &rusqlite::Connection, thread: &str) -> Result<()> {
+    db.execute(RETIRE_SELECTED_HANDOFF, [thread])?;
+    Ok(())
+}
+
 fn consume(
     tx: &Transaction<'_>,
     cut: &CheckpointCandidate,

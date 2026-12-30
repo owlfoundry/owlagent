@@ -375,7 +375,7 @@ done
     reason = "exercise uninterrupted ACP streaming, steering and terminal replay together"
 )]
 async fn acp_steering_acknowledgement_replays_after_terminal_without_duplicate_display() {
-    use owlagent_protocol::{Run, Steer, SteerMode, SteeringReceipt};
+    use owlagent_protocol::{Run, Steer, SteerMode, SteeringOutcome, SteeringReceipt};
     let dir = tempfile::tempdir().unwrap();
     let peer = dir.path().join("steer.sh");
     let wire = dir.path().join("steer.log");
@@ -391,6 +391,12 @@ while IFS= read -r line; do
     *'"method":"session/prompt"'*)
       prompt=$id
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"steering-peer","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ready for steering"}}}}' ;;
+    *'"method":"_session/steering"'*'Keep this text'*)
+      printf '%s\n' rejected >> "$1"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"accepted":false}}\n' "$id" ;;
+    *'"method":"_session/steering"'*'Needs a prompt'*)
+      printf '%s\n' prompt-required >> "$1"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"outcome":"promptRequired"}}\n' "$id" ;;
     *'"method":"_session/steering"'*'Narrow the topic'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"accepted":true}}\n' "$id"
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"steering-peer","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply to narrowed topic"}}}}' ;;
@@ -434,6 +440,65 @@ done
             break;
         }
     }
+    let scope = format!("drafts/thread:{id}");
+    let draft = data(
+        server
+            .client
+            .put(server.url(&scope))
+            .bearer_auth(&server.file.api_key)
+            .json(&json!({"base_revision":0,"draft_text":"Keep this text","client_id":"fixture"})),
+    )
+    .await;
+    let rejected = [
+        ("reject", "Keep this text", json!({"accepted":false})),
+        (
+            "prompt-required",
+            "Needs a prompt",
+            json!({"outcome":"promptRequired"}),
+        ),
+    ]
+    .map(|(key, text, ack)| {
+        (
+            Steer {
+                submission_id: key.into(),
+                input_id: key.into(),
+                mode: SteerMode::BestEffortPreempt,
+                parts: vec![json!(text)],
+                consume_draft_revision: draft["revision"].as_u64(),
+            },
+            ack,
+        )
+    });
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    let queued = Steer {
+        mode: SteerMode::Queued,
+        submission_id: "reject".into(),
+        input_id: "reject".into(),
+        parts: vec![json!("Keep this text")],
+        consume_draft_revision: draft["revision"].as_u64(),
+    };
+    assert!(client.steer(&run, &queued).await.is_err());
+    assert!(
+        !db.prepare("SELECT 1 FROM steering_submissions")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    for (offer, ack) in &rejected {
+        let receipt = client.steer(&run, offer).await.unwrap();
+        assert_eq!(receipt.outcome(), SteeringOutcome::Rejected);
+        assert_eq!(data(server.get(&scope)).await, draft);
+        let (state, raw): (String, String) = db.query_row(
+            "SELECT state, receipt_json FROM steering_submissions WHERE run_id=? AND submission_id=?",
+            rusqlite::params![run.run_id, offer.submission_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, "rejected");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()["acp_acknowledgement"],
+            *ack
+        );
+    }
+    drop(db);
     let mid_turn = Steer {
         submission_id: "mid-turn".into(),
         input_id: "mid-turn-input".into(),
@@ -473,6 +538,12 @@ done
             if submission_id == "steer-once" && acp_acknowledgement == json!({"accepted":true}))
         );
     }
+    for (offer, _) in &rejected {
+        assert_eq!(
+            client.steer(&run, offer).await.unwrap().outcome(),
+            SteeringOutcome::Rejected
+        );
+    }
     let display = client.display(id, None).await.unwrap();
     let text = display
         .runs
@@ -493,7 +564,10 @@ done
             "Change the angle"
         ]
     );
-    assert_eq!(fs::read_to_string(wire).unwrap(), "accepted\n");
+    assert_eq!(
+        fs::read_to_string(wire).unwrap(),
+        "rejected\nprompt-required\naccepted\n"
+    );
     drop(focus);
     server.stop().await;
 }
@@ -806,6 +880,16 @@ done
         let (_, waiting) = segment(&mut focus, "waiting_approval").await;
         assert_eq!(waiting["pending_approvals"][0]["target"], target);
         let mut db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+        if input == "workspace read" {
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER rollback_acp_terminal BEFORE UPDATE OF ended_at ON runs
+                WHEN OLD.status='waiting_approval' AND NEW.ended_at IS NOT NULL
+                 AND json_extract(NEW.safe_failure_json,'$.code') IS NOT 'terminal_settlement_failed'
+                BEGIN SELECT RAISE(ROLLBACK, 'injected live approval rollback'); END;",
+            )
+            .unwrap();
+        }
         // For loopback, keep the last observation from committing. The HTTP scope
         // must already revoke on EOF, not wait for the display writer or terminal state.
         let writer = loopback.as_ref().map(|_| {
@@ -838,6 +922,18 @@ done
         assert_eq!(failed["status"], "failed", "{failed}");
         assert_eq!(failed["run_id"], run["run_id"]);
         assert_eq!(failed["pending_approvals"], json!([]));
+        if input == "workspace read" {
+            let code: String = db
+                .query_row(
+                    "SELECT json_extract(safe_failure_json,'$.code') FROM runs WHERE run_id=?",
+                    [run["run_id"].as_str().unwrap()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(code, "terminal_settlement_failed");
+            db.execute_batch("DROP TRIGGER rollback_acp_terminal")
+                .unwrap();
+        }
         let current = data(server.get(&format!("threads/{id}"))).await;
         let response = server
             .client

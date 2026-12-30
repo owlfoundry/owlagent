@@ -666,11 +666,11 @@ async fn restart_recovers_worker_after_a_crash_before_the_successor_cut() {
     fs::copy(crash, dir.path().join("data/state.db")).unwrap();
     // Model a second crash after reserving a successor, before it publishes a cut.
     db(dir.path()).execute_batch(
-        "UPDATE runs SET status='failed',ended_at='first-crash' WHERE run_id IN (SELECT batch_id FROM restart_handoffs WHERE state='watching');
+        "UPDATE runs SET status='failed',ended_at='first-crash' WHERE run_id IN (SELECT run_id FROM restart_handoffs WHERE state='watching');
          UPDATE threads SET writer_epoch=writer_epoch+1 WHERE role='worker';
          INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,predecessor_cut_id,status,started_at)
          SELECT 'second-crash',thread_id,instance_id,writer_epoch+1,composition_digest,latest_cut_id,'running','second-crash'
-         FROM runs WHERE run_id IN (SELECT batch_id FROM restart_handoffs WHERE state='watching');",
+         FROM runs WHERE run_id IN (SELECT run_id FROM restart_handoffs WHERE state='watching');",
     ).unwrap();
 
     let (mut resumed, wait) = StepBarrier::pair();

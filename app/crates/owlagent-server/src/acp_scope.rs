@@ -69,12 +69,6 @@ pub(crate) fn peer_limits() -> Limits {
     }
 }
 
-/// Read both the ACP steering extension and the OwlAgent compatibility field.
-#[must_use]
-pub fn steering_outcome(ack: &serde_json::Value) -> Option<&str> {
-    ack.get("outcome").or_else(|| ack.get("status"))?.as_str()
-}
-
 pub(crate) fn peer_chain(root: &Path, incoming: &[String]) -> Result<String> {
     require(valid_chain(incoming), Code::UNPROCESSABLE_ENTITY)?;
     let mut chain = connection_chain()?;

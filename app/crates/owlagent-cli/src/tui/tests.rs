@@ -779,3 +779,28 @@ fn project_mcp_trust_requires_confirmation_of_the_displayed_digest() {
         matches!(&effects[..], [Effect::McpSelect(Some(project), server)] if project == "OwlAgent" && server.config_sha256 == "reviewed-digest")
     );
 }
+
+#[test]
+fn rejected_steering_restores_submitted_text_without_losing_a_new_edit() {
+    let mut app = sample();
+    app.view.run = Some(run("one", "running"));
+    app.reduce(Action::Paste("Keep this text".into())).unwrap();
+    let effects = app.reduce(Action::Key(Key::Enter.into())).unwrap();
+    let [Effect::Send(id, Some(_), text)] = effects.as_slice() else {
+        panic!("expected live steering")
+    };
+    assert_eq!(text, "Keep this text");
+    app.reduce(Action::Paste("new edit".into())).unwrap();
+    let receipt = SteeringReceipt::Acp {
+        submission_id: "offer".into(),
+        acp_acknowledgement: json!({"accepted":false}),
+    };
+    let error = accept_steering(&receipt).unwrap_err();
+    app.reduce(Action::Rejected(
+        id.clone(),
+        text.clone(),
+        error.to_string(),
+    ))
+    .unwrap();
+    assert_eq!(app.view.composer.text(), "Keep this text\nnew edit");
+}

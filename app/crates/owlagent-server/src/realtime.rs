@@ -3,6 +3,7 @@
 use crate::{
     display, drafts,
     http::{ApiResult, Shared, require},
+    mcp::interactions::{self, FocusRun, PendingRows},
     runs,
     thread_bus::ThreadBus,
     threads,
@@ -19,7 +20,7 @@ use axum::{
     routing::get,
 };
 use owlagent_protocol::{Control, Draft, DraftUpdate};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -91,8 +92,11 @@ impl LiveThreadHub {
         let _ = self.global.send(Arc::new(v));
     }
     pub fn focus(&self, id: &str, v: Value) {
+        self.focus_shared(id, Arc::new(v));
+    }
+    pub(crate) fn focus_shared(&self, id: &str, v: Arc<Value>) {
         if let Some(feed) = self.focus.lock().unwrap().get(id) {
-            let _ = feed.send(Arc::new(v));
+            let _ = feed.send(v);
         }
     }
     fn attach(&self, id: &str) -> broadcast::Receiver<Arc<Value>> {
@@ -127,77 +131,99 @@ impl LiveThreadHub {
     fn snapshot(
         &self,
         db: &Connection,
-        id: &str,
+        id: String,
         after: Option<&str>,
-    ) -> Result<(Option<display::Replay>, Subscription)> {
-        let rx = self.attach(id);
-        let t = threads::find_visible(db, id)?;
-        let h = display::head(db, id)?.unwrap_or(Value::Null);
-        let run = h["run_id"].as_str().unwrap_or("-");
-        let mark = h["watermark"].as_u64().unwrap_or(0);
+    ) -> Result<Option<FocusSnapshot>> {
+        let rx = self.attach(&id);
+        let thread = threads::sample_visible(db, &id)?;
+        let head = display::head(db, &id)?;
+        let (run, mark) = head
+            .as_ref()
+            .map_or(("-", 0), |h| (h.run.as_str(), h.watermark));
         let prefix = format!("{}:{id}:{run}:", self.instance);
         let cursor = format!("{prefix}{mark}");
-        let active = db
-            .query_row(
-                "SELECT run_id, status, approval_revision, latest_cut_id, pending_approvals_json, goal_json
-             FROM runs WHERE thread_id=? AND ended_at IS NULL",
-                [id],
-                |r| {
-                    let run = json!({
-                        "run_id": r.get::<_,String>(0)?, "thread_id": id,
-                        "status": r.get::<_,String>(1)?, "approval_revision": r.get::<_,u64>(2)?,
-                        "latest_cut_id": r.get::<_,Option<String>>(3)?,
-                        "goal": threads::json_field::<Value>(r, 5, "null")?,
-                    });
-                    Ok((run, r.get::<_, Option<String>>(4)?))
-                },
-            )
-            .optional()?;
-        let (active, raw) = active.unwrap_or_default();
-        let pending: Value = serde_json::from_str(raw.as_deref().unwrap_or("[]"))?;
-        let interactions = crate::mcp::interactions::pending(db, id)?;
-        let mut replay = None;
-        let mut frames = if let Some(after) = after {
+        let active = interactions::sample_active(db, &id)?;
+        let pending = interactions::sample_pending(db, &id)?;
+        let (replay, prior) = if let Some(after) = after {
             let Some(n) = after
                 .strip_prefix(&prefix)
                 .and_then(|n| n.parse::<u64>().ok())
                 .filter(|n| *n <= mark)
             else {
-                return Ok((None, reset("focus")));
+                return Ok(None);
             };
-            replay = display::replay(db, run, n, mark)?;
-            if replay.is_none() {
-                return Ok((None, reset("focus")));
-            }
-            vec![]
+            let Some(replay) = display::replay(db, run, n, mark)? else {
+                return Ok(None);
+            };
+            // After its suffix, emit the sampled state for the replayed Run even if a successor is active.
+            let prior = if active.as_ref().is_none_or(|active| active.id != run) {
+                interactions::sample_focus(db, &id, Some(run))?
+            } else {
+                None
+            };
+            (Some(replay), prior)
         } else {
-            vec![json!({
-                "op":"focus.snapshot", "thread":t, "active_run":active,
-                "pending_approvals":pending, "pending_interactions":interactions,
-                "display":h, "resume_cursor":cursor,
-            })]
+            (None, None)
         };
-        // When replaying, order the sampled state for this exact display head
-        // after its durable frames, even if a successor is already active.
-        if after.is_some()
-            && active["run_id"] != run
-            && let Some(state) = crate::mcp::interactions::focus(db, id, Some(run))?
-        {
-            frames.push(state);
-        }
-        if !active.is_null() {
-            frames.push(json!({
-                "op":"focus.approval_state", "run_id":active["run_id"],
-                "latest_cut_id":active["latest_cut_id"], "status":active["status"],
-                "approval_revision":active["approval_revision"],
-                "pending_approvals":pending, "pending_interactions":interactions,
-            }));
-        }
-        frames.push(json!({"op":"focus.ready","resume_cursor":cursor}));
-        Ok((replay, (frames, Some(rx))))
+        Ok(Some(FocusSnapshot {
+            id,
+            thread,
+            head,
+            cursor,
+            active,
+            prior,
+            pending,
+            replay,
+            rx,
+        }))
     }
 }
+
+struct FocusSnapshot {
+    id: String,
+    thread: threads::ThreadRow,
+    head: Option<display::HeadRow>,
+    cursor: String,
+    active: Option<FocusRun>,
+    prior: Option<FocusRun>,
+    pending: PendingRows,
+    replay: Option<display::Replay>,
+    rx: broadcast::Receiver<Arc<Value>>,
+}
+
+impl FocusSnapshot {
+    fn decode(self) -> Result<Subscription> {
+        let interactions = self.pending.decode()?;
+        let approvals = self
+            .active
+            .as_ref()
+            .map(FocusRun::approvals)
+            .transpose()?
+            .unwrap_or_else(|| json!([]));
+        let mut frames = if let Some(replay) = self.replay {
+            replay.decode()?
+        } else {
+            vec![json!({
+                "op":"focus.snapshot", "thread":self.thread.decode()?,
+                "active_run":self.active.as_ref().map(|run| run.view(&self.id)).transpose()?,
+                "pending_approvals":approvals, "pending_interactions":interactions,
+                "display":self.head.as_ref().map(display::HeadRow::json).transpose()?,
+                "resume_cursor":self.cursor,
+            })]
+        };
+        if let Some(prior) = self.prior {
+            frames.push(prior.state(&prior.approvals()?, &interactions));
+        }
+        if let Some(active) = self.active {
+            frames.push(active.state(&approvals, &interactions));
+        }
+        frames.push(json!({"op":"focus.ready","resume_cursor":self.cursor}));
+        Ok((frames, Some(self.rx)))
+    }
+}
+
 type Subscription = (Vec<Value>, Option<broadcast::Receiver<Arc<Value>>>);
+
 fn reset(stream: &str) -> Subscription {
     (
         vec![json!({"op":format!("{stream}.reset"),"reason":"cursor_unavailable"})],
@@ -330,20 +356,15 @@ async fn session(app: &Shared, socket: &mut WebSocket) -> Result<()> {
                         let id = thread_id.context("thread")?;
                         focus.insert(channel.clone(), id.clone());
                         let hub = app.hub.clone();
-                        let snapshot = app
+                        match app
                             .db
-                            .barrier(move |db| hub.snapshot(db, &id, after.as_deref()))
-                            .await;
-                        match snapshot {
-                            Ok((Some(replay), (frames, rx))) => match replay.decode() {
-                                Ok(mut suffix) => {
-                                    suffix.extend(frames);
-                                    (suffix, rx)
-                                }
-                                Err(_) => reset("focus"),
-                            },
-                            Ok((None, ready)) => ready,
-                            Err(_) => reset("focus"),
+                            .barrier(move |db| hub.snapshot(db, id, after.as_deref()))
+                            .await
+                        {
+                            Ok(Some(snapshot)) => {
+                                snapshot.decode().unwrap_or_else(|_| reset("focus"))
+                            }
+                            _ => reset("focus"),
                         }
                     }
                     _ => break,

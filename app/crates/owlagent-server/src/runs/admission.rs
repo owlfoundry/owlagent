@@ -5,7 +5,7 @@ use super::drive::Terminal;
 use super::drive::announce;
 use super::drive::drive;
 use super::drive::finish;
-use super::drive::settle;
+use super::drive::settle_with_recovery;
 use super::native::Bound;
 use super::native::bind;
 use super::request::AuthoredInput;
@@ -420,12 +420,7 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
             }
             result
         });
-        if finish(&state, key.clone(), rid.clone(), old, terminal)
-            .await
-            .is_err()
-        {
-            state.runs.remove(&key, &rid);
-        }
+        finish(&state, key, rid, old, terminal).await;
     });
     Ok(running(id, run, goal))
 }
@@ -578,12 +573,7 @@ async fn admit_acp(
                 },
             ),
         };
-        if settle(&state, key.clone(), rid.clone(), None, terminal)
-            .await
-            .is_err()
-        {
-            state.runs.remove(&key, &rid);
-        }
+        settle_with_recovery(&state, key, rid, None, terminal).await;
     });
     Ok(running(id, run, goal))
 }
@@ -630,7 +620,7 @@ fn reserve_segment(
             tx.execute(
                 "UPDATE restart_handoffs
                  SET state='watching'
-                 WHERE batch_id=? AND state='ready'",
+                 WHERE run_id=? AND state='ready'",
                 [&batch],
             )? == 1,
             Code::CONFLICT,
@@ -737,6 +727,7 @@ async fn reserve(
                     let cut = prepared.cut.as_ref().context("rebind cut")?;
                     checkpoint::receipt_insert(tx, cut, &digest, s.base_revision)?;
                     let (input, limit) = checkpoint::context(cut);
+                    checkpoint::retire_selected_handoff(tx, id)?;
                     tx.execute(
                         "UPDATE threads SET selected_cut_id=?, selected_checkpoint_digest=?, base_revision=?,
                          last_primary_input_tokens=?, context_limit=? WHERE thread_id=?",

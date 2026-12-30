@@ -20,16 +20,16 @@ use tokio::sync::OwnedMutexGuard;
 const BATCH: usize = 64;
 const INTERVAL: Duration = Duration::from_hours(1);
 
-const BUSY: &str = "SELECT EXISTS(
+pub(crate) const BUSY: &str = "SELECT EXISTS(
     SELECT 1 FROM runs WHERE thread_id=?1 AND (ended_at IS NULL OR status='provider_suspended')
     UNION ALL SELECT 1 FROM runs r JOIN generation_admissions g USING(run_id)
       WHERE r.thread_id=?1 AND g.state IN ('held','suspended','uncertain')
     UNION ALL SELECT 1 FROM effects WHERE thread_id=?1 AND
       (evidence_json IS NULL OR json_extract(evidence_json,'$[0]')='unknown_effect')
-    UNION ALL SELECT 1 FROM restart_handoffs h WHERE h.state!='consumed'
-      AND json_extract(h.entries_json,'$.thread_id')=?1
+    UNION ALL SELECT 1 FROM runs r JOIN restart_handoffs h USING(run_id)
+      WHERE r.thread_id=?1 AND h.state!='consumed'
     UNION ALL SELECT 1 FROM runs r JOIN steering_submissions s USING(run_id)
-      WHERE r.thread_id=?1 AND s.receipt_json IS NULL
+      WHERE r.thread_id=?1 AND s.state='pending'
     UNION ALL SELECT 1 FROM pending_interactions WHERE thread_id=?1
     UNION ALL SELECT 1 FROM retained_executions WHERE thread_id=?1 AND (
       status IN ('foreground','admitting','runtime','admission_unknown','unowned','admitted','running')

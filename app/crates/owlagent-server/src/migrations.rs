@@ -229,18 +229,20 @@ fn ownership_checks_and_hot_indexes_match_the_baseline() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn details(db: &Connection, sql: &str, binds: impl rusqlite::Params) -> Result<String> {
+    Ok(db
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+        .query_map(binds, |row| row.get::<_, String>(3))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .join("\n"))
+}
+
 #[test]
 fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
     use crate::cas::Kind;
     use crate::retention::{BLOB_PIN_ROOT, cas_root_sql};
 
-    fn details(db: &Connection, sql: &str, binds: impl rusqlite::Params) -> Result<String> {
-        Ok(db
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
-            .query_map(binds, |row| row.get::<_, String>(3))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .join("\n"))
-    }
     let dir = tempfile::tempdir()?;
     let mut db = Connection::open(dir.path().join("state.db"))?;
     apply(&mut db)?;
@@ -312,5 +314,93 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
         ["execution"],
     )?;
     assert!(child.contains("idx_subagent_resumed_from"), "{child}");
+    Ok(())
+}
+
+#[test]
+fn run_owned_rows_cannot_name_a_different_thread() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Connection::open(dir.path().join("state.db"))?;
+    apply(&mut db)?;
+    for id in ["owner", "other"] {
+        db.execute("INSERT INTO threads(thread_id,lineage_id,kind,created_at,updated_at,activity_at,touched_at)
+            VALUES(?1,?1,'root','now','now','now','now')", [id])?;
+    }
+    db.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at)
+        VALUES('run','owner','i',1,'d','running','now')", [])?;
+    for insert in [
+        "INSERT INTO display_runs(run_id,thread_id,run_ordinal,producer_incarnation,active_tail_json,continuation_json,updated_at)
+         VALUES('run',?,1,'i','[]','[]','now')",
+        "INSERT INTO pending_interactions(interaction_id,thread_id,run_id,scope_digest,metadata_json,expires_at)
+         VALUES('p',?,'run','d','{}','now')",
+        "INSERT INTO inbox_items(item_id,thread_id,run_id,kind,title,message,created_at)
+         VALUES('inbox',?,'run','result','title','message','now')",
+        "INSERT INTO effects(thread_id,operation,run_id,intent_digest) VALUES(?,'op','run','d')",
+    ] {
+        let error = db.execute(insert, ["other"]).unwrap_err();
+        assert!(matches!(error, rusqlite::Error::SqliteFailure(e, _) if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY), "{error}");
+        db.execute(insert, ["owner"])?;
+    }
+    assert!(
+        db.execute(
+            "UPDATE threads SET auto_followup=2 WHERE thread_id='owner'",
+            []
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute("UPDATE runs SET dispatched=2 WHERE run_id='run'", [])
+            .is_err()
+    );
+    assert!(db.execute("INSERT INTO config_generations(generation_digest,accepted_at,is_current) VALUES(NULL,'now',1)", []).is_err());
+    Ok(())
+}
+
+#[test]
+fn run_lookup_and_recovery_use_point_queries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Connection::open(dir.path().join("state.db"))?;
+    apply(&mut db)?;
+    let busy = details(&db, crate::retention::BUSY, ["thread_deep"])?;
+    assert!(
+        busy.contains("SEARCH h USING") && !busy.contains("SCAN h"),
+        "{busy}"
+    );
+    let retire = details(
+        &db,
+        crate::checkpoint::RETIRE_SELECTED_HANDOFF,
+        ["thread_deep"],
+    )?;
+    assert!(
+        retire.contains("idx_runs_latest_cut") && retire.contains("SEARCH restart_handoffs"),
+        "{retire}"
+    );
+    let release = details(
+        &db,
+        &crate::thread_bus::release_claims_sql(true),
+        ["run_deep"],
+    )?;
+    assert!(
+        release.contains("idx_thread_mailbox_delivered_run") && !release.contains("TEMP B-TREE"),
+        "{release}"
+    );
+    let current = details(
+        &db,
+        &crate::mcp::interactions::focus_sql(false),
+        ["thread_deep"],
+    )?;
+    assert!(
+        current.contains("active_segment") && !current.contains("TEMP B-TREE"),
+        "{current}"
+    );
+    let exact = details(
+        &db,
+        &crate::mcp::interactions::focus_sql(true),
+        ["thread_deep", "run_deep"],
+    )?;
+    assert!(
+        exact.contains("run_id=?") && !exact.contains("TEMP B-TREE"),
+        "{exact}"
+    );
     Ok(())
 }

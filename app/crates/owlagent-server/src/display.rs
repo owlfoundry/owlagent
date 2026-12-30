@@ -76,7 +76,7 @@ struct EncodedFrame {
     pos: u64,
     event: String,
     patch: String,
-    wire: Value,
+    wire: Arc<Value>,
 }
 
 #[derive(Clone)]
@@ -298,16 +298,16 @@ impl DisplaySink {
                     .apply(FramePosition::Durable(pos), event.clone(), &correlation)?;
             let event = serde_json::to_value(event)?;
             let patch = serde_json::to_value(observed.patch)?;
-            let wire = frame(&self.run, pos, &event, &patch);
-            let event = serde_json::to_string(&event)?;
-            let patch = serde_json::to_string(&patch)?;
-            self.pending_bytes += event.len() + patch.len();
+            let encoded_event = serde_json::to_string(&event)?;
+            let encoded_patch = serde_json::to_string(&patch)?;
+            let wire = Arc::new(frame(&self.run, pos, event, patch));
+            self.pending_bytes += encoded_event.len() + encoded_patch.len();
             self.deadline
                 .get_or_insert_with(|| Instant::now() + DELTA_MAX_AGE);
             self.pending.push(EncodedFrame {
                 pos,
-                event,
-                patch,
+                event: encoded_event,
+                patch: encoded_patch,
                 wire,
             });
             if deltas_only
@@ -381,18 +381,23 @@ impl DisplaySink {
         app.db
             .publish_grouped(
                 move |tx| {
-                    let wrote = tx.prepare_cached(
-                        "INSERT INTO display_runs(run_id, thread_id, run_ordinal, producer_incarnation,
-                         watermark, sealed_page_count, active_tail_json, continuation_json, updated_at,
-                         open_calls_json)
-                         VALUES(?1, ?2, (SELECT coalesce(max(run_ordinal), 0)+1 FROM display_runs
-                         WHERE thread_id=?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                         ON CONFLICT(run_id) DO UPDATE SET watermark=?4, sealed_page_count=?5,
-                         active_tail_json=?6, continuation_json=?7, updated_at=?8, open_calls_json=?9
-                         WHERE watermark=?10 AND producer_incarnation=?3",
-                    )?.execute(params![run, tid, incarnation, position, changed + pages.len(), tail,
-                                continuation, now()?, calls, from],
-                    )?;
+                    let at = now()?;
+                    let page_count = changed + pages.len();
+                    let wrote = if from == 0 {
+                        // The first durable commit assigns the ordinal. Later flushes only advance this head.
+                        tx.prepare_cached(
+                            "INSERT INTO display_runs(run_id, thread_id, run_ordinal, producer_incarnation,
+                             watermark, sealed_page_count, active_tail_json, continuation_json, updated_at, open_calls_json)
+                             VALUES(?1, ?2, (SELECT coalesce(max(run_ordinal), 0)+1 FROM display_runs
+                             WHERE thread_id=?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        )?.execute(params![run, tid, incarnation, position, page_count, tail, continuation, at, calls])?
+                    } else {
+                        tx.prepare_cached(
+                            "UPDATE display_runs SET watermark=?4, sealed_page_count=?5, active_tail_json=?6,
+                             continuation_json=?7, updated_at=?8, open_calls_json=?9
+                             WHERE run_id=?1 AND thread_id=?2 AND producer_incarnation=?3 AND watermark=?10",
+                        )?.execute(params![run, tid, incarnation, position, page_count, tail, continuation, at, calls, from])?
+                    };
                     ensure!(wrote == 1, "stale display writer");
                     if let Some(from) = remove_from {
                         tx.prepare_cached("DELETE FROM display_pages WHERE run_id=? AND page_index>=?")?
@@ -421,7 +426,7 @@ impl DisplaySink {
                 move |(id, frames)| {
                     drop(leases);
                     for f in frames {
-                        hub.focus(id, f.clone());
+                        hub.focus_shared(id, Arc::clone(f));
                     }
                 },
             )
@@ -480,8 +485,12 @@ fn append_user(events: &mut Vec<Event>, run: &str, text: &str, position: u64) {
         ]);
     }
 }
-fn frame(run: &str, pos: u64, event: &Value, patch: &Value) -> Value {
-    json!({"op":"focus.frame","run_id":run,"position":{"durable":pos},"event":event,"patch":patch,"watermark":pos})
+fn frame(run: &str, pos: u64, event: Value, patch: Value) -> Value {
+    let mut frame =
+        json!({"op":"focus.frame","run_id":run,"position":{"durable":pos},"watermark":pos});
+    frame["event"] = event;
+    frame["patch"] = patch;
+    frame
 }
 pub struct Replay {
     run: String,
@@ -496,8 +505,8 @@ impl Replay {
                 Ok(frame(
                     &self.run,
                     pos,
-                    &serde_json::from_str(&event)?,
-                    &serde_json::from_str(&patch)?,
+                    serde_json::from_str(&event)?,
+                    serde_json::from_str(&patch)?,
                 ))
             })
             .collect()
@@ -519,10 +528,10 @@ pub fn replay(db: &Connection, run: &str, after: u64, mark: u64) -> Result<Optio
         rows,
     }))
 }
-struct HeadRow {
-    run: String,
+pub(crate) struct HeadRow {
+    pub(crate) run: String,
     ordinal: u64,
-    watermark: u64,
+    pub(crate) watermark: u64,
     tail: String,
     history_revision: u64,
     input_excerpt: Option<String>,
@@ -542,7 +551,7 @@ impl HeadRow {
         })
     }
 
-    fn json(&self) -> Result<Value> {
+    pub(crate) fn json(&self) -> Result<Value> {
         Ok(json!({
             "run_id":self.run, "run_ordinal":self.ordinal, "watermark":self.watermark,
             "active_tail":serde_json::from_str::<Value>(&self.tail)?,
@@ -614,12 +623,8 @@ fn window_rows(db: &Connection, id: &str, limit: usize, before: Option<u64>) -> 
     })
 }
 
-pub fn head(db: &Connection, id: &str) -> Result<Option<Value>> {
-    window_rows(db, id, 1, None)?
-        .heads
-        .first()
-        .map(HeadRow::json)
-        .transpose()
+pub(crate) fn head(db: &Connection, id: &str) -> Result<Option<HeadRow>> {
+    Ok(window_rows(db, id, 1, None)?.heads.pop())
 }
 
 #[derive(Deserialize)]
