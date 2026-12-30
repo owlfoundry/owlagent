@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode as Code,
+    http::{HeaderMap, StatusCode as Code},
 };
 use owlagent::{
     RunIdentity,
@@ -322,7 +322,7 @@ fn retained_owner<'a>(
 
 pub fn pending(db: &Connection, thread: &str) -> Result<Vec<Value>> {
     let mut query = db.prepare(
-        "SELECT metadata_json FROM pending_interactions p WHERE p.thread_id=? AND (p.execution_id IS NULL OR EXISTS(
+        "SELECT json_set(metadata_json, '$.run_id', p.run_id) FROM pending_interactions p WHERE p.thread_id=? AND (p.execution_id IS NULL OR EXISTS(
             SELECT 1 FROM retained_executions e WHERE e.execution_id=p.execution_id AND e.status='running')) ORDER BY p.interaction_id",
     )?;
     let rows = query.query_map([thread], |r| r.get::<_, String>(0))?;
@@ -347,8 +347,23 @@ pub fn focus(db: &Connection, thread: &str) -> Result<Option<Value>> {
 pub async fn respond(
     State(app): State<Shared>,
     Path((thread, id)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(input): Json<InteractionResponse>,
 ) -> ApiResult<Code> {
+    let reserved = crate::runs::reserved_run(&headers)?;
+    let key = thread.clone();
+    let interaction = id.clone();
+    let root: Option<String> = app.db.read(move |db| {
+        Ok(db.query_row("SELECT json_extract(r.goal_json,'$.prompt_run_id') FROM pending_interactions p
+            JOIN runs r ON r.run_id=p.run_id WHERE p.thread_id=? AND p.interaction_id=? AND r.ended_at IS NULL",
+            [&key, &interaction], |r| r.get(0)).optional()?.flatten())
+    }).await?;
+    require(
+        root.is_none_or(|root| {
+            reserved.as_deref() == Some(&root) && app.hub.owns_goal(&thread, &root)
+        }),
+        Code::CONFLICT,
+    )?;
     let state = app.clone();
     app.tasks
         .spawn(async move { state.interactions.respond(&state, thread, id, input).await })

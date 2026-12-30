@@ -93,6 +93,7 @@ impl AcpApprovalBroker {
             .collect::<String>();
         self.offer(
             callback.request_id.clone(),
+            callback.params["toolCall"]["toolCallId"].as_str(),
             "ACP peer permission",
             title,
             choices,
@@ -116,6 +117,7 @@ impl AcpApprovalBroker {
             .collect();
         self.offer(
             json!(crate::threads::new_id("question")),
+            None,
             "ACP owner question",
             title.into(),
             choices,
@@ -127,6 +129,7 @@ impl AcpApprovalBroker {
     async fn offer(
         &self,
         request_id: Value,
+        tool_call_id: Option<&str>,
         target: &str,
         title: String,
         choices: Vec<OptionChoice>,
@@ -140,7 +143,7 @@ impl AcpApprovalBroker {
             return Ok(None);
         }
         let app = self.app.upgrade().ok_or_else(|| fail(Code::CONFLICT))?;
-        let public = json!([{"request_id":request_id,"target":target,"kind":"acp_permission","options":choices,"title":title}]);
+        let public = json!([{"request_id":request_id,"tool_call_id":tool_call_id,"target":target,"kind":"acp_permission","options":choices,"title":title}]);
         let (answer, read) = oneshot::channel();
         let mut pending = self.pending.lock().await;
         let thread = self.thread.clone();
@@ -214,6 +217,7 @@ impl AcpApprovalBroker {
                     .clone(),
             ),
             Decision::Cancel => None,
+            Decision::Batch(_) => return Err(fail(Code::UNPROCESSABLE_ENTITY)),
         };
         let thread = self.thread.clone();
         let run = self.run.clone();

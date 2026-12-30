@@ -22,7 +22,7 @@ use owlagent::{
     Content, RunInput,
     core::{BytesValue, MediaSource},
     harness::subagents::acp::{
-        AcpError, Association, AssociationKey, Client, ClientCapabilities, ConfigValue, Limits,
+        AcpError, Association, AssociationKey, Client, ClientCapabilities, ConfigValue,
         Observation, ObservedSession, Profile, Prompt, PromptControls, SessionSetup, StdioBinding,
         Steer as PeerSteer, SteeringEvidence, StopReason,
     },
@@ -32,8 +32,8 @@ use owlagent::{
     },
 };
 use owlagent_protocol::{
-    AcpOptionValue, AcpOptions, AcpOptionsUpdate, AcpPresetStatus, AcpProbe, AgentRuntime, Thread,
-    ThreadConfig,
+    AcpOptionValue, AcpOptions, AcpOptionsUpdate, AcpPresetStatus, AcpProbe, AcpSessionSetup,
+    AgentRuntime, Thread, ThreadConfig, ThreadRole,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -50,6 +50,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::{
+    acp_scope::{PeerScope, peer_limits, steering_outcome, strip_windows_verbatim, workspace_path},
+    acp_side_fork::{Candidate, ForkSetup},
+};
+
 const IDLE_TTL: Duration = Duration::from_mins(15);
 const MAX_IDLE: usize = 16;
 type Options = BTreeMap<String, AcpOptionValue>;
@@ -65,6 +70,7 @@ pub struct Plan {
     options: Options,
     surface: Surface,
     project_id: Option<String>,
+    scope: PeerScope,
 }
 
 pub(crate) fn local_profile(profile: &str) -> bool {
@@ -76,6 +82,7 @@ struct Launch {
     cwd: PathBuf,
     executable: PathBuf,
     arguments: Vec<String>,
+    scope: PeerScope,
 }
 
 impl Launch {
@@ -96,22 +103,28 @@ impl Launch {
             .get(&conf.agent_id)
             .filter(|agent| agent.runtime() == AgentRuntime::Acp)
             .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
-        let cwd = thread
-            .project_id
-            .as_ref()
-            .and_then(|id| snapshot.projects.iter().find(|p| &p.project_id == id))
-            .and_then(|project| project.roots.first())
-            .map_or_else(
-                || root.join("acp_tmp").join(&thread.thread_id),
-                PathBuf::from,
-            );
-        Self::new(
+        let roots = &conf.workspace_roots;
+        let first = roots.first().or_else(|| {
+            thread
+                .project_id
+                .as_ref()
+                .and_then(|id| snapshot.projects.iter().find(|p| &p.project_id == id))
+                .and_then(|project| project.roots.first())
+        });
+        let cwd = first.map_or_else(
+            || root.join("acp_tmp").join(&thread.thread_id),
+            PathBuf::from,
+        );
+        let mut launch = Self::new(
             agent,
             &thread.thread_id,
             &conf.agent_id,
             cwd,
             &conf.environment_profile_id,
-        )
+        )?;
+        launch.scope.workspace = !roots.is_empty();
+        launch.scope.directories = roots.get(1..).unwrap_or_default().to_vec();
+        Ok(launch)
     }
 
     fn new(
@@ -137,6 +150,7 @@ impl Launch {
             cwd,
             executable,
             arguments,
+            scope: PeerScope::default(),
         })
     }
 }
@@ -169,8 +183,26 @@ pub(crate) fn preserve_association(
 
 impl Plan {
     pub async fn prepare(app: &Shared, snapshot: &Config, thread: &Thread) -> Result<Self> {
+        Self::prepare_scoped(app, snapshot, thread, None, None, &[]).await
+    }
+
+    pub async fn prepare_scoped(
+        app: &Shared,
+        snapshot: &Config,
+        thread: &Thread,
+        roots: Option<&[String]>,
+        system_prompt: Option<&str>,
+        ancestry: &[String],
+    ) -> Result<Self> {
         let conf = &thread.config;
-        let launch = Launch::select(&app.root, snapshot, thread, conf)?;
+        let mut launch = Launch::select(&app.root, snapshot, thread, conf)?;
+        launch.scope.ancestry = ancestry.to_vec();
+        if let Some(roots) = roots {
+            launch.scope.workspace = true;
+            launch.cwd = PathBuf::from(&roots[0]);
+            launch.scope.directories = roots[1..].to_vec();
+        }
+        launch.scope.system = system_prompt.map(str::to_owned);
         if launch.cwd.starts_with(app.root.join("acp_tmp")) {
             tokio::fs::create_dir_all(&launch.cwd).await?;
         }
@@ -207,8 +239,20 @@ impl Plan {
             cwd,
             executable,
             arguments,
+            mut scope,
         } = launch;
+        // Keep the association key for saved sessions; normalize the paths used by the peer.
+        for dir in &mut scope.directories {
+            let path = strip_windows_verbatim(dir);
+            if path != dir.as_str() {
+                *dir = path.into_owned();
+            }
+        }
         let mut environment = clean_environment();
+        environment.insert(
+            crate::acp_scope::CHAIN.into(),
+            crate::acp_scope::peer_chain(&app.root, &scope.ancestry)?,
+        );
         for (name, value) in &agent.env {
             require(valid_env_name(name), Code::UNPROCESSABLE_ENTITY)?;
             environment.insert(
@@ -230,7 +274,7 @@ impl Plan {
                 .generation
                 .clone()
                 .context("missing configuration generation")?,
-            cwd,
+            cwd: workspace_path(cwd),
             executable,
             arguments,
             environment,
@@ -244,6 +288,7 @@ impl Plan {
                 collaboration: None,
             },
             project_id,
+            scope,
         })
     }
 
@@ -268,9 +313,34 @@ impl Plan {
         existing: Option<Association>,
         window: Option<&AcpWindow>,
     ) -> Result<Peer> {
-        if let Some(peer) = app.acp.take(existing.as_ref(), &self.generation).await {
+        self.connect_with(app, existing, window, None).await
+    }
+
+    async fn connect_with(
+        &self,
+        app: &Shared,
+        existing: Option<Association>,
+        window: Option<&AcpWindow>,
+        fork: Option<ForkSetup>,
+    ) -> Result<Peer> {
+        if fork.is_none()
+            && let Some(peer) = app
+                .acp
+                .take(existing.as_ref(), &self.generation, &self.scope)
+                .await
+        {
             return Ok(peer);
         }
+        self.connect_fresh(app, existing, window, fork).await
+    }
+
+    async fn connect_fresh(
+        &self,
+        app: &Shared,
+        existing: Option<Association>,
+        window: Option<&AcpWindow>,
+        fork: Option<ForkSetup>,
+    ) -> Result<Peer> {
         let offer_tools = !self.surface.specs().is_empty();
         // The SDK does not expose the initialize capabilities before session/new.
         // Offer HTTP and toolsOverAcp, then re-open without HTTP only on a
@@ -283,7 +353,11 @@ impl Plan {
             if let Some(window) = window {
                 window.remaining()?;
             }
-            let mut peer = Peer::spawn(self.stdio())?;
+            let mut peer = if let Some(fork) = fork.clone() {
+                Peer::connected(self.scope.connect(self.stdio(), Some(fork))?, &self.scope)
+            } else {
+                Peer::spawn(self.stdio(), &self.scope)?
+            };
             let attempt = async {
                 if use_http {
                     peer.bridge = Some(HttpBridge::listen(app, self.surface).await?);
@@ -319,7 +393,10 @@ impl Plan {
                 }
                 Err(err) => {
                     app.acp.retire(peer).await;
-                    if !use_http || err.downcast_ref::<AcpError>() != Some(&AcpError::Unsupported) {
+                    if fork.as_ref().is_some_and(|fork| fork.attempt.sent())
+                        || !use_http
+                        || err.downcast_ref::<AcpError>() != Some(&AcpError::Unsupported)
+                    {
                         return Err(err);
                     }
                 }
@@ -518,15 +595,31 @@ struct Peer {
     client: Client,
     association: Option<Association>,
     options: Options,
+    scope: PeerScope,
     bridge: Option<HttpBridge>,
     #[cfg(windows)]
     child: Option<tokio::process::Child>,
 }
 
 impl Peer {
-    fn spawn(binding: StdioBinding) -> Result<Self> {
+    fn connected(client: Client, scope: &PeerScope) -> Self {
+        Self {
+            client,
+            association: None,
+            options: Options::new(),
+            scope: scope.clone(),
+            bridge: None,
+            #[cfg(windows)]
+            child: None,
+        }
+    }
+
+    fn spawn(binding: StdioBinding, scope: &PeerScope) -> Result<Self> {
+        if *scope != PeerScope::default() {
+            return Ok(Self::connected(scope.connect(binding, None)?, scope));
+        }
         #[cfg(unix)]
-        let client = Client::stdio(binding, Limits::default())?;
+        let client = Client::stdio(binding, peer_limits())?;
         #[cfg(windows)]
         let (client, child) = {
             use std::process::Stdio;
@@ -544,14 +637,15 @@ impl Peer {
                 child.stdout.take().context("ACP stdout")?,
                 child.stdin.take().context("ACP stdin")?,
             );
-            (Client::connected(stream, Limits::default()), child)
+            (Client::connected(stream, peer_limits()), child)
         };
         #[cfg(not(any(windows, unix)))]
-        let client = Client::stdio(binding, Limits::default())?;
+        let client = Client::stdio(binding, peer_limits())?;
         Ok(Self {
             client,
             association: None,
             options: Options::new(),
+            scope: scope.clone(),
             bridge: None,
             #[cfg(windows)]
             child: Some(child),
@@ -564,7 +658,7 @@ impl Peer {
         if let Some(child) = &mut self.child
             && child.try_wait()?.is_none()
         {
-            tokio::time::timeout(Limits::default().cleanup, child.kill()).await??;
+            tokio::time::timeout(peer_limits().cleanup, child.kill()).await??;
         }
         result?;
         Ok(())
@@ -591,7 +685,12 @@ impl AcpSessionPool {
         self.access[(hash.finish() % 32) as usize].lock().await
     }
 
-    async fn take(&self, association: Option<&Association>, generation: &str) -> Option<Peer> {
+    async fn take(
+        &self,
+        association: Option<&Association>,
+        generation: &str,
+        scope: &PeerScope,
+    ) -> Option<Peer> {
         let entry = {
             let mut idle = self.idle.lock().unwrap();
             let index = idle.iter().position(|item| {
@@ -602,6 +701,7 @@ impl AcpSessionPool {
             idle.remove(index)
         };
         if entry.generation == generation
+            && &entry.peer.scope == scope
             && entry.peer.association.as_ref() == association
             && entry.since.elapsed() < IDLE_TTL
         {
@@ -609,6 +709,46 @@ impl AcpSessionPool {
         } else {
             self.retire(entry.peer).await;
             None
+        }
+    }
+
+    fn take_for_setup(
+        &self,
+        plan: &Plan,
+        association: Option<&Association>,
+        options: &Options,
+    ) -> Result<Option<Peer>> {
+        if association.is_none() {
+            return Ok(None);
+        }
+        let mut idle = self.idle.lock().unwrap();
+        let Some(index) = idle.iter().position(|entry| {
+            entry.generation == plan.generation
+                && entry.peer.scope == plan.scope
+                && entry.peer.association.as_ref() == association
+                && entry.since.elapsed() < IDLE_TTL
+        }) else {
+            return Ok(None);
+        };
+        validate_peer_options(idle[index].peer.client.config_options(), options)?;
+        Ok(Some(idle.remove(index).peer))
+    }
+
+    pub(crate) async fn invalidate(&self, thread: &str) {
+        let entry = {
+            let mut idle = self.idle.lock().unwrap();
+            idle.iter()
+                .position(|entry| {
+                    entry
+                        .peer
+                        .association
+                        .as_ref()
+                        .is_some_and(|a| a.key.thread.as_str() == thread)
+                })
+                .map(|index| idle.remove(index))
+        };
+        if let Some(entry) = entry {
+            self.retire(entry.peer).await;
         }
     }
 
@@ -1169,9 +1309,11 @@ async fn observe(
             Some((offer, evidence)) = pending.next(), if !pending.is_empty() => {
                 let result = async {
                     let SteeringEvidence::Acknowledged(ack) = evidence else { return Err(fail(Code::CONFLICT)); };
+                    let delivered = steering_outcome(&ack).map_or(ack["accepted"] == true, |outcome| outcome == "injected");
                     let value = json!(owlagent_protocol::SteeringReceipt::Acp {
                         submission_id: offer.submission.clone(), acp_acknowledgement: ack,
                     });
+                    if !delivered { return Ok(value); }
                     // The receipt and draft must commit before the accepted text becomes observable.
                     crate::runs::persist_steering(app, thread.clone(), run.clone(), offer.submission, offer.revision, &value).await?;
                     if projecting && let Some(text) = offer.text.as_deref()
@@ -1303,9 +1445,9 @@ impl SidePeer {
         thread: &Thread,
         cancel: &CancellationToken,
         allow_fork: bool,
+        ancestry: &[String],
     ) -> Result<(Self, bool)> {
-        use crate::acp_side_fork::{self, Candidate};
-        let plan = Plan::prepare(app, snapshot, thread).await?;
+        let plan = Plan::prepare_scoped(app, snapshot, thread, None, None, ancestry).await?;
         let window = AcpWindow {
             deadline: Instant::now() + Duration::from_secs(45),
             cancel: cancel.clone(),
@@ -1316,15 +1458,10 @@ impl SidePeer {
             None
         };
         if let Some(candidate) = candidate {
-            let (client, attempt) = acp_side_fork::connect(plan.stdio(), candidate.clone())?;
-            let mut peer = Peer {
-                client,
-                association: None,
-                options: Options::new(),
-                bridge: None,
-                #[cfg(windows)]
-                child: None,
-            };
+            let setup = ForkSetup::new(candidate.clone(), false);
+            let attempt = setup.attempt.clone();
+            let client = plan.scope.connect(plan.stdio(), Some(setup))?;
+            let mut peer = Peer::connected(client, &plan.scope);
             match Self::setup(&plan, &window, &mut peer).await {
                 Ok(()) if !attempt.accepted() => return Ok((Self(peer), false)),
                 Ok(()) if candidate.valid().await? => return Ok((Self(peer), true)),
@@ -1342,7 +1479,7 @@ impl SidePeer {
             }
             app.acp.retire(peer).await;
         }
-        let mut peer = Peer::spawn(plan.stdio())?;
+        let mut peer = Peer::spawn(plan.stdio(), &plan.scope)?;
         Self::setup(&plan, &window, &mut peer).await?;
         Ok((Self(peer), false))
     }
@@ -1421,6 +1558,7 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/acp/presets", get(presets))
         .route("/agents/{id}/acp/probe", post(probe))
+        .route("/threads/{id}/acp/session", post(setup_session))
         .route(
             "/threads/{id}/acp/options",
             get(get_options).put(put_options),
@@ -1495,6 +1633,279 @@ async fn put_options(
     Json(update): Json<AcpOptionsUpdate>,
 ) -> ApiResult<Json<AcpOptions>> {
     options(app, id, Some(update)).await
+}
+
+pub(crate) async fn fork_workspace(
+    app: &Shared,
+    source: Thread,
+    request: owlagent_protocol::ForkThread,
+    workspace: owlagent_protocol::SessionWorkspace,
+) -> Result<Thread> {
+    let _guard = app.acp.lock(&source.thread_id).await;
+    let snapshot = app.config.borrow().clone();
+    require(
+        source.role == ThreadRole::Ordinary && !source.archived,
+        Code::NOT_FOUND,
+    )?;
+    crate::acp_scope::environment(true, &source.config.environment_profile_id)?;
+    require(
+        workspace
+            .agent_id
+            .as_ref()
+            .is_none_or(|agent| agent == &source.config.agent_id)
+            && workspace
+                .environment_profile_id
+                .as_deref()
+                .is_none_or(|env| env == "local")
+            && workspace.model_id.is_none(),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
+    let roots = crate::acp_scope::workspace(workspace.roots)?;
+    validate_saved_cwd(&source, &snapshot, &roots)?;
+    let prior = Plan::prepare(app, &snapshot, &source).await?;
+    let candidate = Candidate::select(app, &source, &prior.key.configuration, &prior.generation)
+        .await?
+        .ok_or_else(|| fail(Code::CONFLICT))?;
+    let mut target = source.clone();
+    target.thread_id = threads::new_id("thread");
+    target.config.workspace_roots = roots.clone();
+    let append = request.system_prompt_append.as_deref();
+    require(
+        append.is_none_or(|text| !text.trim().is_empty() && text.len() <= 64 * 1024),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
+    let mut plan = Plan::prepare_scoped(
+        app,
+        &snapshot,
+        &target,
+        Some(&roots),
+        append,
+        request.acp_ancestry.as_deref().unwrap_or_default(),
+    )
+    .await?;
+    let fork = ForkSetup::new(candidate.clone(), true);
+    let attempt = fork.attempt.clone();
+    let mut peer = plan
+        .connect_with(app, None, None, Some(fork))
+        .await
+        .map_err(|_| fail(Code::BAD_GATEWAY))?;
+    let result = async {
+        require(attempt.accepted(), Code::BAD_GATEWAY)?;
+        validate_peer_options(peer.client.config_options(), &request.acp_options)?;
+        plan.options.extend(request.acp_options.clone());
+        target.config.acp_options.extend(request.acp_options.clone());
+        let overrides = serde_json::to_string(&target.config.acp_options)?;
+        plan.apply_options(&mut peer).await.map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
+        let association = peer.association.clone().context("missing forked ACP association")?;
+        let options = serde_json::to_string(peer.client.config_options())?;
+        app.db.write(move |tx| {
+            let current = threads::fenced(tx, &source.thread_id, &request.head)?;
+            require(!current.archived && current.role == ThreadRole::Ordinary && candidate.valid_tx(tx)?, Code::CONFLICT)?;
+            let dest = association.key.thread.as_str();
+            threads::copy_workspace(tx, &source.thread_id, dest, &roots)?;
+            tx.execute("UPDATE threads SET history_revision=1 WHERE thread_id=?", [dest])?;
+            tx.execute("UPDATE thread_configs SET acp_options_json=? WHERE thread_id=?", params![overrides, dest])?;
+            tx.execute(
+                "INSERT INTO acp_sessions(thread_id,agent_id,config_digest,peer_session_id,options_json,updated_at,delivered_context_json)
+                 SELECT ?1,?2,?3,?4,?5,?6,delivered_context_json FROM acp_sessions WHERE thread_id=?7",
+                params![dest, association.key.peer, association.key.configuration, association.session_id, options, now()?, source.thread_id],
+            )?;
+            threads::find(tx, dest)
+        }).await
+    }.await;
+    if let Ok(thread) = &result {
+        app.acp.put(peer, plan.generation).await;
+        app.hub.invalidate("thread", &thread.thread_id);
+    } else {
+        app.acp.retire(peer).await;
+    }
+    result
+}
+
+async fn setup_session(
+    State(app): State<Shared>,
+    RoutePath(id): RoutePath<String>,
+    Json(setup): Json<AcpSessionSetup>,
+) -> ApiResult<Json<AcpOptions>> {
+    let state = app.clone();
+    let options = app
+        .tasks
+        .spawn(async move { open_scoped(&state, id, setup).await })
+        .await
+        .context("ACP setup task")??;
+    Ok(Json(options))
+}
+
+fn validate_saved_cwd(thread: &Thread, snapshot: &Config, roots: &[String]) -> Result<()> {
+    let saved = crate::acp_scope::saved_roots(thread, &snapshot.projects)
+        .first()
+        .ok_or_else(|| fail(Code::NOT_FOUND))?;
+    let cwd = crate::acp_scope::workspace(vec![saved.clone()])?;
+    require(roots[0] == cwd[0], Code::UNPROCESSABLE_ENTITY)
+}
+
+async fn open_scoped(app: &Shared, id: String, setup: AcpSessionSetup) -> Result<AcpOptions> {
+    let _guard = app.acp.lock(&id).await;
+    let tid = id.clone();
+    let roots = crate::acp_scope::workspace(setup.workspace_roots)?;
+    let version = setup.expected_config_version;
+    let snapshot = app.config.borrow().clone();
+    let root_config = snapshot.resolved.clone();
+    let has_patch = setup.config_patch.is_some();
+    let (configured, rebind) = app
+        .db
+        .read(move |db| {
+            threads::idle(db, &tid)?;
+            let mut thread = threads::find(db, &tid)?;
+            require(
+                thread.role == ThreadRole::Ordinary && !thread.archived,
+                Code::NOT_FOUND,
+            )?;
+            let mut rebind = false;
+            if let Some(patch) = &setup.config_patch {
+                let next = threads::preview_config(&root_config.root, &thread, patch)?;
+                rebind = threads::workspace_rebind(db, &thread, &next)?;
+                thread.config = next;
+            }
+            require(
+                thread.config.agent_runtime == AgentRuntime::Acp,
+                Code::UNPROCESSABLE_ENTITY,
+            )?;
+            require(
+                u64::try_from(thread.config_version)? == version,
+                Code::CONFLICT,
+            )?;
+            crate::acp_scope::environment(true, &thread.config.environment_profile_id)?;
+            Ok((thread, rebind))
+        })
+        .await?;
+    require(
+        setup
+            .system_prompt_append
+            .as_ref()
+            .is_none_or(|text| !text.trim().is_empty() && text.len() <= 64 * 1024),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
+    validate_saved_cwd(&configured, &snapshot, &roots)?;
+    let mut plan = Plan::prepare_scoped(
+        app,
+        &snapshot,
+        &configured,
+        Some(&roots),
+        setup.system_prompt_append.as_deref(),
+        setup.acp_ancestry.as_deref().unwrap_or_default(),
+    )
+    .await?;
+    let existing = if rebind {
+        None
+    } else {
+        plan.existing(app).await?
+    };
+    let mut peer = match app
+        .acp
+        .take_for_setup(&plan, existing.as_ref(), &setup.options)?
+    {
+        Some(peer) => peer,
+        None => plan
+            .connect_fresh(app, existing, None, None)
+            .await
+            .map_err(|_| fail(Code::BAD_GATEWAY))?,
+    };
+    let result = scoped_options(
+        app,
+        version,
+        configured.config,
+        setup.options,
+        has_patch,
+        &mut plan,
+        &mut peer,
+    )
+    .await;
+    if result.is_ok() {
+        app.acp.invalidate(&id).await;
+        app.acp.put(peer, plan.generation).await;
+        app.hub.invalidate("thread", &id);
+    } else {
+        app.acp.retire(peer).await;
+    }
+    result
+}
+
+async fn scoped_options(
+    app: &Shared,
+    version: u64,
+    mut config: ThreadConfig,
+    options: Options,
+    has_patch: bool,
+    plan: &mut Plan,
+    peer: &mut Peer,
+) -> Result<AcpOptions> {
+    validate_peer_options(peer.client.config_options(), &options)?;
+    plan.options.extend(options.clone());
+    let changed = has_patch
+        || options
+            .iter()
+            .any(|(id, value)| config.acp_options.get(id) != Some(value));
+    config.acp_options.extend(options);
+    plan.apply_options(peer)
+        .await
+        .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
+    let config_options = peer.client.config_options().to_vec();
+    let encoded = serde_json::to_string(&config_options)?;
+    let association = peer
+        .association
+        .clone()
+        .context("missing ACP association")?;
+    let overrides = config.acp_options.clone();
+    app.db.write(move |tx| {
+        let id = association.key.thread.as_str();
+        threads::idle(tx, id)?;
+        let thread = threads::find(tx, id)?;
+        require(u64::try_from(thread.config_version)? == version && !thread.archived, Code::CONFLICT)?;
+        if changed {
+            if threads::workspace_rebind(tx, &thread, &config)? {
+                tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [id])?;
+            }
+            threads::patch_config(tx, id, version, &config)?;
+        }
+        let count = tx.execute(
+            "INSERT INTO acp_sessions(thread_id,agent_id,config_digest,peer_session_id,options_json,updated_at)
+             VALUES (?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET options_json=excluded.options_json, updated_at=excluded.updated_at
+             WHERE acp_sessions.agent_id=excluded.agent_id AND acp_sessions.config_digest=excluded.config_digest
+             AND acp_sessions.peer_session_id=excluded.peer_session_id",
+            params![id, association.key.peer, association.key.configuration, association.session_id, encoded, now()?],
+        )?;
+        require(count == 1, Code::CONFLICT)
+    }).await?;
+    Ok(AcpOptions {
+        config_version: version + u64::from(changed),
+        overrides,
+        config_options,
+    })
+}
+
+fn validate_peer_options(specs: &[Value], options: &Options) -> Result<()> {
+    for (id, value) in options {
+        let valid = specs
+            .iter()
+            .find(|spec| spec["id"] == **id)
+            .is_some_and(|spec| match value {
+                AcpOptionValue::Select(value) => {
+                    spec["type"] == "select"
+                        && spec["options"].as_array().is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item["value"] == **value
+                                    || item["options"].as_array().is_some_and(|group| {
+                                        group.iter().any(|item| item["value"] == **value)
+                                    })
+                            })
+                        })
+                }
+                AcpOptionValue::Boolean(_) => spec["type"] == "boolean",
+            });
+        require(valid, Code::UNPROCESSABLE_ENTITY)?;
+    }
+    Ok(())
 }
 
 async fn options(

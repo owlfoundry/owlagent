@@ -389,6 +389,7 @@ async fn shutdown(
 
 async fn status(State(app): State<Shared>) -> Json<Status> {
     let mut status = app.status.clone();
+    status.acp_instance_root = crate::acp_scope::root_id(&app.root).ok();
     status.active_runs = app.runs.count();
     status
         .config_generation

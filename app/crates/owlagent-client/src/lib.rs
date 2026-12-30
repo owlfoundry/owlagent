@@ -503,6 +503,7 @@ fn only_idle_local_daemons_may_restart_on_protocol_skew() {
         active_runs: 0,
         config_generation: None,
         instance_id: "one".into(),
+        acp_instance_root: None,
     };
     assert!(!needs_restart(&status, true).unwrap());
     status.protocol_version += 1;

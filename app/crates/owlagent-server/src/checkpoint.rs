@@ -29,7 +29,7 @@ use owlagent::{
         },
     },
 };
-use owlagent_protocol::{HeadFence, Thread};
+use owlagent_protocol::Thread;
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::{
@@ -582,11 +582,71 @@ impl EffectGate for Owner {
         })
     }
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "fence the source and commit the derived Thread with its checkpoint"
+)]
 pub async fn fork(
     State(app): State<Shared>,
     Path(id): Path<String>,
-    Json(f): Json<HeadFence>,
+    Json(f): Json<owlagent_protocol::ForkThread>,
 ) -> ApiResult<(Code, Json<Thread>)> {
+    let snapshot = app.config.borrow().clone();
+    require(
+        f.workspace.is_some() || f.acp_options.is_empty(),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
+    if let Some(workspace) = &f.workspace {
+        let key = id.clone();
+        let source = app.db.read(move |db| threads::find(db, &key)).await?;
+        require(
+            source.role == owlagent_protocol::ThreadRole::Ordinary && !source.archived,
+            Code::NOT_FOUND,
+        )?;
+        if source.config.agent_runtime == owlagent_protocol::AgentRuntime::Acp {
+            let workspace = workspace.clone();
+            let thread = crate::acp::fork_workspace(&app, source, f, workspace).await?;
+            return Ok((Code::CREATED, Json(thread)));
+        }
+        require(f.acp_options.is_empty(), Code::UNPROCESSABLE_ENTITY)?;
+        if source.selected_cut_id.is_none() {
+            let roots = crate::acp_scope::workspace(workspace.roots.clone())?;
+            let changes = owlagent_protocol::ConfigPatch {
+                expected_config_version: 1,
+                agent_id: workspace.agent_id.clone(),
+                default_model_id: workspace.model_id.clone(),
+                environment_profile_id: workspace.environment_profile_id.clone(),
+                browser_bindings: None,
+                mcp_servers: None,
+            };
+            let thread = app
+                .db
+                .write(move |tx| {
+                    let source = threads::fenced(tx, &id, &f.head)?;
+                    require(
+                        !source.archived
+                            && source.role == owlagent_protocol::ThreadRole::Ordinary
+                            && source.config.agent_runtime
+                                == owlagent_protocol::AgentRuntime::Native,
+                        Code::CONFLICT,
+                    )?;
+                    let dest = threads::new_id("thread");
+                    threads::copy_workspace(tx, &id, &dest, &roots)?;
+                    let before = threads::find(tx, &dest)?;
+                    let config =
+                        threads::preview_config(&snapshot.resolved.root, &before, &changes)?;
+                    require(
+                        config.agent_runtime == owlagent_protocol::AgentRuntime::Native,
+                        Code::UNPROCESSABLE_ENTITY,
+                    )?;
+                    threads::patch_config(tx, &dest, 1, &config)?;
+                    threads::find(tx, &dest)
+                })
+                .await?;
+            app.hub.invalidate("thread", &thread.thread_id);
+            return Ok((Code::CREATED, Json(thread)));
+        }
+    }
     let key = id.clone();
     let root = app.root.clone();
     let cut = app
@@ -641,9 +701,9 @@ pub async fn fork(
     let t = app
         .db
         .write(move |tx| {
-            threads::fenced(tx, &id, &f)?;
+            let source = threads::fenced(tx, &id, &f.head)?;
             require(
-                f.expected_cut_id.as_deref() == Some(cut.cut_id().as_str()),
+                f.head.expected_cut_id.as_deref() == Some(cut.cut_id().as_str()),
                 Code::CONFLICT,
             )?;
             let dest = target.scope.thread_id.as_str();
@@ -672,6 +732,22 @@ pub async fn fork(
                  WHERE thread_id=?",
                 [dest, &id],
             )?;
+            if let Some(workspace) = f.workspace {
+                require(!source.archived && source.role == owlagent_protocol::ThreadRole::Ordinary, Code::CONFLICT)?;
+                let before = threads::find(tx, dest)?;
+                let changes = owlagent_protocol::ConfigPatch { expected_config_version: 1, agent_id: workspace.agent_id,
+                    default_model_id: workspace.model_id, environment_profile_id: workspace.environment_profile_id,
+                    browser_bindings: None, mcp_servers: None };
+                let config = threads::preview_config(&snapshot.resolved.root, &before, &changes)?;
+                require(config.agent_runtime == owlagent_protocol::AgentRuntime::Native, Code::UNPROCESSABLE_ENTITY)?;
+                crate::acp_scope::environment(false, &config.environment_profile_id)?;
+                if changes.agent_id.is_some() || changes.default_model_id.is_some() || changes.environment_profile_id.is_some() {
+                    threads::patch_config(tx, dest, 1, &config)?;
+                }
+                let roots = crate::acp_scope::workspace(workspace.roots)?;
+                tx.execute("UPDATE thread_configs SET mounts_json=? WHERE thread_id=?", params![serde_json::to_string(&roots)?, dest])?;
+                tx.execute("UPDATE threads SET auto_followup=0 WHERE thread_id=?", [dest])?;
+            }
             receipt_insert(tx, &next, &digest, 1)?;
             threads::find(tx, dest)
         })

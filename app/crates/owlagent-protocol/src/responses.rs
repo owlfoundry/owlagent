@@ -3,10 +3,20 @@ use super::{AgentRuntime, McpServer, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Clone, Copy, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelAuthStatus {
+    Authenticated,
+    Unauthenticated,
+    Unknown,
+}
+
 #[derive(Default, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Selectors {
     #[serde(default)]
     pub default_model_id: Option<String>,
+    #[serde(default)]
+    pub default_agent_id: Option<String>,
     #[serde(default)]
     pub default_environment_profile_id: Option<String>,
     pub projects: Vec<Project>,

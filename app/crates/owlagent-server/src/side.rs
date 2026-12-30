@@ -60,6 +60,7 @@ struct Session {
     revision: u64,
     config_version: i64,
     generation: Option<String>,
+    acp_ancestry: Option<Vec<String>>,
     last: Instant,
     turns: Vec<(String, String)>,
     peer: Option<acp::SidePeer>,
@@ -79,6 +80,7 @@ impl SideSessionManager {
         snapshot: &Config,
         stop: &CancellationToken,
         request_id: Option<Uuid>,
+        ancestry: Option<&[String]>,
     ) -> Result<Admission> {
         let mut state = self.0.lock().unwrap();
         let key = &thread.thread_id;
@@ -102,6 +104,7 @@ impl SideSessionManager {
             s.revision != thread.history_revision
                 || s.config_version != thread.config_version
                 || s.generation != snapshot.status.generation
+                || s.acp_ancestry.as_deref() != ancestry
         }) {
             sessions.remove(key);
         }
@@ -109,6 +112,7 @@ impl SideSessionManager {
             revision: thread.history_revision,
             config_version: thread.config_version,
             generation: snapshot.status.generation.clone(),
+            acp_ancestry: ancestry.map(<[String]>::to_vec),
             last: now,
             turns: vec![],
             peer: None,
@@ -216,9 +220,25 @@ async fn ask(
             threads::find(db, &key)
         })
         .await?;
+    if let Some(ancestry) = &prompt.acp_ancestry {
+        require(
+            thread.role == owlagent_protocol::ThreadRole::Ordinary && !thread.archived,
+            Code::NOT_FOUND,
+        )?;
+        crate::acp_scope::environment(
+            thread.config.agent_runtime == AgentRuntime::Acp,
+            &thread.config.environment_profile_id,
+        )?;
+        let _ = crate::acp_scope::peer_chain(&app.root, ancestry)?;
+    }
     let snapshot = app.config.borrow().clone();
-    let Admission { turns, peer, token } =
-        app.side.begin(&thread, &snapshot, &app.stop, request)?;
+    let Admission { turns, peer, token } = app.side.begin(
+        &thread,
+        &snapshot,
+        &app.stop,
+        request,
+        prompt.acp_ancestry.as_deref(),
+    )?;
     let (send, receive) = mpsc::channel(32);
     let state = app.clone();
     app.tasks.spawn(async move {
@@ -228,7 +248,7 @@ async fn ask(
             biased;
             () = token.cancelled() => None,
             () = send.closed() => { token.cancel(); None },
-            result = drive(&state, &thread, &snapshot, &question, &turns, &mut peer, &token, &send) => Some(result),
+            result = drive(&state, &thread, &snapshot, &question, &turns, &mut peer, &token, &send, prompt.acp_ancestry.as_deref().unwrap_or_default()) => Some(result),
         };
         let (event, turn) = match answer {
             Some(Ok(answer)) => (SideEvent::Done, Some((question, answer))),
@@ -298,6 +318,7 @@ async fn drive(
     peer: &mut Option<acp::SidePeer>,
     token: &CancellationToken,
     send: &mpsc::Sender<SideEvent>,
+    ancestry: &[String],
 ) -> Result<String> {
     let mut context = if peer.is_none() {
         let root = app.root.clone();
@@ -331,7 +352,8 @@ async fn drive(
     if thread.config.agent_runtime == AgentRuntime::Acp {
         if peer.is_none() {
             let (opened, forked) =
-                acp::SidePeer::open(app, snapshot, thread, token, turns.is_empty()).await?;
+                acp::SidePeer::open(app, snapshot, thread, token, turns.is_empty(), ancestry)
+                    .await?;
             *peer = Some(opened);
             if forked {
                 context.clear();
@@ -479,8 +501,16 @@ fn native_stream(
         principal: "owner".into(),
     };
     let authority: Arc<RunAuthority> = Arc::new(|i, _| i.principal == "owner");
-    let mut bindings =
-        RunBindings::new(identity, primary, authority, cancel.clone()).with_driver_actions(false);
+    let network = root
+        .agents
+        .get(&thread.config.agent_id)
+        .and_then(|agent| agent.private_network_access);
+    let mut bindings = RunBindings::new(identity, primary, authority, cancel.clone())
+        .replace_host_configuration(owlagent::harness::run::HostConfiguration {
+            limits: crate::subagents::run_limits(None, network),
+            ..Default::default()
+        })
+        .with_driver_actions(false);
     for candidate in candidates {
         bindings = bindings.with_fallback_model(candidate);
     }
