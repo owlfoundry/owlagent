@@ -6,8 +6,8 @@ use super::drive::announce;
 use super::drive::drive;
 use super::drive::finish;
 use super::drive::settle_with_recovery;
-use super::native::Bound;
-use super::native::bind;
+use super::history::{EditTarget, Rewind};
+use super::native::{Bound, Configured, bind, configure, run_compaction};
 use super::request::AuthoredInput;
 use crate::acp;
 use crate::cas::{CasLease, Kind};
@@ -61,13 +61,18 @@ pub(super) struct Offer {
     pub(super) prompt: Option<RunInput>,
     pub(super) patch: Option<ConfigPatch>,
     pub(super) approval: Option<(String, Approval)>,
+    pub(super) compact: Option<owlagent_protocol::CompactThread>,
+    pub(super) stop_during_delete: bool,
+    pub(super) approval_snapshot: Vec<owlagent::harness::tools::DeferredRequest>,
     pub(super) model: Option<String>,
+    pub(super) model_controls: Option<owlagent_protocol::ModelControls>,
     pub(super) draft: Option<drafts::Capture>,
     pub(super) guest: Option<crate::sharing::GuestSession>,
     pub(super) child: Option<subagents::Admission>,
     pub(super) snapshot: Option<crate::config::Config>,
     pub(super) authored: Option<AuthoredInput>,
     pub(super) retry: Option<String>,
+    pub(super) rewind: Option<Rewind>,
     pub(super) mailbox: Vec<thread_bus::Pending>,
     pub(super) automatic: bool,
     pub(super) carry_goal: bool,
@@ -76,6 +81,7 @@ pub(super) struct Offer {
     pub(super) goal: Option<owlagent_protocol::GoalView>,
 }
 pub(super) struct Prepared {
+    pub(super) skills: crate::skills::Catalog,
     pub(super) acp_ancestry: Option<Vec<String>>,
     pub(super) workspace_roots: Option<Vec<String>>,
     pub(super) system_prompt_append: Option<String>,
@@ -84,17 +90,23 @@ pub(super) struct Prepared {
     pub(super) selection: PublicationSelection,
     pub(super) cut: Option<Arc<CheckpointCandidate>>,
     pub(super) model: Option<String>,
+    pub(super) model_controls: Option<crate::model_controls::Resolved>,
     pub(super) approval: Option<(String, u64)>,
     pub(super) expected_composition: Option<String>,
     pub(super) closing: bool,
     pub(super) limits: Option<owlagent::harness::subagents::PlanLimits>,
     pub(super) rebind_bytes: Option<Vec<u8>>,
+    pub(super) edit_target: Option<EditTarget>,
 }
 #[expect(
     clippy::too_many_lines,
     reason = "prepare an immutable writer offer in one database snapshot"
 )]
 pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
+    require(
+        offer.stop_during_delete || !app.thread_bus.closing(&id),
+        Code::CONFLICT,
+    )?;
     let prev = offer.approval.as_ref().map(|(run, a)| {
         (
             run.clone(),
@@ -120,6 +132,7 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
             )?;
         }
         return Ok(Prepared {
+            skills: crate::skills::Catalog::default(),
             snapshot,
             thread: admission.thread.clone(),
             selection: PublicationSelection {
@@ -134,6 +147,7 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
             },
             cut: None,
             model: None,
+            model_controls: None,
             approval: None,
             expected_composition: None,
             acp_ancestry: offer.acp_ancestry.clone(),
@@ -142,6 +156,7 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
             closing: false,
             limits: Some(admission.limits.clone()),
             rebind_bytes: None,
+            edit_target: None,
         });
     }
     let resumed = offer
@@ -153,9 +168,15 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
         .as_ref()
         .map(|admission| admission.limits.clone());
     let recovery = offer.recovery.clone();
+    let retry = offer.retry.clone();
+    let rewind = offer.rewind.clone();
+    let reuses_controls = prev.is_some() || recovery.is_some() || retry.is_some();
     let goal_continuation = offer.automatic && offer.goal.is_some();
     let closing = matches!(
-        offer.approval.as_ref().map(|(_, a)| &a.decision),
+        offer
+            .approval
+            .as_ref()
+            .and_then(|(_, a)| a.decision.as_ref()),
         Some(Decision::Cancel)
     );
     let (mut p, cut, composition, generation) = app
@@ -169,6 +190,13 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
                 [&id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
+            let edit_target = rewind.as_ref().map(|edit| super::history::edit_target(conn, &thread, edit)).transpose()?;
+            let (lineage, base_revision, digest, predecessor) = if let Some(edit) = &edit_target {
+                let lineage = edit.parent.as_ref().map_or_else(|| new_id("lineage"), |cut| cut.lineage.clone());
+                (lineage, if edit.parent.is_some() { base_revision + 1 } else { 0 }, edit.parent.as_ref().map(|cut| cut.digest.clone()), edit.parent_id.clone())
+            } else {
+                (lineage, base_revision, digest, thread.selected_cut_id.clone())
+            };
             let cut = digest.map(|d| cas.lease(Kind::Checkpoint, d)).transpose()?;
             if let Some(previous) = &resumed {
                 require(
@@ -193,8 +221,9 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
                 )?;
                 require(conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=? AND run_id=? AND latest_cut_id=?
-                 AND status='waiting_approval' AND ended_at IS NULL AND approval_revision=?)",
-                params![id,old,expected,revision], |r|r.get(0))?,Code::CONFLICT)?;
+                 AND status='waiting_approval' AND ended_at IS NULL AND approval_revision=?
+                 AND (? OR coalesce(approval_soft_deadline>unixepoch('now'),1)))",
+                params![id,old,expected,revision,closing], |r|r.get(0))?,Code::CONFLICT)?;
                 Some((old, revision))
             } else {
                 threads::idle(conn, &id)?;
@@ -209,6 +238,9 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
                     params![id, parent, thread.selected_cut_id], |r| r.get::<_, String>(0),
                 ).optional()?.ok_or_else(|| fail(Code::CONFLICT))?);
                 scope_hash.clone_from(&expected_composition);
+            } else if let Some(retry) = retry {
+                scope_hash = conn.query_row("SELECT composition_digest FROM runs WHERE thread_id=? AND run_id=?",
+                    params![id,retry], |r| r.get(0)).optional()?;
             } else if goal_continuation {
                 scope_hash = conn.query_row(
                     "SELECT r.composition_digest FROM threads t JOIN runs r ON r.run_id=t.last_completed_run_id
@@ -223,16 +255,18 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
                     lineage_id: LineageId::new(lineage),
                 },
                 writer_run: RunId::new(reserved.unwrap_or_else(|| new_id("run"))),
-                predecessor_cut_id: thread.selected_cut_id.as_ref().map(CutId::new),
+                predecessor_cut_id: predecessor.as_ref().map(CutId::new),
                 base_revision,
                 writer_epoch: thread.writer_epoch + 1,
             };
             Ok((Prepared {
+                skills:crate::skills::Catalog::default(),
                 snapshot,
                 thread,
                 selection,
                 cut: None,
                 model: None,
+                model_controls: None,
                 approval,
                 expected_composition,
                 acp_ancestry: None,
@@ -241,6 +275,7 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
                 closing,
                 limits,
                 rebind_bytes: None,
+                edit_target,
             }, cut, composition, generation))
         })
         .await?;
@@ -250,8 +285,10 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
             p.cut = cut.map(checkpoint::load).transpose()?;
             if let Some(lease) = composition {
                 let composition: Value = serde_json::from_slice(&lease.read()?)?;
-                if p.expected_composition.is_some() {
+                if reuses_controls {
                     p.model = composition["model_id"].as_str().map(str::to_owned);
+                    p.model_controls =
+                        serde_json::from_value(composition["model_controls"].clone())?;
                 }
                 p.workspace_roots =
                     serde_json::from_value(composition["workspace_roots_override"].clone())?;
@@ -346,8 +383,31 @@ pub(super) fn input_text(input: &RunInput) -> Option<String> {
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "admission resolves the authored input and chooses its runtime before reserve"
+)]
 async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     let mut prepared = prepare(&app, id.clone(), &offer).await?;
+    prepared.skills = crate::skills::resolve(
+        &app,
+        &prepared.snapshot,
+        &prepared.thread,
+        prepared.workspace_roots.as_deref(),
+    )
+    .await?;
+    if let Some(authored) = &mut offer.authored {
+        if offer.guest.is_some() {
+            authored.skills = Some(vec![]);
+        } else {
+            let found = prepared
+                .skills
+                .mentions(&authored.parts, authored.skills.as_deref())?;
+            if offer.retry.is_none() || authored.skills.is_none() {
+                authored.skills = Some(found);
+            }
+        }
+    }
     let initial = offer.prompt.as_ref().and_then(input_text);
     let excerpt = (!offer.automatic)
         .then(|| {
@@ -374,15 +434,24 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
             .push(Content::Text(thread_bus::message_block(&offer.mailbox)));
     }
     if offer.goal.is_none()
+        && offer.rewind.is_none()
         && (offer.authored.is_some() || offer.approval.is_some() || offer.recovery.is_some())
     {
         offer.goal = goal::carry(&prepared.thread);
     }
     if prepared.thread.config.agent_runtime == AgentRuntime::Acp {
+        if offer.compact.is_some() {
+            return Box::pin(admit_acp_compaction(app, id, prepared, offer)).await;
+        }
         return Box::pin(admit_acp(app, id, prepared, offer, initial, excerpt)).await;
+    }
+    if let Some(compact) = &offer.compact {
+        let instruction = compact.instruction.clone();
+        return admit_compaction(app, id, prepared, offer, instruction).await;
     }
     let blob_use = app.blob_users.clone().read_owned().await;
     let Bound {
+        model,
         stream,
         composition,
         cancel,
@@ -421,9 +490,122 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
             }
             result
         });
-        finish(&state, key, rid, old, terminal).await;
+        finish(&state, key, rid, old, model, terminal).await;
     });
     Ok(running(id, run, goal))
+}
+
+async fn admit_compaction(
+    app: Shared,
+    id: String,
+    mut prepared: Prepared,
+    offer: Offer,
+    instruction: Option<String>,
+) -> Result<Run> {
+    let tasks = app.tasks.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let (admitted, receipt) = tokio::sync::oneshot::channel();
+    // The SDK's compact-only action captures thread-local RunBindings. Construct
+    // and drive it on the same thread while Tokio continues to serve async I/O.
+    tasks.spawn_blocking(move || {
+        runtime.block_on(async move {
+            let _blob_use = app.blob_users.clone().read_owned().await;
+            let run = prepared.selection.writer_run.as_str().to_owned();
+            let configured = configure(&app, &mut prepared, &offer).await;
+            let Configured {
+                agent,
+                bindings,
+                composition,
+                cancel,
+                ..
+            } = match configured {
+                Ok(configured) => configured,
+                Err(error) => {
+                    let _ = admitted.send(Err(error));
+                    return;
+                }
+            };
+            // A regular chat may publish a compatibility rebind at admission. A
+            // maintenance failure must leave the original selected checkpoint intact.
+            let Some(cut) = prepared
+                .cut
+                .clone()
+                .filter(|_| prepared.rebind_bytes.is_none())
+            else {
+                let _ = admitted.send(Err(fail(Code::CONFLICT)));
+                return;
+            };
+            let action = owlagent::harness::run::ManualCompaction { cut, instruction };
+            let live = Live {
+                run: run.clone(),
+                control: LiveControl::Maintenance,
+                cancel: cancel.clone(),
+            };
+            if let Err(error) = reserve(&app, prepared, live, offer, composition, None).await {
+                app.runs.remove(&id, &run);
+                let _ = admitted.send(Err(error));
+                return;
+            }
+            announce(&app, &id).await;
+            let _ = admitted.send(Ok(running(id.clone(), run.clone(), None)));
+            let terminal = run_compaction(action, agent, bindings).await;
+            cancel.cancel();
+            settle_with_recovery(&app, id, run, None, terminal).await;
+        });
+    });
+    receipt
+        .await
+        .context("manual compaction admission stopped")?
+}
+
+async fn admit_acp_compaction(
+    app: Shared,
+    id: String,
+    prepared: Prepared,
+    offer: Offer,
+) -> Result<Run> {
+    let _guard = app.acp.lock(&id).await;
+    let plan = acp::Plan::prepare(&app, &prepared.snapshot, &prepared.thread).await?;
+    let raw = serde_json::to_vec(&json!({"runtime":"acp", "config":prepared.thread.config,
+        "generation":prepared.snapshot.status.generation,"purpose":"manual_compact"}))?;
+    let blobs = app.blob_users.clone().read_owned().await;
+    let cas = app.db.cas.clone();
+    let composition =
+        tokio::task::spawn_blocking(move || cas.store(Kind::Composition, &raw)).await??;
+    let session = acp::CompactionSession::take(&app, plan).await?;
+    let run = prepared.selection.writer_run.as_str().to_owned();
+    let cancel = CancellationToken::new();
+    let live = Live {
+        run: run.clone(),
+        control: LiveControl::Maintenance,
+        cancel: cancel.clone(),
+    };
+    let instruction = offer
+        .compact
+        .as_ref()
+        .and_then(|input| input.instruction.clone());
+    if let Err(error) = reserve(&app, prepared, live, offer, composition, None).await {
+        session.release(&app).await;
+        app.runs.remove(&id, &run);
+        return Err(error);
+    }
+    announce(&app, &id).await;
+    let state = app.clone();
+    let (key, rid) = (id.clone(), run.clone());
+    app.tasks.spawn(async move {
+        let _blobs = blobs;
+        let result = session
+            .compact(&state, &rid, instruction.as_deref(), cancel.clone())
+            .await;
+        let terminal = match result {
+            Ok(StopReason::EndTurn) => Terminal::new("completed"),
+            Ok(StopReason::Cancelled) => Terminal::new("cancelled"),
+            _ => Terminal::failure("acp_compaction_unconfirmed"),
+        };
+        cancel.cancel();
+        settle_with_recovery(&state, key, rid, None, terminal).await;
+    });
+    Ok(running(id, run, None))
 }
 
 #[expect(
@@ -446,7 +628,7 @@ async fn admit_acp(
         Code::CONFLICT,
     )?;
     let _guard = app.acp.lock(&id).await;
-    let plan = acp::Plan::prepare_scoped(
+    let mut plan = acp::Plan::prepare_scoped(
         &app,
         &prepared.snapshot,
         &prepared.thread,
@@ -455,8 +637,42 @@ async fn admit_acp(
         prepared.acp_ancestry.as_deref().unwrap_or_default(),
     )
     .await?;
+    let root = &prepared.snapshot.resolved.root;
+    let sticky = crate::model_controls::resolve(root, &prepared.thread.config, None, None)?;
+    let effective = match &prepared.model_controls {
+        Some(controls) => controls.clone(),
+        None => crate::model_controls::resolve(
+            root,
+            &prepared.thread.config,
+            None,
+            offer.model_controls.as_ref(),
+        )?,
+    };
+    let (sticky, run_options) = if sticky.is_empty() && effective.is_empty() {
+        (
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+        )
+    } else {
+        let key = id.clone();
+        let specs = app
+            .db
+            .read(move |db| crate::model_controls::advertised(db, &key))
+            .await?;
+        (
+            crate::model_controls::peer_options(&specs, &sticky)?,
+            crate::model_controls::peer_options(&specs, &effective)?,
+        )
+    };
+    plan.sticky_controls(sticky);
     let mut content = acp::content(offer.prompt.take().ok_or_else(|| fail(Code::BAD_REQUEST))?)?;
-    let mut guidance = vec![];
+    let mut guidance = prepared.skills.guidance(
+        offer
+            .authored
+            .as_ref()
+            .and_then(|a| a.skills.as_deref())
+            .unwrap_or_default(),
+    );
     let allow_silent = offer.automatic && offer.goal.is_none();
     if let Some(guide) = collaboration::guidance(
         prepared.thread.role,
@@ -490,7 +706,7 @@ async fn admit_acp(
         &json!({"runtime":"acp", "generation":prepared.snapshot.status.generation,
         "config":prepared.thread.config,"project_id":prepared.thread.project_id,
         "workspace_roots_override":prepared.workspace_roots,"system_prompt_append":prepared.system_prompt_append,
-        "acp_ancestry":prepared.acp_ancestry}),
+        "acp_ancestry":prepared.acp_ancestry,"model_controls":effective}),
     )?;
     let cas = app.db.cas.clone();
     let composition =
@@ -517,6 +733,7 @@ async fn admit_acp(
         content,
         initial,
         controls,
+        run_options,
         steering: steering_offers,
         broker: broker.clone(),
         cancel: cancel.clone(),
@@ -596,6 +813,7 @@ fn reserve_segment(
     approval: Option<(String, u64)>,
     recovery: Option<String>,
     now: &str,
+    closing: bool,
 ) -> Result<u64> {
     let mut segment = 0;
     if let Some((old, revision)) = approval {
@@ -604,9 +822,9 @@ fn reserve_segment(
                 "UPDATE runs
                  SET ended_at=?1
                  WHERE run_id=?2 AND thread_id=?3 AND ended_at IS NULL AND approval_revision=?4
-                 AND status='waiting_approval'
+                 AND status='waiting_approval' AND (?5 OR coalesce(approval_soft_deadline>unixepoch('now'),1))
                  RETURNING segment_index+1",
-                params![now, old, id, revision],
+                params![now, old, id, revision, closing],
                 |r| r.get::<_, u64>(0),
             )
             .optional()?
@@ -660,20 +878,13 @@ async fn reserve(
     let hub = app.hub.clone();
     let approval = prepared.approval;
     let rev = prepared.thread.config_version;
-    let human = offer.authored.is_some()
-        && offer.child.is_none()
-        && !offer.automatic
-        && offer.retry.is_none();
-    let draft_guard = if offer.draft.is_some() || human {
-        Some(
-            app.runs
-                .lock_draft(&format!("thread:{}", prepared.thread.thread_id))
-                .await,
-        )
-    } else {
-        None
-    };
+    let maintenance = offer.compact.is_some();
+    let draft_guard = app
+        .runs
+        .lock_draft(&format!("thread:{}", prepared.thread.thread_id))
+        .await;
     let supervisor = app.clone();
+    let auxiliary = app.clone();
     let root = app.root.clone();
     #[cfg(test)]
     let queued = tokio::time::Instant::now();
@@ -687,12 +898,20 @@ async fn reserve(
                 let run = s.writer_run.as_str();
                 let id = s.scope.thread_id.as_str();
                 let now = now()?;
+                require(offer.stop_during_delete || !supervisor.thread_bus.closing(id),Code::CONFLICT)?;
                 if let Some(child) = &offer.child {
+                    require(!supervisor.thread_bus.closing(child.parent_thread()),Code::CONFLICT)?;
                     child.reserve_thread(tx, &s, &now)?;
                 }
                 let approval_continuation = approval.is_some();
                 let continuation = approval_continuation || offer.recovery.is_some();
-                let segment = reserve_segment(tx, id, approval, offer.recovery, &now)?;
+                let previous = approval.as_ref().map(|a| a.0.as_str()).or(offer.recovery.as_deref());
+                let turn_key = if let Some(previous) = previous {
+                    tx.query_row("SELECT turn_key FROM runs WHERE run_id=? AND thread_id=?", params![previous,id], |r| r.get::<_, Option<String>>(0))?
+                } else {
+                    offer.authored.as_ref().map(|_| run.to_owned())
+                };
+                let segment = reserve_segment(tx, id, approval, offer.recovery, &now, prepared.closing)?;
                 let current = threads::find(tx, id)?;
                 require(
                     current.writer_epoch == prepared.thread.writer_epoch
@@ -700,13 +919,17 @@ async fn reserve(
                         && current.selected_cut_id == prepared.thread.selected_cut_id,
                     Code::CONFLICT,
                 )?;
+                if let Some(compact) = &offer.compact {
+                    super::context::check_head(&current, compact)?;
+                    require(current.history_revision == prepared.thread.history_revision, Code::CONFLICT)?;
+                }
                 if offer.workspace_roots.is_some() {
                     require(current.kind == owlagent_protocol::ThreadKind::Root && current.role == owlagent_protocol::ThreadRole::Ordinary && !current.archived, Code::CONFLICT)?;
                 }
                 if let Some(old) = offer.retry.as_deref() {
                     require(current.retryable_run_id.as_deref() == Some(old), Code::CONFLICT)?;
                 }
-                if current.goal.as_ref().is_some_and(|goal| goal.prompt_run_id.is_some() && goal::active(goal)) {
+                if offer.rewind.is_none() && current.goal.as_ref().is_some_and(|goal| goal.prompt_run_id.is_some() && goal::active(goal)) {
                     require(approval_continuation || offer.goal_predecessor.is_some(), Code::CONFLICT)?;
                 }
                 if let Some(prior) = &offer.goal_predecessor {
@@ -728,12 +951,24 @@ async fn reserve(
                     threads::patch_config(tx, id, patch.expected_config_version, &prepared.thread.config)?;
                 }
                 if let Some(guest) = &offer.guest { guest.thread(tx, &supervisor, id, true, true)?; }
-                let draft = drafts::consume_send(tx, id, offer.draft.as_ref(), human)?;
+                let draft = drafts::consume_send(tx, id, offer.draft.as_ref(), true)?;
+                let edited = if let Some(edit) = &offer.rewind {
+                    super::history::apply_edit(tx, &current, edit,
+                        prepared.edit_target.as_ref().context("edit target")?,
+                        s.scope.lineage_id.as_str(), prepared.cut.as_deref())?;
+                    Some((id.to_owned(), crate::inbox::summary(tx)?))
+                } else { None };
                 if let Some(digest) = rebind_digest {
                     let cut = prepared.cut.as_ref().context("rebind cut")?;
                     checkpoint::receipt_insert(tx, cut, &digest, s.base_revision)?;
                     let (input, limit) = checkpoint::context(cut);
                     checkpoint::retire_selected_handoff(tx, id)?;
+                    tx.execute("INSERT INTO turn_cuts(thread_id,cut_id,ordinal,predecessor_id,digest,pin_id,
+                        lineage_id,history_revision,display_through,kind)
+                        SELECT thread_id,?1,?2,selected_cut_id,?3,selected_state_pin_id,lineage_id,history_revision,
+                        (SELECT coalesce(max(ordinal),0) FROM turn_display d WHERE d.thread_id=?4 AND active=1),'rebind'
+                        FROM threads WHERE thread_id=?4 AND selected_state_pin_id IS NOT NULL",
+                        params![cut.cut_id().as_str(),s.writer_epoch-1,digest,id])?;
                     tx.execute(
                         "UPDATE threads SET selected_cut_id=?, selected_checkpoint_digest=?, base_revision=?,
                          last_primary_input_tokens=?, context_limit=? WHERE thread_id=?",
@@ -742,16 +977,16 @@ async fn reserve(
                 }
                 tx.execute(
                     "UPDATE threads
-                     SET writer_epoch=?1, touched_at=?2, activity_at=?2,
+                     SET writer_epoch=?1, prediction_generation=prediction_generation+1, touched_at=CASE WHEN ?5 THEN touched_at ELSE ?2 END, activity_at=CASE WHEN ?5 THEN activity_at ELSE ?2 END,
                      first_input_excerpt=coalesce(first_input_excerpt, ?3),
                      latest_input_excerpt=coalesce(?3, latest_input_excerpt)
                      WHERE thread_id=?4",
-                    params![s.writer_epoch, now, excerpt, id],
+                    params![s.writer_epoch, now, excerpt, id, maintenance],
                 )?;
                 tx.execute(
                     "INSERT INTO runs(run_id, thread_id, segment_index, instance_id, writer_epoch,
-                     composition_digest, predecessor_cut_id, status, started_at, input_json, input_excerpt, goal_json, history_revision)
-                     VALUES(?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)",
+                     composition_digest, predecessor_cut_id, status, started_at, input_json, input_excerpt, goal_json, history_revision, purpose,turn_key)
+                     VALUES(?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         run,
                         id,
@@ -764,7 +999,9 @@ async fn reserve(
                         offer.authored.as_ref().map(serde_json::to_string).transpose()?,
                         offer.authored.as_ref().and_then(|input| input.excerpt.as_deref()),
                         offer.goal.as_ref().map(serde_json::to_string).transpose()?,
-                        current.history_revision,
+                        current.history_revision + u64::from(edited.is_some()),
+                        if maintenance { "manual_compact" } else { "chat" },
+                        turn_key,
                     ],
                 )?;
                 for msg in &offer.mailbox {
@@ -781,11 +1018,17 @@ async fn reserve(
                     Code::CONFLICT,
                 )?;
                 map.insert(id.to_owned(), live);
-                Ok(draft)
+                let generation = tx.query_row("SELECT prediction_generation FROM threads WHERE thread_id=?",[id],|r| r.get(0))?;
+                Ok((draft, edited, id.to_owned(), generation))
             },
-            move |draft| {
+            move |(draft, edited, thread, generation)| {
+                auxiliary.auxiliary.cancel_before(thread,*generation);
                 drop((composition, rebind));
                 draft.publish(&hub);
+                if let Some((id, counts)) = edited {
+                    hub.focus(id, json!({"op":"focus.reset","reason":"history_rewound"}));
+                    hub.invalidate_with("thread", id, Some(json!(counts)));
+                }
                 drop(draft_guard);
             },
         )

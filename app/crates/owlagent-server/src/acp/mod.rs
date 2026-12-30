@@ -6,7 +6,7 @@ mod routes;
 mod side;
 
 pub use crate::acp_approval::AcpApprovalBroker;
-pub(crate) use driver::SetupStop;
+pub(crate) use driver::{CompactionSession, SetupStop};
 pub use driver::{Steer, Turn};
 pub use plan::{OptionConfiguration, Plan};
 pub(crate) use plan::{

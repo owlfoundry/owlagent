@@ -2,6 +2,8 @@
 use super::{AgentRuntime, McpServer, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
+use utoipa::ToSchema;
 
 #[derive(Clone, Copy, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -246,4 +248,45 @@ pub struct EnvdStatus {
     pub running: bool,
     pub device_id: Option<String>,
     pub remote: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct BranchPoints {
+    pub head: crate::HeadFence,
+    pub points: Vec<BranchPoint>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct BranchPoint {
+    pub turn_key: String,
+    pub input_run_id: String,
+    pub parent_cut_id: Option<String>,
+    pub from_cut_id: Option<String>,
+    pub editable: bool,
+    pub forkable: bool,
+    pub reason: Option<String>,
+    pub authored_parts: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct ThreadContext {
+    pub as_of_run: Option<String>,
+    pub as_of_cut: Option<String>,
+    pub method: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub context_limit: Option<u64>,
+    pub remaining_tokens: Option<u64>,
+    pub groups: Vec<ContextGroupUsage>,
+    pub unmeasured_media: Vec<String>,
+    pub stale: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct ContextGroupUsage {
+    pub key: String,
+    pub characters: u64,
+    pub visible_reasoning_characters: Option<u64>,
+    pub items: BTreeMap<String, Value>,
+    pub omitted_items: u32,
+    pub unmeasured_media: BTreeMap<String, u64>,
 }

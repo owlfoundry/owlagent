@@ -83,8 +83,8 @@ pub(crate) fn guest_subagents() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/guest/{share_id}/threads/{id}/display",
-    params(("share_id" = String, Path), ("id" = String, Path), ("before" = Option<u64>, Query), ("limit" = Option<usize>, Query)),
-    responses((status = 200, body = GuestDisplay), (status = 403), (status = 404)))]
+    params(("share_id" = String, Path), ("id" = String, Path), ("before" = Option<u64>, Query), ("limit" = Option<usize>, Query), ("history_revision" = Option<u64>, Query)),
+    responses((status = 200, body = GuestDisplay), (status = 403), (status = 404), (status = 409)))]
 pub(crate) fn guest_display() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

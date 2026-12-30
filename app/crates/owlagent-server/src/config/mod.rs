@@ -439,6 +439,14 @@ fn validate(root: &RootConfig) -> Result<()> {
     }
     env(&root.defaults.environment_profile)?;
     model(root.defaults.model.as_deref())?;
+    model(root.input_prediction.model.as_deref())?;
+    model(root.chat_title_model.as_deref())?;
+    ensure!(
+        root.chat_title_instructions.len() <= 16 * 1024,
+        "chat_title_instructions exceeds 16384 bytes"
+    );
+    crate::model_controls::validate_layer(&root.defaults.model_controls)
+        .context("defaults.model_controls")?;
     model(root.security.shell_review.model.as_deref())?;
     model(root.capabilities.compaction.model.as_deref())?;
     model(root.capabilities.media.understanding_model.as_deref())?;
@@ -454,6 +462,8 @@ fn validate(root: &RootConfig) -> Result<()> {
     for (id, preset) in &root.models {
         let (provider, _, _) = root.route(id)?;
         validate_preset(id, preset, &root.providers[provider])?;
+        crate::model_controls::validate_layer(&preset.model_controls)
+            .with_context(|| format!("model {id}: model_controls"))?;
     }
     for (id, project) in &root.projects {
         ensure!(
@@ -473,6 +483,8 @@ fn validate(root: &RootConfig) -> Result<()> {
         servers(project.mcp_servers.as_deref().unwrap_or_default())?;
     }
     for (id, agent) in &root.agents {
+        crate::model_controls::validate_layer(&agent.model_controls)
+            .with_context(|| format!("agent {id}: model_controls"))?;
         match agent.runtime() {
             AgentRuntime::Native => {
                 ensure!(

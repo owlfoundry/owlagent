@@ -6,7 +6,7 @@ use owlagent_protocol::{
 };
 use serde_json::Value;
 
-pub(super) fn thread(thread: Thread, grant: &ShareGrant) -> GuestThread {
+pub(crate) fn thread(thread: Thread, grant: &ShareGrant) -> GuestThread {
     let project = grant.scope == ShareScope::Project;
     let shared_coordinator =
         thread.coordinator_thread_id.as_deref() == Some(grant.target_id.as_str());

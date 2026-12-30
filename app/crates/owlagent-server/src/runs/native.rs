@@ -58,11 +58,110 @@ use owlagent::harness::tools::ExternalResult;
 use owlagent::harness::tools::ThreadOrdering;
 use owlagent::harness::tools::ToolPermissions;
 use owlagent::harness::tools::UserInteractionCapability;
-use owlagent_protocol::Decision;
+use owlagent_protocol::{ApprovalChoice, ApprovalEntry, Decision};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+fn approval(allow: bool, run: &str) -> DeferredFeedback {
+    DeferredFeedback::Approval(if allow {
+        ApprovalDecision::Approve {
+            authorized_override: None,
+            decision_ref: run.into(),
+        }
+    } else {
+        ApprovalDecision::Deny
+    })
+}
+
+fn legacy_feedback(
+    choice: &Decision,
+    req: &owlagent::harness::tools::DeferredRequest,
+    run: &str,
+    count: usize,
+    expired: bool,
+) -> Result<DeferredFeedback> {
+    Ok(match (choice, &req.kind) {
+        (Decision::Cancel, _) => DeferredFeedback::Cancelled,
+        (Decision::Deny, _) if expired => DeferredFeedback::Cancelled,
+        _ if expired => return Err(fail(Code::CONFLICT)),
+        (Decision::Approve, DeferredRequestKind::Approval(_)) => approval(true, run),
+        (Decision::Deny, DeferredRequestKind::Approval(_)) => approval(false, run),
+        (Decision::Batch(choices), DeferredRequestKind::Approval(_)) => approval(
+            *choices
+                .get(&req.request_id)
+                .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?,
+            run,
+        ),
+        (Decision::Answer(value), DeferredRequestKind::ExternalResult(_)) if count == 1 => {
+            DeferredFeedback::External(ExternalResult::Answer(value.clone()))
+        }
+        _ => return Err(fail(Code::UNPROCESSABLE_ENTITY)),
+    })
+}
+
+fn entry_feedback(
+    choice: ApprovalEntry,
+    request: &owlagent::harness::tools::DeferredRequest,
+    run: &str,
+    visible: &[owlagent::harness::tools::DeferredRequest],
+) -> Result<DeferredFeedback> {
+    let DeferredRequestKind::Approval(proposal) = &request.kind else {
+        return Err(fail(Code::UNPROCESSABLE_ENTITY));
+    };
+    Ok(DeferredFeedback::Approval(match choice.decision {
+        ApprovalChoice::Approve => {
+            require(choice.deny_reason.is_none(), Code::UNPROCESSABLE_ENTITY)?;
+            if let Some(arguments) = &choice.edited_arguments {
+                require(
+                    !matches!(
+                        request.route,
+                        owlagent::harness::tools::DeferredRoute::Gate { .. }
+                    ) && arguments.is_object(),
+                    Code::UNPROCESSABLE_ENTITY,
+                )?;
+                let public = visible
+                    .iter()
+                    .find(|item| {
+                        item.request_id == request.request_id
+                            && item.occurrence == request.occurrence
+                    })
+                    .and_then(|item| match &item.kind {
+                        DeferredRequestKind::Approval(proposal) => Some(proposal),
+                        DeferredRequestKind::ExternalResult(_) => None,
+                    });
+                require(
+                    public.is_some_and(|shown| {
+                        shown.requested == proposal.requested
+                            && shown.normalized.is_some()
+                            && shown.normalized == proposal.normalized
+                    }),
+                    Code::UNPROCESSABLE_ENTITY,
+                )?;
+            }
+            ApprovalDecision::Approve {
+                authorized_override: choice.edited_arguments,
+                decision_ref: run.into(),
+            }
+        }
+        ApprovalChoice::Deny => {
+            require(
+                choice.edited_arguments.is_none(),
+                Code::UNPROCESSABLE_ENTITY,
+            )?;
+            if let Some(reason) = choice.deny_reason {
+                require(
+                    !reason.trim().is_empty() && reason.len() <= 4096,
+                    Code::UNPROCESSABLE_ENTITY,
+                )?;
+                ApprovalDecision::DenyWithReason { reason }
+            } else {
+                ApprovalDecision::Deny
+            }
+        }
+    }))
+}
 
 fn restore(cut: Arc<CheckpointCandidate>, offer: &mut Offer, run: &str) -> Result<RestoreRequest> {
     let mut request = RestoreRequest::new(cut);
@@ -76,43 +175,32 @@ fn restore(cut: Arc<CheckpointCandidate>, offer: &mut Offer, run: &str) -> Resul
             .ok_or_else(|| fail(Code::CONFLICT))?;
         require(d.accepted.is_none(), Code::CONFLICT)?;
         let mut entries = Vec::new();
-        if let Decision::Batch(choices) = &a.decision {
+        let mut decisions = BTreeMap::new();
+        if let Some(choices) = a.entries {
+            require(choices.len() == d.targets.len(), Code::UNPROCESSABLE_ENTITY)?;
+            for choice in choices {
+                require(
+                    decisions
+                        .insert(choice.request_id.clone(), choice)
+                        .is_none(),
+                    Code::UNPROCESSABLE_ENTITY,
+                )?;
+            }
+        }
+        if let Some(Decision::Batch(choices)) = &a.decision {
             require(choices.len() == d.targets.len(), Code::UNPROCESSABLE_ENTITY)?;
         }
         for target in &d.targets {
-            let expired = target.request.expires_at <= time::OffsetDateTime::now_utc();
-            let feedback = match (&a.decision, &target.request.kind) {
-                (Decision::Cancel, _) => DeferredFeedback::Cancelled,
-                (Decision::Deny, _) if expired => DeferredFeedback::Cancelled,
-                _ if expired => return Err(fail(Code::CONFLICT)),
-                (Decision::Approve, DeferredRequestKind::Approval(_)) => {
-                    DeferredFeedback::Approval(ApprovalDecision::Approve {
-                        authorized_override: None,
-                        decision_ref: run.into(),
-                    })
-                }
-                (Decision::Batch(choices), DeferredRequestKind::Approval(_)) => {
-                    let allow = choices
-                        .get(&target.request.request_id)
-                        .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
-                    DeferredFeedback::Approval(if *allow {
-                        ApprovalDecision::Approve {
-                            authorized_override: None,
-                            decision_ref: run.into(),
-                        }
-                    } else {
-                        ApprovalDecision::Deny
-                    })
-                }
-                (Decision::Deny, DeferredRequestKind::Approval(_)) => {
-                    DeferredFeedback::Approval(ApprovalDecision::Deny)
-                }
-                (Decision::Answer(value), DeferredRequestKind::ExternalResult(_))
-                    if d.targets.len() == 1 =>
-                {
-                    DeferredFeedback::External(ExternalResult::Answer(value.clone()))
-                }
-                _ => return Err(fail(Code::UNPROCESSABLE_ENTITY)),
+            let req = &target.request;
+            let expired = req.expires_at <= time::OffsetDateTime::now_utc();
+            let feedback = if let Some(decision) = &a.decision {
+                legacy_feedback(decision, req, run, d.targets.len(), expired)?
+            } else {
+                let choice = decisions
+                    .remove(&req.request_id)
+                    .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
+                require(!expired, Code::CONFLICT)?;
+                entry_feedback(choice, req, run, &offer.approval_snapshot)?
             };
             entries.push(DeferredToolEntry {
                 request_id: target.request.request_id.clone(),
@@ -135,10 +223,20 @@ fn restore(cut: Arc<CheckpointCandidate>, offer: &mut Offer, run: &str) -> Resul
     Ok(request)
 }
 pub(super) struct Bound {
+    pub(super) model: String,
     pub(super) stream: RunStream<String>,
     pub(super) composition: CasLease,
     pub(super) cancel: CancellationToken,
 }
+
+pub(super) struct Configured {
+    pub(super) model: String,
+    pub(super) agent: Agent,
+    pub(super) bindings: RunBindings<'static>,
+    pub(super) composition: CasLease,
+    pub(super) cancel: CancellationToken,
+}
+
 pub(crate) fn permissions(agent: &crate::config::AgentConfig) -> ToolPermissions {
     ToolPermissions {
         rules: agent
@@ -156,6 +254,7 @@ fn host(
     compatibility: CheckpointCompatibility,
     network: Option<PrivateNetworkAccess>,
     composition: &str,
+    approved_edits: BTreeMap<String, serde_json::Value>,
 ) -> (RunBindings<'static>, CancellationToken) {
     let cancel = CancellationToken::new();
     let s = &p.selection;
@@ -165,6 +264,7 @@ fn host(
         composition: composition.into(),
         revoked: cancel.clone(),
         approval: p.approval.clone(),
+        approved_edits,
         takeover: p.cut.clone().filter(|c| {
             c.state()
                 .deferred
@@ -356,7 +456,7 @@ fn select_models(app: &Shared, p: &Prepared, model: &str) -> Result<Vec<ModelBin
     clippy::too_many_lines,
     reason = "assemble the SDK definition and its matching typed Host bindings in order"
 )]
-pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound> {
+pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> Result<Configured> {
     let snapshot = p.snapshot.clone();
     let root = &snapshot.resolved.root;
     let generation = &snapshot.status.generation;
@@ -380,7 +480,16 @@ pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> R
         .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
     let mcp = mcp::selected(app, &snapshot, &p.thread, agent).await?;
     let mcp_config: BTreeMap<_, _> = mcp.iter().map(mcp::Selected::revision).collect();
-    let mut composition = json!({"generation":generation,"config":conf,"project_id":p.thread.project_id,"model_id":model_id});
+    let controls = match &p.model_controls {
+        Some(controls) => controls.clone(),
+        None => crate::model_controls::resolve(
+            root,
+            &conf,
+            Some(model_id),
+            offer.model_controls.as_ref(),
+        )?,
+    };
+    let mut composition = json!({"generation":generation,"config":conf,"project_id":p.thread.project_id,"model_id":model_id,"model_controls":controls});
     if !mcp_config.is_empty() {
         composition["mcp"] = json!(mcp_config);
     }
@@ -424,9 +533,10 @@ pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> R
         agent,
         snapshot.resolved.root.models.get(model_id),
     )?;
-    context.environment_skills =
-        crate::native::project_skills(&snapshot, &p.thread, agent, p.workspace_roots.as_deref())
-            .await?;
+    p.skills.bind(
+        &mut context,
+        offer.authored.as_ref().and_then(|a| a.skills.as_deref()),
+    );
     let record_memory = crate::native::record_memory(
         app,
         &snapshot.resolved.root.capabilities,
@@ -451,7 +561,14 @@ pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> R
     let binding = models
         .next()
         .ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
-    let settings = model_settings(&snapshot.resolved.root, model_id, &binding);
+    let mut settings = owlagent::harness::run::ModelSettingsPatch {
+        max_output_tokens: root
+            .models
+            .get(model_id)
+            .and_then(|preset| preset.max_output_tokens),
+        ..Default::default()
+    };
+    crate::model_controls::lower(binding.adapter().profile(), &controls, &mut settings)?;
     let upstream_model = binding.adapter().profile().route.model_id.clone();
     let image_generation = binding
         .adapter()
@@ -463,6 +580,10 @@ pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> R
     let compaction = patch
         .and_then(|p| p.compaction)
         .unwrap_or(capabilities.compaction.enabled);
+    require(
+        compaction || offer.compact.is_none(),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
     let compaction_target = if compaction && !p.closing {
         capabilities
             .compaction
@@ -483,6 +604,14 @@ pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> R
     let compatibility = select_profile(p, &binding)?;
     let effective_network = subagents::run_limits(p.limits.as_ref(), agent.private_network_access)
         .private_network_access;
+    let approved_edits = offer
+        .approval
+        .as_ref()
+        .and_then(|(_, a)| a.entries.as_ref())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some((entry.request_id.clone(), entry.edited_arguments.clone()?)))
+        .collect();
     let (mut bindings, cancel) = host(
         app,
         p,
@@ -490,6 +619,7 @@ pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> R
         compatibility,
         effective_network,
         composition.digest(),
+        approved_edits,
     );
     let allowed_overrides = models
         .as_slice()
@@ -508,6 +638,12 @@ pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> R
             cancel: cancel.clone(),
         }))
         .with_usage_delta_reporter(Arc::new(crate::native_usage::UsageReporter(app.db.clone())));
+    if p.snapshot.resolved.root.input_prediction.enabled
+        && p.thread.kind == owlagent_protocol::ThreadKind::Root
+        && offer.compact.is_none()
+    {
+        bindings = bindings.with_settled_text_prefix();
+    }
     if let Some(target) = compaction_target {
         use owlagent::harness::run::{CompactionBinding, CompactionOperator, CompactionTarget};
         let timeout = std::time::Duration::from_secs(45);
@@ -775,13 +911,30 @@ pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> R
         .tool_permissions(permissions)
         .build()
         .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
+    Ok(Configured {
+        model: model_id.to_owned(),
+        agent,
+        bindings,
+        composition,
+        cancel,
+    })
+}
+
+pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound> {
+    let Configured {
+        model,
+        agent,
+        bindings,
+        composition,
+        cancel,
+    } = configure(app, p, offer).await?;
     let opts = RunOverrides {
         deferred_tools: Some(true),
         ..Default::default()
     };
     let stream = if let Some(cut) = p.cut.clone() {
         agent
-            .resume(restore(cut, offer, s.writer_run.as_str())?)
+            .resume(restore(cut, offer, p.selection.writer_run.as_str())?)
             .overrides(opts)
             .host(bindings)
             .stream()
@@ -793,8 +946,36 @@ pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> R
             .stream()
     };
     Ok(Bound {
+        model,
         stream,
         composition,
         cancel,
     })
+}
+
+pub(super) async fn run_compaction(
+    action: owlagent::harness::run::ManualCompaction,
+    agent: Agent,
+    bindings: RunBindings<'static>,
+) -> super::drive::Terminal {
+    use super::drive::Terminal;
+    let opts = RunOverrides {
+        deferred_tools: Some(true),
+        ..Default::default()
+    };
+    let Ok(result) = action
+        .run(agent.definition(), bindings.with_dependencies(()), opts)
+        .await
+    else {
+        return Terminal::failure("stream_truncated");
+    };
+    let mut terminal = match result.view() {
+        owlagent::RunResultView::Completed(_) => Terminal::new("completed"),
+        owlagent::RunResultView::Cancelled => Terminal::new("cancelled"),
+        owlagent::RunResultView::Failed(error) => Terminal::failure(&error.code),
+        _ => Terminal::failure("context_compaction_failed"),
+    };
+    terminal.usage =
+        Some(json!({"requests":result.usage.requests,"tokens":result.usage.tokens}).to_string());
+    terminal
 }

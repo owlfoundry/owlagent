@@ -7,6 +7,7 @@ mod acp;
 mod collaboration;
 pub mod draft;
 mod mcp;
+mod model_controls;
 mod requests;
 mod responses;
 mod share_openapi;
@@ -14,12 +15,13 @@ pub mod sharing;
 pub use acp::*;
 pub use collaboration::*;
 pub use mcp::*;
+pub use model_controls::*;
 pub use requests::*;
 pub use responses::*;
 mod update;
 pub mod worker;
 pub use update::*;
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Reserve an exact Run ID before sending a state-changing request.
 pub const RUN_RESERVATION_HEADER: &str = "x-owlagent-run-id";
 
@@ -149,6 +151,12 @@ pub struct Thread {
     #[serde(default)]
     pub pending_mailbox_count: u64,
     pub retryable_run_id: Option<String>,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub read_state_version: u64,
+    #[serde(default)]
+    pub completion_version: u64,
     pub goal: Option<GoalView>,
 }
 
@@ -202,6 +210,8 @@ pub struct StartRun {
     pub goal_predecessor: Option<String>,
     pub config_patch: Option<ConfigPatch>,
     pub run_model_id: Option<String>,
+    pub skill_mentions: Option<Vec<SkillMention>>,
+    pub model_controls: Option<ModelControls>,
     pub mode: Option<RunMode>,
     pub max_iterations: Option<u32>,
     pub draft: Option<DraftCapture>,
@@ -416,7 +426,8 @@ fn lookup() {}
 #[utoipa::path(
     delete,
     path = "/api/v1/threads/{id}",
-    params(("id" = String, Path), ("expected_metadata_version" = u64, Query)),
+    params(("id" = String, Path), ("expected_metadata_version" = u64, Query),
+        ("stop_active" = Option<bool>, Query), ("cascade_workers" = Option<bool>, Query)),
     responses((status = 204), (status = 409))
 )]
 fn remove_thread() {}
@@ -444,9 +455,34 @@ fn configure() {}
     path = "/api/v1/threads/{id}/fork",
     params(("id" = String, Path)),
     request_body = ForkThread,
-    responses((status = 201, body = Thread), (status = 404), (status = 409), (status = 422), (status = 502))
+    responses((status = 201, body = Thread), (status = 404), (status = 409), (status = 410), (status = 422), (status = 502))
 )]
 fn fork() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/threads/{id}/branch-points", params(("id" = String, Path)),
+    responses((status = 200, body = BranchPoints), (status = 404)))]
+fn branch_points() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/threads/{id}/edit-message", params(("id" = String, Path)), request_body = EditMessage,
+    responses((status = 202, body = Run), (status = 409), (status = 410), (status = 422)))]
+fn edit_message() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/threads/{id}/compact", params(("id" = String, Path)), request_body = CompactThread,
+    responses((status = 202, body = Run), (status = 409), (status = 422)))]
+fn compact() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/threads/{id}/context", params(("id" = String, Path)),
+    responses((status = 200, body = ThreadContext), (status = 404)))]
+fn thread_context() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/skills", params(("thread_id" = String, Query)),
+    responses((status = 200, body = [SkillInfo]), (status = 404)))]
+fn skills() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/threads/{id}/workers", params(("id" = String, Path)), request_body = CreateWorker,
+    responses((status = 201, body = Thread), (status = 404), (status = 409), (status = 422)))]
+fn create_worker() {}
+
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     post,
@@ -759,6 +795,11 @@ fn put_key() {}
 )]
 fn delete_key() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/models/controls",
+    params(("thread_id" = String, Query), ("model_id" = Option<String>, Query)),
+    responses((status = 200, body = ModelControlView), (status = 404), (status = 422)))]
+fn controls() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     post,
     path = "/api/v1/models/probe",
@@ -857,7 +898,7 @@ fn retry() {}
 #[utoipa::path(
     get,
     path = "/api/v1/inbox",
-    params(("limit" = Option<u16>, Query), ("before" = Option<String>, Query)),
+    params(("limit" = Option<u16>, Query), ("before" = Option<String>, Query), ("state" = Option<InboxState>, Query), ("section" = Option<InboxSection>, Query)),
     responses((status = 200, body = Inbox), (status = 404, description = "Cursor item not found"))
 )]
 fn inbox() {}
@@ -875,9 +916,83 @@ fn inbox_read() {}
 #[utoipa::path(
     post,
     path = "/api/v1/inbox/read-all",
+    request_body = Option<InboxBulk>,
     responses((status = 204))
 )]
 fn inbox_read_all() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/summary",
+    responses((status = 200, body = Summary))
+)]
+fn summary() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    get,
+    path = "/api/v1/inbox/{item_id}",
+    params(("item_id" = String, Path)),
+    responses((status = 200, body = InboxItem), (status = 404))
+)]
+fn inbox_item() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/{item_id}/unread",
+    params(("item_id" = String, Path)),
+    responses((status = 204), (status = 404), (status = 409))
+)]
+fn inbox_unread() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/{item_id}/done",
+    params(("item_id" = String, Path)),
+    responses((status = 204), (status = 404))
+)]
+fn inbox_done() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/{item_id}/reopen",
+    params(("item_id" = String, Path)),
+    responses((status = 204), (status = 404))
+)]
+fn inbox_reopen() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/done-all",
+    request_body = InboxBulk,
+    responses((status = 204))
+)]
+fn inbox_done_all() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/read",
+    params(("id" = String, Path)),
+    request_body = ThreadReadFence,
+    responses((status = 200, body = Thread), (status = 409))
+)]
+fn thread_read() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/threads/{id}/unread",
+    params(("id" = String, Path)),
+    request_body = ThreadReadFence,
+    responses((status = 200, body = Thread), (status = 409))
+)]
+fn thread_unread() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
@@ -981,6 +1096,12 @@ fn side_delete() {}
         metadata,
         configure,
         fork,
+        branch_points,
+        edit_message,
+        compact,
+        thread_context,
+        skills,
+        create_worker,
         clear_context,
         display,
         display_page,
@@ -1044,6 +1165,7 @@ fn side_delete() {}
         key_status,
         put_key,
         delete_key,
+        controls,
         probe,
         discover,
         acp_presets,
@@ -1065,6 +1187,14 @@ fn side_delete() {}
         inbox,
         inbox_read,
         inbox_read_all,
+        thread_unread,
+        thread_read,
+        inbox_done_all,
+        inbox_reopen,
+        inbox_done,
+        inbox_unread,
+        inbox_item,
+        summary,
         inbox_publish,
         links,
         link,

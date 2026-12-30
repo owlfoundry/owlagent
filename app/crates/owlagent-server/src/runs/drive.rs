@@ -83,6 +83,7 @@ pub(super) async fn finish(
     id: String,
     run: String,
     old: Option<String>,
+    model: String,
     outcome: Result<RunResult<String>>,
 ) {
     let mut approvals = json!([]);
@@ -90,7 +91,9 @@ pub(super) async fn finish(
     let mut reply = None;
     let mut marker = None;
     let mut error = None;
-    let status = if let Ok(result) = outcome {
+    let mut prefix = None;
+    let status = if let Ok(mut result) = outcome {
+        prefix = result.settled_text_prefix.take();
         usage = Some(
             json!({"requests":result.usage.requests,"tokens":result.usage.tokens}).to_string(),
         );
@@ -128,6 +131,8 @@ pub(super) async fn finish(
             reply,
             marker,
             error,
+            model: Some(model),
+            prefix,
         },
     )
     .await;
@@ -218,6 +223,8 @@ pub(super) struct Terminal {
     pub(super) reply: Option<String>,
     pub(super) marker: Option<goal::Marker>,
     pub(super) error: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) prefix: Option<owlagent::harness::run::SettledTextPrefix>,
 }
 
 impl Terminal {
@@ -229,6 +236,8 @@ impl Terminal {
             reply: None,
             marker: None,
             error: None,
+            model: None,
+            prefix: None,
         }
     }
     pub(super) fn failure(code: &str) -> Self {
@@ -248,6 +257,10 @@ pub(crate) const SETTLE_HANDOFFS: &str =
          AND source.latest_cut_id=(SELECT predecessor_cut_id FROM runs WHERE run_id=?1)
      ) AND (run_id=?1 OR state='watching')";
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "settlement publishes the Run, display state and derived Thread state atomically"
+)]
 async fn settle(
     app: &Shared,
     id: String,
@@ -262,17 +275,44 @@ async fn settle(
         reply,
         marker,
         error,
+        model,
+        prefix,
     } = terminal;
     let state = app.clone();
     let waiting = status == "waiting_approval";
-    let (settled_thread, _, _, _, _, _, coordinator, deferred) = app.db
+    let soft_seconds = app
+        .config
+        .borrow()
+        .resolved
+        .root
+        .tools
+        .interaction_timeout_seconds
+        .get();
+    let deadlines = if waiting {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let hard = serde_json::from_value::<Vec<owlagent::harness::tools::DeferredRequest>>(
+            approvals.clone(),
+        )?
+        .iter()
+        .map(|request| request.expires_at.unix_timestamp())
+        .min();
+        hard.map(|hard| ((now + i64::from(soft_seconds)).min(hard), hard))
+    } else {
+        None
+    };
+    let draft_guard = if status == "completed" {
+        Some(app.runs.lock_draft(&format!("thread:{id}")).await)
+    } else {
+        None
+    };
+    let (settled_thread, settled_run, _, _, _, _, coordinator, deferred, _, deadline, _, auxiliary, reopened) = app.db
         .publish(
             move |tx| {
                 let timestamp = now()?;
                 let n = tx.execute(
                     "UPDATE runs
                      SET status=?1, approval_revision=approval_revision+?2, pending_approvals_json=?3, ended_at=?4,
-                     usage_summary_json=?5, safe_failure_json=?6
+                     usage_summary_json=?5, safe_failure_json=?6, approval_soft_deadline=?9, approval_hard_deadline=?10
                      WHERE run_id=?7 AND ended_at IS NULL AND thread_id=?8",
                     params![
                         status,
@@ -282,42 +322,72 @@ async fn settle(
                         usage,
                         error,
                         run,
-                        id
+                        id,
+                        deadlines.map(|(soft, _)| soft),
+                        deadlines.map(|(_, hard)| hard),
                     ],
                 )?;
                 ensure!(n == 1, "stale completion");
+                if status == "completed" {
+                    tx.execute("UPDATE turn_cuts SET display_through=(SELECT coalesce(max(ordinal),0)
+                        FROM turn_display WHERE thread_id=?1 AND active=1) WHERE thread_id=?1 AND run_id=?2",
+                        params![id,run])?;
+                }
                 tx.execute("DELETE FROM pending_interactions WHERE run_id=? AND execution_id IS NULL", [&run])?;
-                if let Some(old) = old {
-                    let reopened = tx.execute(
+                let mut reopened_approval = None;
+                if let Some(old) = old
+                    && let Some(deadline) = tx.query_row(
                         "UPDATE runs
                          SET ended_at=NULL
                          WHERE run_id=? AND status='waiting_approval' AND latest_cut_id=(SELECT
                          selected_cut_id
                          FROM threads
-                         WHERE thread_id=?)",
-                        params![old, id],
-                    )?;
-                    if reopened == 1 {
+                         WHERE thread_id=?) RETURNING approval_soft_deadline",
+                        params![old, id], |row| row.get::<_, Option<i64>>(0),
+                    ).optional()? {
                         subagents::continue_execution(tx, &id, &old)?;
+                        reopened_approval = deadline.filter(|deadline| *deadline <= time::OffsetDateTime::now_utc().unix_timestamp()).map(|deadline| (old, deadline));
                     }
-                }
                 if let Some(answer) = &reply {
                     tx.execute("UPDATE subagent_executions SET answer_excerpt=? WHERE child_run_id=?", params![answer,run])?;
                 }
-                goal::settle(tx, &id, &run, status, marker)?;
+                let maintenance: bool = tx.query_row("SELECT purpose='manual_compact' FROM runs WHERE run_id=?", [&run], |r| r.get(0))?;
+                let prediction = if maintenance && status == "completed" {
+                    tx.execute("UPDATE acp_sessions SET context_json=NULL WHERE thread_id=?", [&id])?;
+                    crate::drafts::clear_prediction(tx, format!("thread:{id}"))?
+                } else { None };
+                if !maintenance { goal::settle(tx, &id, &run, status, marker)?; }
                 let deferred = matches!(status, "failed" | "cancelled")
                     && thread_bus::release_before_dispatch(tx, Some(&run))? != 0;
-                let coordinator = if waiting { None } else { thread_bus::worker_settled(tx, &id, &run, status, &timestamp)? };
-                let excerpt = reply.map(|text| text.chars().take(240).collect::<String>());
-                tx.execute(
-                    "UPDATE threads
-                     SET latest_reply_excerpt=coalesce(?1, latest_reply_excerpt), reply_kind=CASE
-                     WHEN ?1 IS NULL THEN reply_kind ELSE 'final' END,
-                     completion_version=completion_version+1, last_completed_run_id=?2,
-                     activity_at=?3, touched_at=?3
-                     WHERE thread_id=?4",
-                    params![excerpt, run, timestamp, id],
-                )?;
+                let coordinator = if waiting || maintenance { None } else { thread_bus::worker_settled(tx, &id, &run, status, &timestamp)? };
+                let excerpt = reply.as_deref().filter(|text| !text.trim().is_empty() && text.trim() != "[FINISH_SILENTLY]")
+                    .map(|text| text.chars().take(240).collect::<String>());
+                let completed = status == "completed" && excerpt.is_some() && tx.execute(
+                    "UPDATE threads SET latest_reply_excerpt=?1,reply_kind='final',
+                     completion_version=completion_version+1,last_completed_run_id=?2,
+                     unread=1,read_state_version=read_state_version+1
+                     WHERE thread_id=?3 AND kind='root' AND role!='worker'
+                     AND last_completed_run_id IS NOT ?2 AND EXISTS (
+                         SELECT 1 FROM runs r JOIN thread_configs c USING(thread_id)
+                         WHERE r.run_id=?2 AND r.thread_id=?3 AND r.purpose='chat'
+                         AND r.writer_epoch=threads.writer_epoch AND r.history_revision=threads.history_revision
+                         AND ((r.latest_cut_id=threads.selected_cut_id AND r.latest_cut_id IS NOT NULL)
+                              OR (c.agent_runtime='acp' AND EXISTS(SELECT 1 FROM display_runs d WHERE d.run_id=r.run_id AND d.watermark>0)))
+                     )",
+                    params![excerpt, run, id],
+                )? == 1;
+                let auxiliary = if status == "completed" && !maintenance && excerpt.is_some() {
+                    crate::auxiliary::Source::settled(tx, &id, &run, completed)?
+                } else { None };
+                if status == "completed" && !maintenance && let Some(excerpt) = excerpt {
+                    tx.execute("UPDATE threads SET latest_reply_excerpt=?1,reply_kind='final'
+                        WHERE thread_id=?2 AND (kind!='root' OR role='worker')",
+                        params![excerpt,id])?;
+                }
+                if !maintenance {
+                    tx.execute("UPDATE threads SET activity_at=?1,touched_at=?1 WHERE thread_id=?2",
+                        params![timestamp, id])?;
+                }
                 tx.execute(SETTLE_HANDOFFS, params![run, id])?;
                 let (latest, revision): (Option<String>, u64) = tx.query_row(
                     "SELECT latest_cut_id,approval_revision FROM runs WHERE run_id=?",
@@ -325,12 +395,14 @@ async fn settle(
                     |r| Ok((r.get(0)?,r.get(1)?)),
                 )?;
                 let interactions = crate::mcp::interactions::pending(tx, &id)?;
-                Ok((id, run, approvals, latest, revision, interactions, coordinator, deferred))
+                Ok((id, run, approvals, latest, revision, interactions, coordinator, deferred, completed.then(|| crate::inbox::summary(tx)).transpose()?, deadlines.map(|(soft, _)| soft), prediction, auxiliary, reopened_approval))
             },
-            move |(id, run, approvals, latest, revision, interactions, coordinator, _)| {
+            move |(id, run, approvals, latest, revision, interactions, coordinator, _, counts, deadline, prediction, _, _)| {
+                if let Some(prediction) = prediction { prediction.publish(&state.hub); }
+                drop(draft_guard);
                 state.runs.remove(id, run);
                 state.interactions.clear_run(run);
-                state.hub.invalidate("run", id);
+                state.hub.invalidate_with("run", id, counts.map(|counts| json!(counts)));
                 if let Some(coordinator) = coordinator {
                     state.hub.invalidate("thread", coordinator);
                 }
@@ -338,13 +410,22 @@ async fn settle(
                     id,
                     json!({
                         "op":"focus.approval_state", "run_id":run, "latest_cut_id":latest,
-                        "approval_revision":revision, "pending_approvals":approvals,
+                        "approval_revision":revision, "pending_approvals":approvals, "approval_soft_deadline":deadline,
                         "pending_interactions":interactions, "status":status
                     }),
                 );
             },
         )
         .await?;
+    if let Some(source) = auxiliary {
+        source.spawn(app, model, prefix);
+    }
+    if let Some(deadline) = deadline {
+        super::control::expire_approval(app, settled_thread.clone(), settled_run, deadline);
+    }
+    if let Some((old, deadline)) = reopened {
+        super::control::expire_approval(app, settled_thread.clone(), old, deadline);
+    }
     if !deferred {
         ThreadBus::schedule(app, settled_thread);
     }

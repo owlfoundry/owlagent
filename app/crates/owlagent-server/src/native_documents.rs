@@ -1,4 +1,6 @@
 //! Text-only, byte-scoped document conversion. No external processes or document links.
+mod xlsx;
+
 use axum::body::Bytes;
 use flate2::read::ZlibDecoder;
 use hayro_syntax::{
@@ -51,7 +53,7 @@ impl DocumentConverter for Converter {
                     "document_cancelled" => "Document conversion was cancelled.",
                     "document_limit_exceeded" => "The document exceeded a conversion limit.",
                     "document_pdf_unsupported" => "PDF conversion requires an unencrypted classic cross-reference table and supported text streams. OCR and custom font maps are not supported.",
-                    "document_office_unsupported" => "Office conversion supports modern DOCX and PPTX packages.",
+                    "document_office_unsupported" => "Office conversion supports modern DOCX, PPTX, and XLSX packages.",
                     "document_no_extractable_text" => "The document contains no supported extractable text.",
                     _ => "The document could not be converted.",
                 };
@@ -59,6 +61,22 @@ impl DocumentConverter for Converter {
             })
         })
     }
+}
+
+pub(crate) const XLSX_MEDIA_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+pub(crate) fn xlsx_text(
+    bytes: &[u8],
+    limit: usize,
+    token: &CancellationToken,
+) -> ResultText<String> {
+    let mut text = Text {
+        value: String::new(),
+        limit,
+    };
+    xlsx::extract(bytes, &mut text, token)?;
+    Ok(text.value.trim().to_owned())
 }
 
 type ResultText<T> = Result<T, &'static str>;
@@ -254,6 +272,9 @@ fn pdf_string(bytes: &[u8], out: &mut Text) -> ResultText<()> {
 fn office(bytes: &[u8], out: &mut Text, token: &CancellationToken) -> ResultText<()> {
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).map_err(|_| "document_office_unsupported")?;
+    if archive.index_for_name("xl/workbook.xml").is_some() {
+        return xlsx::extract(bytes, out, token);
+    }
     let mut left = DECODED_LIMIT;
     if let Ok(part) = archive.by_name("word/document.xml") {
         let xml = read_bounded(part, &mut left)?;
@@ -379,6 +400,65 @@ mod tests {
             zip.write_all(xml.as_bytes()).unwrap();
         }
         zip.finish().unwrap().into_inner()
+    }
+
+    const BOOK: &str = "<workbook xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'><sheets><sheet name='First &amp; Main' r:id='r2'/><sheet name='Second' r:id='r1'/></sheets></workbook>";
+    const RELS: &str = "<Relationships><Relationship Id='r1' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet' Target='worksheets/sheet1.xml'/><Relationship Id='r2' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet' Target='/xl/worksheets/sheet2.xml'/></Relationships>";
+    const STRINGS: &str =
+        "<sst><si><r><t>snow</t></r><r><t>&amp;ice</t></r><rPh><t>phonetic</t></rPh></si></sst>";
+    const FIRST: &str = "<worksheet><sheetData><row r='4'><c r='B4' t='s'><v>0</v></c><c r='C4' t='b'><v>1</v></c><c r='E4'><f>2*3</f><v>6</v></c></row></sheetData></worksheet>";
+    const SECOND: &str = "<worksheet><sheetData><row><c t='inlineStr'><is><t>one&#x9;two&#xA;three</t></is></c></row></sheetData></worksheet>";
+
+    fn workbook(rels: &str, first: &str) -> Vec<u8> {
+        package(&[
+            ("xl/workbook.xml", BOOK),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/worksheets/sheet1.xml", SECOND),
+            ("xl/worksheets/sheet2.xml", first),
+            ("xl/sharedStrings.xml", STRINGS),
+        ])
+    }
+
+    #[tokio::test]
+    async fn xlsx_uses_workbook_order_and_projects_only_cell_values() {
+        let bytes = workbook(RELS, FIRST);
+        let cancel = CancellationToken::new();
+        let expected = "## Sheet: First & Main\n4\t\tsnow&ice\tTRUE\t\t6\n\n## Sheet: Second\n1\tone\\ttwo\\nthree";
+        assert_eq!(xlsx_text(&bytes, 2048, &cancel).unwrap(), expected);
+        assert_eq!(
+            Converter
+                .convert(DocumentFormat::Office, bytes.into(), 2048, cancel)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn xlsx_rejects_links_traversal_entities_limits_and_cancellation() {
+        let cancel = CancellationToken::new();
+        let external = RELS.replace("Id='r1'", "Id='r1' TargetMode='External'");
+        let traversal = RELS.replace("worksheets/sheet1.xml", "worksheets/../sheet1.xml");
+        let dtd = format!("<!DOCTYPE worksheet [<!ENTITY e SYSTEM 'file:///etc/passwd'>]>{FIRST}");
+        let over = FIRST.replace("B4", "IW4");
+        for (rels, sheet, expected) in [
+            (external.as_str(), FIRST, "document_conversion_failed"),
+            (traversal.as_str(), FIRST, "document_conversion_failed"),
+            (RELS, dtd.as_str(), "document_conversion_failed"),
+            (RELS, over.as_str(), "document_limit_exceeded"),
+        ] {
+            assert_eq!(
+                xlsx_text(&workbook(rels, sheet), 2048, &cancel),
+                Err(expected)
+            );
+        }
+        let bytes = workbook(RELS, FIRST);
+        assert_eq!(
+            xlsx_text(&bytes, 8, &cancel),
+            Err("document_limit_exceeded")
+        );
+        cancel.cancel();
+        assert_eq!(xlsx_text(&bytes, 2048, &cancel), Err("document_cancelled"));
     }
 
     #[tokio::test]

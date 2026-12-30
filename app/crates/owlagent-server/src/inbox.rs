@@ -13,7 +13,8 @@ use axum::{
     routing::{get, post},
 };
 use owlagent_protocol::{
-    Inbox, InboxItem, InboxKind, LinkKind, LinkResource, PostInbox, ThreadLink,
+    Inbox, InboxBulk, InboxCounts, InboxItem, InboxKind, InboxSection, InboxState, LinkKind,
+    LinkResource, PostInbox, Summary, ThreadLink,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::json;
@@ -21,8 +22,11 @@ use serde_json::json;
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/inbox", get(list_inbox))
-        .route("/inbox/{item_id}/read", post(read_one))
+        .route("/summary", get(get_summary))
+        .route("/inbox/{item_id}", get(get_item))
+        .route("/inbox/{item_id}/{action}", post(mutate_one))
         .route("/inbox/read-all", post(read_all))
+        .route("/inbox/done-all", post(done_all))
         .route("/threads/{id}/inbox", post(post_inbox))
         .route(
             "/threads/{id}/links",
@@ -30,7 +34,7 @@ pub fn routes() -> Router<Shared> {
         )
 }
 
-const ITEMS: &str = "SELECT item_id,thread_id,project_id,run_id,kind,title,message,read_at,created_at FROM inbox_items";
+const ITEMS: &str = "SELECT item_id,thread_id,project_id,run_id,kind,title,message,read_at,created_at,done_at,section FROM inbox_items";
 fn item(row: &Row<'_>) -> rusqlite::Result<InboxItem> {
     Ok(InboxItem {
         item_id: row.get(0)?,
@@ -48,6 +52,12 @@ fn item(row: &Row<'_>) -> rusqlite::Result<InboxItem> {
         },
         read_at: row.get(7)?,
         created_at: row.get(8)?,
+        done_at: row.get(9)?,
+        section: match row.get::<_, String>(10)?.as_str() {
+            "needs_human" => InboxSection::NeedsHuman,
+            "updates" => InboxSection::Updates,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
     })
 }
 
@@ -64,7 +74,8 @@ pub async fn publish(
             && entry.message.len() <= 16_384,
         Code::BAD_REQUEST,
     )?;
-    let (item, inserted) = app.db.write(move |db| {
+    let hub = app.hub.clone();
+    let (item, _) = app.db.publish(move |db| {
         let (project, run, call) = if let Some((source, call)) = invocation {
             let thread = source.authorize(db)?;
             require(source.thread == id, Code::FORBIDDEN)?;
@@ -82,17 +93,15 @@ pub async fn publish(
         } else {
             db.query_row(&format!("{ITEMS} WHERE thread_id=? AND run_id=? AND tool_call_id=?"), params![id,run,call], item)?
         };
-        Ok((stored, n == 1))
+        Ok((stored, if n == 1 { Some(summary(db)?) } else { None }))
+    }, move |(item, snapshot)| {
+        if let Some(snapshot) = snapshot {
+            hub.invalidate_with("inbox", &item.item_id, Some(json!({
+                "thread_id": item.thread_id, "kind": item.entry.kind, "title": item.entry.title,
+                "counts": snapshot.counts,
+            })));
+        }
     }).await?;
-    if inserted {
-        app.hub.invalidate_with(
-            "inbox",
-            &item.item_id,
-            Some(
-                json!({"thread_id":item.thread_id,"kind":item.entry.kind,"title":item.entry.title}),
-            ),
-        );
-    }
     Ok(item)
 }
 
@@ -104,8 +113,41 @@ async fn post_inbox(
     Ok((Code::CREATED, Json(publish(&app, id, None, entry).await?)))
 }
 
+pub(crate) fn summary(db: &Connection) -> Result<Summary> {
+    let threads_unread = db.query_row(
+        "SELECT count(*) FROM threads INDEXED BY idx_threads_unread WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let section = |section: InboxSection| {
+        db.query_row(
+            "SELECT count(*),count(*) FILTER (WHERE read_at IS NULL) FROM inbox_items WHERE section=? AND done_at IS NULL",
+            [section.as_str()],
+            |row| Ok(InboxCounts { open: row.get(0)?, unread: row.get(1)? }),
+        )
+    };
+    let needs_human = section(InboxSection::NeedsHuman)?;
+    let updates = section(InboxSection::Updates)?;
+    Ok(Summary {
+        counts: owlagent_protocol::SummaryCounts {
+            threads_unread,
+            inbox_open: needs_human.open + updates.open,
+            inbox_unread: needs_human.unread + updates.unread,
+            needs_human,
+            updates,
+        },
+    })
+}
+
+async fn get_summary(State(app): State<Shared>) -> ApiResult<Json<Summary>> {
+    Ok(Json(app.db.read(summary).await?))
+}
+
 #[derive(serde::Deserialize)]
 struct InboxQuery {
+    #[serde(default)]
+    state: InboxState,
+    section: Option<InboxSection>,
     limit: Option<u16>,
     before: Option<String>,
 }
@@ -117,36 +159,46 @@ async fn list_inbox(
     Ok(Json(
         app.db
             .read(move |db| {
-                let unread_count = db.query_row(
-                    "SELECT count(*) FROM inbox_items WHERE read_at IS NULL",
-                    [],
-                    |row| row.get(0),
-                )?;
+                let unread_count = summary(db)?.counts.inbox_unread;
                 let limit = query.limit.unwrap_or(100).clamp(1, 200);
+                let (state, order) = match query.state {
+                    InboxState::Open => ("done_at IS NULL", "created_at"),
+                    InboxState::Done => ("done_at IS NOT NULL", "done_at"),
+                };
                 let before = query
                     .before
                     .map(|id| {
                         db.query_row(
-                            "SELECT created_at,item_id FROM inbox_items WHERE item_id=?",
-                            [id],
-                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                        )
-                        .optional()?
-                        .ok_or_else(|| fail(Code::NOT_FOUND))
+                &format!("SELECT {order},item_id FROM inbox_items WHERE item_id=? AND {state}"),
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).optional()?.ok_or_else(|| fail(Code::NOT_FOUND))
                     })
                     .transpose()?;
-                let filter = if before.is_some() {
-                    "WHERE (created_at,item_id)<(?1,?2)"
+                let section = if query.section.is_some() {
+                    "AND section=?2"
                 } else {
                     ""
                 };
-                let mut statement = db.prepare(&format!(
-                    "{ITEMS} {filter} ORDER BY created_at DESC,item_id DESC LIMIT ?"
-                ))?;
-                let mut items: Vec<InboxItem> = if let Some((created_at, id)) = before {
-                    statement.query_map(params![created_at, id, limit + 1], item)?
+                let boundary = if before.is_some() {
+                    format!("AND ({order},item_id)<(?3,?4)")
                 } else {
-                    statement.query_map([limit + 1], item)?
+                    String::new()
+                };
+                // Use separate WHERE shapes to keep the partial indexes usable for filtering and ordering.
+                let mut statement = db.prepare(&format!(
+            "{ITEMS} WHERE {state} {section} {boundary} ORDER BY {order} DESC,item_id DESC LIMIT ?1"
+        ))?;
+                let mut items: Vec<InboxItem> = match (query.section, before) {
+                    (Some(section), Some((time, id))) => {
+                        statement.query_map(params![limit + 1, section.as_str(), time, id], item)?
+                    }
+                    (None, Some((time, id))) => statement
+                        .query_map(params![limit + 1, Option::<String>::None, time, id], item)?,
+                    (Some(section), None) => {
+                        statement.query_map(params![limit + 1, section.as_str()], item)?
+                    }
+                    (None, None) => statement.query_map([limit + 1], item)?,
                 }
                 .collect::<rusqlite::Result<_>>()?;
                 let before = if items.len() > usize::from(limit) {
@@ -165,23 +217,98 @@ async fn list_inbox(
     ))
 }
 
-async fn read_one(State(app): State<Shared>, Path(item_id): Path<String>) -> ApiResult<Code> {
-    mark_read(&app, Some(item_id)).await?;
+fn find_item(db: &Connection, id: &str) -> Result<InboxItem> {
+    db.query_row(&format!("{ITEMS} WHERE item_id=?"), [id], item)
+        .optional()?
+        .ok_or_else(|| fail(Code::NOT_FOUND))
+}
+
+async fn get_item(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<InboxItem>> {
+    Ok(Json(app.db.read(move |db| find_item(db, &id)).await?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ItemAction {
+    Read,
+    Unread,
+    Done,
+    Reopen,
+}
+
+async fn mutate_one(
+    State(app): State<Shared>,
+    Path((id, action)): Path<(String, ItemAction)>,
+) -> ApiResult<Code> {
+    let hub = app.hub.clone();
+    app.db
+        .publish(
+            move |db| {
+                let current = find_item(db, &id)?;
+                require(
+                    !matches!(action, ItemAction::Unread) || current.done_at.is_none(),
+                    Code::CONFLICT,
+                )?;
+                let sql = match action {
+                    ItemAction::Read => "read_at=coalesce(read_at,:now)",
+                    ItemAction::Unread => "read_at=NULL",
+                    ItemAction::Done => {
+                        "read_at=coalesce(read_at,:now),done_at=coalesce(done_at,:now)"
+                    }
+                    ItemAction::Reopen => "done_at=NULL",
+                };
+                let query =
+                    format!("UPDATE inbox_items SET {sql} WHERE item_id=:id AND :now IS NOT NULL");
+                db.execute(&query, rusqlite::named_params! {":id": id, ":now": now()?})?;
+                Ok((id, summary(db)?))
+            },
+            move |(id, counts)| {
+                hub.invalidate_with("inbox", id, Some(json!(counts)));
+            },
+        )
+        .await?;
     Ok(Code::NO_CONTENT)
 }
 
-async fn read_all(State(app): State<Shared>) -> ApiResult<Code> {
-    mark_read(&app, None).await?;
+async fn read_all(State(app): State<Shared>, input: Option<Json<InboxBulk>>) -> ApiResult<Code> {
+    mutate_all(&app, input.and_then(|Json(input)| input.section), false).await?;
     Ok(Code::NO_CONTENT)
 }
 
-async fn mark_read(app: &Shared, id: Option<String>) -> Result<()> {
-    let resource = id.clone().unwrap_or_else(|| "all".to_owned());
-    app.db.write(move |db| {
-        let n = db.execute("UPDATE inbox_items SET read_at=coalesce(read_at,?1) WHERE (?2 IS NULL AND read_at IS NULL) OR item_id=?2", params![now()?, id])?;
-        require(id.is_none() || n == 1, Code::NOT_FOUND)
-    }).await?;
-    app.hub.invalidate("inbox", &resource);
+async fn done_all(State(app): State<Shared>, Json(input): Json<InboxBulk>) -> ApiResult<Code> {
+    mutate_all(&app, input.section, true).await?;
+    Ok(Code::NO_CONTENT)
+}
+
+async fn mutate_all(app: &Shared, section: Option<InboxSection>, done: bool) -> Result<()> {
+    let hub = app.hub.clone();
+    app.db
+        .publish(
+            move |db| {
+                let filter = if done { "" } else { "AND read_at IS NULL" };
+                let fields = if done {
+                    "read_at=coalesce(read_at,?1),done_at=?1"
+                } else {
+                    "read_at=?1"
+                };
+                let scope = if section.is_some() {
+                    "AND section=?2"
+                } else {
+                    "AND ?2 IS NULL"
+                };
+                db.execute(
+                    &format!(
+                        "UPDATE inbox_items SET {fields} WHERE done_at IS NULL {scope} {filter}"
+                    ),
+                    params![now()?, section.map(InboxSection::as_str)],
+                )?;
+                summary(db)
+            },
+            move |counts| {
+                hub.invalidate_with("inbox", "all", Some(json!(counts)));
+            },
+        )
+        .await?;
     Ok(())
 }
 

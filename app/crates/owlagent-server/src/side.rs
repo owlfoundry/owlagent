@@ -188,8 +188,13 @@ impl SideSessionManager {
 
     pub(crate) async fn cleanup(&self, app: &Shared, id: &str) {
         let session = self.0.lock().unwrap().sessions.remove(id);
-        if let Some(peer) = session.and_then(|s| s.peer) {
-            peer.close(app).await;
+        if let Some(session) = session {
+            if let Some(active) = session.active {
+                active.token.cancel();
+            }
+            if let Some(peer) = session.peer {
+                peer.close(app).await;
+            }
         }
     }
 
@@ -233,6 +238,7 @@ async fn ask(
         .map(side_request_id)
         .transpose()?;
     let admission = app.thread_bus.lock(&id).await;
+    require(!app.thread_bus.closing(&id), Code::CONFLICT)?;
     let key = id.clone();
     let thread = app
         .db

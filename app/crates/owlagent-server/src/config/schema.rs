@@ -3,7 +3,7 @@ use owlagent::{
     harness::tools::PermissionMode,
     model::ModelProfileOverride,
 };
-pub use owlagent_protocol::{AcpOptionValue, AgentRuntime};
+pub use owlagent_protocol::{AcpOptionValue, AgentRuntime, ModelControls};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -15,6 +15,12 @@ use url::Url;
 #[serde(default, deny_unknown_fields)]
 pub struct RootConfig {
     pub defaults: GlobalDefaults,
+    pub auto_prompt_cache: AutoPromptCache,
+    pub input_prediction: InputPrediction,
+    pub auto_chat_title: AutoChatTitle,
+    pub chat_title_model: Option<String>,
+    pub chat_title_instructions: String,
+    pub tools: ToolSettings,
     pub providers: BTreeMap<String, ProviderConfig>,
     pub models: BTreeMap<String, ModelPreset>,
     pub agents: BTreeMap<String, AgentConfig>,
@@ -28,6 +34,96 @@ pub struct RootConfig {
     pub webui: WebUiConfig,
     pub envd: Option<LocalDeviceConfig>,
     pub computer: Option<ComputerConfig>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InputPrediction {
+    pub enabled: bool,
+    pub model: Option<String>,
+    pub include_workers: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AutoChatTitle(pub bool);
+impl Default for AutoChatTitle {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolSettings {
+    pub interaction_timeout_seconds: NonZeroU32,
+}
+
+impl Default for ToolSettings {
+    fn default() -> Self {
+        Self {
+            interaction_timeout_seconds: NonZeroU32::new(120).expect("nonzero default"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AutoPromptCache {
+    Enabled(bool),
+    Mode(PromptCacheMode),
+    Providers(PromptCacheProviders),
+}
+
+impl Default for AutoPromptCache {
+    fn default() -> Self {
+        Self::Enabled(true)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheMode {
+    All,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PromptCacheSwitch {
+    Enabled(bool),
+    Mode(PromptCacheMode),
+}
+
+impl PromptCacheSwitch {
+    const fn enabled(self) -> bool {
+        matches!(self, Self::Enabled(true) | Self::Mode(PromptCacheMode::All))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptCacheProviders {
+    default: PromptCacheSwitch,
+    anthropic: Option<PromptCacheSwitch>,
+    openai: Option<PromptCacheSwitch>,
+}
+
+impl AutoPromptCache {
+    pub const fn enabled(self, anthropic: bool) -> bool {
+        match self {
+            Self::Enabled(enabled) => enabled,
+            Self::Mode(mode) => PromptCacheSwitch::Mode(mode).enabled(),
+            Self::Providers(config) => match if anthropic {
+                config.anthropic
+            } else {
+                config.openai
+            } {
+                Some(mode) => mode.enabled(),
+                None => config.default.enabled(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,6 +190,7 @@ mod retention_days {
 #[serde(default, deny_unknown_fields)]
 pub struct GlobalDefaults {
     pub model: Option<String>,
+    pub model_controls: ModelControls,
     pub agent: String,
     pub project: Option<String>,
     pub environment_profile: String,
@@ -105,6 +202,7 @@ impl Default for GlobalDefaults {
     fn default() -> Self {
         Self {
             model: None,
+            model_controls: ModelControls::default(),
             agent: "default".into(),
             project: None,
             environment_profile: "default".into(),
@@ -217,6 +315,8 @@ pub struct ModelPreset {
     pub description: Option<String>,
     pub thinking: Option<String>,
     pub service_tier: Option<String>,
+    #[serde(default)]
+    pub model_controls: ModelControls,
     pub temperature: Option<f64>,
     pub max_output_tokens: Option<u64>,
     pub context_window: Option<u64>,
@@ -239,6 +339,7 @@ pub struct AgentConfig {
     pub runtime: Option<AgentRuntime>,
     pub instructions: String,
     pub model: Option<String>,
+    pub model_controls: ModelControls,
     pub capabilities: Option<AgentCapabilitiesPatch>,
     pub tools: Option<Vec<String>>,
     pub subagents: Vec<String>,
@@ -718,4 +819,35 @@ impl PricingConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct WebUiConfig {
     pub allowed_origins: Vec<String>,
+}
+
+#[test]
+fn prompt_cache_config_accepts_only_defined_switches_and_provider_overrides() {
+    for (input, anthropic, openai) in [
+        ("{}", true, true),
+        (r#"{"auto_prompt_cache":"off"}"#, false, false),
+        (r#"{"auto_prompt_cache":true}"#, true, true),
+        (
+            r#"{"auto_prompt_cache":{"default":"off","anthropic":"all"}}"#,
+            true,
+            false,
+        ),
+        (
+            r#"{"auto_prompt_cache":{"default":true,"openai":false}}"#,
+            true,
+            false,
+        ),
+    ] {
+        let config: RootConfig = serde_json::from_str(input).unwrap();
+        assert_eq!(config.auto_prompt_cache.enabled(true), anthropic);
+        assert_eq!(config.auto_prompt_cache.enabled(false), openai);
+    }
+    for value in [
+        r#""on""#,
+        "null",
+        "3600",
+        r#"{"default":true,"google":"all"}"#,
+    ] {
+        assert!(serde_json::from_str::<AutoPromptCache>(value).is_err());
+    }
 }

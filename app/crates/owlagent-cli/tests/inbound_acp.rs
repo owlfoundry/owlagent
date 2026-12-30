@@ -231,7 +231,7 @@ impl Provider {
             .unwrap()
     }
     async fn daemon(&self, dir: &Path) -> Daemon {
-        let daemon = Daemon::start(dir, json!({"pricing":{"auto_refresh":false},"defaults":{"model":"fixture/gpt-5-fixture"},
+        let daemon = Daemon::start(dir, json!({"auto_chat_title":false,"pricing":{"auto_refresh":false},"defaults":{"model":"fixture/gpt-5-fixture"},
             "providers":{"fixture":{"kind":"openai_compatible","base_url":self.endpoint,"allow_loopback":true}},
             "agents":{"default":{"private_network_access":"allow_local","tool_permissions":{"tool/native/note_write":"ask"}}}})).await;
         daemon
@@ -823,7 +823,9 @@ async fn lost_goal_owner_cancels_a_pending_approval() {
     let approval = Approval {
         expected_cut_id: run.latest_cut_id.clone(),
         expected_approval_revision: run.approval_revision,
-        decision: Decision::Approve,
+        decision: Some(Decision::Approve),
+        entries: None,
+        extend_seconds: None,
     };
     assert!(daemon.client.approve(&run, &approval).await.is_err());
     assert!(daemon.client.cancel(&run).await.is_err());

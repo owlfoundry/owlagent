@@ -8,8 +8,8 @@ pub(crate) mod store;
 use crate::{
     checkpoint::hash,
     config::{
-        ApiProviderConfig, ModelPreset, OpenAiApiDialect, ProviderConfig, RootConfig, SecretRef,
-        SubscriptionPoolConfig, ValueSource,
+        ApiProviderConfig, AutoPromptCache, ModelPreset, OpenAiApiDialect, ProviderConfig,
+        RootConfig, SecretRef, SubscriptionPoolConfig, ValueSource,
     },
     files,
     http::{ApiResult, Shared, fail, require},
@@ -25,13 +25,15 @@ use owlagent::{
     ModelBinding, ModelProfile, ThreadId,
     core::{PrivateNetworkAccess, ProviderOrigin},
     model::{
-        ApiProvider, ModelCapabilities, ModelRoute, ProbeOptions, Support,
+        ApiProvider, CacheTtl, ModelCapabilities, ModelRoute, ProbeOptions, PromptCacheConfig,
+        Support,
         adapters::{
             AuthSource, AuthorizedTarget, EndpointPolicy, ScopedHeaders, TransportLimits,
             anthropic::{AnthropicMessages, MessagesOptions},
             google::{GenerateContentOptions, GoogleDeployment, GoogleGenerateContent},
             openai::{
-                ChatCompletionsOptions, OpenAiChatCompletions, OpenAiResponses, ResponsesOptions,
+                ChatCompletionsOptions, OpenAiChatCompletions, OpenAiResponses,
+                PromptCacheKeyPolicy, ResponsesOptions,
             },
         },
         discover_models,
@@ -80,6 +82,7 @@ pub fn routes() -> Router<Shared> {
         .route("/auth/login/{provider}", post(login::start))
         .route("/auth/login/sessions/{id}/callback", post(login::callback))
         .route("/auth/login/sessions/{id}", get(login::status))
+        .route("/models/controls", get(crate::model_controls::get))
         .route("/models/probe", post(probe))
         .route("/models/discover", post(discover))
 }
@@ -551,6 +554,15 @@ impl CredentialRegistry {
             return candidates
                 .into_iter()
                 .map(|(account, sub)| {
+                    let sub = match kind {
+                        CODEX | CHATGPT => {
+                            sub.with_prompt_cache_policy(cache_key(root.auto_prompt_cache))
+                        }
+                        COPILOT | GROK if !root.auto_prompt_cache.enabled(false) => {
+                            sub.with_prompt_cache_policy(PromptCacheKeyPolicy::Disabled)
+                        }
+                        _ => sub,
+                    };
                     let binding = match kind {
                         CODEX | CHATGPT => sub
                             .responses(name, limits)
@@ -570,15 +582,8 @@ impl CredentialRegistry {
                 .collect();
         }
         let (provider, config) = api_provider(config).ok_or_else(invalid)?;
-        self.static_model(
-            id,
-            provider,
-            config,
-            preset,
-            name,
-            &self.api_key(id, provider, config)?,
-        )
-        .map(|binding| vec![binding])
+        self.static_model(id, provider, config, preset, name, root.auto_prompt_cache)
+            .map(|binding| vec![binding])
     }
     fn static_model(
         &self,
@@ -587,7 +592,7 @@ impl CredentialRegistry {
         config: &ApiProviderConfig,
         preset: Option<&ModelPreset>,
         name: &str,
-        key: &str,
+        cache: AutoPromptCache,
     ) -> Result<ModelBinding<'static>> {
         let policy = policy(config);
         let limits = TransportLimits::default();
@@ -605,12 +610,22 @@ impl CredentialRegistry {
         };
         let mut profile = metadata::enrich(static_profile(origin), metadata_family, preset);
         profile.route.scope = metadata_family.into();
-        let auth = Arc::new(self.model_headers(id, provider, config, key)?);
+        let key = self.api_key(id, provider, config)?;
+        let auth = Arc::new(self.model_headers(id, provider, config, &key)?);
+        let anthropic_cache =
+            if cache.enabled(true) && profile.capabilities.cache_breakpoints == Support::Yes {
+                PromptCacheConfig::all(CacheTtl::FiveMinutes)
+            } else {
+                PromptCacheConfig::OFF
+            };
         match provider {
             ApiProvider::Anthropic => AnthropicMessages::bind(
                 profile,
                 base,
-                MessagesOptions::default(),
+                MessagesOptions {
+                    prompt_cache: anthropic_cache,
+                    ..MessagesOptions::default()
+                },
                 &policy,
                 limits,
                 auth,
@@ -631,6 +646,7 @@ impl CredentialRegistry {
                 &url,
                 ResponsesOptions {
                     affinity_header: config.session_affinity_header.clone(),
+                    prompt_cache_key: cache_key(cache),
                     ..Default::default()
                 },
                 &policy,
@@ -641,7 +657,10 @@ impl CredentialRegistry {
             _ => OpenAiChatCompletions::bind(
                 profile,
                 &url,
-                ChatCompletionsOptions::default(),
+                ChatCompletionsOptions {
+                    prompt_cache_key: cache_key(cache),
+                    ..ChatCompletionsOptions::default()
+                },
                 &policy,
                 limits,
                 auth,
@@ -687,6 +706,14 @@ impl CredentialRegistry {
             account: id.to_owned(),
             headers,
         })
+    }
+}
+
+const fn cache_key(cache: AutoPromptCache) -> PromptCacheKeyPolicy {
+    if cache.enabled(false) {
+        PromptCacheKeyPolicy::Auto
+    } else {
+        PromptCacheKeyPolicy::Disabled
     }
 }
 

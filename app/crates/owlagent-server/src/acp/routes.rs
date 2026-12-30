@@ -125,7 +125,7 @@ pub(crate) async fn fork_workspace(
     app: &Shared,
     source: Thread,
     request: owlagent_protocol::ForkThread,
-    workspace: owlagent_protocol::SessionWorkspace,
+    workspace: Option<owlagent_protocol::SessionWorkspace>,
 ) -> Result<Thread> {
     // The fork route holds the source's Thread admission gate.
     let _guard = app.acp.lock(&source.thread_id).await;
@@ -134,28 +134,35 @@ pub(crate) async fn fork_workspace(
         source.kind == ThreadKind::Root && source.role == ThreadRole::Ordinary && !source.archived,
         Code::NOT_FOUND,
     )?;
-    crate::acp_scope::environment(true, &source.config.environment_profile_id)?;
-    require(
-        workspace
-            .agent_id
-            .as_ref()
-            .is_none_or(|agent| agent == &source.config.agent_id)
-            && workspace
-                .environment_profile_id
-                .as_deref()
-                .is_none_or(|env| env == "local")
-            && workspace.model_id.is_none(),
-        Code::UNPROCESSABLE_ENTITY,
-    )?;
-    let roots = crate::acp_scope::workspace(workspace.roots)?;
-    validate_saved_cwd(&source, &snapshot, &roots)?;
+    let roots = if let Some(workspace) = workspace {
+        crate::acp_scope::environment(true, &source.config.environment_profile_id)?;
+        require(
+            workspace
+                .agent_id
+                .as_ref()
+                .is_none_or(|agent| agent == &source.config.agent_id)
+                && workspace
+                    .environment_profile_id
+                    .as_deref()
+                    .is_none_or(|env| env == "local")
+                && workspace.model_id.is_none(),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
+        let roots = crate::acp_scope::workspace(workspace.roots)?;
+        validate_saved_cwd(&source, &snapshot, &roots)?;
+        Some(roots)
+    } else {
+        None
+    };
     let prior = Plan::prepare(app, &snapshot, &source).await?;
     let candidate = Candidate::select(app, &source, &prior.key.configuration, &prior.generation)
         .await?
         .ok_or_else(|| fail(Code::CONFLICT))?;
     let mut target = source.clone();
     target.thread_id = threads::new_id("thread");
-    target.config.workspace_roots = roots.clone();
+    if let Some(roots) = &roots {
+        target.config.workspace_roots.clone_from(roots);
+    }
     let append = request.system_prompt_append.as_deref();
     require(
         append.is_none_or(|text| !text.trim().is_empty() && text.len() <= 64 * 1024),
@@ -165,7 +172,7 @@ pub(crate) async fn fork_workspace(
         app,
         &snapshot,
         &target,
-        Some(&roots),
+        roots.as_deref(),
         append,
         request.acp_ancestry.as_deref().unwrap_or_default(),
     )
@@ -184,20 +191,25 @@ pub(crate) async fn fork_workspace(
         plan.apply_options(&mut peer).await.map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
         let association = peer.association.clone().context("missing forked ACP association")?;
         let options = serde_json::to_string(peer.client.config_options())?;
-        app.db.write(move |tx| {
+        let destination = target.thread_id.clone();
+        let display = crate::runs::fork_display::ForkDisplay::stage(app, &source.thread_id, &destination, None).await?;
+        let staged = display.copied_paths();
+        let result = app.db.write(move |tx| {
             let current = threads::fenced(tx, &source.thread_id, &request.head)?;
             require(!current.archived && current.kind == ThreadKind::Root && current.role == ThreadRole::Ordinary && candidate.valid_tx(tx)?, Code::CONFLICT)?;
             let dest = association.key.thread.as_str();
-            threads::copy_workspace(tx, &source.thread_id, dest, &roots)?;
-            tx.execute("UPDATE threads SET history_revision=1 WHERE thread_id=?", [dest])?;
+            threads::copy_workspace(tx, &source.thread_id, dest, &target.config.workspace_roots)?;
+            tx.execute("UPDATE threads SET history_revision=? WHERE thread_id=?", params![source.history_revision+1,dest])?;
+            display.commit(tx, dest)?;
             tx.execute("UPDATE thread_configs SET acp_options_json=? WHERE thread_id=?", params![overrides, dest])?;
             tx.execute(
-                "INSERT INTO acp_sessions(thread_id,agent_id,config_digest,peer_session_id,options_json,updated_at)
-                 VALUES(?,?,?,?,?,?)",
-                params![dest, association.key.peer, association.key.configuration, association.session_id, options, now()?],
+                "INSERT INTO acp_sessions(thread_id,agent_id,config_digest,peer_session_id,options_json,updated_at,control_baseline_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,coalesce((SELECT control_baseline_json FROM acp_sessions WHERE thread_id=?7),'{}'))",
+                params![dest, association.key.peer, association.key.configuration, association.session_id, options, now()?, source.thread_id],
             )?;
             threads::find(tx, dest)
-        }).await
+        }).await;
+        crate::runs::fork_display::discard_on_error(app, destination, staged, result).await
     }.await;
     if let Ok(thread) = &result {
         app.acp.put(peer, plan.generation).await;

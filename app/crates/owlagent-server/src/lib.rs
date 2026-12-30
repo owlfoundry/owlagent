@@ -5,6 +5,7 @@ mod acp_bridge;
 mod acp_environment;
 pub mod acp_scope;
 mod acp_side_fork;
+mod auxiliary;
 mod browser;
 mod cas;
 mod checkpoint;
@@ -25,6 +26,7 @@ mod http;
 mod inbox;
 mod mcp;
 pub mod migrations;
+mod model_controls;
 mod native;
 mod native_documents;
 mod native_objects;
@@ -37,6 +39,7 @@ mod runs;
 pub mod service;
 mod sharing;
 mod side;
+mod skills;
 mod sources;
 mod subagents;
 #[cfg(test)]
@@ -422,6 +425,7 @@ async fn listen(
         mcp: mcp::McpManager::default(),
         interactions: mcp::interactions::McpInteractionBroker::default(),
         tasks: tokio_util::task::TaskTracker::new(),
+        auxiliary: crate::auxiliary::Jobs::default(),
         db,
         config,
         status,
@@ -458,6 +462,10 @@ async fn listen(
         }
     });
     let result = async {
+        app.db.write(|tx| {
+            tx.execute("UPDATE auxiliary_jobs SET status='cancelled',ended_at=? WHERE status='running'", [now()?])?;
+            Ok(())
+        }).await?;
         runs::recover(&app).await?;
         let planned_restart = match std::fs::remove_file(app.root.join("planned-restart")) {
             Ok(()) => true,

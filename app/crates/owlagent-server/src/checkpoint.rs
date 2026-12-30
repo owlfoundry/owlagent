@@ -98,6 +98,7 @@ pub struct Owner {
     pub composition: String,
     pub revoked: CancellationToken,
     pub approval: Option<(String, u64)>,
+    pub approved_edits: std::collections::BTreeMap<String, serde_json::Value>,
     pub takeover: Option<Arc<CheckpointCandidate>>,
     pub closing: bool,
 }
@@ -134,13 +135,16 @@ impl Owner {
             _ if v.target.request.expires_at <= time::OffsetDateTime::now_utc() => false,
             DeferredFeedback::Approval(ApprovalDecision::Approve {
                 decision_ref,
-                authorized_override: None,
-            }) => decision_ref == self.selection.writer_run.as_str(),
+                authorized_override,
+            }) => {
+                decision_ref == self.selection.writer_run.as_str()
+                    && authorized_override.as_ref()
+                        == self.approved_edits.get(&v.target.request.request_id)
+            }
             DeferredFeedback::Approval(
                 ApprovalDecision::Deny | ApprovalDecision::DenyWithReason { .. },
             )
             | DeferredFeedback::External(_) => true,
-            DeferredFeedback::Approval(_) => false,
         }
     }
     async fn publish_cut(
@@ -286,6 +290,7 @@ impl Owner {
         crate::executions::retain(tx, cut)?;
         let (input_tokens, context_limit) = context(cut);
         let pin = format!("owlagent.checkpoint:{cid}");
+        crate::runs::history::retain_terminal(tx, cut, digest, &pin)?;
         crate::retention::retire_pin(tx, id, Some(&pin))?;
         retire_selected_handoff(tx, id)?;
         tx.execute(
@@ -612,11 +617,24 @@ pub async fn fork(
     let _blob_use = app.blob_users.read().await;
     let snapshot = app.config.borrow().clone();
     let key = id.clone();
-    app.db
-        .read(move |db| threads::require_root(db, &key))
+    let initial = app
+        .db
+        .read(move |db| {
+            threads::require_root(db, &key)?;
+            threads::find(db, &key)
+        })
         .await?;
+    if initial.config.agent_runtime == owlagent_protocol::AgentRuntime::Acp {
+        if f.from_cut_id.is_some() {
+            return Err(crate::runs::history::historical_acp());
+        }
+        let workspace = f.workspace.clone();
+        let thread = crate::acp::fork_workspace(&app, initial, f, workspace).await?;
+        return Ok((Code::CREATED, Json(thread)));
+    }
     require(
-        f.workspace.is_some() || f.acp_options.is_empty(),
+        (f.workspace.is_some() || f.acp_options.is_empty())
+            && (f.from_cut_id.is_none() || f.head.history_revision.is_some()),
         Code::UNPROCESSABLE_ENTITY,
     )?;
     if let Some(workspace) = &f.workspace {
@@ -628,13 +646,8 @@ pub async fn fork(
                 && !source.archived,
             Code::NOT_FOUND,
         )?;
-        if source.config.agent_runtime == owlagent_protocol::AgentRuntime::Acp {
-            let workspace = workspace.clone();
-            let thread = crate::acp::fork_workspace(&app, source, f, workspace).await?;
-            return Ok((Code::CREATED, Json(thread)));
-        }
         require(f.acp_options.is_empty(), Code::UNPROCESSABLE_ENTITY)?;
-        if source.selected_cut_id.is_none() {
+        if source.selected_cut_id.is_none() && f.from_cut_id.is_none() {
             let roots = crate::acp_scope::workspace(workspace.roots.clone())?;
             let changes = owlagent_protocol::ConfigPatch {
                 expected_config_version: 1,
@@ -645,6 +658,7 @@ pub async fn fork(
                 mcp_servers: None,
                 clear_default_model: false,
                 clear_mcp_servers: false,
+                model_controls: None,
             };
             let thread = app
                 .db
@@ -677,11 +691,27 @@ pub async fn fork(
     }
     let key = id.clone();
     let cas = app.db.cas.clone();
-    let lease = app
+    let history = f.from_cut_id.clone();
+    let fence = f.head.clone();
+    let (lease, historical) = app
         .db
-        .read(move |db| selected(db, &cas, &key))
-        .await?
-        .ok_or_else(|| fail(Code::CONFLICT))?;
+        .read(move |db| {
+            threads::fenced(db, &key, &fence)?;
+            if let Some(cut) = &history {
+                let saved = crate::runs::history::selected_cut(db, &key, cut)?
+                    .ok_or_else(|| fail(Code::CONFLICT))?;
+                Ok((
+                    cas.lease(Kind::Checkpoint, saved.digest.clone())?,
+                    Some(saved),
+                ))
+            } else {
+                Ok((
+                    selected(db, &cas, &key)?.ok_or_else(|| fail(Code::CONFLICT))?,
+                    None,
+                ))
+            }
+        })
+        .await?;
     let cut = tokio::task::spawn_blocking(move || load(lease))
         .await
         .context("fork checkpoint")??;
@@ -724,22 +754,33 @@ pub async fn fork(
     .await
     .context("fork")??;
     let digest = lease.digest().to_owned();
-    let t = app
+    let destination = target.scope.thread_id.as_str().to_owned();
+    let display = crate::runs::fork_display::ForkDisplay::stage(
+        &app,
+        &id,
+        &destination,
+        historical.as_ref().map(|cut| cut.display_through),
+    )
+    .await?;
+    let staged = display.copied_paths();
+    let result = app
         .db
         .write_guarded(lease, move |tx| {
             let source = threads::fenced(tx, &id, &f.head)?;
-            require(
-                f.head.expected_cut_id.as_deref() == Some(cut.cut_id().as_str()),
-                Code::CONFLICT,
-            )?;
+            if let Some(from) = &f.from_cut_id {
+                require(crate::runs::history::selected_cut(tx, &id, from)? == historical
+                    && cut.cut_id().as_str() == from, Code::CONFLICT)?;
+            } else {
+                require(f.head.expected_cut_id.as_deref() == Some(cut.cut_id().as_str()), Code::CONFLICT)?;
+            }
             let dest = target.scope.thread_id.as_str();
             let (input_tokens, context_limit) = context(&next);
             tx.execute(
-                "INSERT INTO threads(thread_id, lineage_id, kind, title, selected_cut_id,
+                "INSERT INTO threads(thread_id, lineage_id, kind, title, title_source, selected_cut_id,
                  selected_checkpoint_digest, selected_state_pin_id, base_revision,
                  writer_epoch, created_at, updated_at, activity_at, touched_at, history_revision,
                  last_primary_input_tokens, context_limit) SELECT ?1, ?2,
-                 'root', title, ?3, ?4, ?5, 1, 1, ?6, ?6, ?6, ?6, history_revision+1, ?8, ?9
+                 'root', title, title_source, ?3, ?4, ?5, 1, 1, ?6, ?6, ?6, ?6, history_revision+1, ?8, ?9
                  FROM threads
                  WHERE thread_id=?7",
                 params![
@@ -757,10 +798,10 @@ pub async fn fork(
             tx.execute(
                 "INSERT INTO thread_configs(thread_id, config_version, project_id, agent_runtime,
                  agent_id, default_model_id, environment_profile_id, mounts_json, mcp_servers_json,
-                 acp_options_json, browser_bindings_json)
+                 acp_options_json, browser_bindings_json, model_controls_json)
                  SELECT ?, 1, project_id, agent_runtime,
                  agent_id, default_model_id, environment_profile_id,
-                 mounts_json, mcp_servers_json, acp_options_json, browser_bindings_json
+                 mounts_json, mcp_servers_json, acp_options_json, browser_bindings_json, model_controls_json
                  FROM thread_configs
                  WHERE thread_id=?",
                 [dest, &id],
@@ -782,6 +823,7 @@ pub async fn fork(
                     mcp_servers: None,
                     clear_default_model: false,
                     clear_mcp_servers: false,
+                    model_controls: None,
                 };
                 let config = threads::preview_config(&snapshot.resolved.root, &before, &changes)?;
                 require(
@@ -805,10 +847,16 @@ pub async fn fork(
                     [dest],
                 )?;
             }
+            display.commit(tx, dest)?;
+            tx.execute("INSERT INTO turn_cuts(thread_id,cut_id,ordinal,digest,pin_id,lineage_id,
+                history_revision,display_through,kind) VALUES(?1,?2,1,?3,?4,?5,?6,?7,'fork_base')",
+                params![dest,next.cut_id().as_str(),digest,target.pin_id().as_str(),target.scope.lineage_id.as_str(),
+                    source.history_revision+1,display.through])?;
             receipt_insert(tx, &next, &digest, 1)?;
             threads::find(tx, dest)
         })
-        .await?;
+        .await;
+    let t = crate::runs::fork_display::discard_on_error(&app, destination, staged, result).await?;
     app.hub.invalidate("thread", &t.thread_id);
     Ok((Code::CREATED, Json(t)))
 }

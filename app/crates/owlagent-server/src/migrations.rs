@@ -203,8 +203,16 @@ fn ownership_checks_and_hot_indexes_match_the_baseline() -> Result<()> {
             "idx_threads_parent",
         ),
         (
-            "SELECT item_id FROM inbox_items WHERE read_at IS NULL ORDER BY created_at DESC,item_id DESC",
-            "idx_inbox_read_order",
+            "SELECT count(*) FROM threads INDEXED BY idx_threads_unread WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1",
+            "idx_threads_unread",
+        ),
+        (
+            "SELECT item_id FROM inbox_items WHERE section='needs_human' AND done_at IS NULL AND (created_at,item_id)<('now','x') ORDER BY created_at DESC,item_id DESC",
+            "idx_inbox_open",
+        ),
+        (
+            "SELECT item_id FROM inbox_items WHERE done_at IS NOT NULL AND (done_at,item_id)<('now','x') ORDER BY done_at DESC,item_id DESC",
+            "idx_inbox_done",
         ),
         (
             "SELECT run_id FROM runs WHERE thread_id='root' ORDER BY writer_epoch DESC LIMIT 1",
@@ -265,7 +273,10 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
         &crate::display::window_sql(true),
         params!["thread_deep", 20, 50],
     )?;
-    assert!(display.contains("run_ordinal<?"), "{display}");
+    assert!(
+        display.contains("idx_turn_display_active") && display.contains("ordinal<?"),
+        "{display}"
+    );
     let pages = details(&db, crate::display::WINDOW_PAGES, [r#"["run_deep"]"#])?;
     assert!(
         pages.contains("SEARCH p USING") && pages.contains("run_id=?"),
@@ -279,7 +290,11 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
     for (kind, indexes) in [
         (
             Kind::Checkpoint,
-            &["idx_threads_selected_checkpoint", "idx_runs_checkpoint"][..],
+            &[
+                "idx_threads_selected_checkpoint",
+                "idx_runs_checkpoint",
+                "idx_cut_digest",
+            ][..],
         ),
         (Kind::Composition, &["idx_runs_composition"][..]),
         (Kind::DisplayPage, &["idx_display_digest"][..]),
@@ -292,7 +307,11 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
     let computer = details(&db, cas_root_sql(Kind::Computer), ["digest"])?;
     assert!(computer.contains("computer_head"), "{computer}"); // singleton table
     let pins = details(&db, BLOB_PIN_ROOT, params!["pin", "cut"])?;
-    for index in ["idx_threads_selected_pin", "idx_runs_latest_cut"] {
+    for index in [
+        "idx_threads_selected_pin",
+        "idx_runs_latest_cut",
+        "idx_cut_pin",
+    ] {
         assert!(pins.contains(index), "missing {index}: {pins}");
     }
     let delete = details(

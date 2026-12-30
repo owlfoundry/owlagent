@@ -13,6 +13,28 @@ CREATE TABLE display_runs (
     UNIQUE (thread_id, run_ordinal)
 );
 
+-- The display archive is immutable; selection changes only the active path.
+CREATE TABLE turn_display (
+    thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    run_id TEXT NOT NULL REFERENCES display_runs ON DELETE CASCADE,
+    display_through INTEGER NOT NULL,
+    history_revision INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+    PRIMARY KEY (thread_id, ordinal),
+    UNIQUE (run_id)
+) STRICT;
+CREATE INDEX idx_turn_display_active ON turn_display(thread_id, ordinal DESC, run_id) WHERE active=1;
+
+CREATE TRIGGER track_turn_display_insert AFTER INSERT ON display_runs BEGIN
+    INSERT INTO turn_display(thread_id,ordinal,run_id,display_through,history_revision)
+        SELECT new.thread_id,new.run_ordinal,new.run_id,new.watermark,history_revision
+        FROM threads WHERE thread_id=new.thread_id;
+END;
+CREATE TRIGGER track_turn_display_watermark AFTER UPDATE OF watermark ON display_runs BEGIN
+    UPDATE turn_display SET display_through=new.watermark WHERE run_id=new.run_id;
+END;
+
 CREATE TABLE display_pages (
     run_id TEXT NOT NULL REFERENCES display_runs(run_id) ON DELETE CASCADE,
     page_index INTEGER NOT NULL,

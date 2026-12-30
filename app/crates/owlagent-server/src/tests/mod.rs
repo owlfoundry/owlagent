@@ -8,6 +8,7 @@ use owlagent::model::{
 use owlagent::stream_protocol::display::{ItemList, ItemPatch};
 use owlagent_client::{Client as AppClient, RealtimeSession};
 use owlagent_protocol::{Frame, Position};
+mod conversation_power;
 mod drafts;
 mod sharing;
 use reqwest::{Client, RequestBuilder, Response};
@@ -45,7 +46,7 @@ impl Server {
     ) -> Self {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let root = dir.join("data");
-        let task = tokio::spawn(crate::serve_inner(
+        let mut task = tokio::spawn(crate::serve_inner(
             Options {
                 config: dir.join("owlagent.yaml"),
                 root: root.clone(),
@@ -63,7 +64,10 @@ impl Server {
             open,
             inspect,
         ));
-        timeout(LIMIT, rx).await.unwrap().unwrap();
+        tokio::select! {
+            result = &mut task => panic!("test daemon did not start: {result:?}"),
+            result = timeout(LIMIT,rx) => { result.unwrap().unwrap(); },
+        }
         Self {
             file: serde_json::from_slice(&fs::read(root.join("runtime.json")).unwrap()).unwrap(),
             client: Client::builder().no_proxy().timeout(LIMIT).build().unwrap(),

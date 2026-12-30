@@ -16,6 +16,8 @@ pub struct ThreadConfig {
     pub mcp_servers: Option<Vec<String>>,
     #[serde(default)]
     pub acp_options: BTreeMap<String, AcpOptionValue>,
+    #[serde(default)]
+    pub model_controls: crate::ModelControls,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -42,7 +44,7 @@ pub struct MetadataPatch {
     pub starred: Option<bool>,
     pub pinned: Option<bool>,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigPatch {
     pub expected_config_version: u64,
@@ -57,21 +59,94 @@ pub struct ConfigPatch {
     /// Clear the Thread override and resume inheriting MCP servers.
     #[serde(default)]
     pub clear_mcp_servers: bool,
+    pub model_controls: Option<crate::ModelControls>,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct HeadFence {
     pub expected_cut_id: Option<String>,
     pub writer_epoch: u64,
+    pub history_revision: Option<u64>,
 }
+
 #[derive(Serialize, Deserialize, ToSchema)]
-pub struct ForkThread {
-    #[serde(flatten)]
+pub struct EditMessage {
     pub head: HeadFence,
+    pub turn_key: String,
+    pub expected_active_run_id: Option<String>,
+    #[serde(flatten)]
+    pub start: crate::StartRun,
+}
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompactThread {
+    pub instruction: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "compact_cut"
+    )]
+    pub expected_cut_id: Option<Option<String>>,
+    pub writer_epoch: Option<u64>,
+}
+
+#[expect(clippy::option_option, reason = "an explicit empty head is a fence")]
+fn compact_cut<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(input).map(Some)
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(try_from = "ForkRequest")]
+pub struct ForkThread {
+    pub head: HeadFence,
+    pub from_cut_id: Option<String>,
     pub workspace: Option<crate::SessionWorkspace>,
     pub system_prompt_append: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub acp_options: std::collections::BTreeMap<String, crate::AcpOptionValue>,
+    pub acp_options: BTreeMap<String, AcpOptionValue>,
     pub acp_ancestry: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct ForkRequest {
+    head: Option<HeadFence>,
+    expected_cut_id: Option<String>,
+    writer_epoch: Option<u64>,
+    history_revision: Option<u64>,
+    from_cut_id: Option<String>,
+    workspace: Option<crate::SessionWorkspace>,
+    system_prompt_append: Option<String>,
+    #[serde(default)]
+    acp_options: BTreeMap<String, AcpOptionValue>,
+    acp_ancestry: Option<Vec<String>>,
+}
+
+impl TryFrom<ForkRequest> for ForkThread {
+    type Error = &'static str;
+    fn try_from(input: ForkRequest) -> Result<Self, Self::Error> {
+        let head = match (input.head, input.writer_epoch) {
+            (Some(head), None)
+                if input.expected_cut_id.is_none() && input.history_revision.is_none() =>
+            {
+                head
+            }
+            (None, Some(writer_epoch)) => HeadFence {
+                expected_cut_id: input.expected_cut_id,
+                writer_epoch,
+                history_revision: input.history_revision,
+            },
+            _ => return Err("supply exactly one head fence"),
+        };
+        Ok(Self {
+            head,
+            from_cut_id: input.from_cut_id,
+            workspace: input.workspace,
+            system_prompt_append: input.system_prompt_append,
+            acp_options: input.acp_options,
+            acp_ancestry: input.acp_ancestry,
+        })
+    }
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct Lookup {
@@ -109,7 +184,23 @@ pub enum SteerMode {
 pub struct Approval {
     pub expected_cut_id: Option<String>,
     pub expected_approval_revision: u64,
-    pub decision: Decision,
+    pub decision: Option<Decision>,
+    pub entries: Option<Vec<ApprovalEntry>>,
+    pub extend_seconds: Option<u32>,
+}
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalEntry {
+    pub request_id: String,
+    pub decision: ApprovalChoice,
+    pub edited_arguments: Option<Value>,
+    pub deny_reason: Option<String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalChoice {
+    Approve,
+    Deny,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -199,4 +290,36 @@ pub struct ModelRequest {
 pub struct AccountPatch {
     pub label: Option<String>,
     pub enabled: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct SkillInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub revision: String,
+    pub shadowed_sources: Vec<String>,
+}
+
+/// An exact UTF-8 byte range in one original text part, including the dollar sign.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkillMention {
+    pub part: usize,
+    pub start: usize,
+    pub end: usize,
+    pub id: String,
+    pub source: String,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateWorker {
+    pub expected_metadata_version: i64,
+    pub title: Option<String>,
+    pub agent_id: Option<String>,
+    pub model_id: Option<String>,
+    pub prompt: Option<String>,
 }

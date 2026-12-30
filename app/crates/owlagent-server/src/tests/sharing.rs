@@ -13,13 +13,13 @@ use yrs::{
     updates::{decoder::Decode, encoder::Encode},
 };
 
-struct Guest {
+pub(super) struct Guest {
     share: String,
     cookie: String,
 }
 
 impl Guest {
-    async fn new(server: &Server, scope: &str, id: &str, permission: &str) -> Self {
+    pub(super) async fn new(server: &Server, scope: &str, id: &str, permission: &str) -> Self {
         let issued = data(server.post(
             "shares",
             &json!({"scope":scope,"target_id":id,"permission":permission,"lifetime_hours":null}),
@@ -67,7 +67,7 @@ impl Guest {
     fn route(&self, path: &str) -> String {
         format!("guest/{}/{path}", self.share)
     }
-    fn request(&self, server: &Server, method: Method, path: &str) -> RequestBuilder {
+    pub(super) fn request(&self, server: &Server, method: Method, path: &str) -> RequestBuilder {
         server
             .client
             .request(method, server.url(&self.route(path)))
@@ -75,7 +75,7 @@ impl Guest {
             .header("Origin", &server.file.url)
             .header("X-OwlAgent-Csrf", "1")
     }
-    async fn socket(
+    pub(super) async fn socket(
         &self,
         server: &Server,
         path: &str,

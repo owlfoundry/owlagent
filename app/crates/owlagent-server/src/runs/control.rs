@@ -74,6 +74,17 @@ pub(super) async fn require_prompt_owner(
     )
 }
 
+pub(crate) async fn stop_for_delete(app: &Shared, id: &str, run: String) -> Result<()> {
+    let _gate = app.thread_bus.lock(id).await;
+    let result = cancel_exact(app.clone(), id.to_owned(), run, None, false).await;
+    // An active segment may have independently settled while its gate was reacquired.
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if error.downcast_ref::<Code>() == Some(&Code::CONFLICT) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 // Caller holds the Thread gate and has verified the prompt owner, or has
 // established that its exact Focus lease ended.
 async fn cancel_exact(
@@ -119,7 +130,9 @@ async fn cancel_exact(
                     Ok(Approval {
                         expected_approval_revision: r.get(0)?,
                         expected_cut_id: r.get(1)?,
-                        decision: Decision::Cancel,
+                        decision: Some(Decision::Cancel),
+                        entries: None,
+                        extend_seconds: None,
                     })
                 },
             )
@@ -127,17 +140,49 @@ async fn cancel_exact(
             .ok_or_else(|| fail(Code::CONFLICT))
         })
         .await?;
+    let stop_during_delete = app.thread_bus.closing(&id);
     let successor = spawn(
         app,
         id,
         Offer {
             run_id: reserved,
             approval: Some((run, pending)),
+            stop_during_delete,
             ..Offer::default()
         },
     )
     .await?;
     Ok(Some(successor))
+}
+
+pub(crate) fn expire_approval(app: &Shared, id: String, run: String, mut deadline: i64) {
+    let app = app.clone();
+    app.tasks.clone().spawn(async move {
+        loop {
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            let wait = u64::try_from(deadline.saturating_sub(now)).unwrap_or(0);
+            tokio::select! {
+                biased;
+                () = app.stop.cancelled() => return,
+                () = tokio::time::sleep(std::time::Duration::from_secs(wait)) => {},
+            }
+            let _gate = app.thread_bus.lock(&id).await;
+            let thread = id.clone();
+            let prior = run.clone();
+            let current = app.db.read(move |db| {
+                Ok(db.query_row("SELECT approval_soft_deadline FROM runs WHERE thread_id=? AND run_id=? AND status='waiting_approval' AND ended_at IS NULL", [&thread, &prior], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten())
+            }).await;
+            let Ok(Some(current)) = current else { return };
+            if current > time::OffsetDateTime::now_utc().unix_timestamp() {
+                deadline = current;
+                continue;
+            }
+            if let Err(err) = cancel_exact(app.clone(), id.clone(), run.clone(), None, false).await {
+                eprintln!("owlagent: failed to close expired approval {run}: {err:#}");
+            }
+            return;
+        }
+    });
 }
 
 /// The Thread gate fences the head against concurrent approval or admission.
@@ -285,6 +330,12 @@ async fn submit(
     let tid = id.clone();
     let submission = s.submission_id.clone();
     let control = app.runs.active(&id, &run);
+    require(
+        !control
+            .as_ref()
+            .is_some_and(|live| matches!(live.control, LiveControl::Maintenance)),
+        Code::CONFLICT,
+    )?;
     let is_acp = control
         .as_ref()
         .is_some_and(|live| matches!(live.control, LiveControl::Acp { .. }));
