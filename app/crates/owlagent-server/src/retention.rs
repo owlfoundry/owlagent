@@ -1,7 +1,7 @@
 //! Scheduled family lifecycle and post-commit cleanup. Projects are not owned by Threads.
 mod gc;
 #[cfg(test)]
-pub(crate) use gc::{BLOB_PIN_ROOT, cas_root_sql};
+pub(crate) use gc::{BLOB_PIN_ROOT, cas_root_sql, retire_blobs};
 #[cfg(test)]
 mod tests;
 
@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use axum::http::StatusCode as Code;
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::{num::NonZeroU32, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::OwnedMutexGuard;
@@ -40,11 +40,11 @@ const PROTECTED: &str = "SELECT EXISTS(
     SELECT 1 FROM threads WHERE thread_id=?1 AND (starred OR pinned_at IS NOT NULL)
     UNION ALL SELECT 1 FROM runs r WHERE r.run_id=(SELECT head.run_id FROM runs head
       JOIN threads t USING(thread_id) WHERE head.thread_id=?1 AND head.history_revision=t.history_revision
-      ORDER BY head.writer_epoch DESC LIMIT 1) AND json_extract(r.goal_json,'$.status') IN ('running','waiting')
+      AND head.purpose!='manual_compact' ORDER BY head.writer_epoch DESC LIMIT 1) AND json_extract(r.goal_json,'$.status') IN ('running','waiting')
     UNION ALL SELECT 1 FROM thread_mailbox WHERE to_thread_id=?1 AND delivered_at IS NULL
     UNION ALL SELECT 1 FROM composer_drafts WHERE thread_id=?1
       AND unsent_since IS NOT NULL
-    UNION ALL SELECT 1 FROM inbox_items WHERE thread_id=?1 AND read_at IS NULL)";
+    UNION ALL SELECT 1 FROM inbox_items WHERE thread_id=?1 AND done_at IS NULL)";
 
 // Explicit deletion may discard historical unresolved evidence. Still refuse
 // to delete a Thread while its Run or an admitted execution can act on it.
@@ -59,7 +59,7 @@ fn active(db: &Connection, id: &str) -> Result<bool> {
         .query_row([id], |row| row.get(0))?)
 }
 
-fn busy(db: &Connection, id: &str) -> Result<bool> {
+pub(crate) fn busy(db: &Connection, id: &str) -> Result<bool> {
     Ok(db.prepare_cached(BUSY)?.query_row([id], |r| r.get(0))?)
 }
 
@@ -126,9 +126,24 @@ pub(crate) fn retire_pin(db: &Connection, id: &str, next: Option<&str>) -> Resul
     Ok(())
 }
 
+pub(crate) fn retire_turn_cuts(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO blob_pin_retirements(pin_id)
+        SELECT pin_id FROM turn_cuts WHERE thread_id=? AND pin_id IS NOT NULL",
+        [id],
+    )?;
+    tx.execute("DELETE FROM turn_cuts WHERE thread_id=?", [id])?;
+    Ok(())
+}
+
 fn delete_rows(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
     for id in ids {
         retire_pin(tx, id, None)?;
+        retire_turn_cuts(tx, id)?;
+        tx.execute(
+            "DELETE FROM thread_mailbox WHERE from_thread_id=? AND delivered_at IS NULL",
+            [id],
+        )?;
         tx.execute(
             "INSERT OR IGNORE INTO thread_cleanup(thread_id) VALUES(?)",
             [id],
@@ -147,14 +162,39 @@ fn delete_rows(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn remove(app: &Shared, id: String, version: u64) -> Result<()> {
+pub(crate) async fn remove(
+    app: &Shared,
+    id: String,
+    version: u64,
+    stop_active: bool,
+    cascade_workers: bool,
+) -> Result<()> {
     let state = app.clone();
     app.tasks
-        .spawn(async move { remove_owned(&state, id, version).await })
+        .spawn(async move { remove_owned(&state, id, version, stop_active, cascade_workers).await })
         .await?
 }
 
-async fn remove_owned(app: &Shared, id: String, version: u64) -> Result<()> {
+fn check_family(
+    db: &Connection,
+    id: &str,
+    ids: &[String],
+    version: u64,
+    cascade_workers: bool,
+) -> Result<()> {
+    require(family(db, id)? == ids, Code::CONFLICT)?;
+    require(db.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=?1 AND kind='root'
+        AND metadata_version=?2 AND (?3 OR NOT EXISTS(SELECT 1 FROM threads w WHERE w.coordinator_thread_id=?1)))",
+        params![id,version,cascade_workers],|r|r.get(0))?,Code::CONFLICT)
+}
+
+async fn remove_owned(
+    app: &Shared,
+    id: String,
+    version: u64,
+    stop_active: bool,
+    cascade_workers: bool,
+) -> Result<()> {
     let key = id.clone();
     let ids = app
         .db
@@ -163,36 +203,126 @@ async fn remove_owned(app: &Shared, id: String, version: u64) -> Result<()> {
             family(db, &key)
         })
         .await?;
-    let gates = gates(app, &ids).ok_or_else(|| fail(Code::CONFLICT))?;
+    let gates_first = gates(app, &ids).ok_or_else(|| fail(Code::CONFLICT))?;
+    let closing = app.thread_bus.close_family(&ids)?;
+    let (key, members) = (id.clone(), ids.clone());
+    // A writer that entered before the closing fence must be observed before
+    // cancelling anything. No new Run or child can enter this family afterward.
+    app.db
+        .write(move |tx| check_family(tx, &key, &members, version, cascade_workers))
+        .await?;
+    let held = if stop_active {
+        drop(gates_first);
+        tokio::time::timeout(Duration::from_secs(15), stop_family(app, &ids))
+            .await
+            .map_err(|_| fail(Code::CONFLICT))??;
+        let mut held = Vec::with_capacity(ids.len());
+        for member in &ids {
+            held.push(app.thread_bus.lock(member).await);
+        }
+        held
+    } else {
+        gates_first
+    };
     require(!outside_busy(app, &ids).await, Code::CONFLICT)?;
+    let state = app.clone();
     let key = ids.clone();
     app.db
-        .write(move |tx| {
-            require(family(tx, &id)? == key, Code::CONFLICT)?;
-            require(
-                tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=?1
-            AND kind='root' AND metadata_version=?2 AND NOT EXISTS (
-                SELECT 1 FROM threads w WHERE w.coordinator_thread_id=?1))",
-                    params![id, version],
-                    |r| r.get(0),
-                )?,
-                Code::CONFLICT,
-            )?;
-            for member in &key {
-                require(!active(tx, member)?, Code::CONFLICT)?;
-            }
-            delete_rows(tx, &key)
-        })
+        .publish(
+            move |tx| {
+                check_family(tx, &id, &key, version, cascade_workers)?;
+                let mut drafts = Vec::new();
+                for member in &key {
+                    require(!active(tx, member)?, Code::CONFLICT)?;
+                    if let Some(draft) = tx
+                        .query_row(
+                            "SELECT draft_id FROM composer_drafts WHERE thread_id=?",
+                            [member],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    {
+                        drafts.push(draft);
+                    }
+                }
+                delete_rows(tx, &key)?;
+                Ok((key, drafts, crate::inbox::summary(tx)?))
+            },
+            move |(members, drafts, counts)| {
+                for draft in drafts {
+                    state.hub.drafts.thread_deleted(draft);
+                }
+                for member in members {
+                    state.auxiliary.cancel_before(member, u64::MAX);
+                    state.auxiliary.cancel_title(member);
+                    state.hub.focus(
+                        member,
+                        serde_json::json!({"op":"focus.reset","reason":"thread_deleted"}),
+                    );
+                    state
+                        .hub
+                        .invalidate_with("thread", member, Some(serde_json::json!(counts)));
+                }
+            },
+        )
         .await?;
-    drop(gates);
+    drop((held, closing));
     for member in ids {
-        app.hub.invalidate("thread", &member);
         if let Err(error) = cleanup(app, member).await {
             eprintln!("owlagent: thread cleanup deferred: {error}");
         }
     }
     Ok(())
+}
+
+async fn stop_family(app: &Shared, ids: &[String]) -> Result<()> {
+    for id in ids {
+        app.auxiliary.cancel_before(id, u64::MAX);
+        app.auxiliary.cancel_title(id);
+        app.side.cleanup(app, id).await;
+        crate::executions::stop_for_delete(app, id).await?;
+    }
+    loop {
+        require(!app.stop.is_cancelled(), Code::SERVICE_UNAVAILABLE)?;
+        let members = ids.to_vec();
+        let running = app
+            .db
+            .read(move |db| {
+                let mut running = Vec::new();
+                for member in members {
+                    if let Some(run) = db
+                        .query_row(
+                            "SELECT run_id FROM runs WHERE thread_id=? AND ended_at IS NULL",
+                            [&member],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    {
+                        running.push((member, run));
+                    }
+                }
+                Ok(running)
+            })
+            .await?;
+        if running.is_empty() {
+            for member in ids {
+                crate::executions::stop_for_delete(app, member).await?;
+            }
+            if !outside_busy(app, ids).await {
+                let mut clean = true;
+                for member in ids {
+                    clean &= app.acp.cleanup_thread(member).await;
+                }
+                if clean {
+                    return Ok(());
+                }
+            }
+        }
+        for (member, run) in running {
+            crate::runs::stop_for_delete(app, &member, run).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 async fn cleanup(app: &Shared, id: String) -> Result<()> {
@@ -331,35 +461,36 @@ async fn apply_family(app: &Shared, root: String, policy: Policy) -> Result<()> 
     if outside_busy(app, &ids).await {
         return Ok(());
     }
-    let key = ids.clone();
-    let change = app
-        .db
-        .write(move |tx| {
-            if family(tx, &root)? != key {
+    let state = app.clone();
+    app.db
+        .publish(move |tx| {
+            if family(tx, &root)? != ids {
                 return Ok(None);
             }
-            let change = transition(tx, &key, &policy)?;
-            match change {
-                Some(Transition::Delete) => delete_rows(tx, &key)?,
+            match transition(tx, &ids, &policy)? {
+                Some(Transition::Delete) => delete_rows(tx, &ids)?,
                 Some(Transition::Archive) => {
-                    for id in &key {
+                    for id in &ids {
                         tx.execute(
                             "UPDATE threads SET archived=1,archived_at=?2,updated_at=?2,
-                    metadata_version=metadata_version+1 WHERE thread_id=?1 AND archived=0",
+                    metadata_version=metadata_version+1,prediction_generation=prediction_generation+1 WHERE thread_id=?1 AND archived=0",
                             params![id, policy.now],
                         )?;
                     }
                 }
-                None => (),
+                None => return Ok(None),
             }
-            Ok(change)
+            Ok(Some((ids, crate::inbox::summary(tx)?)))
+        }, move |change| {
+            if let Some((ids, counts)) = change {
+                for id in ids {
+                    state.auxiliary.cancel_before(id, u64::MAX);
+                    state.auxiliary.cancel_title(id);
+                    state.hub.invalidate_with("thread", id, Some(serde_json::json!(counts)));
+                }
+            }
         })
         .await?;
-    if change.is_some() {
-        for id in ids {
-            app.hub.invalidate("thread", &id);
-        }
-    }
     Ok(())
 }
 
@@ -396,6 +527,7 @@ fn trim_detail(tx: &Transaction<'_>, tree: &[String], now: &str) -> Result<()> {
             [child],
         )?;
         retire_pin(tx, child, None)?;
+        retire_turn_cuts(tx, child)?;
         tx.execute("UPDATE threads SET selected_cut_id=NULL, selected_checkpoint_digest=NULL,
                 selected_state_pin_id=NULL,last_primary_input_tokens=NULL,context_limit=NULL WHERE thread_id=?", [child])?;
         tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [child])?;

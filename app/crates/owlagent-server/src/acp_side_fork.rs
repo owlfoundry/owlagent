@@ -26,7 +26,8 @@ impl Fence {
         Ok(db.query_row(
             "SELECT r.run_id,a.peer_session_id,c.config_version,t.history_revision,t.writer_epoch
              FROM threads t JOIN thread_configs c USING(thread_id) JOIN acp_sessions a USING(thread_id)
-             LEFT JOIN runs r ON r.run_id=(SELECT run_id FROM runs WHERE thread_id=t.thread_id ORDER BY rowid DESC LIMIT 1)
+             LEFT JOIN runs r ON r.run_id=(SELECT run_id FROM runs WHERE thread_id=t.thread_id
+               AND purpose!='fork_projection' ORDER BY rowid DESC LIMIT 1)
              WHERE t.thread_id=? AND a.config_digest=? AND a.agent_id=c.agent_id
              AND (r.run_id IS NULL OR (r.status='completed' AND r.ended_at IS NOT NULL AND r.dispatched=1
              AND r.history_revision=t.history_revision AND r.writer_epoch=t.writer_epoch))",

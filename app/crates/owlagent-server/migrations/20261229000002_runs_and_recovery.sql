@@ -14,7 +14,11 @@ CREATE TABLE runs (
         'preparing', 'running', 'waiting_approval', 'provider_suspended',
         'completed', 'failed', 'cancelled'
     )),
+    purpose TEXT NOT NULL DEFAULT 'chat' CHECK (purpose IN ('chat', 'manual_compact', 'fork_projection')),
+    turn_key TEXT,
     approval_revision INTEGER NOT NULL DEFAULT 0,
+    approval_soft_deadline INTEGER,
+    approval_hard_deadline INTEGER,
     pending_approvals_json TEXT,            -- Detached DeferredToolRequests batch when waiting_approval
     input_json TEXT,
     input_excerpt TEXT,
@@ -39,6 +43,45 @@ CREATE INDEX idx_runs_composition ON runs(composition_digest);
 CREATE INDEX idx_runs_latest_cut ON runs(latest_cut_id) WHERE latest_cut_id IS NOT NULL;
 
 CREATE UNIQUE INDEX active_segment ON runs(thread_id) WHERE ended_at IS NULL;
+CREATE INDEX idx_runs_turn ON runs(thread_id, turn_key, segment_index) WHERE turn_key IS NOT NULL;
+
+CREATE TABLE turn_cuts (
+    thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,
+    cut_id TEXT NOT NULL,
+    run_id TEXT,
+    ordinal INTEGER NOT NULL,
+    predecessor_id TEXT,
+    digest TEXT,
+    pin_id TEXT,
+    peer_ref TEXT,
+    lineage_id TEXT NOT NULL,
+    history_revision INTEGER NOT NULL,
+    turn_key TEXT,
+    display_through INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+    kind TEXT NOT NULL CHECK(kind IN ('terminal','compact','fork_base','rebind')),
+    PRIMARY KEY(thread_id, cut_id),
+    UNIQUE(thread_id, ordinal, kind)
+) STRICT;
+CREATE INDEX idx_cut_digest ON turn_cuts(digest) WHERE digest IS NOT NULL;
+CREATE INDEX idx_cut_pin ON turn_cuts(pin_id) WHERE pin_id IS NOT NULL;
+CREATE INDEX idx_cut_turn ON turn_cuts(thread_id, turn_key) WHERE turn_key IS NOT NULL;
+
+CREATE TABLE auxiliary_jobs (
+    job_id TEXT PRIMARY KEY NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,
+    source_run_id TEXT NOT NULL,
+    purpose TEXT NOT NULL CHECK(purpose IN ('input_prediction','chat_title')),
+    status TEXT NOT NULL CHECK(status IN ('running','completed','skipped','failed','cancelled')),
+    model_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    call_id TEXT,
+    usage_json TEXT,
+    created_at TEXT NOT NULL,
+    ended_at TEXT,
+    UNIQUE(thread_id,purpose,source_run_id)
+) STRICT;
+CREATE INDEX idx_auxiliary_jobs_day ON auxiliary_jobs(created_at,purpose);
 
 CREATE TABLE subagent_executions (
     execution_id TEXT NOT NULL PRIMARY KEY,
@@ -84,7 +127,10 @@ CREATE TABLE acp_sessions (
     agent_id TEXT NOT NULL,
     config_digest TEXT NOT NULL,
     peer_session_id TEXT NOT NULL,
-    options_json TEXT NOT NULL DEFAULT '{}',
+    options_json TEXT NOT NULL DEFAULT '[]',
+    control_baseline_json TEXT NOT NULL DEFAULT '{}',
+    supports_compact INTEGER NOT NULL DEFAULT 0 CHECK(supports_compact IN (0,1)),
+    context_json TEXT,
     updated_at TEXT NOT NULL
 );
 

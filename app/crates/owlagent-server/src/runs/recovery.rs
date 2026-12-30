@@ -58,13 +58,30 @@ fn recover_steering(tx: &rusqlite::Transaction<'_>, cas: &Cas) -> Result<()> {
 /// claim restores the original approval; no competing feedback is synthesized.
 pub async fn recover(app: &Shared) -> Result<()> {
     let cas = app.db.cas.clone();
-    let batches = app.db.write(move |tx| {
+    let soft_limit = i64::from(
+        app.config
+            .borrow()
+            .resolved
+            .root
+            .tools
+            .interaction_timeout_seconds
+            .get(),
+    );
+    let (batches, expiry) = app.db.write(move |tx| {
         recover_steering(tx, &cas)?;
         tx.execute("UPDATE steering_submissions SET state='unconfirmed', draft_id=NULL, clear_v1=NULL WHERE state='pending'", [])?;
         tx.execute("UPDATE generation_admissions SET state='uncertain' WHERE state IN ('admitted','held')", [])?;
         tx.execute("DELETE FROM pending_interactions", [])?;
         tx.execute("UPDATE envd_sessions SET status='detached' WHERE status='active'", [])?;
         let failed_at = now()?;
+        let compacted = tx.prepare(&format!("UPDATE runs SET status='completed', ended_at=?,
+            pending_approvals_json=NULL, safe_failure_json=NULL WHERE ended_at IS NULL AND {}
+            RETURNING thread_id", super::context::COMMITTED_COMPACT))?
+            .query_map([&failed_at], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in compacted {
+            crate::drafts::clear_prediction(tx, format!("thread:{id}"))?;
+        }
         tx.execute(
             "UPDATE runs SET status='failed', ended_at=?, pending_approvals_json=NULL,
              safe_failure_json=json_object('code','daemon_restarted'),
@@ -84,7 +101,7 @@ pub async fn recover(app: &Shared) -> Result<()> {
         tx.execute("UPDATE runs SET goal_json=json_remove(
             json_set(goal_json,'$.status','unverified_stop','$.needs_restore_audit',json('false')), '$.prompt_run_id')
             WHERE json_extract(goal_json,'$.prompt_run_id') IS NOT NULL AND json_extract(goal_json,'$.status') IN ('running','waiting')", [])?;
-        recover_waiting(tx, &cas)?;
+        recover_waiting(tx, &cas, soft_limit)?;
         tx.execute("UPDATE subagent_executions AS e SET child_run_id=r.run_id FROM runs AS r
             WHERE r.parent_execution_id=e.execution_id AND r.thread_id=e.child_thread_id
             AND r.status='waiting_approval' AND r.ended_at IS NULL", [])?;
@@ -106,8 +123,16 @@ pub async fn recover(app: &Shared) -> Result<()> {
              WHERE h.state='ready' AND r.latest_cut_id=t.selected_cut_id AND r.status='failed'",
         )?;
         let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let batches = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let expiry = tx.prepare("SELECT thread_id,run_id,approval_soft_deadline FROM runs
+            WHERE status='waiting_approval' AND ended_at IS NULL AND approval_soft_deadline IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((batches, expiry))
     }).await?;
+    for (id, run, deadline) in expiry {
+        super::control::expire_approval(app, id, run, deadline);
+    }
     for (id, batch) in batches {
         // An absent Device or incompatible configuration leaves the batch ready.
         if spawn(
@@ -136,7 +161,7 @@ pub async fn recover(app: &Shared) -> Result<()> {
 
 // A pending-batch publication or suspended terminal cut can precede its detached RunResult. Persist only public
 // identifiers here, never the private proposed tool operands.
-fn recover_waiting(tx: &rusqlite::Transaction<'_>, cas: &Cas) -> Result<()> {
+fn recover_waiting(tx: &rusqlite::Transaction<'_>, cas: &Cas, soft_limit: i64) -> Result<()> {
     let mut waiting = tx.prepare(
         "SELECT r.run_id, r.latest_checkpoint_digest FROM runs r JOIN threads t USING(thread_id)
          WHERE r.latest_cut_id=t.selected_cut_id AND r.status='failed'
@@ -157,15 +182,25 @@ fn recover_waiting(tx: &rusqlite::Transaction<'_>, cas: &Cas) -> Result<()> {
         ) && let Some(d) = &state.deferred
             && d.accepted.is_none()
         {
+            let hard = d
+                .targets
+                .iter()
+                .map(|t| t.request.expires_at.unix_timestamp())
+                .min();
+            let soft = hard.map(|hard| {
+                hard.min(time::OffsetDateTime::now_utc().unix_timestamp() + soft_limit)
+            });
             let public = d
                 .targets
                 .iter()
-                .map(|t| json!({"request_id": t.request.request_id, "target": t.request.target}))
+                .map(|t| json!({"request_id": t.request.request_id, "target": t.request.target, "override_allowed": false}))
                 .collect::<Vec<_>>();
             tx.execute(
                 "UPDATE runs SET ended_at=NULL, status='waiting_approval', approval_revision=1,
-                 pending_approvals_json=?, safe_failure_json=NULL WHERE run_id=?",
-                params![serde_json::to_string(&public)?, run],
+                 pending_approvals_json=?, safe_failure_json=NULL,
+                 approval_soft_deadline=coalesce(approval_soft_deadline,?),
+                 approval_hard_deadline=coalesce(approval_hard_deadline,?) WHERE run_id=?",
+                params![serde_json::to_string(&public)?, soft, hard, run],
             )?;
         }
     }

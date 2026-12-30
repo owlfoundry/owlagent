@@ -202,6 +202,7 @@ pub struct GuestDisplayRun {
 
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct GuestDisplay {
+    pub history_revision: u64,
     pub before: Option<u64>,
     pub runs: Vec<GuestDisplayRun>,
 }

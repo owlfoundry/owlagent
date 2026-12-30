@@ -28,6 +28,8 @@ A Run binds the selected route and eligible fallback routes. A static API provid
 
 Codex and ChatGPT use single-owner rotation. Atomic providers persist a reservation before a refresh can become uncertain. These provider contracts are separate from the [daemon session cookie](01-daemon-lifecycle-and-security.md#http-authority).
 
+Automatic prompt caching defaults to on. `auto_prompt_cache` accepts `true`/`false`, `all`/`off`, or `{ default, anthropic?, openai? }` with the same switch values. The daemon applies Anthropic's supported five-minute cache breakpoints and OpenAI-family automatic cache-key policy at the adapter boundary. Explicit OpenAI Responses retention remains a capability-checked model setting; the global switch does not set a retention period.
+
 ## MCP OAuth
 
 An explicitly configured HTTP MCP server can use OAuth discovery, Dynamic Client Registration when needed and PKCE. The daemon validates the callback against the same bounded login session and writes the private token state to `auth/mcp_oauth/<server_id>.json`. An uncertain refresh reservation is not replayed after restart. MCP credentials are independent of model subscription pools and are never sent to an ACP peer as bridge credentials.

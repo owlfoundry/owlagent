@@ -26,6 +26,20 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 pub struct ThreadBus {
     gates: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     activities: Arc<Mutex<HashMap<String, usize>>>,
+    closing: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+pub(crate) struct ClosingFamily {
+    ids: Vec<String>,
+    closing: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+impl Drop for ClosingFamily {
+    fn drop(&mut self) {
+        let mut closing = self.closing.lock().unwrap();
+        for id in &self.ids {
+            closing.remove(id);
+        }
+    }
 }
 
 pub(crate) struct Activity {
@@ -88,6 +102,20 @@ fn visible(source: &Thread, target: &Thread) -> bool {
 }
 
 impl ThreadBus {
+    pub(crate) fn closing(&self, id: &str) -> bool {
+        self.closing.lock().unwrap().contains(id)
+    }
+
+    // Caller holds all sorted family admission gates until the closing fence is installed.
+    pub(crate) fn close_family(&self, ids: &[String]) -> Result<ClosingFamily> {
+        let mut closing = self.closing.lock().unwrap();
+        require(ids.iter().all(|id| !closing.contains(id)), Code::CONFLICT)?;
+        closing.extend(ids.iter().cloned());
+        Ok(ClosingFamily {
+            ids: ids.to_vec(),
+            closing: self.closing.clone(),
+        })
+    }
     fn gate(&self, id: &str) -> Arc<AsyncMutex<()>> {
         let mut gates = self.gates.lock().unwrap();
         if let Some(gate) = gates.get(id).and_then(Weak::upgrade) {
@@ -177,9 +205,10 @@ impl ThreadBus {
                 project_id: None,
             },
             Some(threads::Spawn {
-                source,
+                owner: threads::SpawnOwner::Active(source),
                 worker,
                 agent,
+                model: None,
                 task,
             }),
         )
@@ -231,12 +260,17 @@ impl ThreadBus {
             _ => return Err(fail(Code::BAD_REQUEST)),
         };
         let target = id.clone();
+        let state = app.clone();
         let message = app
             .db
             .write(move |tx| {
                 threads::require_root(tx, &target).map_err(|_| fail(Code::NOT_FOUND))?;
                 let own = source.authorize(tx)?;
                 require(visible(&own, &threads::find(tx, &target)?), Code::NOT_FOUND)?;
+                require(
+                    !state.thread_bus.closing(&target) && !state.thread_bus.closing(&source.thread),
+                    Code::CONFLICT,
+                )?;
                 insert(tx, &target, Some(&source), kind, &body)
             })
             .await?;
@@ -284,6 +318,9 @@ impl ThreadBus {
                 run_id: None,
             };
             let _gate = app.thread_bus.lock(id).await;
+            if app.thread_bus.closing(id) {
+                return Ok(queued);
+            }
             let key = id.to_owned();
             let Some((thread, active, messages, mut next_goal)) = app
                 .db
@@ -408,7 +445,7 @@ impl ThreadBus {
         let inbox = app.db.read(move |db| {
             Ok(db.prepare("SELECT to_thread_id FROM thread_mailbox WHERE delivered_at IS NULL
                 UNION SELECT t.thread_id FROM threads t WHERE (SELECT json_extract(r.goal_json,'$.status')
-                FROM runs r WHERE r.thread_id=t.thread_id AND r.history_revision=t.history_revision ORDER BY r.rowid DESC LIMIT 1) IN ('running','waiting')")?
+                FROM runs r WHERE r.thread_id=t.thread_id AND r.history_revision=t.history_revision AND r.purpose!='manual_compact' ORDER BY r.rowid DESC LIMIT 1) IN ('running','waiting')")?
                 .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
         }).await?;
         for id in inbox {
@@ -427,7 +464,7 @@ impl ThreadBus {
     }
 
     pub fn schedule(app: &Shared, id: String) {
-        if app.stop.is_cancelled() {
+        if app.stop.is_cancelled() || app.thread_bus.closing(&id) {
             return;
         }
         let state = app.clone();

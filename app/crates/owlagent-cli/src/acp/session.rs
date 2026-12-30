@@ -509,6 +509,7 @@ impl Service {
                         mcp_servers: None,
                         clear_default_model: false,
                         clear_mcp_servers: false,
+                        model_controls: None,
                     },
                 )
                 .await?;
@@ -685,6 +686,7 @@ impl Service {
                 mcp_servers: None,
                 clear_default_model: false,
                 clear_mcp_servers: false,
+                model_controls: None,
             };
             match option.config_id.as_str() {
                 "agent" => {

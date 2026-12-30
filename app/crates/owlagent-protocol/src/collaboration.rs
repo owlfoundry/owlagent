@@ -152,7 +152,67 @@ pub struct InboxItem {
     #[serde(flatten)]
     pub entry: PostInbox,
     pub read_at: Option<String>,
+    pub done_at: Option<String>,
+    pub section: InboxSection,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxState {
+    #[default]
+    Open,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxSection {
+    NeedsHuman,
+    Updates,
+}
+
+impl InboxSection {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NeedsHuman => "needs_human",
+            Self::Updates => "updates",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InboxBulk {
+    pub section: Option<InboxSection>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadReadFence {
+    pub read_state_version: u64,
+    pub completion_version: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, ToSchema)]
+pub struct InboxCounts {
+    pub open: u64,
+    pub unread: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, ToSchema)]
+pub struct SummaryCounts {
+    pub threads_unread: u64,
+    pub inbox_open: u64,
+    pub inbox_unread: u64,
+    pub needs_human: InboxCounts,
+    pub updates: InboxCounts,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+pub struct Summary {
+    pub counts: SummaryCounts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

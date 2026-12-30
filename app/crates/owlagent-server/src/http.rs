@@ -24,17 +24,36 @@ use url::{Url, form_urlencoded};
 pub type Shared = Arc<App>;
 pub type ApiResult<T> = Result<T, ApiError>;
 #[derive(Debug)]
-pub struct ApiError(pub Code);
+pub struct ApiError(pub Code, pub Option<&'static str>);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(code) = self.1 {
+            return (self.0, Json(serde_json::json!({"code": code}))).into_response();
+        }
         self.0.into_response()
     }
 }
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        Self(e.downcast::<Code>().unwrap_or(Code::INTERNAL_SERVER_ERROR))
+        if let Some(error) = e.downcast_ref::<Self>() {
+            return Self(error.0, error.1);
+        }
+        Self(
+            e.downcast::<Code>().unwrap_or(Code::INTERNAL_SERVER_ERROR),
+            None,
+        )
     }
 }
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(code) = self.1 {
+            f.write_str(code)
+        } else {
+            self.0.fmt(f)
+        }
+    }
+}
+impl std::error::Error for ApiError {}
 pub fn fail(code: Code) -> anyhow::Error {
     anyhow::Error::msg(code)
 }
@@ -64,6 +83,7 @@ pub struct App {
     pub workers: Arc<crate::codeact::SubprocessCodeActRuntime>,
     pub executions: Arc<crate::mcp::supervision::Runtime>,
     pub tasks: tokio_util::task::TaskTracker,
+    pub(crate) auxiliary: crate::auxiliary::Jobs,
     pub config: watch::Receiver<Config>,
     pub status: Status,
     pub stop: CancellationToken,
@@ -442,6 +462,7 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
                 .merge(crate::runs::routes())
                 .merge(crate::thread_bus::routes())
                 .merge(crate::inbox::routes())
+                .merge(crate::skills::routes())
                 .merge(crate::side::routes())
                 .merge(crate::acp::routes())
                 .merge(crate::mcp::routes())
@@ -497,6 +518,8 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
     if tokio::time::timeout(Duration::from_secs(15), async {
         while connections.join_next().await.is_some() {}
         app.tasks.wait().await;
+        app.auxiliary.tasks.close();
+        app.auxiliary.tasks.wait().await;
     })
     .await
     .is_err()

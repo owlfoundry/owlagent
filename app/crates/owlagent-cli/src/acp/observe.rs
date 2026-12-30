@@ -219,10 +219,10 @@ pub(super) async fn replay(client: &Client, wire: &Wire, id: &str) -> Rpc<()> {
         if window.runs.is_empty() {
             break;
         }
-        if window.before == before {
+        if window.cursor() == before {
             return Err(Error::output_lost());
         }
-        before = window.before;
+        before = window.cursor();
         for run in window.runs {
             if run.history_revision < initial.history_revision {
                 break 'pages;

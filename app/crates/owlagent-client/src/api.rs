@@ -4,10 +4,12 @@ use super::Client;
 use anyhow::{Result, ensure};
 use owlagent_protocol::{
     Account, AccountPatch, Accounts, AcpOptions, AcpOptionsUpdate, AcpPresetStatus, AcpProbe,
-    Approval, Callback, ConfigPatch, ConfigStatus, DisplayPage, DisplayWindow, EnvdStatus,
-    HeadFence, InteractionResponse, KeyInput, Login, LoginChallenge, LoginStatus, McpOAuthLogin,
-    McpProbe, McpServer, McpTrustRequest, MetadataPatch, ModelDiscovery, ModelRequest, Project,
-    ResolveCwd, Run, Selectors, StartRun, Steer, SteeringReceipt, Thread,
+    Approval, Callback, CompactThread, ConfigPatch, ConfigStatus, DisplayCursor, DisplayPage,
+    DisplayWindow, EnvdStatus, HeadFence, Inbox, InboxBulk, InboxItem, InboxSection, InboxState,
+    InteractionResponse, KeyInput, Login, LoginChallenge, LoginStatus, McpOAuthLogin, McpProbe,
+    McpServer, McpTrustRequest, MetadataPatch, ModelControlView, ModelDiscovery, ModelRequest,
+    Project, ResolveCwd, Run, Selectors, StartRun, Steer, SteeringReceipt, Summary, Thread,
+    ThreadContext, ThreadReadFence,
 };
 use reqwest::{Method, RequestBuilder, Url};
 use serde::de::DeserializeOwned;
@@ -239,6 +241,40 @@ impl Client {
         )
         .await
     }
+    pub async fn delete_family(
+        &self,
+        thread: &Thread,
+        stop_active: bool,
+        cascade_workers: bool,
+    ) -> Result<()> {
+        submit(
+            self.endpoint(Method::DELETE, &["threads", &thread.thread_id])?
+                .query(&[("expected_metadata_version", thread.metadata_version)])
+                .query(&[
+                    ("stop_active", stop_active),
+                    ("cascade_workers", cascade_workers),
+                ]),
+        )
+        .await
+    }
+    pub async fn create_worker(
+        &self,
+        id: &str,
+        input: &owlagent_protocol::CreateWorker,
+    ) -> Result<Thread> {
+        read(
+            self.endpoint(Method::POST, &["threads", id, "workers"])?
+                .json(input),
+        )
+        .await
+    }
+    pub async fn skills(&self, id: &str) -> Result<Vec<owlagent_protocol::SkillInfo>> {
+        read(
+            self.endpoint(Method::GET, &["skills"])?
+                .query(&[("thread_id", id)]),
+        )
+        .await
+    }
     pub async fn patch_metadata(&self, id: &str, patch: &MetadataPatch) -> Result<Thread> {
         read(
             self.endpoint(Method::PATCH, &["threads", id, "metadata"])?
@@ -253,6 +289,17 @@ impl Client {
         )
         .await
     }
+    pub async fn model_controls(
+        &self,
+        thread: &str,
+        model: Option<&str>,
+    ) -> Result<ModelControlView> {
+        read(
+            self.endpoint(Method::GET, &["models", "controls"])?
+                .query(&[("thread_id", Some(thread)), ("model_id", model)]),
+        )
+        .await
+    }
     pub async fn patch_session_config(&self, id: &str, patch: &ConfigPatch) -> Result<Thread> {
         read(
             self.endpoint(Method::PATCH, &["threads", id, "config"])?
@@ -264,6 +311,38 @@ impl Client {
     pub async fn fork(&self, thread: &Thread) -> Result<Thread> {
         self.fork_request(thread, None, None, None, std::collections::BTreeMap::new())
             .await
+    }
+    pub async fn branch_points(&self, id: &str) -> Result<owlagent_protocol::BranchPoints> {
+        read(self.endpoint(Method::GET, &["threads", id, "branch-points"])?).await
+    }
+    pub async fn edit_message(
+        &self,
+        id: &str,
+        input: &owlagent_protocol::EditMessage,
+    ) -> Result<Run> {
+        read(
+            self.endpoint(Method::POST, &["threads", id, "edit-message"])?
+                .json(input),
+        )
+        .await
+    }
+    pub async fn fork_from(
+        &self,
+        id: &str,
+        head: HeadFence,
+        from_cut_id: String,
+    ) -> Result<Thread> {
+        read(self.endpoint(Method::POST, &["threads", id, "fork"])?.json(
+            &owlagent_protocol::ForkThread {
+                head,
+                from_cut_id: Some(from_cut_id),
+                workspace: None,
+                system_prompt_append: None,
+                acp_options: std::collections::BTreeMap::new(),
+                acp_ancestry: None,
+            },
+        ))
+        .await
     }
     pub async fn fork_session(
         &self,
@@ -296,7 +375,9 @@ impl Client {
                     head: HeadFence {
                         expected_cut_id: thread.selected_cut_id.clone(),
                         writer_epoch: thread.writer_epoch,
+                        history_revision: Some(thread.history_revision),
                     },
+                    from_cut_id: None,
                     workspace,
                     system_prompt_append,
                     acp_ancestry,
@@ -308,31 +389,59 @@ impl Client {
     pub async fn clear_context(&self, thread: &Thread) -> Result<Thread> {
         self.fenced(thread, "clear-context").await
     }
+    pub async fn compact_thread(
+        &self,
+        thread: &Thread,
+        instruction: Option<String>,
+    ) -> Result<Run> {
+        read(
+            self.endpoint(Method::POST, &["threads", &thread.thread_id, "compact"])?
+                .json(&CompactThread {
+                    instruction,
+                    expected_cut_id: Some(thread.selected_cut_id.clone()),
+                    writer_epoch: Some(thread.writer_epoch),
+                }),
+        )
+        .await
+    }
+    pub async fn thread_context(&self, thread: &str) -> Result<ThreadContext> {
+        read(self.endpoint(Method::GET, &["threads", thread, "context"])?).await
+    }
     async fn fenced(&self, thread: &Thread, op: &str) -> Result<Thread> {
         read(
             self.endpoint(Method::POST, &["threads", &thread.thread_id, op])?
                 .json(&HeadFence {
                     expected_cut_id: thread.selected_cut_id.clone(),
                     writer_epoch: thread.writer_epoch,
+                    history_revision: Some(thread.history_revision),
                 }),
         )
         .await
     }
-    pub async fn display(&self, id: &str, before: Option<u64>) -> Result<DisplayWindow> {
-        read(
-            self.endpoint(Method::GET, &["threads", id, "display"])?
-                .query(&[("before", before)])
-                .query(&[("view", "conversation")]),
-        )
-        .await
+    pub async fn display(&self, id: &str, cursor: Option<DisplayCursor>) -> Result<DisplayWindow> {
+        self.display_window(id, cursor, 10).await
     }
-    pub async fn display_replay(&self, id: &str, before: Option<u64>) -> Result<DisplayWindow> {
-        read(
-            self.endpoint(Method::GET, &["threads", id, "display"])?
-                .query(&[("before", before)])
-                .query(&[("view", "conversation"), ("limit", "5")]),
-        )
-        .await
+    pub async fn display_replay(
+        &self,
+        id: &str,
+        cursor: Option<DisplayCursor>,
+    ) -> Result<DisplayWindow> {
+        self.display_window(id, cursor, 5).await
+    }
+    async fn display_window(
+        &self,
+        id: &str,
+        cursor: Option<DisplayCursor>,
+        limit: usize,
+    ) -> Result<DisplayWindow> {
+        let mut request = self
+            .endpoint(Method::GET, &["threads", id, "display"])?
+            .query(&[("view", "conversation")])
+            .query(&[("limit", limit)]);
+        if let Some(cursor) = cursor {
+            request = request.query(&cursor);
+        }
+        read(request).await
     }
     pub async fn context_percent(&self, id: &str) -> Result<Option<u64>> {
         Ok(self.thread(id).await?.context_percent())
@@ -544,10 +653,61 @@ impl Client {
         limit: Option<u16>,
         before: Option<&str>,
     ) -> Result<owlagent_protocol::Inbox> {
+        self.inbox_section(InboxState::Open, None, limit, before)
+            .await
+    }
+    pub async fn inbox_section(
+        &self,
+        state: InboxState,
+        section: Option<InboxSection>,
+        limit: Option<u16>,
+        before: Option<&str>,
+    ) -> Result<Inbox> {
         read(
             self.endpoint(Method::GET, &["inbox"])?
+                .query(&[("state", state)])
+                .query(&[("section", section)])
                 .query(&[("limit", limit)])
                 .query(&[("before", before)]),
+        )
+        .await
+    }
+    pub async fn summary(&self) -> Result<Summary> {
+        read(self.endpoint(Method::GET, &["summary"])?).await
+    }
+    pub async fn set_thread_unread(&self, thread: &Thread, unread: bool) -> Result<Thread> {
+        let action = if unread { "unread" } else { "read" };
+        let fence = ThreadReadFence {
+            read_state_version: thread.read_state_version,
+            completion_version: Some(thread.completion_version),
+        };
+        read(
+            self.endpoint(Method::POST, &["threads", &thread.thread_id, action])?
+                .json(&fence),
+        )
+        .await
+    }
+    pub async fn inbox_item(&self, item: &str) -> Result<InboxItem> {
+        read(self.endpoint(Method::GET, &["inbox", item])?).await
+    }
+    pub async fn unread_inbox_item(&self, item: &str) -> Result<()> {
+        submit(self.endpoint(Method::POST, &["inbox", item, "unread"])?).await
+    }
+    pub async fn finish_inbox_item(&self, item: &str, done: bool) -> Result<()> {
+        let action = if done { "done" } else { "reopen" };
+        submit(self.endpoint(Method::POST, &["inbox", item, action])?).await
+    }
+    pub async fn read_inbox_section(&self, section: Option<InboxSection>) -> Result<()> {
+        submit(
+            self.endpoint(Method::POST, &["inbox", "read-all"])?
+                .json(&InboxBulk { section }),
+        )
+        .await
+    }
+    pub async fn finish_inbox_section(&self, section: Option<InboxSection>) -> Result<()> {
+        submit(
+            self.endpoint(Method::POST, &["inbox", "done-all"])?
+                .json(&InboxBulk { section }),
         )
         .await
     }
@@ -555,7 +715,7 @@ impl Client {
         submit(self.endpoint(Method::POST, &["inbox", item, "read"])?).await
     }
     pub async fn read_all_inbox(&self) -> Result<()> {
-        submit(self.endpoint(Method::POST, &["inbox", "read-all"])?).await
+        self.read_inbox_section(None).await
     }
     pub async fn post_inbox(
         &self,

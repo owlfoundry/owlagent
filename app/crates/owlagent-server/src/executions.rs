@@ -204,6 +204,24 @@ pub(crate) async fn caller(app: &Shared, id: String) -> Result<RunIdentity> {
         })
         .await
 }
+pub(crate) async fn stop_for_delete(app: &Shared, id: &str) -> Result<()> {
+    let caller = caller(app, id.to_owned()).await?;
+    for item in app
+        .executions
+        .pending(&caller, 50)
+        .await
+        .map_err(|_| fail(Code::CONFLICT))?
+    {
+        let _ = app
+            .executions
+            .cancel(&ExecutionControl {
+                caller: caller.clone(),
+                execution: item.execution,
+            })
+            .await;
+    }
+    Ok(())
+}
 async fn list(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let who = caller(&app, id).await?;
     let pending = app

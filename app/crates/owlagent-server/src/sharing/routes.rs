@@ -314,6 +314,7 @@ async fn children(
 struct DisplayQuery {
     before: Option<u64>,
     limit: Option<usize>,
+    history_revision: Option<u64>,
 }
 
 async fn window(
@@ -322,9 +323,18 @@ async fn window(
     Path((_, id)): Path<(String, String)>,
     Query(q): Query<DisplayQuery>,
 ) -> ApiResult<Json<GuestDisplay>> {
-    Ok(Json(
-        display::guest_window(&app, guest, id, q.before, q.limit.unwrap_or(10)).await?,
-    ))
+    let (_, window) = display::guest_window(
+        &app,
+        guest,
+        id,
+        display::GuestWindow::Page {
+            before: q.before,
+            limit: q.limit.unwrap_or(10),
+            history_revision: q.history_revision,
+        },
+    )
+    .await?;
+    Ok(Json(window))
 }
 
 async fn work(
@@ -582,6 +592,7 @@ pub(crate) async fn guest_send(
 #[serde(deny_unknown_fields)]
 struct Replay {
     after: Option<u64>,
+    history_revision: Option<u64>,
 }
 
 async fn subscribe(
@@ -612,30 +623,33 @@ async fn stream(
     let mut config = app.config.clone();
     let mut ticker = tokio::time::interval(LEASE);
     let mut refresh = true;
-    let mut initial = true;
+    let mut seen_history = None;
     loop {
         if refresh {
             let expires = Instant::now() + LEASE;
-            let (thread, display) = timeout_at(expires, async {
-                let thread = get_thread(app, guest.clone(), id.to_owned(), true).await?;
-                let display = display::guest_window(
+            let (thread, display) = timeout_at(
+                expires,
+                display::guest_window(
                     app,
                     guest.clone(),
                     id.to_owned(),
-                    None,
-                    if initial { 10 } else { 1 },
-                )
-                .await?;
-                Ok::<_, anyhow::Error>((thread, display))
-            })
+                    display::GuestWindow::Live { seen_history },
+                ),
+            )
             .await??;
-            let op = if initial && replay.after.is_some() {
-                "guest.replay"
-            } else if initial {
-                "guest.snapshot"
-            } else {
-                "guest.display"
+            let op = match seen_history {
+                None if replay.after.is_some() || replay.history_revision.is_some() => {
+                    if replay.history_revision == Some(display.history_revision) {
+                        "guest.replay"
+                    } else {
+                        "guest.reset"
+                    }
+                }
+                None => "guest.snapshot",
+                Some(revision) if revision != display.history_revision => "guest.reset",
+                Some(_) => "guest.display",
             };
+            seen_history = Some(display.history_revision);
             let body = json!({"op":op,"thread": thread,"display":display});
             guest_send(
                 app,
@@ -646,7 +660,6 @@ async fn stream(
                 Message::Text(body.to_string().into()),
             )
             .await?;
-            initial = false;
             refresh = false;
         }
         tokio::select! {

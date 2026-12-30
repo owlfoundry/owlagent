@@ -5,12 +5,15 @@ use owlagent::{
     core::BoxFuture,
     harness::subagents::acp::{Callback, CallbackError, PromptCallbacks},
 };
-use owlagent_protocol::{Approval, Decision, Run};
+use owlagent_protocol::{Approval, ApprovalChoice, Decision, Run};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
-use tokio::sync::{Mutex, oneshot};
+use tokio::{
+    sync::{Mutex, oneshot, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 pub struct AcpApprovalBroker {
@@ -23,9 +26,13 @@ pub struct AcpApprovalBroker {
     queue: Mutex<()>,
     pending: Mutex<Option<Pending>>,
     display: std::sync::Mutex<Option<crate::display::FlushHandle>>,
+    prompt_deadline: std::sync::Mutex<Option<Instant>>,
 }
 
 struct Pending {
+    request_id: String,
+    deadline: watch::Sender<Instant>,
+    hard_deadline: Instant,
     options: Vec<OptionChoice>,
     answer: oneshot::Sender<Option<String>>,
     revocation: CancellationToken,
@@ -55,11 +62,13 @@ impl AcpApprovalBroker {
             queue: Mutex::new(()),
             pending: Mutex::new(None),
             display: std::sync::Mutex::default(),
+            prompt_deadline: std::sync::Mutex::default(),
         }
     }
 
-    pub fn attach_display(&self, handle: crate::display::FlushHandle) {
+    pub fn attach_display(&self, handle: crate::display::FlushHandle, prompt_deadline: Instant) {
         *self.display.lock().unwrap() = Some(handle);
+        *self.prompt_deadline.lock().unwrap() = Some(prompt_deadline);
     }
 
     async fn ask(&self, callback: Callback) -> Result<Option<String>> {
@@ -197,8 +206,29 @@ impl AcpApprovalBroker {
             () = async { if let Some(display) = display { display.flush().await; } } => (),
         }
         let app = self.app.upgrade().ok_or_else(|| fail(Code::CONFLICT))?;
+        let request_id = request_id
+            .as_str()
+            .map_or_else(|| request_id.to_string(), str::to_owned);
         let public = json!([{"request_id":request_id,"tool_call_id":tool_call_id,"target":target,"kind":"acp_permission","options":choices,"title":title}]);
-        let (answer, read) = oneshot::channel();
+        let (answer, mut read) = oneshot::channel();
+        let now = Instant::now();
+        let hard_deadline = self
+            .prompt_deadline
+            .lock()
+            .unwrap()
+            .ok_or_else(|| fail(Code::CONFLICT))?
+            .min(now + std::time::Duration::from_mins(15));
+        let timeout = app
+            .config
+            .borrow()
+            .resolved
+            .root
+            .tools
+            .interaction_timeout_seconds
+            .get();
+        let soft_deadline =
+            (now + std::time::Duration::from_secs(u64::from(timeout))).min(hard_deadline);
+        let (deadline, mut changes) = watch::channel(soft_deadline);
         let mut pending = self.pending.lock().await;
         let thread = self.thread.clone();
         let run = self.run.clone();
@@ -224,17 +254,88 @@ impl AcpApprovalBroker {
         }).await?;
         *pending = Some(Pending {
             options: choices,
+            request_id,
+            deadline,
+            hard_deadline,
             answer,
             revocation: revocation.clone(),
         });
         drop(pending);
-        let answer = tokio::select! {
-            biased;
-            () = &mut stopped => None,
-            result = read => result.unwrap_or(None),
+        let answer = loop {
+            let soft = *changes.borrow_and_update();
+            tokio::select! {
+                biased;
+                () = &mut stopped => break None,
+                result = &mut read => break result.unwrap_or(None),
+                update = changes.changed() => if update.is_err() { break None; },
+                () = tokio::time::sleep_until(soft) => {
+                    let mut pending = self.pending.lock().await;
+                    if pending.as_ref().is_some_and(|p| *p.deadline.borrow() <= Instant::now()) {
+                        self.clear_expired(&app).await?;
+                        pending.take();
+                        break None;
+                    }
+                }
+            }
         };
         self.pending.lock().await.take();
         Ok(answer)
+    }
+
+    async fn clear_expired(&self, app: &Shared) -> Result<()> {
+        let thread = self.thread.clone();
+        let id = self.run.clone();
+        let hub = app.hub.clone();
+        app.db.publish(move |db| {
+            let revision = db.query_row(
+                "UPDATE runs SET status='running',pending_approvals_json=NULL WHERE run_id=? AND ended_at IS NULL AND status='waiting_approval' RETURNING approval_revision",
+                [&id], |row| row.get::<_, u64>(0),
+            ).optional()?;
+            let interactions = crate::mcp::interactions::pending(db, &thread)?;
+            Ok((thread, id, revision, interactions))
+        }, move |(thread, id, revision, interactions)| {
+            if let Some(revision) = revision {
+                hub.invalidate("run", thread);
+                hub.focus(thread, json!({"op":"focus.approval_state","run_id":id,"status":"running","latest_cut_id":null,
+                    "approval_revision":revision,"pending_approvals":[],"pending_interactions":interactions}));
+            }
+        }).await?;
+        Ok(())
+    }
+
+    async fn extend(
+        &self,
+        app: &Shared,
+        current: &Pending,
+        expected: u64,
+        seconds: u32,
+    ) -> Result<Run> {
+        let old = *current.deadline.borrow();
+        let next = old + std::time::Duration::from_secs(u64::from(seconds));
+        require(
+            seconds > 0 && old > Instant::now() && next <= current.hard_deadline,
+            Code::CONFLICT,
+        )?;
+        let thread = self.thread.clone();
+        let id = self.run.clone();
+        let epoch = self.epoch;
+        let hub = app.hub.clone();
+        let (run, _, _) = app.db.publish(move |db| {
+            let (approval_revision, approvals, goal) = db.query_row(
+                "UPDATE runs SET approval_revision=approval_revision+1 WHERE run_id=? AND thread_id=? AND writer_epoch=?
+                 AND approval_revision=? AND ended_at IS NULL AND status='waiting_approval'
+                 RETURNING approval_revision,pending_approvals_json,goal_json",
+                params![id,thread,epoch,expected], |r| Ok((r.get(0)?,crate::threads::json_field::<Value>(r,1,"[]")?,crate::threads::json_field(r,2,"null")?)),
+            ).optional()?.ok_or_else(|| fail(Code::CONFLICT))?;
+            let interactions = crate::mcp::interactions::pending(db, &thread)?;
+            Ok((Run { run_id:id,thread_id:thread,status:"waiting_approval".to_owned(),latest_cut_id:None,approval_revision,goal }, approvals, interactions))
+        }, move |(run, approvals, interactions)| {
+            hub.invalidate("run", &run.thread_id);
+            hub.focus(&run.thread_id, json!({"op":"focus.approval_state","run_id":run.run_id,"status":run.status,
+                "latest_cut_id":null,"approval_revision":run.approval_revision,"pending_approvals":approvals,"pending_interactions":interactions}));
+        }).await?;
+        current.deadline.send_replace(next);
+        Ok(run)
     }
 
     pub async fn respond(&self, a: Approval) -> Result<Run> {
@@ -248,7 +349,34 @@ impl AcpApprovalBroker {
             .as_ref()
             .filter(|p| !p.answer.is_closed() && !p.revocation.is_cancelled())
             .ok_or_else(|| fail(Code::CONFLICT))?;
-        let selected = match a.decision {
+        if let Some(seconds) = a.extend_seconds {
+            return self
+                .extend(&app, current, a.expected_approval_revision, seconds)
+                .await;
+        }
+        require(
+            *current.deadline.borrow() > Instant::now()
+                || matches!(a.decision, Some(Decision::Cancel)),
+            Code::CONFLICT,
+        )?;
+        let choice = match (a.decision, a.entries) {
+            (Some(decision), None) => decision,
+            (None, Some(entries)) if entries.len() == 1 => {
+                let entry = &entries[0];
+                require(
+                    entry.request_id == current.request_id
+                        && entry.edited_arguments.is_none()
+                        && entry.deny_reason.is_none(),
+                    Code::UNPROCESSABLE_ENTITY,
+                )?;
+                match entry.decision {
+                    ApprovalChoice::Approve => Decision::Approve,
+                    ApprovalChoice::Deny => Decision::Deny,
+                }
+            }
+            _ => return Err(fail(Code::UNPROCESSABLE_ENTITY)),
+        };
+        let selected = match choice {
             Decision::Approve => Some(
                 current
                     .options

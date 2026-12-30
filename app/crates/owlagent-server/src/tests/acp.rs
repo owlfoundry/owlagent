@@ -1005,3 +1005,99 @@ done
     }
     server.stop().await;
 }
+
+const FRESH_CONTROLS_PEER: &str = r#"
+log=$1
+thinking=low
+session=
+options() {
+  printf '[{"id":"peer-effort","category":"thinking","name":"Thinking","type":"select","currentValue":"%s","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}]' "$thinking"
+}
+while IFS= read -r line; do
+  id=${line#*'"id":'}; id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"fork":{}}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      session=first-session
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":%s}}\n' "$id" "$session" "$(options)" ;;
+    *'"method":"session/set_config_option"'*'"configId":"peer-effort"'*)
+      case "$line" in
+        *'"value":"high"'*) thinking=high ;;
+        *'"value":"medium"'*) thinking=medium ;;
+        *) exit 21 ;;
+      esac
+      printf '%s\n' "$thinking" >> "$log"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$(options)" ;;
+    *'"method":"session/fork"'*'"sessionId":"first-session"'*)
+      session=fork-session; thinking=medium
+      printf '%s\n' first-fork >> "$log"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":%s}}\n' "$id" "$session" "$(options)" ;;
+    *'"method":"session/fork"'*'"sessionId":"fork-session"'*)
+      session=second-fork-session; thinking=medium
+      printf '%s\n' second-fork >> "$log"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":%s}}\n' "$id" "$session" "$(options)" ;;
+    *'"method":"session/prompt"'*'"sessionId":"first-session"'*)
+      [ "$thinking" = high ] || exit 22
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Applied fresh ACP controls"}}}}\n' "$session"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *) exit 23 ;;
+  esac
+done
+"#;
+
+#[tokio::test]
+async fn fresh_acp_controls_apply_before_prompt_and_a_projection_can_be_forked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("peer.sh");
+    let log = dir.path().join("peer.log");
+    fs::write(&script, FRESH_CONTROLS_PEER).unwrap();
+    fs::write(dir.path().join("owlagent.yaml"), serde_json::to_vec(&json!({
+        "pricing":{"auto_refresh":false}, "auto_chat_title":false,
+        "defaults":{"agent":"peer","model_controls":{"thinking":"low"}},
+        "agents":{"peer":{"runtime":"acp","command":"/bin/sh","args":[script,log],"model_controls":{"thinking":"medium"}}},
+    })).unwrap()).unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let api = super::AppClient::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    let created = data(server.post("threads", &json!({}))).await;
+    let id = created["thread_id"].as_str().unwrap();
+    let path = format!("threads/{id}/runs");
+    let mut focus = server.focus(id).await;
+    let run = data(server.post(
+        &path,
+        &json!({"parts":["Fork this conversation"],"model_controls":{"thinking":"high"}}),
+    ))
+    .await;
+    let (_, terminal) = segment(&mut focus, "completed").await;
+    assert_eq!(terminal["run_id"], run["run_id"]);
+    assert_eq!(fs::read_to_string(&log).unwrap(), "medium\nhigh\nmedium\n");
+    let rejected = server
+        .post(
+            &path,
+            &json!({"parts":["Do not start"],"model_controls":{"thinking":"xhigh"}}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 422);
+
+    let parent = api.thread(id).await.unwrap();
+    let fork = api.fork(&parent).await.unwrap();
+    let descendant = api.fork(&fork).await.unwrap();
+    assert_eq!(descendant.history_revision, parent.history_revision + 2);
+    let display = data(server.get(&format!(
+        "threads/{}/display?view=conversation",
+        descendant.thread_id
+    )))
+    .await;
+    assert!(display.to_string().contains("Applied fresh ACP controls"));
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .ends_with("first-fork\nsecond-fork\n")
+    );
+    drop(focus);
+    server.stop().await;
+}

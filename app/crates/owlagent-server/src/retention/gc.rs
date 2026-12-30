@@ -26,6 +26,7 @@ pub(crate) const fn cas_root_sql(kind: Kind) -> &'static str {
         Kind::Checkpoint => {
             "SELECT EXISTS(SELECT 1 FROM threads WHERE selected_checkpoint_digest=?1
             UNION ALL SELECT 1 FROM runs WHERE latest_checkpoint_digest=?1
+            UNION ALL SELECT 1 FROM turn_cuts WHERE digest=?1
             UNION ALL SELECT 1 FROM computer_head WHERE checkpoint_digest=?1)"
         }
         Kind::Composition => "SELECT EXISTS(SELECT 1 FROM runs WHERE composition_digest=?1)",
@@ -36,7 +37,8 @@ pub(crate) const fn cas_root_sql(kind: Kind) -> &'static str {
 
 pub(crate) const BLOB_PIN_ROOT: &str =
     "SELECT EXISTS(SELECT 1 FROM threads WHERE selected_state_pin_id=?1
-    UNION ALL SELECT 1 FROM runs WHERE latest_cut_id=?2 AND latest_checkpoint_digest IS NOT NULL)";
+    UNION ALL SELECT 1 FROM runs WHERE latest_cut_id=?2 AND latest_checkpoint_digest IS NOT NULL
+    UNION ALL SELECT 1 FROM turn_cuts WHERE pin_id=?1)";
 
 fn referenced(db: &Connection, key: &Key) -> Result<bool> {
     Ok(db
@@ -234,7 +236,7 @@ pub(super) async fn prune_checkpoints(app: &Shared) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn retire_blobs(app: &Shared) -> Result<()> {
+pub(crate) async fn retire_blobs(app: &Shared) -> Result<()> {
     let idle = retire_outbox(&app.db, app.blobs.as_ref(), &app.blob_users, &app.stop).await?;
     if idle
         && !app.stop.is_cancelled()

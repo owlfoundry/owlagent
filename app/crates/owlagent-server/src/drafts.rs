@@ -40,6 +40,9 @@ pub(super) enum Event {
 }
 
 impl Rooms {
+    pub(crate) fn thread_deleted(&self, id: &str) {
+        self.emit(id, Event::Discard);
+    }
     fn attach(&self, id: &str) -> Arc<Feed> {
         let mut rooms = self.0.lock().unwrap();
         if let Some(feed) = rooms.get(id).and_then(Weak::upgrade) {
@@ -429,28 +432,7 @@ pub(crate) fn consume_send(
     Ok(publication)
 }
 
-pub(crate) fn clear_shared_predictions(
-    tx: &Transaction<'_>,
-    grant: &owlagent_protocol::sharing::ShareGrant,
-) -> Result<Vec<Publication>> {
-    use owlagent_protocol::sharing::ShareScope;
-    let mut query = tx.prepare(match grant.scope {
-        ShareScope::Project => "SELECT d.scope_key FROM composer_drafts d JOIN thread_configs c USING(thread_id)
-            JOIN threads t USING(thread_id) WHERE t.kind='root' AND c.project_id=? AND length(d.options_v1)>2",
-        ShareScope::Thread => "SELECT d.scope_key FROM composer_drafts d JOIN threads t USING(thread_id)
-            WHERE t.kind='root' AND (t.thread_id=?1 OR (t.coordinator_thread_id=?1 AND EXISTS(
-                SELECT 1 FROM threads c WHERE c.thread_id=?1 AND c.role='coordinator'))) AND length(d.options_v1)>2",
-    })?;
-    let scopes = query
-        .query_map([&grant.target_id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    scopes
-        .into_iter()
-        .filter_map(|scope| clear_prediction(tx, scope).transpose())
-        .collect()
-}
-
-fn clear_prediction(tx: &Transaction<'_>, scope: String) -> Result<Option<Publication>> {
+pub(crate) fn clear_prediction(tx: &Transaction<'_>, scope: String) -> Result<Option<Publication>> {
     let Some(row) = read(tx, &scope)? else {
         return Ok(None);
     };
@@ -469,20 +451,47 @@ fn clear_prediction(tx: &Transaction<'_>, scope: String) -> Result<Option<Public
     }))
 }
 
-/// Publish from an eligible settled continuation. The M2-2 producer supplies the text.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "M2-2 attaches the prediction producer to this admission boundary"
-    )
-)]
+/// Publish from an eligible settled continuation.
+#[cfg(test)]
 pub(crate) async fn publish_prediction(
     app: &Shared,
     thread: String,
     run: String,
     head: Option<String>,
     text: String,
+) -> Result<bool> {
+    publish_prediction_impl(app, thread, run, head, text, None).await
+}
+
+pub(crate) async fn publish_prediction_fenced(
+    app: &Shared,
+    source: crate::auxiliary::Source,
+    private: bool,
+    token: tokio_util::sync::CancellationToken,
+    text: String,
+) -> Result<bool> {
+    publish_prediction_impl(
+        app,
+        source.thread.clone(),
+        source.run.clone(),
+        source.head.clone(),
+        text,
+        Some((source, private, token)),
+    )
+    .await
+}
+
+async fn publish_prediction_impl(
+    app: &Shared,
+    thread: String,
+    run: String,
+    head: Option<String>,
+    text: String,
+    fence: Option<(
+        crate::auxiliary::Source,
+        bool,
+        tokio_util::sync::CancellationToken,
+    )>,
 ) -> Result<bool> {
     require(
         !text.is_empty() && text.len() <= 16 * 1024 && !text.contains('\0'),
@@ -491,14 +500,19 @@ pub(crate) async fn publish_prediction(
     let scope = format!("thread:{thread}");
     let guard = app.runs.lock_draft(&scope).await;
     let hub = app.hub.clone();
+    let config = app.config.clone();
     Ok(app.db.publish(move |tx| {
-        let eligible: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN thread_configs c USING(thread_id)
+        let private_prediction = fence.as_ref().is_some_and(|(_,private,_)| *private);
+        let eligible = if let Some((source,private,token)) = fence {
+            !token.is_cancelled() && config.borrow().resolved.root.input_prediction.enabled
+                && source.prediction_allowed(tx,private)?
+        } else { tx.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN thread_configs c USING(thread_id)
             JOIN runs r ON r.thread_id=t.thread_id AND r.run_id=?1 WHERE t.thread_id=?2 AND t.kind='root' AND t.archived=0
             AND r.status='completed' AND r.history_revision=t.history_revision AND r.writer_epoch=t.writer_epoch
             AND t.last_completed_run_id=r.run_id AND t.selected_cut_id IS ?3
             AND (c.agent_runtime='acp' OR t.selected_cut_id IS NOT NULL)
             AND NOT EXISTS(SELECT 1 FROM runs a WHERE a.thread_id=t.thread_id AND a.ended_at IS NULL))" ,
-            params![run, thread, head], |r| r.get(0))?;
+            params![run, thread, head], |r| r.get(0))? };
         if !eligible { return Ok(None); }
         let row = read(tx, &scope)?.map_or_else(|| create(tx, &scope, Some(&thread)), Ok)?;
         let doc = document::load(draft::OPTIONS, &row.options)?;
@@ -507,7 +521,7 @@ pub(crate) async fn publish_prediction(
         let bytes = document::full(&doc);
         require(bytes.len() + row.content.len() <= draft::MAX_BYTES, Code::PAYLOAD_TOO_LARGE)?;
         save_options(tx, &row, &bytes)?;
-        Ok(Some(Publication { id: row.id, scope, options: Some(options), prediction: Some(Some(prediction)), ..Publication::default() }))
+        Ok(Some(Publication { id: row.id, scope, options: Some(options), prediction: (!private_prediction).then_some(Some(prediction)), ..Publication::default() }))
     }, move |published| {
         if let Some(published) = published { published.publish(&hub); }
         drop(guard);

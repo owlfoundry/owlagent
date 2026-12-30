@@ -6,7 +6,7 @@ use super::{
 use anyhow::Result;
 use crossterm::event::{KeyCode as Key, KeyEvent, KeyModifiers as Mod};
 use owlagent_protocol::{
-    AcpOptionValue, AgentRuntime, Decision, DisplayWindow, Frame, InteractionAction,
+    AcpOptionValue, AgentRuntime, Decision, DisplayCursor, DisplayWindow, Frame, InteractionAction,
     InteractionResponse, McpPreview, McpServer, McpTrust, Position, Prediction, Run, Selectors,
     SideEvent, Thread, ThreadKind,
 };
@@ -180,6 +180,7 @@ pub enum Action {
     PromotionLookupFailed(u64, String, String),
     NewFailed(u64, String),
     LoadFailed(u64, String),
+    DisplayReset(u64),
     Entries(u64, Kind, Vec<Entry>),
     McpRows(u64, Option<String>, Vec<McpServer>),
     Sent(String, Option<Run>),
@@ -200,7 +201,7 @@ pub enum Effect {
     Quit,
     Refresh,
     Focus(Option<String>),
-    Load(String, Option<u64>),
+    Load(String, Option<DisplayCursor>),
     Context(String, u64),
     Files(String),
     Accounts,
@@ -213,6 +214,9 @@ pub enum Effect {
     NewConfigured(Option<String>, Kind, String),
     Fork(Thread),
     Clear(Thread),
+    Compact(Thread, Option<String>),
+    ModelControls(Thread, &'static str, String),
+    ReadState(Thread, bool),
     Configure(Thread, Kind, String),
     Send(String, Option<Run>),
     Promote,
@@ -385,6 +389,10 @@ impl AppState {
             Action::LoadFailed(g, message) if g == self.generation => {
                 self.view.log.loading = None;
                 self.toast = Some(message);
+            }
+            Action::DisplayReset(g) if g == self.generation => {
+                self.view.log = Transcript::default();
+                self.resync(&mut effects);
             }
             Action::NewFailed(g, message) if g == self.generation => {
                 self.view.pending = None;
@@ -1175,6 +1183,37 @@ impl AppState {
         match (command, argument) {
             ("/mouse", "on" | "off") => out.push(Effect::Mouse(argument == "on")),
             ("/attach", path) if !path.is_empty() => out.push(Effect::Attach(path.to_owned())),
+            ("/compact", instruction) => {
+                if let Some(thread) = &self.current {
+                    out.push(Effect::Compact(
+                        thread.clone(),
+                        (!instruction.is_empty()).then(|| instruction.to_owned()),
+                    ));
+                } else {
+                    self.toast = Some("Open a Thread before compacting".into());
+                }
+            }
+            ("/thinking" | "/fast" | "/pro", argument) => {
+                let Some(thread) = &self.current else {
+                    self.toast = Some("Open a Thread before changing model controls".into());
+                    return;
+                };
+                let axis = match command {
+                    "/thinking" => "thinking",
+                    "/fast" => "fast",
+                    _ => "reasoning_mode",
+                };
+                if argument.is_empty() {
+                    out.push(Effect::Inspect("controls", Some(thread.thread_id.clone())));
+                } else {
+                    let value = match (command, argument) {
+                        ("/pro", "on") => "pro",
+                        ("/pro", "off") => "standard",
+                        _ => argument,
+                    };
+                    out.push(Effect::ModelControls(thread.clone(), axis, value.into()));
+                }
+            }
             ("/btw", question) if !question.is_empty() => {
                 let Some(id) = self.id().map(str::to_owned) else {
                     self.toast = Some("Open a Thread before asking a side question".into());
@@ -1402,7 +1441,7 @@ impl AppState {
                     }
                     "agent" => self.open(Kind::Agents, false, out),
                     "mcp" => self.open(Kind::Mcp, false, out),
-                    "btw" | "attach" | "mouse" => {
+                    "btw" | "attach" | "mouse" | "compact" | "thinking" | "fast" | "pro" => {
                         self.begin_local('/');
                         self.local.as_mut().unwrap().insert(&format!("{id} "));
                     }
@@ -1413,7 +1452,15 @@ impl AppState {
                         out.push(Effect::Inspect("executions", self.id().map(str::to_owned)));
                     }
                     "usage" => out.push(Effect::Inspect("usage", None)),
+                    "context" => out.push(Effect::Inspect("context", self.id().map(str::to_owned))),
                     "ps" => out.push(Effect::Inspect("ps", self.id().map(str::to_owned))),
+                    "read" | "unread" => {
+                        if let Some(thread) = &self.current {
+                            out.push(Effect::ReadState(thread.clone(), id == "unread"));
+                        } else {
+                            self.toast = Some("Select a thread".into());
+                        }
+                    }
                     "retry" => {
                         if let Some(thread) = &self.current
                             && let Some(run) = &thread.retryable_run_id

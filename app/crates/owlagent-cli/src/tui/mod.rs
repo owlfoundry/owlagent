@@ -165,17 +165,17 @@ pub async fn launch(
 }
 
 async fn index(client: &Client) -> Result<Index> {
-    let (threads, runs, selectors, inbox) = tokio::try_join!(
+    let (threads, runs, selectors, summary) = tokio::try_join!(
         client.threads(),
         client.active_runs(),
         client.selectors(),
-        client.inbox(Some(0))
+        client.summary()
     )?;
     Ok(Index {
         threads,
         runs: runs.into_iter().map(|r| (r.thread_id.clone(), r)).collect(),
         selectors,
-        unread_inbox: inbox.unread_count,
+        unread_inbox: summary.counts.inbox_unread,
     })
 }
 fn input(event: Event, app: &AppState) -> Option<Action> {
@@ -790,6 +790,13 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
         }
         Effect::Load(id, before) => match client.display(&id, before).await {
             Ok(window) => Action::Loaded(generation, window, before.is_some()),
+            Err(e)
+                if e.downcast_ref::<reqwest::Error>()
+                    .and_then(reqwest::Error::status)
+                    == Some(reqwest::StatusCode::CONFLICT) =>
+            {
+                Action::DisplayReset(generation)
+            }
             Err(e) => Action::LoadFailed(generation, e.to_string()),
         },
         Effect::Files(root) => Action::Entries(
@@ -905,6 +912,28 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
         }
         Effect::Fork(t) => Action::Created(generation, client.fork(&t).await?),
         Effect::Clear(t) => Action::Updated(client.clear_context(&t).await?, true),
+        Effect::Compact(t, instruction) => {
+            client.compact_thread(&t, instruction).await?;
+            Action::Toast("Compaction started".into())
+        }
+        Effect::ModelControls(thread, axis, value) => {
+            let view = client.model_controls(&thread.thread_id, None).await?;
+            let control = view.controls.get(axis).context("missing model control")?;
+            ensure!(
+                value == "default" || control.available && control.choices.contains(&value),
+                "Control unavailable or invalid value: {}",
+                control.choices.join(", ")
+            );
+            let patch = ConfigPatch {
+                expected_config_version: thread.config_version.try_into()?,
+                model_controls: Some(serde_json::from_value(serde_json::json!({(axis): value}))?),
+                ..Default::default()
+            };
+            Action::Updated(client.patch_config(&thread.thread_id, &patch).await?, false)
+        }
+        Effect::ReadState(t, unread) => {
+            Action::Updated(client.set_thread_unread(&t, unread).await?, false)
+        }
         Effect::Configure(t, kind, id) => {
             Action::Updated(configure(&client, &t, kind, id).await?, false)
         }
@@ -922,7 +951,9 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
             let approval = Approval {
                 expected_cut_id: run.latest_cut_id.clone(),
                 expected_approval_revision: run.approval_revision,
-                decision,
+                decision: Some(decision),
+                entries: None,
+                extend_seconds: None,
             };
             client.approve(&run, &approval).await?;
             Action::Toast("Resolved".into())
@@ -976,6 +1007,14 @@ async fn inspect(client: &Client, generation: u64, kind: &str, id: Option<&str>)
                 serde_json::json!({"daemon":client.current_status().await?, "thread":selected}),
             )
         }
+        "context" => (
+            "Selected context",
+            serde_json::json!(client.thread_context(thread()?).await?),
+        ),
+        "controls" => (
+            "Model controls",
+            serde_json::json!(client.model_controls(thread()?, None).await?),
+        ),
         "usage" => (
             "Recent usage — up to 500 Run summaries, not lifetime totals",
             serde_json::json!(client.recent_usage().await?),
@@ -1085,6 +1124,7 @@ async fn configure(
                 mcp_servers: None,
                 clear_default_model: false,
                 clear_mcp_servers: false,
+                model_controls: None,
             },
         )
         .await

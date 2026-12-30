@@ -581,7 +581,9 @@ impl Turn {
                     let approval = Approval {
                         expected_cut_id: run.latest_cut_id.clone(),
                         expected_approval_revision: run.approval_revision,
-                        decision,
+                        decision: Some(decision),
+                        entries: None,
+                        extend_seconds: None,
                     };
                     let reserved = reserved_run();
                     let response = self.client.approve_owned(&run, &approval, &reserved).await;

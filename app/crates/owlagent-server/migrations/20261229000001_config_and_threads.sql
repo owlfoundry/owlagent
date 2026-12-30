@@ -17,6 +17,11 @@ CREATE TABLE threads (
     history_revision INTEGER NOT NULL DEFAULT 0,
     metadata_version INTEGER NOT NULL DEFAULT 1,
     title TEXT,
+    title_source TEXT NOT NULL DEFAULT 'auto' CHECK (title_source IN ('auto', 'manual')),
+    unread INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1)),
+    read_state_version INTEGER NOT NULL DEFAULT 0 CHECK (read_state_version >= 0),
+    first_human_completed INTEGER NOT NULL DEFAULT 0 CHECK(first_human_completed IN (0,1)),
+    prediction_generation INTEGER NOT NULL DEFAULT 0 CHECK(prediction_generation>=0),
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     archived_at TEXT,
     restored_at TEXT,
@@ -48,6 +53,8 @@ CREATE TABLE threads (
 );
 
 CREATE INDEX idx_threads_nav ON threads(kind, archived, touched_at DESC, thread_id DESC);
+CREATE INDEX idx_threads_unread ON threads(unread, touched_at DESC, thread_id DESC)
+    WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1;
 CREATE INDEX idx_threads_parent ON threads(parent_thread_id);
 
 CREATE TABLE thread_configs (
@@ -61,7 +68,8 @@ CREATE TABLE thread_configs (
     mounts_json TEXT NOT NULL DEFAULT '[]',
     mcp_servers_json TEXT,
     acp_options_json TEXT NOT NULL DEFAULT '{}',
-    browser_bindings_json TEXT NOT NULL DEFAULT '[]'
+    browser_bindings_json TEXT NOT NULL DEFAULT '[]',
+    model_controls_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE project_mcp_trust (
@@ -127,12 +135,15 @@ CREATE TABLE inbox_items (
     title TEXT NOT NULL,
     message TEXT NOT NULL,
     read_at TEXT,
+    done_at TEXT CHECK (done_at IS NULL OR read_at IS NOT NULL),
+    section TEXT GENERATED ALWAYS AS (CASE WHEN kind='needs_human' THEN 'needs_human' ELSE 'updates' END) VIRTUAL,
     created_at TEXT NOT NULL,
     FOREIGN KEY (run_id, thread_id) REFERENCES runs(run_id, thread_id) ON DELETE CASCADE,
     UNIQUE (thread_id, run_id, tool_call_id)
 );
-CREATE INDEX idx_inbox_read_order ON inbox_items(read_at, created_at DESC, item_id DESC);
-CREATE INDEX idx_inbox_page ON inbox_items(created_at DESC, item_id DESC);
+CREATE INDEX idx_inbox_open ON inbox_items(section, created_at DESC, item_id DESC, read_at) WHERE done_at IS NULL;
+CREATE INDEX idx_inbox_page ON inbox_items(created_at DESC, item_id DESC) WHERE done_at IS NULL;
+CREATE INDEX idx_inbox_done ON inbox_items(done_at DESC, item_id DESC) WHERE done_at IS NOT NULL;
 
 CREATE INDEX idx_threads_selected_checkpoint ON threads(selected_checkpoint_digest) WHERE selected_checkpoint_digest IS NOT NULL;
 CREATE INDEX idx_threads_selected_pin ON threads(selected_state_pin_id) WHERE selected_state_pin_id IS NOT NULL;

@@ -458,6 +458,16 @@ async fn waiting_coordinator_keeps_goal_through_user_guidance_and_drain_then_ver
     response(server.post(&route, &json!({"parts":["Verify evidence"],"mode":"goal"}))).await;
     status(&mut focus, "completed").await;
     assert_waiting_goal(&api, id).await;
+    let before = api.thread(id).await.unwrap();
+    let compact = server
+        .post(&format!("threads/{id}/compact"), &json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(compact.status(), 409);
+    let after = api.thread(id).await.unwrap();
+    assert_eq!(after.goal, before.goal);
+    assert_eq!(after.selected_cut_id, before.selected_cut_id);
 
     let guided = data(server.post(&route, &json!({"parts":["Use the fixture result"]}))).await;
     assert_eq!(guided["goal"]["objective"], "Verify evidence");

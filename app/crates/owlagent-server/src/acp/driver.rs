@@ -1,5 +1,5 @@
 //! Drive one ACP prompt and project root observations and steering into durable display.
-use super::{AcpApprovalBroker, Plan};
+use super::{AcpApprovalBroker, Plan, pool::Peer};
 use crate::{
     acp_bridge::{self as bridge, Dispatcher},
     acp_environment::{FileHost, Workspace},
@@ -20,6 +20,7 @@ use owlagent::{
         wire::{BaseEvent, Event},
     },
 };
+use rusqlite::params;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
@@ -194,11 +195,12 @@ impl Turn {
             }
         };
         let mut started_prompt = false;
+        let mut restored_options = true;
         let result = match window
             .wait(self.plan.configure(app, &run, self.epoch, &mut peer))
             .await
         {
-            Ok(session) => {
+            Ok((session, prompt_options)) => {
                 async {
                     let mut surface = self.plan.surface;
                     if let Some(limits) = self.child_limits {
@@ -243,6 +245,9 @@ impl Turn {
                             )?))
                         })
                         .await?;
+                    let previous_options = window
+                        .wait(Plan::apply_run_options(&mut peer, &prompt_options))
+                        .await?;
                     let timeout = window.remaining()?;
                     let dispatch_run = run.clone();
                     app.db
@@ -259,7 +264,7 @@ impl Turn {
                     started_prompt = true;
                     let (observations, receiver) = mpsc::channel(64);
                     let (flush, flushes) = crate::display::FlushHandle::channel();
-                    self.broker.attach_display(flush);
+                    self.broker.attach_display(flush, window.deadline);
                     let (callbacks, file_host) = if let Some(workspace) = self.workspace {
                         let (environment, callbacks, host) = workspace.open(FileHost::new(
                             app,
@@ -301,10 +306,22 @@ impl Turn {
                         self.allow_silent,
                         self.inbox_reminder,
                     );
-                    let (result, (stream, answer, marker)) =
+                    let (result, (stream, answer, marker, supports_compact)) =
                         tokio::join!(peer.client.prompt(prompt, self.controls), observe);
+                    if let Some(supports_compact) = supports_compact {
+                        peer.supports_compact = supports_compact;
+                    }
                     // The SDK finishes callbacks before returning a successful prompt.
                     // Failed prompts keep the session on the retiring peer until SDK cleanup.
+                    if !previous_options.is_empty() {
+                        restored_options = result
+                            .as_ref()
+                            .is_ok_and(|reason| *reason != StopReason::Cancelled)
+                            && window
+                                .wait(Plan::set_options(&mut peer, &previous_options))
+                                .await
+                                .is_ok();
+                    }
                     let result = match result {
                         Ok(reason) => peer.close_environment().await.and_then(|()| {
                             if let Some(host) = file_host {
@@ -348,6 +365,7 @@ impl Turn {
             .as_ref()
             .is_ok_and(|(reason, _, _)| *reason != StopReason::Cancelled)
             && !self.cancel.is_cancelled()
+            && restored_options
         {
             app.acp.put(peer, self.plan.generation).await;
         } else {
@@ -519,8 +537,10 @@ async fn observe(
     Option<(AcpRunStream, AssistantMessages)>,
     String,
     Option<crate::goal::Marker>,
+    Option<bool>,
 ) {
     let mut stream = None;
+    let mut supports_compact = None;
     let mut messages = AssistantMessages::default();
     let mut answer = String::new();
     let mut remaining = 8_192usize;
@@ -658,6 +678,24 @@ async fn observe(
             }
         };
         for item in ready {
+            if is_root(&item, &session) {
+                let (advertisement, measured) = session_update(&item.update, &run);
+                if let Some(value) = advertisement {
+                    supports_compact = Some(value);
+                }
+                if advertisement.is_some() || measured.is_some() {
+                    let (thread, run, session) = (thread.clone(), run.clone(), session.clone());
+                    let _ = app.db.write(move |db| {
+                        db.execute("UPDATE acp_sessions SET supports_compact=coalesce(?1,supports_compact),
+                            context_json=coalesce(?2,context_json) WHERE thread_id=?3 AND peer_session_id=?4
+                            AND EXISTS(SELECT 1 FROM runs r JOIN threads t USING(thread_id)
+                                WHERE r.thread_id=?3 AND r.run_id=?5 AND r.ended_at IS NULL
+                                AND r.writer_epoch=t.writer_epoch)",
+                            params![advertisement,measured.map(|value| serde_json::to_string(&value)).transpose()?,thread,session,run])?;
+                        Ok(())
+                    }).await;
+                }
+            }
             if let Some(chunk) = root_text(&item, &session) {
                 tail.push(chunk);
                 for ch in chunk.chars().take(remaining) {
@@ -705,7 +743,110 @@ async fn observe(
         stream.map(|stream| (stream, messages)),
         answer,
         tail.marker(),
+        supports_compact,
     )
+}
+
+fn session_update(
+    update: &Value,
+    run: &str,
+) -> (Option<bool>, Option<owlagent_protocol::ThreadContext>) {
+    match update["sessionUpdate"].as_str() {
+        Some("available_commands_update") => (
+            update["availableCommands"].as_array().map(|commands| {
+                commands
+                    .iter()
+                    .any(|command| command["name"].as_str() == Some("compact"))
+            }),
+            None,
+        ),
+        Some("usage_update") => {
+            let used = update["used"].as_u64();
+            let size = update["size"].as_u64();
+            let measured =
+                (used.is_some() || size.is_some()).then(|| owlagent_protocol::ThreadContext {
+                    as_of_run: Some(run.to_owned()),
+                    method: Some("acp_usage_update".into()),
+                    input_tokens: used,
+                    context_limit: size,
+                    remaining_tokens: used.zip(size).map(|(used, size)| size.saturating_sub(used)),
+                    ..owlagent_protocol::ThreadContext::default()
+                });
+            (None, measured)
+        }
+        _ => (None, None),
+    }
+}
+
+pub(crate) struct CompactionSession {
+    plan: Plan,
+    peer: Peer,
+}
+
+impl CompactionSession {
+    pub(crate) async fn take(app: &Shared, plan: Plan) -> Result<Self> {
+        let association = plan.existing(app).await?;
+        let peer = app
+            .acp
+            .take(association.as_ref(), &plan.generation, &plan.scope)
+            .await
+            .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
+        let result = Self { plan, peer };
+        if !result.peer.supports_compact {
+            result.release(app).await;
+            return Err(fail(Code::UNPROCESSABLE_ENTITY));
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn release(self, app: &Shared) {
+        app.acp.put(self.peer, self.plan.generation).await;
+    }
+
+    pub(crate) async fn compact(
+        mut self,
+        app: &Shared,
+        run: &str,
+        instruction: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<StopReason> {
+        let writer = run.to_owned();
+        if let Err(error) = app
+            .db
+            .write(move |db| {
+                crate::http::require(
+                    db.execute(
+                        "UPDATE runs SET dispatched=1 WHERE run_id=?
+                AND ended_at IS NULL AND purpose='manual_compact'",
+                        [&writer],
+                    )? == 1,
+                    Code::CONFLICT,
+                )
+            })
+            .await
+        {
+            self.release(app).await;
+            return Err(error);
+        }
+        let text = instruction.map_or_else(|| "/compact".into(), |text| format!("/compact {text}"));
+        let (observations, mut receiver) = mpsc::channel(32);
+        let (controls, _steering) = PromptControls::new(cancel);
+        let prompt = Prompt {
+            content: vec![json!({"type":"text", "text":text})],
+            timeout: Duration::from_secs(45),
+            callbacks: None,
+            bridge: None,
+            observations,
+        };
+        let drain = async { while receiver.recv().await.is_some() {} };
+        let (result, ()) = tokio::join!(self.peer.client.prompt(prompt, controls), drain);
+        if matches!(result, Ok(StopReason::EndTurn)) {
+            self.release(app).await;
+        } else {
+            app.acp.retire(self.peer).await;
+        }
+        Ok(result?)
+    }
 }
 
 #[cfg(test)]

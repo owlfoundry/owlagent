@@ -17,7 +17,7 @@ use axum::{
 };
 use owlagent_protocol::{
     AgentRuntime, Attachment, ConfigPatch, CoordinationPatch, CreateThread, HeadFence, Lookup,
-    MetadataPatch, Thread, ThreadConfig, ThreadKind, ThreadRole,
+    MetadataPatch, Thread, ThreadConfig, ThreadKind, ThreadReadFence, ThreadRole,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -32,6 +32,9 @@ pub fn routes() -> Router<Shared> {
             get(get_one).patch(coordination).delete(remove),
         )
         .route("/threads/{id}/metadata", patch(metadata))
+        .route("/threads/{id}/workers", post(create_worker))
+        .route("/threads/{id}/read", post(mark_read))
+        .route("/threads/{id}/unread", post(mark_unread))
         .route("/threads/{id}/config", patch(config))
         .route("/threads/{id}/clear-context", post(clear))
         .route("/threads/{id}/fork", post(crate::checkpoint::fork))
@@ -61,13 +64,19 @@ pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_v
     acp_options_json, role, coordinator_thread_id, auto_followup, history_revision,
     (SELECT count(*) FROM thread_mailbox WHERE to_thread_id=threads.thread_id AND delivered_at IS NULL),
     (SELECT CASE WHEN r.status IN ('failed','cancelled') AND r.dispatched=0 AND r.input_json IS NOT NULL
+           AND r.ended_at IS NOT NULL AND r.purpose='chat' AND r.segment_index=0
+           AND threads.kind='root' AND threads.archived=0 AND r.history_revision=threads.history_revision
            AND coalesce(json_extract(r.input_json,'$.connection_bound'),0)=0
            AND r.predecessor_cut_id IS threads.selected_cut_id AND r.writer_epoch=threads.writer_epoch
+           AND NOT EXISTS(SELECT 1 FROM runs active WHERE active.thread_id=threads.thread_id AND active.ended_at IS NULL)
+           AND NOT EXISTS(SELECT 1 FROM restart_handoffs h WHERE h.run_id=r.run_id AND h.state<>'consumed')
+           AND NOT EXISTS(SELECT 1 FROM effects e WHERE e.thread_id=r.thread_id AND e.run_id=r.run_id)
            AND coalesce(json_extract(r.safe_failure_json,'$.code'), '') NOT IN ('configuration', 'invalid_configuration')
            THEN r.run_id END FROM runs r WHERE r.thread_id=threads.thread_id ORDER BY r.writer_epoch DESC LIMIT 1),
     (SELECT r.goal_json FROM runs r WHERE r.thread_id=threads.thread_id
-        AND r.history_revision=threads.history_revision ORDER BY r.writer_epoch DESC LIMIT 1), mounts_json,
-    threads.kind, pinned_at IS NOT NULL, last_primary_input_tokens, context_limit
+        AND r.history_revision=threads.history_revision AND r.purpose!='manual_compact' ORDER BY r.writer_epoch DESC LIMIT 1), mounts_json,
+    threads.kind, pinned_at IS NOT NULL, last_primary_input_tokens, context_limit,
+    unread, read_state_version, completion_version, model_controls_json
     FROM threads JOIN
     thread_configs USING(thread_id)";
 pub(crate) fn json_field<T: DeserializeOwned>(
@@ -151,6 +160,7 @@ fn sample_row(r: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
                 browser_bindings: vec![],
                 mcp_servers: None,
                 acp_options: std::collections::BTreeMap::new(),
+                model_controls: json_field(r, 35, "{}")?,
                 workspace_roots: vec![],
             },
             touched_at: r.get(14)?,
@@ -178,6 +188,9 @@ fn sample_row(r: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
             pinned: r.get(29)?,
             last_primary_input_tokens: r.get(30)?,
             context_limit: r.get(31)?,
+            unread: r.get(32)?,
+            read_state_version: r.get(33)?,
+            completion_version: r.get(34)?,
         },
     })
 }
@@ -234,7 +247,7 @@ const OWNED_TREE: &str = "WITH RECURSIVE owned(id) AS (
     SELECT ?1 UNION ALL SELECT t.thread_id FROM threads t JOIN owned o ON t.parent_thread_id=o.id
 )";
 
-fn idle_tree(db: &Connection, id: &str) -> Result<()> {
+pub(crate) fn idle_tree(db: &Connection, id: &str) -> Result<()> {
     require_root(db, id)?;
     let active: bool = db.query_row(
         &format!(
@@ -257,15 +270,15 @@ pub(crate) fn copy_workspace(
 ) -> Result<()> {
     let time = now()?;
     tx.execute(
-        "INSERT INTO threads(thread_id,lineage_id,kind,title,auto_followup,created_at,updated_at,activity_at,touched_at)
-         SELECT ?1,?2,'root',title,0,?3,?3,?3,?3 FROM threads WHERE thread_id=?4",
+        "INSERT INTO threads(thread_id,lineage_id,kind,title,title_source,first_human_completed,auto_followup,created_at,updated_at,activity_at,touched_at)
+         SELECT ?1,?2,'root',title,title_source,first_human_completed,0,?3,?3,?3,?3 FROM threads WHERE thread_id=?4",
         params![dest, new_id("lineage"), time, source],
     )?;
     tx.execute(
         "INSERT INTO thread_configs(thread_id,project_id,agent_runtime,agent_id,default_model_id,environment_profile_id,
-         mounts_json,mcp_servers_json,acp_options_json,browser_bindings_json)
+         mounts_json,mcp_servers_json,acp_options_json,browser_bindings_json,model_controls_json)
          SELECT ?1,project_id,agent_runtime,agent_id,default_model_id,environment_profile_id,?2,
-         mcp_servers_json,acp_options_json,browser_bindings_json FROM thread_configs WHERE thread_id=?3",
+         mcp_servers_json,acp_options_json,browser_bindings_json,model_controls_json FROM thread_configs WHERE thread_id=?3",
         params![dest, serde_json::to_string(roots)?, source],
     )?;
     Ok(())
@@ -275,7 +288,10 @@ pub fn fenced(c: &Connection, id: &str, f: &HeadFence) -> Result<Thread> {
     let t = find(c, id)?;
     idle(c, id)?;
     require(
-        t.selected_cut_id == f.expected_cut_id && t.writer_epoch == f.writer_epoch,
+        t.selected_cut_id == f.expected_cut_id
+            && t.writer_epoch == f.writer_epoch
+            && f.history_revision
+                .is_none_or(|revision| t.history_revision == revision),
         Code::CONFLICT,
     )?;
     Ok(t)
@@ -311,7 +327,7 @@ async fn list(
         Some("created_at") => "created_at",
         Some("activity_at") => "activity_at",
         None | Some("touched_at") => "touched_at",
-        _ => return Err(ApiError(Code::BAD_REQUEST)),
+        _ => return Err(ApiError(Code::BAD_REQUEST, None)),
     };
     Ok(Json(
         app.db
@@ -380,11 +396,58 @@ async fn create(
     Ok((Code::CREATED, Json(thread)))
 }
 
+pub(crate) enum SpawnOwner {
+    Active(Source),
+    Metadata { thread: String, version: i64 },
+}
+impl SpawnOwner {
+    fn thread(&self) -> &str {
+        match self {
+            Self::Active(source) => &source.thread,
+            Self::Metadata { thread, .. } => thread,
+        }
+    }
+}
+
 pub(crate) struct Spawn {
-    pub source: Source,
+    pub owner: SpawnOwner,
     pub worker: bool,
     pub agent: Option<String>,
+    pub model: Option<String>,
     pub task: Option<String>,
+}
+
+async fn create_worker(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(input): Json<owlagent_protocol::CreateWorker>,
+) -> ApiResult<(Code, Json<Thread>)> {
+    let gate = app.thread_bus.lock(&id).await;
+    let (thread, _) = create_root(
+        &app,
+        CreateThread {
+            thread_id: None,
+            consume_draft_scope: None,
+            workspace: None,
+            title: input.title,
+            project_id: None,
+        },
+        Some(Spawn {
+            owner: SpawnOwner::Metadata {
+                thread: id.clone(),
+                version: input.expected_metadata_version,
+            },
+            worker: true,
+            agent: input.agent_id,
+            model: input.model_id,
+            task: input.prompt,
+        }),
+    )
+    .await?;
+    drop(gate);
+    app.hub.invalidate("thread", &id);
+    thread_bus::ThreadBus::schedule(&app, thread.thread_id.clone());
+    Ok((Code::CREATED, Json(thread)))
 }
 
 pub(crate) async fn create_root(
@@ -419,7 +482,16 @@ pub(crate) async fn create_root_authorized(
                 move |tx| {
                     let cfg = &snapshot.root;
                     let project_id = if let Some(spawn) = &spawn {
-                        let owner = spawn.source.authorize(tx)?;
+                        require(!authorize.thread_bus.closing(spawn.owner.thread()),Code::CONFLICT)?;
+                        let owner = match &spawn.owner {
+                            SpawnOwner::Active(source) => source.authorize(tx)?,
+                            SpawnOwner::Metadata {thread,version} => {
+                                require_root(tx,thread)?;
+                                let owner = find(tx,thread)?;
+                                require(owner.metadata_version==*version,Code::CONFLICT)?;
+                                owner
+                            }
+                        };
                         require(
                             owner.role == ThreadRole::Coordinator && !owner.archived,
                             Code::FORBIDDEN,
@@ -464,10 +536,9 @@ pub(crate) async fn create_root_authorized(
                             .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?
                             .runtime(),
                     );
-                    let model = input
-                        .workspace
-                        .as_ref()
-                        .and_then(|s| s.model_id.clone())
+                    let explicit_model = spawn.as_ref().and_then(|spawn|spawn.model.as_ref());
+                    require(explicit_model.is_none_or(|model|runtime=="native" && cfg.route(model).is_ok()),Code::UNPROCESSABLE_ENTITY)?;
+                    let model = explicit_model.cloned().or_else(|| input.workspace.as_ref().and_then(|s|s.model_id.clone()))
                         .or_else(|| project.and_then(|p| p.model.clone()));
                     let environment = input
                         .workspace
@@ -498,11 +569,11 @@ pub(crate) async fn create_root_authorized(
                         )?,
                         Code::CONFLICT,
                     )?;
-                    let owner = spawn.as_ref().filter(|s| s.worker).map(|s| &s.source);
+                    let owner = spawn.as_ref().filter(|s| s.worker).map(|s| &s.owner);
                     tx.execute(
                         "INSERT INTO threads(thread_id, lineage_id, kind, title, created_at,
-             updated_at, activity_at, touched_at, role, coordinator_thread_id, auto_followup)
-             VALUES(?1, ?2, 'root', ?3, ?4, ?4, ?4, ?4, ?5, ?6, ?7)",
+             updated_at, activity_at, touched_at, role, coordinator_thread_id, auto_followup, title_source)
+             VALUES(?1, ?2, 'root', ?3, ?4, ?4, ?4, ?4, ?5, ?6, ?7, CASE WHEN ?3 IS NULL THEN 'auto' ELSE 'manual' END)",
                         params![
                             id,
                             new_id("lineage"),
@@ -513,7 +584,7 @@ pub(crate) async fn create_root_authorized(
                             } else {
                                 "ordinary"
                             },
-                            owner.map(|s| &s.thread),
+                            owner.map(SpawnOwner::thread),
                             roots.is_empty()
                         ],
                     )?;
@@ -534,7 +605,9 @@ pub(crate) async fn create_root_authorized(
                     let message = spawn
                         .as_ref()
                         .and_then(|s| s.task.as_deref())
-                        .map(|task| thread_bus::insert(tx, &id, owner, "task", task))
+                        .map(|task| thread_bus::insert(tx, &id, owner.and_then(|owner| match owner {
+                            SpawnOwner::Active(source) => Some(source), SpawnOwner::Metadata {..} => None,
+                        }), "task", task))
                         .transpose()?;
                     let drafts = input
                         .consume_draft_scope
@@ -630,13 +703,17 @@ async fn metadata(
     Path(id): Path<String>,
     Json(m): Json<MetadataPatch>,
 ) -> ApiResult<Json<Thread>> {
-    let t = app
+    let cancel_title = m.title.is_some() || m.archived == Some(true);
+    let state = app.clone();
+    let (t, _, _, _) = app
         .db
-        .write(move |tx| {
+        .publish(move |tx| {
             require_root(tx, &id)?;
             let n = tx.execute(
                 "UPDATE threads
                  SET title=coalesce(?1, title), archived=coalesce(?2, archived),
+                 title_source=CASE WHEN ?1 IS NOT NULL THEN 'manual' ELSE title_source END,
+                 prediction_generation=prediction_generation+coalesce(?2=1,0),
                  starred=coalesce(?3, starred), metadata_version=metadata_version+1,
                  archived_at=CASE WHEN ?2=1 AND archived=0 THEN ?4 ELSE archived_at END,
                  restored_at=CASE WHEN ?2=0 AND archived=1 THEN ?4 ELSE restored_at END,
@@ -654,12 +731,62 @@ async fn metadata(
                 ],
             )?;
             require(n == 1, Code::CONFLICT)?;
-            find(tx, &id)
+            let cleared = if m.archived == Some(true) { Some(crate::drafts::clear_prediction(tx,format!("thread:{id}"))?) } else { None };
+            let generation = tx.query_row("SELECT prediction_generation FROM threads WHERE thread_id=?",[&id],|r|r.get(0))?;
+            Ok((find(tx, &id)?, crate::inbox::summary(tx)?, cleared, generation))
+        }, move |(thread, counts, cleared, generation)| {
+            if cancel_title { state.auxiliary.cancel_title(&thread.thread_id); }
+            if let Some(cleared) = cleared {
+                state.auxiliary.cancel_before(&thread.thread_id,*generation);
+                if let Some(effect) = cleared { effect.publish(&state.hub); }
+            }
+            state.hub.invalidate_with("thread", &thread.thread_id, Some(serde_json::json!(counts)));
         })
         .await?;
-    app.hub.invalidate("thread", &t.thread_id);
     Ok(Json(t))
 }
+
+async fn mark_read(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(fence): Json<ThreadReadFence>,
+) -> ApiResult<Json<Thread>> {
+    Ok(Json(set_unread(&app, id, fence, false).await?))
+}
+
+async fn mark_unread(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(fence): Json<ThreadReadFence>,
+) -> ApiResult<Json<Thread>> {
+    Ok(Json(set_unread(&app, id, fence, true).await?))
+}
+
+async fn set_unread(
+    app: &Shared,
+    id: String,
+    fence: ThreadReadFence,
+    unread: bool,
+) -> Result<Thread> {
+    let hub = app.hub.clone();
+    let (thread, _) = app.db.publish(move |tx| {
+        require_root(tx, &id)?;
+        let thread = find(tx, &id)?;
+        require(thread.role != ThreadRole::Worker, Code::UNPROCESSABLE_ENTITY)?;
+        require(thread.read_state_version == fence.read_state_version && fence.completion_version.is_none_or(|v| v == thread.completion_version), Code::CONFLICT)?;
+        if thread.unread == unread {
+            return Ok((thread, None));
+        }
+        tx.execute("UPDATE threads SET unread=?1,read_state_version=read_state_version+1 WHERE thread_id=?2", params![unread, id])?;
+        Ok((find(tx, &id)?, Some(crate::inbox::summary(tx)?)))
+    }, move |(thread, counts)| {
+        if let Some(counts) = counts {
+            hub.invalidate_with("thread", &thread.thread_id, Some(serde_json::json!(counts)));
+        }
+    }).await?;
+    Ok(thread)
+}
+
 pub fn preview_config(
     root: &RootConfig,
     thread: &Thread,
@@ -675,6 +802,9 @@ pub fn preview_config(
         Code::UNPROCESSABLE_ENTITY,
     )?;
     let mut config = thread.config.clone();
+    if let Some(controls) = &patch.model_controls {
+        crate::model_controls::patch(&mut config.model_controls, controls)?;
+    }
     if patch.clear_default_model {
         config.default_model_id = None;
     }
@@ -752,7 +882,7 @@ pub fn patch_config(tx: &Transaction, id: &str, expected: u64, next: &ThreadConf
     }
     let n = tx.execute(
         "UPDATE thread_configs SET agent_runtime=?, agent_id=?, default_model_id=?,
-         environment_profile_id=?, browser_bindings_json=?, mcp_servers_json=?, acp_options_json=?,
+         environment_profile_id=?, browser_bindings_json=?, mcp_servers_json=?, acp_options_json=?, model_controls_json=?,
          config_version=config_version+1 WHERE thread_id=? AND config_version=?",
         params![
             runtime_name(next.agent_runtime),
@@ -765,6 +895,7 @@ pub fn patch_config(tx: &Transaction, id: &str, expected: u64, next: &ThreadConf
                 .map(serde_json::to_string)
                 .transpose()?,
             serde_json::to_string(&next.acp_options)?,
+            serde_json::to_string(&next.model_controls)?,
             id,
             expected
         ],
@@ -810,11 +941,18 @@ async fn config(
     let _guard = app.acp.lock(&id).await;
     let snapshot = app.config.borrow().clone();
     let root = app.root.clone();
+    let state = app.clone();
     let t = app
         .db
         .write(move |tx| {
             let thread = find(tx, &id)?;
             let next = preview_config(&snapshot.resolved.root, &thread, &m)?;
+            if let Some(controls) = &m.model_controls {
+                idle(tx, &id)?;
+                crate::model_controls::validate_thread_patch(
+                    &state, tx, &snapshot, &thread, &next, controls,
+                )?;
+            }
             if scope.workspace_session {
                 idle(tx, &id)?;
                 require(
@@ -845,15 +983,26 @@ async fn config(
     Ok(Json(t))
 }
 #[derive(Deserialize)]
-struct Version {
+struct DeleteQuery {
     expected_metadata_version: u64,
+    #[serde(default)]
+    stop_active: bool,
+    #[serde(default)]
+    cascade_workers: bool,
 }
 async fn remove(
     State(app): State<Shared>,
     Path(id): Path<String>,
-    Query(v): Query<Version>,
+    Query(v): Query<DeleteQuery>,
 ) -> ApiResult<Code> {
-    crate::retention::remove(&app, id, v.expected_metadata_version).await?;
+    crate::retention::remove(
+        &app,
+        id,
+        v.expected_metadata_version,
+        v.stop_active,
+        v.cascade_workers,
+    )
+    .await?;
     Ok(Code::NO_CONTENT)
 }
 async fn clear(
@@ -863,23 +1012,33 @@ async fn clear(
 ) -> ApiResult<Json<Thread>> {
     let _admission = app.thread_bus.lock(&id).await;
     let _guard = app.acp.lock(&id).await;
-    let t = app
+    let draft = app.runs.lock_draft(&format!("thread:{id}")).await;
+    let state = app.clone();
+    let (t,_,_) = app
         .db
-        .write(move |tx| {
+        .publish(move |tx| {
             fenced(tx, &id, &f)?;
             idle_tree(tx, &id)?;
             crate::retention::retire_pin(tx, &id, None)?;
+            crate::retention::retire_turn_cuts(tx, &id)?;
             crate::checkpoint::retire_selected_handoff(tx, &id)?;
             tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [&id])?;
             tx.execute(
                 "UPDATE threads
                  SET selected_cut_id=NULL, selected_checkpoint_digest=NULL,
                  selected_state_pin_id=NULL, last_primary_input_tokens=NULL, context_limit=NULL, lineage_id=?, writer_epoch=writer_epoch+1,
-                 base_revision=0, history_revision=history_revision+1, updated_at=?
+                 base_revision=0, history_revision=history_revision+1, prediction_generation=prediction_generation+1, updated_at=?
                  WHERE thread_id=?",
                 params![new_id("lineage"), now()?, id],
             )?;
-            find(tx, &id)
+            let prediction = crate::drafts::clear_prediction(tx, format!("thread:{id}"))?;
+            let generation = tx.query_row("SELECT prediction_generation FROM threads WHERE thread_id=?",[&id],|r|r.get(0))?;
+            Ok((find(tx, &id)?,generation,prediction))
+        },move |(thread,generation,prediction)| {
+            state.auxiliary.cancel_title(&thread.thread_id);
+            state.auxiliary.cancel_before(&thread.thread_id,*generation);
+            if let Some(effect) = prediction { effect.publish(&state.hub); }
+            drop(draft);
         })
         .await?;
     app.acp.clear(&t.thread_id).await;

@@ -27,6 +27,18 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+// Root Threads (including workers) use the exact same grant scope for
+// activation invalidation and auxiliary admission. Async children cannot predict.
+const PROMPT_TARGET: &str = "((g.scope='project' AND g.target_id=c.project_id)
+    OR (g.scope='thread' AND (g.target_id=t.thread_id OR (g.target_id=t.coordinator_thread_id
+        AND EXISTS(SELECT 1 FROM threads owner WHERE owner.thread_id=g.target_id AND owner.role='coordinator')))))";
+
+pub(crate) fn has_prompt_share(db: &Connection, thread: &str) -> Result<bool> {
+    Ok(db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM threads t JOIN thread_configs c USING(thread_id)
+        JOIN share_grants g ON {PROMPT_TARGET} WHERE t.thread_id=? AND g.permission='prompt' AND {ACTIVE})"),
+        params![thread,timestamp()],|r|r.get(0))?)
+}
+
 const ACTIVE: &str = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)";
 const FIELDS: &str = "share_id,scope,target_id,permission,created_at,expires_at,revoked_at";
 const SESSION_TTL: Duration = Duration::from_hours(168);
@@ -164,7 +176,12 @@ fn ensure_target(db: &Connection, app: &Shared, scope: ShareScope, target: &str)
     require(valid, Code::NOT_FOUND)
 }
 
-fn in_scope(db: &Connection, grant: &ShareGrant, id: &str, root_only: bool) -> Result<bool> {
+pub(crate) fn in_scope(
+    db: &Connection,
+    grant: &ShareGrant,
+    id: &str,
+    root_only: bool,
+) -> Result<bool> {
     Ok(db.query_row("WITH RECURSIVE chain(id, parent, kind, coordinator) AS (
         SELECT thread_id,parent_thread_id,kind,coordinator_thread_id FROM threads WHERE thread_id=?1
             AND (kind='root' OR (NOT ?2 AND kind='async_child'))
@@ -228,7 +245,7 @@ async fn create(
     let key = crate::secret()?;
     let digest: DigestBytes = Sha256::digest(&key).into();
     let check = app.clone();
-    let hub = app.hub.clone();
+    let state = app.clone();
     let (grant, _) = app.db.publish(move |tx| {
         ensure_target(tx, &check, input.scope, &input.target_id)?;
         let now = timestamp();
@@ -238,20 +255,45 @@ async fn create(
         let grant = available(tx, &share_id)?;
         let effects = activated_prompt(tx, &grant)?;
         Ok((grant, effects))
-    }, move |(_, effects)| {
-        for effect in effects { effect.publish(&hub); }
-    }).await?;
+    }, move |(_, effects)| publish_prompt_activation(&state, effects)).await?;
     Ok((Code::CREATED, Json(ShareCreated { grant, key })))
 }
+
+type PromptActivation = (String, u64, Option<crate::drafts::Publication>);
 
 fn activated_prompt(
     tx: &rusqlite::Transaction<'_>,
     grant: &ShareGrant,
-) -> Result<Vec<crate::drafts::Publication>> {
-    if grant.permission == SharePermission::Prompt {
-        crate::drafts::clear_shared_predictions(tx, grant)
-    } else {
-        Ok(Vec::new())
+) -> Result<Vec<PromptActivation>> {
+    if grant.permission != SharePermission::Prompt {
+        return Ok(Vec::new());
+    }
+    let affected = tx
+        .prepare(&format!(
+            "UPDATE threads SET prediction_generation=prediction_generation+1
+        WHERE thread_id IN (SELECT t.thread_id FROM share_grants g JOIN threads t ON t.kind='root'
+            JOIN thread_configs c ON c.thread_id=t.thread_id WHERE g.share_id=? AND {PROMPT_TARGET})
+        RETURNING thread_id,prediction_generation"
+        ))?
+        .query_map([&grant.share_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    affected
+        .into_iter()
+        .map(|(thread, generation)| {
+            let effect = crate::drafts::clear_prediction(tx, format!("thread:{thread}"))?;
+            Ok((thread, generation, effect))
+        })
+        .collect()
+}
+
+fn publish_prompt_activation(app: &Shared, effects: &[PromptActivation]) {
+    for (thread, generation, publication) in effects {
+        app.auxiliary.cancel_before(thread, *generation);
+        if let Some(publication) = publication {
+            publication.publish(&app.hub);
+        }
     }
 }
 
@@ -261,7 +303,7 @@ async fn edit(
     Json(edit): Json<EditShare>,
 ) -> ApiResult<Json<ShareGrant>> {
     require(app.auth.sharing_enabled(), Code::FORBIDDEN)?;
-    let hub = app.hub.clone();
+    let state = app.clone();
     let (grant, _) = app
         .db
         .publish(
@@ -285,10 +327,8 @@ async fn edit(
                 Ok((grant, effects))
             },
             move |(_, effects)| {
-                hub.guest_authority_changed();
-                for effect in effects {
-                    effect.publish(&hub);
-                }
+                state.hub.guest_authority_changed();
+                publish_prompt_activation(&state, effects);
             },
         )
         .await?;

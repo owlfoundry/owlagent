@@ -17,13 +17,17 @@ use std::sync::Weak;
 use tokio_util::sync::CancellationToken;
 
 mod admission;
+mod context;
 mod control;
 mod drive;
+pub(crate) mod fork_display;
+pub(crate) mod history;
 mod native;
 mod recovery;
 mod request;
 
 use control::steer;
+pub(crate) use control::stop_for_delete;
 pub(crate) use control::{
     cancel, persist_acp_steering, steer_child, steer_detached, steering_receipt,
 };
@@ -38,6 +42,10 @@ pub use request::{start_child, start_mailbox};
 
 pub fn routes() -> Router<Shared> {
     Router::new()
+        .route("/threads/{id}/compact", post(context::compact))
+        .route("/threads/{id}/context", get(context::breakdown))
+        .route("/threads/{id}/branch-points", get(history::branch_points))
+        .route("/threads/{id}/edit-message", post(request::edit_message))
         .route("/runs", get(list))
         .route("/threads/{id}/runs", post(start))
         .route("/threads/{id}/runs/{run_id}/steer", post(steer))
@@ -63,6 +71,7 @@ struct Live {
 }
 #[derive(Clone)]
 enum LiveControl {
+    Maintenance,
     Native {
         steering: SteeringHandle,
         text: crate::display::SteeringText,

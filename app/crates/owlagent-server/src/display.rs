@@ -515,8 +515,8 @@ impl Replay {
 
 pub fn replay(db: &Connection, run: &str, after: u64, mark: u64) -> Result<Option<Replay>> {
     let mut q = db.prepare_cached(
-        "SELECT position, event_json, patch_json FROM display_journal WHERE
-         run_id=? AND position>? AND position<=? ORDER BY position",
+        "SELECT position, event_json, patch_json FROM display_journal j JOIN turn_display s USING(run_id)
+         WHERE j.run_id=? AND s.active=1 AND position>? AND position<=? ORDER BY position",
     )?;
     let rows = q
         .query_map(params![run, after, mark], |r| {
@@ -561,13 +561,14 @@ impl HeadRow {
 }
 
 pub(crate) fn window_sql(cursor: bool) -> String {
-    let seek = if cursor { "AND d.run_ordinal<?3" } else { "" };
+    let seek = if cursor { "AND s.ordinal<?3" } else { "" };
     format!("SELECT t.history_revision,t.last_primary_input_tokens,t.context_limit,
         h.run_id,h.run_ordinal,h.watermark,h.active_tail_json,h.history_revision,h.input_excerpt
         FROM threads t LEFT JOIN (
-            SELECT d.run_id,d.run_ordinal,d.watermark,d.active_tail_json,r.history_revision,r.input_excerpt
-            FROM display_runs d JOIN runs r USING(run_id)
-            WHERE d.thread_id=?1 {seek} ORDER BY d.run_ordinal DESC LIMIT ?2
+            SELECT d.run_id,d.run_ordinal,d.watermark,d.active_tail_json,s.history_revision,r.input_excerpt
+            FROM turn_display s INDEXED BY idx_turn_display_active
+            JOIN display_runs d ON d.run_id=s.run_id JOIN runs r ON r.run_id=s.run_id
+            WHERE s.thread_id=?1 AND s.active=1 {seek} ORDER BY s.ordinal DESC LIMIT ?2
         ) h ON true WHERE t.thread_id=?1 AND t.kind IN ('root','async_child')
         ORDER BY h.run_ordinal DESC")
 }
@@ -630,8 +631,16 @@ pub(crate) fn head(db: &Connection, id: &str) -> Result<Option<HeadRow>> {
 #[derive(Deserialize)]
 struct Window {
     before: Option<u64>,
+    history_revision: Option<u64>,
     limit: Option<usize>,
     view: Option<String>,
+}
+
+fn check_generation(before: Option<u64>, expected: Option<u64>, current: u64) -> Result<()> {
+    require(
+        (before.is_none() && expected.is_none()) || expected == Some(current),
+        Code::CONFLICT,
+    )
 }
 
 #[derive(Serialize)]
@@ -675,20 +684,63 @@ impl Serialize for ConversationItems {
     }
 }
 
+pub(crate) enum GuestWindow {
+    Page {
+        before: Option<u64>,
+        limit: usize,
+        history_revision: Option<u64>,
+    },
+    Live {
+        seen_history: Option<u64>,
+    },
+}
+
 pub(crate) async fn guest_window(
     app: &Shared,
     guest: crate::sharing::GuestSession,
     id: String,
-    before: Option<u64>,
-    limit: usize,
-) -> Result<owlagent_protocol::sharing::GuestDisplay> {
+    query: GuestWindow,
+) -> Result<(
+    owlagent_protocol::sharing::GuestThread,
+    owlagent_protocol::sharing::GuestDisplay,
+)> {
     let cas = app.db.cas.clone();
     let authority = app.clone();
-    let (heads, leases) = app
+    let (thread, snapshot, leases, before) = app
         .db
         .read(move |db| {
-            guest.thread(db, &authority, &id, false, false)?;
-            let snapshot = window_rows(db, &id, limit.clamp(1, 50), before)?;
+            let grant = guest.thread(
+                db,
+                &authority,
+                &id,
+                false,
+                matches!(query, GuestWindow::Live { .. }),
+            )?;
+            let mut thread = crate::threads::find(db, &id)?;
+            if let Some(coordinator) = &thread.coordinator_thread_id
+                && !crate::sharing::in_scope(db, &grant, coordinator, true)?
+            {
+                thread.coordinator_thread_id = None;
+            }
+            let (before, limit) = match query {
+                GuestWindow::Page {
+                    before,
+                    limit,
+                    history_revision,
+                } => {
+                    check_generation(before, history_revision, thread.history_revision)?;
+                    (before, limit.clamp(1, 50))
+                }
+                GuestWindow::Live { seen_history } => (
+                    None,
+                    if seen_history == Some(thread.history_revision) {
+                        1
+                    } else {
+                        10
+                    },
+                ),
+            };
+            let snapshot = window_rows(db, &id, limit, before)?;
             let leases = snapshot
                 .heads
                 .iter()
@@ -699,14 +751,23 @@ pub(crate) async fn guest_window(
                         .collect::<Result<Vec<_>>>()
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok((snapshot.heads, leases))
+            Ok((
+                crate::sharing::project::thread(thread, &grant),
+                snapshot,
+                leases,
+                before,
+            ))
         })
         .await?;
     let cache = app.display_cache.clone();
     tokio::task::spawn_blocking(move || {
         use owlagent_protocol::sharing::{GuestDisplay, GuestDisplayRun};
-        let before = heads.last().map_or(before, |head| Some(head.ordinal));
-        let runs = heads
+        let before = snapshot
+            .heads
+            .last()
+            .map_or(before, |head| Some(head.ordinal));
+        let runs = snapshot
+            .heads
             .into_iter()
             .zip(leases)
             .map(|(head, pages)| {
@@ -730,7 +791,14 @@ pub(crate) async fn guest_window(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(GuestDisplay { before, runs })
+        Ok((
+            thread,
+            GuestDisplay {
+                history_revision: snapshot.history,
+                before,
+                runs,
+            },
+        ))
     })
     .await?
 }
@@ -750,6 +818,7 @@ async fn window(
         .db
         .read(move |db| {
             let mut snapshot = window_rows(db, &id, w.limit.unwrap_or(10).clamp(1, 50), w.before)?;
+            check_generation(w.before, w.history_revision, snapshot.history)?;
             if !conversation || w.before.is_some() {
                 snapshot.context = None;
             }
@@ -843,12 +912,22 @@ pub(crate) struct SavedRun {
 }
 
 pub(crate) fn saved_runs(db: &Connection, cas: &Cas, id: &str) -> Result<Vec<SavedRun>> {
+    saved_turn_runs(db, cas, id, None)
+}
+
+pub(crate) fn saved_turn_runs(
+    db: &Connection,
+    cas: &Cas,
+    id: &str,
+    turn: Option<&str>,
+) -> Result<Vec<SavedRun>> {
     let mut q = db.prepare_cached(
-        "SELECT d.run_id,d.active_tail_json FROM display_runs d JOIN runs r USING(run_id)
-        JOIN threads t ON t.thread_id=d.thread_id WHERE d.thread_id=? AND r.ended_at IS NOT NULL
-        AND r.history_revision=t.history_revision ORDER BY d.run_ordinal DESC LIMIT 12",
+        "SELECT d.run_id,d.active_tail_json FROM turn_display s JOIN display_runs d ON d.run_id=s.run_id
+        JOIN runs r ON r.run_id=s.run_id JOIN threads t ON t.thread_id=s.thread_id WHERE s.thread_id=?
+        AND s.active=1 AND r.ended_at IS NOT NULL AND s.history_revision=t.history_revision
+        AND (?2 IS NULL OR r.turn_key=?2) ORDER BY s.ordinal DESC LIMIT 12",
     )?;
-    let mut runs = q.query([id])?;
+    let mut runs = q.query(params![id, turn])?;
     let mut result = vec![];
     let mut pages = db.prepare_cached(
         "SELECT digest_sha256 FROM display_pages WHERE run_id=? ORDER BY page_index DESC LIMIT 4",
@@ -867,7 +946,37 @@ pub(crate) fn saved_runs(db: &Connection, cas: &Cas, id: &str) -> Result<Vec<Sav
     Ok(result)
 }
 
+pub(crate) fn saved_guest_text(runs: Vec<SavedRun>, cache: &PageCache) -> Result<String> {
+    saved_text(runs, cache, |item| {
+        match crate::sharing::project::item(item)? {
+            owlagent_protocol::sharing::GuestItem::Message {
+                role, text, status, ..
+            } if status == "completed" => Some((role, text)),
+            _ => None,
+        }
+    })
+}
+
 pub(crate) fn saved_side_context(runs: Vec<SavedRun>, cache: &PageCache) -> Result<String> {
+    saved_text(runs, cache, |item| {
+        if !item.is_visible() || item.id.kind != ItemKind::TextMessage {
+            return None;
+        }
+        let role @ ("user" | "assistant") = item.shape.role.as_deref()? else {
+            return None;
+        };
+        let ItemValue::Inline(text) = item.data.get("content")? else {
+            return None;
+        };
+        Some((role.to_owned(), text.clone()))
+    })
+}
+
+fn saved_text(
+    runs: Vec<SavedRun>,
+    cache: &PageCache,
+    message: impl Fn(&Item) -> Option<(String, String)>,
+) -> Result<String> {
     let mut lines = vec![];
     let mut size = 0;
     'runs: for run in runs {
@@ -877,13 +986,7 @@ pub(crate) fn saved_side_context(runs: Vec<SavedRun>, cache: &PageCache) -> Resu
             items.extend(cache.load(&page)?.items.iter().rev().cloned());
         }
         for item in items {
-            if !item.is_visible() || item.id.kind != ItemKind::TextMessage {
-                continue;
-            }
-            let Some(role @ ("user" | "assistant")) = item.shape.role.as_deref() else {
-                continue;
-            };
-            let Some(ItemValue::Inline(text)) = item.data.get("content") else {
+            let Some((role, text)) = message(&item) else {
                 continue;
             };
             let line = format!(
@@ -970,9 +1073,9 @@ async fn page(
         .read(move |db| {
             require(
                 db.prepare_cached(
-                    "SELECT 1 FROM display_pages p JOIN display_runs d USING(run_id)
-                JOIN threads t ON t.thread_id=d.thread_id
-                WHERE d.thread_id=? AND p.digest_sha256=? AND t.kind IN ('root','async_child')",
+                    "SELECT 1 FROM display_pages p JOIN turn_display s USING(run_id)
+                JOIN threads t ON t.thread_id=s.thread_id
+                WHERE s.thread_id=? AND s.active=1 AND p.digest_sha256=? AND t.kind IN ('root','async_child')",
                 )?
                 .exists(params![id, digest])?,
                 Code::NOT_FOUND,
