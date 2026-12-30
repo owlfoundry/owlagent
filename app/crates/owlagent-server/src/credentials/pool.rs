@@ -431,6 +431,7 @@ impl Model for Tracked {
                                     | NewGenerationReason::ExactRepair
                                     | NewGenerationReason::Trim
                                     | NewGenerationReason::OutputRetry
+                                    | NewGenerationReason::Compaction
                             )
                         ) {
                             self.remaining
@@ -499,9 +500,9 @@ impl Model for Tracked {
     }
 }
 
-#[test]
-fn an_exhausted_account_yields_only_to_eligible_routes_remaining_in_this_run() {
-    let account = |id: &str| AccountMeta {
+#[cfg(test)]
+fn fixture_account(id: &str) -> AccountMeta {
+    AccountMeta {
         account_id: id.into(),
         provider: owlagent_protocol::SubscriptionKind::Codex,
         subject: id.into(),
@@ -511,8 +512,12 @@ fn an_exhausted_account_yields_only_to_eligible_routes_remaining_in_this_run() {
         login_revision: 1,
         updated_at: String::new(),
         registered_at: String::new(),
-    };
-    let (a, b, c) = (account("a"), account("b"), account("c"));
+    }
+}
+
+#[test]
+fn an_exhausted_account_yields_only_to_eligible_routes_remaining_in_this_run() {
+    let [a, b, c] = ["a", "b", "c"].map(fixture_account);
     let pool = PoolScheduler::default();
     for known in [&a, &b, &c] {
         pool.reset(known);
@@ -539,4 +544,102 @@ fn an_exhausted_account_yields_only_to_eligible_routes_remaining_in_this_run() {
     pool.reset(&replacement);
     assert!(can_use(&b, Some(true), &remaining[1..]));
     assert!(!can_use(&b, Some(false), &[]));
+}
+
+#[tokio::test]
+async fn compaction_does_not_dispatch_on_credits_while_an_included_route_remains() {
+    use owlagent::{
+        core::{
+            CanonicalHistory, ContributionKey, HistoryScope, LineageId, ModelAttemptId, ResponseId,
+            RunId, UsageId, UsageRecordId,
+        },
+        harness::testing::TestHost,
+        model::{
+            DispatchEvidence, GenerationBinding, GenerationLimits, ProjectionOptions, Support,
+            prepare,
+            testing::{ScriptedModel, fixture_profile},
+        },
+    };
+    let pool = Arc::new(PoolScheduler::default());
+    let [a, b] = ["a", "b"].map(fixture_account);
+    let scope = PoolScope {
+        provider: "codex".into(),
+        thread: ThreadId::new("thread"),
+        strategy: PoolStrategy::Ordered,
+        cooldown_seconds: 60,
+        group_credits: Some(true),
+    };
+    let candidate = |account: &AccountMeta| {
+        pool.reset(account);
+        let mut profile = fixture_profile();
+        profile.capabilities.http = Support::Yes;
+        profile.route.origin.account = Some(account.account_id.clone());
+        let upstream = Arc::new(ScriptedModel::from_steps([Vec::new()]).with_profile(profile));
+        let binding = ModelBinding::new(upstream.clone(), EgressPolicy::LocalOnly);
+        (
+            pool.candidate(&binding, scope.clone(), account.clone(), None)
+                .unwrap(),
+            upstream,
+        )
+    };
+    let (primary, provider) = candidate(&a);
+    let (fallback, _) = candidate(&b);
+    let bindings = ModelCandidate::with_fallback_order(vec![primary, fallback]);
+    let model = bindings[0].adapter().unary().unwrap();
+    let profile = model.profile();
+    let request = |id: &str| ModelStreamRequest {
+        prepared: prepare(
+            &CanonicalHistory {
+                scope: HistoryScope {
+                    thread_id: scope.thread.clone(),
+                    lineage_id: LineageId::new("lineage"),
+                },
+                messages: Vec::new(),
+            },
+            profile,
+            ProjectionOptions {
+                requested_id: profile.route.model_id.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        binding: GenerationBinding {
+            run: RunId::new("run"),
+            attempt: ModelAttemptId::new(id),
+            response: ResponseId::new(id),
+            route: profile.route.clone(),
+            contribution: ContributionKey {
+                usage_id: UsageId::new("usage"),
+                record_id: UsageRecordId::new(id),
+                response_ordinal: 0,
+            },
+        },
+        path: GenerationPath::NewGeneration(NewGenerationReason::Compaction),
+        limits: GenerationLimits::default(),
+        authorize_reuse: None,
+    };
+    let host = TestHost::new(provider.clone());
+    let reset = (OffsetDateTime::now_utc() + Duration::minutes(5)).unix_timestamp();
+    pool.quota(&a, Some(reset));
+    let Err(error) = model
+        .stream(request("included-remains"), &host, CancellationToken::new())
+        .await
+    else {
+        panic!("compaction dispatched on credits despite a remaining included route");
+    };
+    assert_eq!(error.rejection, Some(Rejection::Availability));
+    assert_eq!(
+        error.evidence.unwrap().dispatch,
+        DispatchEvidence::NotDispatched
+    );
+    assert!(provider.received().is_empty());
+
+    pool.quota(&b, Some(reset));
+    model
+        .stream(request("credits-only"), &host, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(provider.received().len(), 1);
 }

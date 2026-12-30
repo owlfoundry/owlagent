@@ -625,8 +625,14 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
             .model
             .as_ref()
             .map(|reference| {
-                app.credentials
-                    .model(root, reference, &p.selection.scope.thread_id)?
+                let candidates = app.credentials.model_candidates(
+                    root,
+                    reference,
+                    &p.selection.scope.thread_id,
+                )?;
+                // The background operator takes one target, but its group alternatives
+                // still determine whether that target may spend credits.
+                crate::credentials::ModelCandidate::with_fallback_order(candidates)
                     .into_iter()
                     .next()
                     .ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))
