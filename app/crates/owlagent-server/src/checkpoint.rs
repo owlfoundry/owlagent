@@ -492,7 +492,8 @@ impl EffectGate for Owner {
                     let op = i.effect.operation.as_str();
                     let digest = hash(&serde_json::to_vec(&*i.effect)?);
                     let n = tx.execute(
-                        "INSERT OR IGNORE INTO effects SELECT ?1, ?2, ?3, ?4, NULL
+                        "INSERT OR IGNORE INTO effects(thread_id, operation, run_id, intent_digest, evidence_json)
+                         SELECT ?1, ?2, ?3, ?4, NULL
                          FROM threads
                          WHERE thread_id=?1 AND writer_epoch=?5",
                         params![id, op, i.run.run_id.as_str(), digest, epoch],

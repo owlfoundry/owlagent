@@ -122,7 +122,7 @@ async fn list_inbox(
                     [],
                     |row| row.get(0),
                 )?;
-                let limit = query.limit.unwrap_or(100).min(200);
+                let limit = query.limit.unwrap_or(100).clamp(1, 200);
                 let before = query
                     .before
                     .map(|id| {

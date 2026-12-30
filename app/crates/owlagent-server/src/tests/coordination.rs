@@ -718,6 +718,10 @@ async fn inbox_cursor_survives_read_changes() {
     let first = api.inbox(Some(1)).await.unwrap();
     let cursor = first.before.as_deref().unwrap();
     assert_eq!(first.items[0].item_id, all.items[0].item_id);
+    let zero_limit = api.inbox(Some(0)).await.unwrap();
+    assert_eq!(zero_limit.items.len(), 1);
+    assert_eq!(zero_limit.items[0].item_id, first.items[0].item_id);
+    assert_eq!(zero_limit.before.as_deref(), Some(cursor));
     api.read_inbox_item(cursor).await.unwrap();
     let second = api.inbox_before(Some(2), Some(cursor)).await.unwrap();
     assert_eq!(second.unread_count, 2);

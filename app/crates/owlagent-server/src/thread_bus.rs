@@ -530,11 +530,7 @@ pub fn worker_settled(
     if status == "completed" && reported {
         if let Some((id, raw)) = existing {
             let mut metadata: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
-            if metadata
-                .get(worker)
-                .is_some_and(|entry| entry["status"] == "failed")
-            {
-                metadata.remove(worker);
+            if metadata.remove(worker).is_some() {
                 if let Some((other, outcome)) = metadata.iter().next() {
                     db.execute("UPDATE thread_mailbox SET from_thread_id=?, from_run_id=?, meta_json=? WHERE message_id=?",
                         params![other, outcome["run_id"].as_str(), serde_json::to_string(&metadata)?, id])?;
@@ -659,6 +655,40 @@ mod tests {
         assert_eq!(current[0].meta["two"]["status"], "completed");
         claim(&db, "coord", "wake", &current[0], "now").unwrap();
         assert!(pending(&db, "coord").unwrap().is_empty());
+    }
+
+    #[test]
+    fn reported_success_clears_all_stale_lifecycle_states_for_only_that_worker() {
+        let (_dir, db) = state();
+        let report = insert(
+            &db,
+            "coord",
+            Some(&Source {
+                thread: "one".into(),
+                run: "reported".into(),
+            }),
+            "report",
+            "done",
+        )
+        .unwrap();
+        delivered(&db, "coord", "received", &report, "now").unwrap();
+        worker_settled(&db, "one", "unreported", "completed", "now").unwrap();
+        worker_settled(&db, "one", "reported", "completed", "now").unwrap();
+        assert!(pending(&db, "coord").unwrap().is_empty());
+
+        worker_settled(&db, "two", "other", "failed", "now").unwrap();
+        for status in ["failed", "cancelled", "provider_suspended", "completed"] {
+            worker_settled(&db, "one", "stale", status, "now").unwrap();
+            worker_settled(&db, "one", "reported", "completed", "now").unwrap();
+            let queue = pending(&db, "coord").unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].from.as_deref(), Some("two"));
+            assert_eq!(queue[0].run.as_deref(), Some("other"));
+            assert_eq!(
+                queue[0].meta,
+                json!({"two":{"status":"failed","run_id":"other"}})
+            );
+        }
     }
 
     #[test]
