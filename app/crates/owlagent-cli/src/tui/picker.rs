@@ -43,6 +43,17 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("fork", "Fork thread"),
     ("clear", "Clear context"),
     ("webui", "Open WebUI"),
+    ("attach", "Attach a local file"),
+    ("mouse", "Set mouse capture on or off"),
+    ("notes", "Thread work notes"),
+    ("status", "Daemon and Thread status"),
+    ("executions", "Pending executions"),
+    ("usage", "Recent Run usage"),
+    ("ps", "Active Runs and executions"),
+    (
+        "rejoin",
+        "Rejoin a replaced draft and preserve a private recovery copy",
+    ),
     ("quit", "Exit"),
 ];
 

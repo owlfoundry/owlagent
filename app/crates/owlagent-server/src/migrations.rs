@@ -239,6 +239,10 @@ fn details(db: &Connection, sql: &str, binds: impl rusqlite::Params) -> Result<S
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "query plans exercised against one baseline database"
+)]
 fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
     use crate::cas::Kind;
     use crate::retention::{BLOB_PIN_ROOT, cas_root_sql};
@@ -300,6 +304,7 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
         "idx_attachments_thread",
         "idx_inline_parent",
         "idx_drafts_thread",
+        "idx_share_thread",
         "idx_retained_thread",
         "idx_envd_thread",
         "idx_inbox_thread",
@@ -308,6 +313,32 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
     ] {
         assert!(delete.contains(index), "missing {index}: {delete}");
     }
+    let drafts = details(
+        &db,
+        "SELECT scope_key, thread_id, draft_id, unsent_since FROM composer_drafts
+        WHERE unsent_since IS NOT NULL ORDER BY unsent_since DESC, scope_key",
+        [],
+    )?;
+    assert!(
+        drafts.contains("idx_drafts_unsent") && !drafts.contains("TEMP B-TREE"),
+        "{drafts}"
+    );
+    let shares = details(
+        &db,
+        "SELECT share_id FROM share_grants WHERE scope=? AND target_id=? AND revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC, share_id",
+        params!["thread", "id", 0],
+    )?;
+    assert!(
+        shares.contains("idx_share_active") && !shares.contains("TEMP B-TREE"),
+        "{shares}"
+    );
+    let projects = details(
+        &db,
+        "SELECT thread_id FROM thread_configs WHERE project_id=?",
+        ["id"],
+    )?;
+    assert!(projects.contains("idx_configs_project"), "{projects}");
     let child = details(
         &db,
         "DELETE FROM subagent_executions WHERE execution_id=?",

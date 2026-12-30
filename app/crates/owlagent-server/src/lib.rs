@@ -10,6 +10,7 @@ mod cas;
 mod checkpoint;
 pub mod codeact;
 mod config;
+mod presence;
 pub use config::validate_file as validate_configuration;
 mod collaboration;
 mod credentials;
@@ -34,6 +35,7 @@ mod realtime;
 mod retention;
 mod runs;
 pub mod service;
+mod sharing;
 mod side;
 mod sources;
 mod subagents;
@@ -135,7 +137,14 @@ async fn serve_with(
     options: Options,
     open: impl FnOnce(&std::path::Path) -> Result<credentials::CredentialRegistry>,
 ) -> Result<()> {
-    serve_inner(options, None, open).await
+    serve_inner(
+        options,
+        None,
+        open,
+        #[cfg(test)]
+        None,
+    )
+    .await
 }
 
 pub struct ManagedStartup {
@@ -155,6 +164,8 @@ pub async fn serve_managed(options: Options, startup: ManagedStartup) -> Result<
         options,
         Some(startup),
         credentials::CredentialRegistry::open,
+        #[cfg(test)]
+        None,
     )
     .await
 }
@@ -163,6 +174,7 @@ async fn serve_inner(
     mut options: Options,
     startup: Option<ManagedStartup>,
     open: impl FnOnce(&std::path::Path) -> Result<credentials::CredentialRegistry>,
+    #[cfg(test)] inspect: Option<tokio::sync::oneshot::Sender<http::Shared>>,
 ) -> Result<()> {
     let root = options.root.clone();
     let fixed_port = options.bind.port() != 0;
@@ -234,6 +246,8 @@ async fn serve_inner(
                         listener,
                         fixed_port,
                         handoff,
+                        #[cfg(test)]
+                        inspect,
                     },
                 )
                 .await
@@ -299,6 +313,8 @@ struct StartupContext {
     listener: Option<TcpListener>,
     fixed_port: bool,
     handoff: Option<http::SessionHandoff>,
+    #[cfg(test)]
+    inspect: Option<tokio::sync::oneshot::Sender<http::Shared>>,
 }
 
 #[expect(
@@ -317,6 +333,8 @@ async fn listen(
         listener,
         fixed_port,
         handoff,
+        #[cfg(test)]
+        inspect,
     } = startup;
     let Options {
         root,
@@ -411,6 +429,10 @@ async fn listen(
         auth,
         deployment,
     });
+    #[cfg(test)]
+    if let Some(inspect) = inspect {
+        let _ = inspect.send(app.clone());
+    }
     let state = app.clone();
     let mut changes = app.config.clone();
     let closing = stop.clone();

@@ -70,7 +70,6 @@ struct SteeringOffer {
     content: Vec<Value>,
     text: Option<String>,
     submission: String,
-    revision: Option<u64>,
     reply: oneshot::Sender<Result<Option<Value>>>,
 }
 
@@ -107,7 +106,6 @@ impl Steer {
         content: Vec<Value>,
         text: Option<String>,
         submission: String,
-        revision: Option<u64>,
     ) -> Result<Option<Value>> {
         let (reply, answer) = oneshot::channel();
         if self
@@ -116,7 +114,6 @@ impl Steer {
                 content,
                 text,
                 submission,
-                revision,
                 reply,
             })
             .is_err()
@@ -586,7 +583,7 @@ async fn observe(
                             submission_id: offer.submission.clone(), acp_acknowledgement: ack,
                         };
                         // The receipt and draft must commit before the accepted text becomes observable.
-                        let value = crate::runs::persist_acp_steering(app, thread.clone(), run.clone(), offer.submission, offer.revision, &receipt).await?;
+                        let value = crate::runs::persist_acp_steering(app, thread.clone(), run.clone(), offer.submission, &receipt).await?;
                         if receipt.outcome() == owlagent_protocol::SteeringOutcome::Accepted && projecting && let Some(text) = offer.text.as_deref()
                             && sink.write(app, messages.interrupt(), &[], vec![], Some(text)).await.is_err()
                         {

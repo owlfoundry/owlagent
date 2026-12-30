@@ -1,0 +1,319 @@
+//! Grant authority and scoped cookie sessions. Guest APIs never enter the owner router.
+pub(crate) mod project;
+mod routes;
+pub(crate) use routes::{LEASE, authorized, guest_routes, guest_send};
+
+use crate::{
+    http::{ApiResult, Shared, fail, require},
+    threads,
+};
+use anyhow::Result;
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode as Code,
+    routing::{get, patch},
+};
+use owlagent_protocol::sharing::{
+    CreateShare, EditShare, ShareCreated, ShareGrant, SharePermission, ShareScope,
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+const ACTIVE: &str = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)";
+const FIELDS: &str = "share_id,scope,target_id,permission,created_at,expires_at,revoked_at";
+const SESSION_TTL: Duration = Duration::from_hours(168);
+type DigestBytes = [u8; 32];
+
+#[derive(Clone)]
+pub(crate) struct GuestSession {
+    pub(crate) share_id: String,
+    digest: DigestBytes,
+}
+
+#[derive(Default)]
+pub(crate) struct GuestSessions(Mutex<VecDeque<(GuestSession, Instant)>>);
+
+impl GuestSessions {
+    fn insert(&self, session: GuestSession) {
+        let mut sessions = self.0.lock().unwrap();
+        if sessions.len() >= 128 {
+            sessions.pop_front();
+        }
+        sessions.push_back((session, Instant::now()));
+    }
+
+    fn contains(&self, session: &GuestSession) -> bool {
+        self.0.lock().unwrap().iter().any(|(current, created)| {
+            current.share_id == session.share_id
+                && current.digest == session.digest
+                && created.elapsed() < SESSION_TTL
+        })
+    }
+
+    fn remove(&self, session: &GuestSession) {
+        self.0.lock().unwrap().retain(|(current, _)| {
+            current.share_id != session.share_id || current.digest != session.digest
+        });
+    }
+}
+
+impl GuestSession {
+    pub(crate) fn from_cookie(share_id: String, cookie: &str) -> Self {
+        Self {
+            share_id,
+            digest: Sha256::digest(cookie).into(),
+        }
+    }
+
+    pub(crate) fn require_session(&self, app: &Shared) -> Result<()> {
+        require(
+            app.auth.sharing_enabled() && app.auth.guests.contains(self),
+            Code::UNAUTHORIZED,
+        )
+    }
+
+    pub(crate) fn grant(&self, db: &Connection, app: &Shared, prompt: bool) -> Result<ShareGrant> {
+        self.require_session(app)?;
+        let grant = available(db, &self.share_id)?;
+        ensure_target(db, app, grant.scope, &grant.target_id)?;
+        require(
+            !prompt || grant.permission == SharePermission::Prompt,
+            Code::FORBIDDEN,
+        )?;
+        Ok(grant)
+    }
+
+    pub(crate) fn thread(
+        &self,
+        db: &Connection,
+        app: &Shared,
+        id: &str,
+        prompt: bool,
+        root_only: bool,
+    ) -> Result<ShareGrant> {
+        let grant = self.grant(db, app, prompt)?;
+        require(in_scope(db, &grant, id, root_only)?, Code::FORBIDDEN)?;
+        Ok(grant)
+    }
+}
+
+fn timestamp() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
+
+fn date(value: i64) -> rusqlite::Result<String> {
+    OffsetDateTime::from_unix_timestamp(value)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?
+        .format(&Rfc3339)
+        .map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn row(r: &Row<'_>) -> rusqlite::Result<ShareGrant> {
+    Ok(ShareGrant {
+        share_id: r.get(0)?,
+        scope: match r.get_ref(1)?.as_str()? {
+            "thread" => ShareScope::Thread,
+            "project" => ShareScope::Project,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        target_id: r.get(2)?,
+        permission: match r.get_ref(3)?.as_str()? {
+            "view" => SharePermission::View,
+            "prompt" => SharePermission::Prompt,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        created_at: date(r.get(4)?)?,
+        expires_at: r.get::<_, Option<i64>>(5)?.map(date).transpose()?,
+        revoked_at: r.get::<_, Option<i64>>(6)?.map(date).transpose()?,
+    })
+}
+
+fn available(db: &Connection, id: &str) -> Result<ShareGrant> {
+    db.query_row(
+        &format!("SELECT {FIELDS} FROM share_grants WHERE share_id=? AND {ACTIVE}"),
+        params![id, timestamp()],
+        row,
+    )
+    .optional()?
+    .ok_or_else(|| fail(Code::NOT_FOUND))
+}
+
+fn ensure_target(db: &Connection, app: &Shared, scope: ShareScope, target: &str) -> Result<()> {
+    let valid = match scope {
+        ShareScope::Thread => db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND kind='root')",
+            [target],
+            |r| r.get(0),
+        )?,
+        ShareScope::Project => app
+            .config
+            .borrow()
+            .resolved
+            .root
+            .projects
+            .contains_key(target),
+    };
+    require(valid, Code::NOT_FOUND)
+}
+
+fn in_scope(db: &Connection, grant: &ShareGrant, id: &str, root_only: bool) -> Result<bool> {
+    Ok(db.query_row("WITH RECURSIVE chain(id, parent, kind, coordinator) AS (
+        SELECT thread_id,parent_thread_id,kind,coordinator_thread_id FROM threads WHERE thread_id=?1
+            AND (kind='root' OR (NOT ?2 AND kind='async_child'))
+        UNION
+        SELECT t.thread_id,t.parent_thread_id,t.kind,t.coordinator_thread_id FROM threads t
+            JOIN chain c ON t.thread_id=c.parent WHERE t.kind IN ('root','async_child')
+        ) SELECT EXISTS(SELECT 1 FROM chain c JOIN thread_configs f ON f.thread_id=c.id
+        WHERE c.kind='root' AND (CASE ?3 WHEN 'project' THEN f.project_id=?4 ELSE c.id=?4 OR
+            (c.coordinator=?4 AND EXISTS(SELECT 1 FROM threads WHERE thread_id=?4 AND kind='root' AND role='coordinator')) END))",
+        params![id, root_only, grant.scope.as_str(), grant.target_id], |r| r.get(0))?)
+}
+
+pub(crate) fn owner_routes() -> Router<Shared> {
+    Router::new()
+        .route("/shares", get(list).post(create))
+        .route("/shares/{share}", patch(edit).delete(revoke))
+}
+
+#[derive(Deserialize)]
+struct Target {
+    scope: ShareScope,
+    target_id: String,
+}
+
+async fn list(
+    State(app): State<Shared>,
+    Query(target): Query<Target>,
+) -> ApiResult<Json<Vec<ShareGrant>>> {
+    require(app.auth.sharing_enabled(), Code::FORBIDDEN)?;
+    let check = app.clone();
+    Ok(Json(
+        app.db
+            .read(move |db| {
+                ensure_target(db, &check, target.scope, &target.target_id)?;
+                let mut query = db.prepare(&format!(
+                    "SELECT {FIELDS} FROM share_grants WHERE scope=? AND target_id=? AND {ACTIVE}
+            ORDER BY created_at DESC,share_id"
+                ))?;
+                Ok(query
+                    .query_map(
+                        params![target.scope.as_str(), target.target_id, timestamp()],
+                        row,
+                    )?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .await?,
+    ))
+}
+
+async fn create(
+    State(app): State<Shared>,
+    Json(input): Json<CreateShare>,
+) -> ApiResult<(Code, Json<ShareCreated>)> {
+    require(app.auth.sharing_enabled(), Code::FORBIDDEN)?;
+    let ttl = input.lifetime_hours.unwrap_or(Some(24));
+    require(
+        ttl.is_none_or(|ttl| matches!(ttl, 1 | 24 | 168)),
+        Code::BAD_REQUEST,
+    )?;
+    let share_id = threads::new_id("share");
+    let key = crate::secret()?;
+    let digest: DigestBytes = Sha256::digest(&key).into();
+    let check = app.clone();
+    let hub = app.hub.clone();
+    let (grant, _) = app.db.publish(move |tx| {
+        ensure_target(tx, &check, input.scope, &input.target_id)?;
+        let now = timestamp();
+        let expiry = ttl.map(|hours| now + i64::from(hours) * 3600);
+        tx.execute("INSERT INTO share_grants(share_id,scope,target_id,permission,key_digest,created_at,expires_at)
+            VALUES(?,?,?,?,?,?,?)", params![share_id, input.scope.as_str(), input.target_id, input.permission.as_str(), digest, now, expiry])?;
+        let grant = available(tx, &share_id)?;
+        let effects = activated_prompt(tx, &grant)?;
+        Ok((grant, effects))
+    }, move |(_, effects)| {
+        for effect in effects { effect.publish(&hub); }
+    }).await?;
+    Ok((Code::CREATED, Json(ShareCreated { grant, key })))
+}
+
+fn activated_prompt(
+    tx: &rusqlite::Transaction<'_>,
+    grant: &ShareGrant,
+) -> Result<Vec<crate::drafts::Publication>> {
+    if grant.permission == SharePermission::Prompt {
+        crate::drafts::clear_shared_predictions(tx, grant)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+async fn edit(
+    State(app): State<Shared>,
+    Path(share): Path<String>,
+    Json(edit): Json<EditShare>,
+) -> ApiResult<Json<ShareGrant>> {
+    require(app.auth.sharing_enabled(), Code::FORBIDDEN)?;
+    let hub = app.hub.clone();
+    let (grant, _) = app
+        .db
+        .publish(
+            move |tx| {
+                let previous = available(tx, &share)?;
+                require(
+                    tx.execute(
+                        &format!(
+                            "UPDATE share_grants SET permission=? WHERE share_id=? AND {ACTIVE}"
+                        ),
+                        params![edit.permission.as_str(), share, timestamp()],
+                    )? == 1,
+                    Code::NOT_FOUND,
+                )?;
+                let grant = available(tx, &share)?;
+                let effects = if previous.permission == grant.permission {
+                    Vec::new()
+                } else {
+                    activated_prompt(tx, &grant)?
+                };
+                Ok((grant, effects))
+            },
+            move |(_, effects)| {
+                hub.guest_authority_changed();
+                for effect in effects {
+                    effect.publish(&hub);
+                }
+            },
+        )
+        .await?;
+    Ok(Json(grant))
+}
+
+async fn revoke(State(app): State<Shared>, Path(share): Path<String>) -> ApiResult<Code> {
+    require(app.auth.sharing_enabled(), Code::FORBIDDEN)?;
+    let hub = app.hub.clone();
+    app.db
+        .publish(
+            move |tx| {
+                let now = timestamp();
+                require(
+                    tx.execute(
+                        &format!(
+                            "UPDATE share_grants SET revoked_at=? WHERE share_id=? AND {ACTIVE}"
+                        ),
+                        params![now, share, now],
+                    )? == 1,
+                    Code::NOT_FOUND,
+                )
+            },
+            move |()| hub.guest_authority_changed(),
+        )
+        .await?;
+    Ok(Code::NO_CONTENT)
+}

@@ -62,7 +62,8 @@ pub(super) struct Offer {
     pub(super) patch: Option<ConfigPatch>,
     pub(super) approval: Option<(String, Approval)>,
     pub(super) model: Option<String>,
-    pub(super) draft: Option<u64>,
+    pub(super) draft: Option<drafts::Capture>,
+    pub(super) guest: Option<crate::sharing::GuestSession>,
     pub(super) child: Option<subagents::Admission>,
     pub(super) snapshot: Option<crate::config::Config>,
     pub(super) authored: Option<AuthoredInput>,
@@ -659,7 +660,11 @@ async fn reserve(
     let hub = app.hub.clone();
     let approval = prepared.approval;
     let rev = prepared.thread.config_version;
-    let _draft = if offer.draft.is_some() {
+    let human = offer.authored.is_some()
+        && offer.child.is_none()
+        && !offer.automatic
+        && offer.retry.is_none();
+    let draft_guard = if offer.draft.is_some() || human {
         Some(
             app.runs
                 .lock_draft(&format!("thread:{}", prepared.thread.thread_id))
@@ -722,7 +727,8 @@ async fn reserve(
                     acp::preserve_association(tx, &root, &prepared.snapshot, &current, &prepared.thread.config)?;
                     threads::patch_config(tx, id, patch.expected_config_version, &prepared.thread.config)?;
                 }
-                let draft = drafts::consume(tx, id, offer.draft)?;
+                if let Some(guest) = &offer.guest { guest.thread(tx, &supervisor, id, true, true)?; }
+                let draft = drafts::consume_send(tx, id, offer.draft.as_ref(), human)?;
                 if let Some(digest) = rebind_digest {
                     let cut = prepared.cut.as_ref().context("rebind cut")?;
                     checkpoint::receipt_insert(tx, cut, &digest, s.base_revision)?;
@@ -779,9 +785,8 @@ async fn reserve(
             },
             move |draft| {
                 drop((composition, rebind));
-                if let Some(d) = draft {
-                    hub.changed(d);
-                }
+                draft.publish(&hub);
+                drop(draft_guard);
             },
         )
         .await?;

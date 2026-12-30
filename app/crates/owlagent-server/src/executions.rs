@@ -265,11 +265,23 @@ async fn children(
     ))
 }
 async fn work(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    work_authorized(app, id, None).await
+}
+
+pub(crate) async fn work_authorized(
+    app: Shared,
+    id: String,
+    guest: Option<crate::sharing::GuestSession>,
+) -> ApiResult<Json<Value>> {
     let _blob_use = app.blob_users.read().await;
     let cas = app.db.cas.clone();
+    let authority = app.clone();
     let lease = app
         .db
         .read(move |db| {
+            if let Some(guest) = guest {
+                guest.thread(db, &authority, &id, false, false)?;
+            }
             threads::find_visible(db, &id)?;
             checkpoint::selected(db, &cas, &id)
         })

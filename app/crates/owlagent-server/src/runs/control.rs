@@ -176,17 +176,23 @@ pub(crate) async fn steer(
     app.db
         .read(move |db| threads::require_root(db, &key))
         .await?;
-    Ok(Json(steer_detached(&app, id, run, s).await?))
+    Ok(Json(steer_detached(&app, id, run, s, None).await?))
 }
 
 pub(crate) async fn steer_child(app: &Shared, id: String, run: String, s: Steer) -> Result<Value> {
-    steer_detached(app, id, run, s).await
+    steer_detached(app, id, run, s, None).await
 }
 
-async fn steer_detached(app: &Shared, id: String, run: String, s: Steer) -> Result<Value> {
+pub(crate) async fn steer_detached(
+    app: &Shared,
+    id: String,
+    run: String,
+    s: Steer,
+    guest: Option<crate::sharing::GuestSession>,
+) -> Result<Value> {
     let state = app.clone();
     app.tasks
-        .spawn(async move { submit(&state, id, run, s).await })
+        .spawn(async move { submit(&state, id, run, s, guest).await })
         .await
         .context("steer")?
 }
@@ -202,9 +208,9 @@ pub async fn steer_mailbox(
         input_id: message.id.clone(),
         mode: SteerMode::Queued,
         parts: vec![json!(message.text())],
-        consume_draft_revision: None,
+        draft: None,
     };
-    submit(app, id.to_owned(), run.to_owned(), admission).await?;
+    submit(app, id.to_owned(), run.to_owned(), admission, None).await?;
     app.hub.invalidate("thread", id);
     Ok(())
 }
@@ -253,13 +259,31 @@ async fn accept_steering(
     Ok(json!(receipt))
 }
 
-async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one transaction fences and persists the steering offer"
+)]
+async fn submit(
+    app: &Shared,
+    id: String,
+    run: String,
+    s: Steer,
+    guest: Option<crate::sharing::GuestSession>,
+) -> Result<Value> {
     let digest = checkpoint::hash(&serde_json::to_vec(&s)?);
+    let capture = if let Some(capture) = s.draft {
+        let parts = s.parts.clone();
+        Some(
+            tokio::task::spawn_blocking(move || drafts::capture(capture, &parts, None, false))
+                .await??,
+        )
+    } else {
+        None
+    };
     let (prompt, _) = input(app, id.clone(), s.input_id, s.parts).await?;
     let rid = run.clone();
     let tid = id.clone();
     let submission = s.submission_id.clone();
-    let revision = s.consume_draft_revision;
     let control = app.runs.active(&id, &run);
     let is_acp = control
         .as_ref()
@@ -275,14 +299,18 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
         (None, Some(prompt))
     };
     let can_offer = control.is_some();
-    let gate = if revision.is_some() {
+    let gate = if capture.is_some() {
         Some(app.runs.lock_draft(&format!("thread:{id}")).await)
     } else {
         None
     };
+    let authority = app.clone();
     let saved = app
         .db
         .write(move |tx| {
+            if let Some(guest) = guest {
+                guest.thread(tx, &authority, &tid, true, true)?;
+            }
             let previous = tx
                 .query_row(
                     "SELECT request_digest, receipt_json FROM steering_submissions
@@ -301,35 +329,33 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
                 return Err(fail(Code::CONFLICT));
             }
             require(can_offer, Code::CONFLICT)?;
-            if let Some(rev) = revision {
-                require(
-                    drafts::has_revision(tx, &format!("thread:{tid}"), rev)?,
-                    Code::CONFLICT,
-                )?;
+            if let Some(capture) = &capture {
+                drafts::verify(tx, &tid, capture)?;
             }
+            let (draft_id, clear) = capture.as_ref().map_or((None, None), |capture| {
+                let (id, clear) = drafts::steering_delta(capture);
+                (Some(id), Some(clear))
+            });
             let n = tx.execute(
                 "INSERT INTO steering_submissions
-                 (run_id, submission_id, request_digest, draft_revision)
-                 SELECT run_id, ?, ?, ? FROM runs WHERE thread_id=? AND run_id=?
+                 (run_id, submission_id, request_digest, draft_id, clear_v1)
+                 SELECT run_id, ?, ?, ?, ? FROM runs WHERE thread_id=? AND run_id=?
                  AND status='running' AND ended_at IS NULL",
-                params![submission, digest, revision, tid, rid],
+                params![submission, digest, draft_id, clear, tid, rid],
             )?;
             require(n == 1, Code::CONFLICT)?;
             Ok(None)
         })
         .await?;
+    drop(gate);
     if let Some(saved) = saved {
         return Ok(saved);
     }
     let live = control.ok_or_else(|| fail(Code::CONFLICT))?;
     if let LiveControl::Acp { steering, .. } = live.control {
         // External ACP can block while an editor continues in the same Thread.
-        drop(gate);
         let (content, text) = acp_offer.context("preflight ACP steering")?;
-        match steering
-            .send(content, text, s.submission_id.clone(), revision)
-            .await
-        {
+        match steering.send(content, text, s.submission_id.clone()).await {
             Ok(Some(value)) => return Ok(value),
             Err(error) => {
                 close_offer(app, run, s.submission_id, NoReceipt::Unconfirmed).await?;
@@ -342,7 +368,7 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
             submission_id: s.submission_id.clone(),
             acp_acknowledgement: json!({"accepted":false}),
         };
-        return persist_acp_steering(app, id, run, s.submission_id, revision, &receipt).await;
+        return persist_acp_steering(app, id, run, s.submission_id, &receipt).await;
     }
     let prompt = native_prompt.context("preflight Native steering")?;
     let value = match accept_steering(live, prompt, &s.submission_id, s.mode).await {
@@ -352,7 +378,7 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
             return Err(error);
         }
     };
-    persist_steering(app, id, run, s.submission_id, revision, &value, "accepted").await?;
+    persist_steering(app, id, run, s.submission_id, &value, "accepted").await?;
     Ok(value)
 }
 
@@ -373,7 +399,7 @@ async fn close_offer(
             WHERE run_id=? AND submission_id=? AND state='pending'"
         }
         NoReceipt::Unconfirmed => {
-            "UPDATE steering_submissions SET state='unconfirmed'
+            "UPDATE steering_submissions SET state='unconfirmed', draft_id=NULL, clear_v1=NULL
             WHERE run_id=? AND submission_id=? AND state='pending'"
         }
     };
@@ -390,7 +416,6 @@ pub(crate) async fn persist_acp_steering(
     id: String,
     run: String,
     submission: String,
-    revision: Option<u64>,
     receipt: &SteeringReceipt,
 ) -> Result<Value> {
     let state = match receipt.outcome() {
@@ -399,12 +424,7 @@ pub(crate) async fn persist_acp_steering(
         SteeringOutcome::Uncertain => return Err(fail(Code::CONFLICT)),
     };
     let value = serde_json::to_value(receipt)?;
-    let _gate = if revision.is_some() {
-        Some(app.runs.lock_draft(&format!("thread:{id}")).await)
-    } else {
-        None
-    };
-    persist_steering(app, id, run, submission, revision, &value, state).await?;
+    persist_steering(app, id, run, submission, &value, state).await?;
     Ok(value)
 }
 
@@ -413,40 +433,62 @@ async fn persist_steering(
     id: String,
     run: String,
     submission: String,
-    revision: Option<u64>,
     value: &Value,
     state: &'static str,
 ) -> Result<()> {
     let raw = value.to_string();
     let hub = app.hub.clone();
-    app.db
-        .publish(
-            move |tx| {
-                let changed = tx.execute(
-                    "UPDATE steering_submissions SET state=?, receipt_json=?
-                     WHERE run_id=? AND submission_id=? AND state='pending'",
-                    params![state, raw, run, submission],
-                )?;
-                if changed == 0 || state != "accepted" {
-                    return Ok(None);
-                }
-                if let Some(message) = submission.strip_prefix("mailbox:") {
-                    thread_bus::delivered(tx, &id, &run, message, &now()?)?;
-                }
-                let revision = match revision {
-                    Some(rev) if drafts::has_revision(tx, &format!("thread:{id}"), rev)? => {
-                        Some(rev)
-                    }
-                    _ => None,
-                };
-                drafts::consume(tx, &id, revision)
-            },
-            move |draft| {
-                if let Some(draft) = draft {
-                    hub.changed(draft);
-                }
-            },
+    let guard = app.runs.lock_draft(&format!("thread:{id}")).await;
+    app.db.publish(move |tx| {
+        let pending = tx.query_row(
+            "SELECT draft_id,clear_v1 FROM steering_submissions JOIN runs USING(run_id)
+             WHERE thread_id=? AND run_id=? AND submission_id=? AND state='pending'",
+            params![id, run, submission], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
+        ).optional()?;
+        let Some((draft_id, clear)) = pending else { return Ok(None) };
+        tx.execute("UPDATE steering_submissions SET state=?,receipt_json=?,draft_id=NULL,clear_v1=NULL
+            WHERE run_id=? AND submission_id=?", params![state, raw, run, submission])?;
+        if state != "accepted" { return Ok(None); }
+        if let Some(message) = submission.strip_prefix("mailbox:") {
+            thread_bus::delivered(tx, &id, &run, message, &now()?)?;
+        }
+        draft_id.zip(clear).map(|(draft, clear)| drafts::consume_steering(tx, &id, &draft, &clear)).transpose()
+    }, move |draft| {
+        if let Some(draft) = draft { draft.publish(&hub); }
+        drop(guard);
+    }).await.map(|_| ())
+}
+
+pub(crate) fn steering_receipt(
+    db: &rusqlite::Connection,
+    thread: &str,
+    run: &str,
+    submission: &str,
+) -> Result<Value> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT receipt_json FROM steering_submissions JOIN runs USING(run_id)
+        WHERE thread_id=? AND run_id=? AND submission_id=?",
+            params![thread, run, submission],
+            |r| r.get(0),
         )
-        .await
-        .map(|_| ())
+        .optional()?
+        .ok_or_else(|| fail(Code::NOT_FOUND))?;
+    Ok(serde_json::from_str(
+        &raw.ok_or_else(|| fail(Code::CONFLICT))?,
+    )?)
+}
+
+pub(super) async fn steering_receipt_route(
+    State(app): State<Shared>,
+    Path((thread, run, submission)): Path<(String, String, String)>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        app.db
+            .read(move |db| {
+                threads::find_visible(db, &thread)?;
+                steering_receipt(db, &thread, &run, &submission)
+            })
+            .await?,
+    ))
 }

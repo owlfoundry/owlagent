@@ -22,7 +22,7 @@ pub fn steer(text: String) -> Steer {
         input_id: Uuid::new_v4().to_string(),
         parts: vec![text.into()],
         mode: SteerMode::BestEffortPreempt,
-        consume_draft_revision: None,
+        draft: None,
     }
 }
 
@@ -67,6 +67,7 @@ pub async fn run(
         }
         client
             .create(&CreateThread {
+                thread_id: None,
                 consume_draft_scope: None,
                 workspace: None,
                 title: None,
@@ -77,7 +78,7 @@ pub async fn run(
     let mut ws = client.realtime().await?;
     ws.focus(Some(&thread.thread_id))?;
     loop {
-        match ws.recv_terminal().await? {
+        match ws.recv().await? {
             Frame::Ready { .. } => break,
             Frame::Reset { reason, .. } => bail!("cannot attach: {reason}"),
             _ => (),
@@ -98,7 +99,7 @@ async fn stream(client: &Client, ws: &mut RealtimeSession, run: &Run, json: bool
     let mut cancel = None;
     loop {
         let frame = tokio::select! {
-            result=ws.recv_terminal()=>match result {
+            result=ws.recv()=>match result {
                 Ok(frame) => frame,
                 Err(error) => return Err(output_gap(client, run).await.context(error)),
             },

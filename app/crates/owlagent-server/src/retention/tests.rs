@@ -52,7 +52,7 @@ fn family_protections_and_family_only_delete() -> Result<()> {
         "UPDATE threads SET starred=1 WHERE thread_id='child'",
         "UPDATE threads SET pinned_at='2026-12-01T00:00:00Z' WHERE thread_id='worker'",
         "UPDATE threads SET restored_at='2026-12-30T00:00:00Z' WHERE thread_id='grandchild'",
-        "INSERT INTO composer_drafts(scope_key,thread_id,draft_text,updated_at) VALUES('d','worker','draft','now')",
+        "INSERT INTO composer_drafts(scope_key,thread_id,draft_id,content_v1,options_v1,unsent_since,updated_at) VALUES('thread:worker','worker','draft',X'0000',X'0000','now','now')",
         "INSERT INTO inbox_items(item_id,thread_id,kind,title,message,created_at) VALUES('i','child','result','t','m','now')",
         "INSERT INTO thread_mailbox(message_id,to_thread_id,kind,body,created_at) VALUES('m','grandchild','task','prompt','now')",
         "INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at) VALUES('r','child','i',1,'d','running','now')",

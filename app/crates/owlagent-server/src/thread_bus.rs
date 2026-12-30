@@ -170,6 +170,7 @@ impl ThreadBus {
         let (created, message) = threads::create_root(
             app,
             CreateThread {
+                thread_id: None,
                 consume_draft_scope: None,
                 workspace: None,
                 title,

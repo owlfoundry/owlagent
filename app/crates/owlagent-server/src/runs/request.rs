@@ -188,6 +188,16 @@ pub(super) async fn start(
     headers: HeaderMap,
     Json(start): Json<StartRun>,
 ) -> ApiResult<(Code, Json<Run>)> {
+    start_authorized(app, id, headers, start, None).await
+}
+
+pub(crate) async fn start_authorized(
+    app: Shared,
+    id: String,
+    headers: HeaderMap,
+    start: StartRun,
+    guest: Option<crate::sharing::GuestSession>,
+) -> ApiResult<(Code, Json<Run>)> {
     let _gate = app.thread_bus.lock(&id).await;
     let reserved = reserved_run(&headers)?;
     let key = id.clone();
@@ -196,7 +206,10 @@ pub(super) async fn start(
         .await?;
     if let Some(predecessor) = start.goal_predecessor {
         require(
-            start.parts.is_empty() && start.mode.is_none() && reserved.is_some(),
+            start.parts.is_empty()
+                && start.draft.is_none()
+                && start.mode.is_none()
+                && reserved.is_some(),
             Code::BAD_REQUEST,
         )?;
         return Ok((
@@ -219,6 +232,20 @@ pub(super) async fn start(
             .is_none_or(|s| !s.trim().is_empty() && s.len() <= 64 * 1024),
         Code::UNPROCESSABLE_ENTITY,
     )?;
+    let draft = if let Some(capture) = start.draft {
+        let parts = start.parts.clone();
+        let mode = start.mode;
+        let allow_options = guest.is_none();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                crate::drafts::capture(capture, &parts, mode, allow_options)
+            })
+            .await
+            .map_err(anyhow::Error::from)??,
+        )
+    } else {
+        None
+    };
     let (prompt, excerpt) = input(&app, id.clone(), new_id("input"), start.parts.clone()).await?;
     let goal = if start.mode == Some(RunMode::Goal) {
         let mut goal = goal::start(input_text(&prompt), start.max_iterations)?;
@@ -249,7 +276,8 @@ pub(super) async fn start(
         system_prompt_append: start.system_prompt_append,
         acp_ancestry: start.acp_ancestry,
         model: start.run_model_id.clone(),
-        draft: start.consume_draft_revision,
+        draft,
+        guest,
         authored: Some(AuthoredInput {
             parts: start.parts,
             model: start.run_model_id,

@@ -544,12 +544,7 @@ async fn open_loop_http(
             format!("threads?limit=100&before=load_root_{:05}", 1_000 + tick)
         };
         offer(&mut jobs, at, "sidebar_us", server.get(&sidebar));
-        let draft = server
-            .client
-            .put(server.url(&format!("drafts/thread:load_root_{:05}", 200 + tick)))
-            .bearer_auth(&server.file.api_key)
-            .json(&json!({"base_revision":0,"draft_text":"open loop draft","client_id":"load"}));
-        offer(&mut jobs, at, "draft_us", draft);
+        offer(&mut jobs, at, "draft_index_us", server.get("drafts"));
         let (class, url) = match tick % 5 {
             0 => (
                 "raw_us",

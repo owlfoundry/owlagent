@@ -574,6 +574,7 @@ async fn dispatch(
             serde_json::to_string(
                 &client
                     .create(&CreateThread {
+                        thread_id: None,
                         consume_draft_scope: None,
                         workspace: None,
                         title,

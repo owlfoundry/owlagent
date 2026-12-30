@@ -1,7 +1,7 @@
 use super::{config::Config, db::Db, secret};
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{OriginalUri, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode as Code, header, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -75,6 +75,7 @@ pub struct Auth {
     key: Option<[u8; 32]>,
     bound: SocketAddr,
     sessions: Mutex<SessionState>,
+    pub(crate) guests: crate::sharing::GuestSessions,
 }
 
 #[derive(Default)]
@@ -109,7 +110,19 @@ impl Auth {
             key: key.map(|s| Sha256::digest(s).into()),
             bound,
             sessions: Mutex::default(),
+            guests: crate::sharing::GuestSessions::default(),
         }
+    }
+
+    pub(crate) fn sharing_enabled(&self) -> bool {
+        self.key.is_some()
+    }
+
+    pub(crate) fn owner_socket(&self, headers: &HeaderMap) -> bool {
+        header(headers, header::AUTHORIZATION).map_or_else(
+            || self.key.is_none() || self.valid_session(headers),
+            |v| v.strip_prefix("Bearer ").is_some_and(|v| self.matches(v)),
+        )
     }
 
     pub fn matches(&self, key: &str) -> bool {
@@ -216,44 +229,29 @@ fn cookie(h: &HeaderMap) -> Option<&str> {
         .find_map(|value| value.trim().strip_prefix("owlagent_session="))
 }
 
-fn authorize(app: &App, req: &Request) -> Result<(), Code> {
+fn common(app: &App, req: &Request) -> Result<(), Code> {
     if form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
-        .any(|(key, _)| matches!(key.as_ref(), "api_key" | "token"))
+        .any(|(key, _)| matches!(key.as_ref(), "api_key" | "token" | "share_key" | "key"))
     {
         return Err(Code::BAD_REQUEST);
     }
-    let h = req.headers();
-    let host = header(h, header::HOST).ok_or(Code::FORBIDDEN)?;
-    let config = app.config.borrow();
-    if !app.auth.valid_host(host, &config.origins) {
+    let host = header(req.headers(), header::HOST).ok_or(Code::FORBIDDEN)?;
+    if !app.auth.valid_host(host, &app.config.borrow().origins) {
         return Err(Code::FORBIDDEN);
     }
-    // Reverse carriers use their configured Device credential, never the daemon cookie.
-    if req.uri().path() == "/api/v1/devices/ws" {
-        return Ok(());
-    }
-    let session = req.uri().path() == "/api/v1/auth/session";
-    if !session {
-        if let Some(auth) = header(h, header::AUTHORIZATION) {
-            return if auth
-                .strip_prefix("Bearer ")
-                .is_some_and(|value| app.auth.matches(value))
-            {
-                Ok(())
-            } else {
-                Err(Code::UNAUTHORIZED)
-            };
-        }
-        if app.auth.key.is_some() && !app.auth.valid_session(h) {
-            return Err(Code::UNAUTHORIZED);
-        }
-    }
-    let upgrade = h.contains_key(header::UPGRADE);
+    Ok(())
+}
+
+pub(crate) fn browser_origin(app: &App, req: &Request) -> Result<(), Code> {
+    let h = req.headers();
     let mutate = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if mutate || upgrade {
+    if mutate || h.contains_key(header::UPGRADE) {
+        let host = header(h, header::HOST).ok_or(Code::FORBIDDEN)?;
         let origin = header(h, header::ORIGIN).ok_or(Code::FORBIDDEN)?;
         if !(origin == format!("http://{host}")
-            || config
+            || app
+                .config
+                .borrow()
                 .origins
                 .iter()
                 .any(|url| url.origin().ascii_serialization() == origin))
@@ -265,8 +263,28 @@ fn authorize(app: &App, req: &Request) -> Result<(), Code> {
     Ok(())
 }
 
+async fn owner_guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
+    let path = req
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| req.uri().path(), |uri| uri.0.path());
+    if path == "/api/v1/devices/ws" {
+        return next.run(req).await;
+    }
+    let exchange = path == "/api/v1/auth/session";
+    if !exchange && !app.auth.owner_socket(req.headers()) {
+        return Code::UNAUTHORIZED.into_response();
+    }
+    if (exchange || !req.headers().contains_key(header::AUTHORIZATION))
+        && let Err(code) = browser_origin(&app, &req)
+    {
+        return code.into_response();
+    }
+    next.run(req).await
+}
+
 async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
-    let mut response = match authorize(&app, &req) {
+    let mut response = match common(&app, &req) {
         Ok(()) => next.run(req).await,
         Err(code) => code.into_response(),
     };
@@ -401,7 +419,7 @@ async fn status(State(app): State<Shared>) -> Json<Status> {
 
 pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
     let stop = app.stop.clone();
-    let routes: Router = Router::new()
+    let owner = Router::new()
         .route("/api/v1/status", get(status))
         .route("/api/v1/openapi.json", get(async || Json(api::openapi())))
         .route(
@@ -430,9 +448,18 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
                 .merge(crate::realtime::routes())
                 .merge(crate::display::routes())
                 .merge(crate::drafts::routes())
+                .merge(crate::sharing::owner_routes())
+                .merge(crate::presence::owner_routes())
                 .merge(crate::credentials::routes())
                 .merge(crate::browser::routes())
                 .merge(crate::envd::routes()),
+        )
+        .route_layer(middleware::from_fn_with_state(app.clone(), owner_guard));
+    let routes: Router = Router::new()
+        .merge(owner)
+        .nest(
+            "/api/v1/guest/{share_id}",
+            crate::sharing::guest_routes(app.clone()),
         )
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());

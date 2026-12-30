@@ -149,7 +149,52 @@ impl Transcript {
     pub fn rows(&self, width: usize) -> Vec<Row> {
         let mut rows = vec![];
         for segment in &self.segments {
-            for item in segment.items.items().iter().filter(|i| i.is_visible()) {
+            let mut items = segment
+                .items
+                .items()
+                .iter()
+                .filter(|i| i.is_visible())
+                .peekable();
+            while let Some(item) = items.next() {
+                if exploring(item) {
+                    let mut group = vec![item];
+                    while items.peek().is_some_and(|item| exploring(item)) {
+                        group.push(items.next().unwrap());
+                    }
+                    let id = format!("{}:exploring:{}", segment.id, item.id.id);
+                    let expanded = self.expanded.contains(&id);
+                    let paths: HashSet<_> = group
+                        .iter()
+                        .filter_map(|item| {
+                            let args = args_json(item)?;
+                            args["path"]
+                                .as_str()
+                                .or_else(|| args["root"].as_str())
+                                .map(str::to_owned)
+                        })
+                        .collect();
+                    let arrow = if expanded { "▾" } else { "▸" };
+                    rows.push(Row {
+                        line: Line::from(
+                            format!(
+                                "{arrow} Exploring · {} calls · {} known paths",
+                                group.len(),
+                                paths.len()
+                            )
+                            .cyan(),
+                        ),
+                        fold: Some(id),
+                        code: None,
+                    });
+                    if expanded {
+                        for item in group {
+                            let id = format!("{}:{}", segment.id, item.id.id);
+                            let expanded = self.expanded.contains(&id);
+                            fold(&mut rows, item, id, expanded, width);
+                        }
+                    }
+                    continue;
+                }
                 match item.id.kind {
                     ItemKind::Observation => (),
                     ItemKind::TextMessage => {
@@ -223,7 +268,70 @@ pub fn preview(args: &Value) -> String {
     .map_or_else(|| args.to_string(), str::to_owned);
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+fn args_json(item: &Item) -> Option<Value> {
+    match item.data.get("args")? {
+        ItemValue::Inline(text) => serde_json::from_str(text).ok(),
+        ItemValue::Json(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn exploring(item: &Item) -> bool {
+    item.id.kind == ItemKind::ToolCall
+        && matches!(
+            item.shape.name.as_deref(),
+            Some("file_read" | "file_list" | "file_search" | "file_stat")
+        )
+}
+
+fn patch_rows(rows: &mut Vec<Row>, args: &Value, width: usize) -> bool {
+    let (Some(path), Some(old), Some(new)) = (
+        args["path"].as_str(),
+        args["old"].as_str(),
+        args["new"].as_str(),
+    ) else {
+        return false;
+    };
+    let diff = similar::TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(50))
+        .diff_lines(old, new);
+    let rendered = diff
+        .unified_diff()
+        .context_radius(2)
+        .header(path, path)
+        .to_string();
+    let mut lines = rendered.lines();
+    for line in lines.by_ref().take(24) {
+        let clean: String = line
+            .chars()
+            .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+            .collect();
+        let clipped = clip(&clean, width.saturating_sub(2));
+        let span = if line.starts_with("@@") {
+            clipped.cyan()
+        } else if line.starts_with('+') {
+            clipped.green()
+        } else if line.starts_with('-') {
+            clipped.red()
+        } else {
+            clipped.dark_gray()
+        };
+        rows.push(Row::plain(Line::from(vec!["│ ".dark_gray(), span])));
+    }
+    if lines.next().is_some() {
+        rows.push(Row::plain(Line::from("│ … diff truncated".dark_gray())));
+    }
+    true
+}
+
 fn fold(rows: &mut Vec<Row>, item: &Item, id: String, expanded: bool, width: usize) {
+    let patch = (item.shape.name.as_deref() == Some("file_patch"))
+        .then(|| args_json(item))
+        .flatten()
+        .filter(|args| {
+            args["old"].is_string() && args["new"].is_string() && args["path"].is_string()
+        });
+    let expanded = expanded ^ patch.is_some();
     let arrow = if expanded { "▾ " } else { "▸ " };
     let thinking = item.id.kind == ItemKind::ReasoningMessage;
     let mut line = vec![arrow.dark_gray()];
@@ -234,7 +342,7 @@ fn fold(rows: &mut Vec<Row>, item: &Item, id: String, expanded: bool, width: usi
     } else {
         let name = item.shape.name.as_deref().unwrap_or("tool");
         line.push(name.to_owned().bold());
-        let parsed = serde_json::from_str::<Value>(args).ok();
+        let parsed = args_json(item);
         let details = parsed.as_ref().map_or_else(|| args.to_owned(), preview);
         let room = width.saturating_sub(name.width() + 17);
         show_args = details.width() > room
@@ -269,6 +377,11 @@ fn fold(rows: &mut Vec<Row>, item: &Item, id: String, expanded: bool, width: usi
         code: None,
     });
     if expanded {
+        if let Some(args) = patch
+            && patch_rows(rows, &args, width)
+        {
+            return;
+        }
         'fields: for key in if thinking {
             &["content"][..]
         } else if show_args {

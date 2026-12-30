@@ -172,15 +172,17 @@ CREATE TABLE computer_head (
     display_digest TEXT NOT NULL
 );
 
--- An accepted receipt and matching draft tombstone commit together.
+-- An accepted receipt and captured draft deletion commit together.
 CREATE TABLE steering_submissions (
     run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,
     submission_id TEXT NOT NULL,
     request_digest TEXT NOT NULL,
-    draft_revision INTEGER,
+    draft_id TEXT,
+    clear_v1 BLOB,
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'accepted', 'rejected', 'unconfirmed')),
     receipt_json TEXT,
     CHECK ((state IN ('pending', 'unconfirmed')) = (receipt_json IS NULL)),
+    CHECK((draft_id IS NULL) = (clear_v1 IS NULL)),
     PRIMARY KEY (run_id, submission_id)
 );
 

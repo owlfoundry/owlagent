@@ -13,6 +13,11 @@ use ratatui::{
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
+fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
 fn n(size: usize) -> u16 {
     u16::try_from(size).unwrap_or(u16::MAX)
 }
@@ -63,11 +68,14 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
         .first()
         .filter(|_| app.view.approvals.is_empty());
     let question = app.view.question();
-    let editor = if interaction.is_some() || question.is_some() {
-        &app.view.interaction_response
-    } else {
-        &app.view.composer
-    };
+    let editor = app
+        .local
+        .as_ref()
+        .unwrap_or(if interaction.is_some() || question.is_some() {
+            &app.view.interaction_response
+        } else {
+            &app.view.composer
+        });
     let (lines, (cx, cy)) = editor.rows(width.saturating_sub(2));
     let h = n(lines.len()).min(6).min(area.height / 3);
     let offset = (n(cy) + 1).saturating_sub(h);
@@ -75,7 +83,9 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
     let divider = input_y.saturating_sub(1);
     frame.render_widget("─".repeat(width).dark_gray(), row(body, divider));
     let mut above = divider;
-    if !app.view.approvals.is_empty() {
+    if let Some(question) = question {
+        above = question_card(frame, app, question, body, above);
+    } else if !app.view.approvals.is_empty() {
         above = approval(frame, app, body, above, &mut map);
     } else if let Some(interaction) = interaction {
         above = above.saturating_sub(3);
@@ -119,37 +129,47 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
     let history = Rect::new(body.x, 1, body.width, above.saturating_sub(2));
     transcript(frame, app, history, &mut map);
     for i in 0..h {
-        let mut spans = vec![if i == 0 {
+        let mut spans = vec![if i == 0 && app.local.is_some() {
+            "L ".yellow().bold()
+        } else if i == 0 {
             "› ".cyan().bold()
         } else {
             "│ ".dark_gray()
         }];
         if editor.text().is_empty() {
-            spans.push(
-                if let Some(interaction) = interaction {
-                    if interaction["prompt"]["kind"] == "form" {
-                        "Enter response as a JSON object…"
+            if let Some(prediction) = app.ghost() {
+                let text = prediction.text.lines().next().unwrap_or_default();
+                spans.push(
+                    format!(
+                        "{}   Tab accept · Esc dismiss",
+                        clip(&clean(text), width.saturating_sub(32))
+                    )
+                    .dark_gray(),
+                );
+            } else {
+                spans.push(
+                    if let Some(interaction) = interaction {
+                        if interaction["prompt"]["kind"] == "form" {
+                            "Enter response as a JSON object…"
+                        } else {
+                            "Return after completing verification…"
+                        }
+                    } else if question.is_some() {
+                        if app.view.question_text {
+                            "Type your answer, then Enter…"
+                        } else {
+                            "Navigate the Question Card above…"
+                        }
+                    } else if app.view.waiting() {
+                        "Resolve approval above (y/n/d, Esc cancel)…"
+                    } else if app.view.running() {
+                        "Steer this run…"
                     } else {
-                        "Return after completing verification…"
+                        "Ask anything…"
                     }
-                } else if let Some(question) = question {
-                    if question["options"].as_array().is_none_or(Vec::is_empty) {
-                        "Type your answer, then Enter…"
-                    } else if question["allow_free_form"] == true && question["min_selections"] == 0
-                    {
-                        "Enter option numbers (comma-separated) or text…"
-                    } else {
-                        "Enter option numbers (comma-separated)…"
-                    }
-                } else if app.view.waiting() {
-                    "Resolve approval above (y/n/d, Esc cancel)…"
-                } else if app.view.running() {
-                    "Steer this run…"
-                } else {
-                    "Ask anything…"
-                }
-                .dark_gray(),
-            );
+                    .dark_gray(),
+                );
+            }
         } else {
             spans.push(Span::raw(&lines[usize::from(i + offset)]));
         }
@@ -165,7 +185,23 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
         ));
     }
     footer(frame, app, row(body, area.height.saturating_sub(1)));
-    if let Some(review) = &app.mcp_review {
+    if let Some(panel) = &app.inspection {
+        map.hits.clear();
+        let width = body.width.min(100);
+        let outer = Rect::new(middle(body, width).x, 0, width, divider + 1);
+        let block = Block::bordered()
+            .title(panel.title.clone())
+            .title_bottom(" Esc close · ↑↓ scroll ");
+        let inner = block.inner(outer);
+        let lines = panel.text.lines().map(clean).collect::<Vec<_>>();
+        let max = n(lines.len()).saturating_sub(inner.height);
+        frame.render_widget(Clear, outer);
+        frame.render_widget(block, outer);
+        frame.render_widget(
+            Paragraph::new(lines.join("\n")).scroll((panel.scroll.min(max), 0)),
+            inner,
+        );
+    } else if let Some(review) = &app.mcp_review {
         map.hits.clear();
         let width = body.width.min(84);
         let panel = Rect::new(middle(body, width).x, 0, width, divider);
@@ -430,6 +466,72 @@ fn welcome(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     }
     frame.render_widget(Line::from(hints).centered(), row(area, y + 4));
 }
+fn question_card(
+    frame: &mut Frame<'_>,
+    app: &AppState,
+    question: &Value,
+    body: Rect,
+    bottom: u16,
+) -> u16 {
+    let options = question["options"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let rows = n(options.len().min(32))
+        .min(6)
+        .min(bottom.saturating_sub(4));
+    let start = bottom.saturating_sub(2 + rows);
+    let offset = app
+        .view
+        .question_cursor
+        .saturating_sub(usize::from(rows.saturating_sub(1)));
+    let prompt = clean(question["question"].as_str().unwrap_or_default());
+    frame.render_widget(
+        Line::from(
+            format!(
+                "Question · {}",
+                clip(&prompt, usize::from(body.width.saturating_sub(12)))
+            )
+            .yellow()
+            .bold(),
+        ),
+        row(body, start),
+    );
+    for (i, option) in options.iter().enumerate().skip(offset).take(rows.into()) {
+        let cursor = if !app.view.question_text && i == app.view.question_cursor {
+            "›"
+        } else {
+            " "
+        };
+        let checked = if app.view.question_choices.contains(&i) {
+            "x"
+        } else {
+            " "
+        };
+        let label = clip(
+            &clean(option.as_str().unwrap_or_default()),
+            usize::from(body.width.saturating_sub(7)),
+        );
+        frame.render_widget(
+            Line::from(format!("{cursor} [{checked}] {label}").cyan()),
+            row(body, start + 1 + n(i - offset)),
+        );
+    }
+    let min = question["min_selections"].as_u64().unwrap_or(0);
+    let max = question["max_selections"].as_u64().unwrap_or(1);
+    let text = if app.view.question_text {
+        "Tab options"
+    } else if question["allow_free_form"] == true {
+        "↑↓ Space mark · Tab text"
+    } else {
+        "↑↓ Space mark"
+    };
+    frame.render_widget(
+        Line::from(format!("{min}–{max} choices · {text} · Enter answer · Esc cancel").dark_gray()),
+        row(body, bottom.saturating_sub(1)),
+    );
+    start
+}
+
 fn approval_details(app: &AppState, width: u16) -> Vec<super::transcript::Row> {
     let mut details = vec![];
     for request in &app.view.approvals {

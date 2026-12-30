@@ -24,13 +24,16 @@ mod recovery;
 mod request;
 
 use control::steer;
-pub(crate) use control::{cancel, persist_acp_steering, steer_child};
+pub(crate) use control::{
+    cancel, persist_acp_steering, steer_child, steer_detached, steering_receipt,
+};
 pub use control::{native_steering, steer_mailbox, stop_orphaned_goal};
 #[cfg(test)]
 pub(crate) use drive::SETTLE_HANDOFFS;
 pub(crate) use native::{model_settings, permissions};
 pub use recovery::recover;
 pub(crate) use request::reserved_run;
+pub(crate) use request::start_authorized;
 pub use request::{start_child, start_mailbox};
 
 pub fn routes() -> Router<Shared> {
@@ -38,6 +41,10 @@ pub fn routes() -> Router<Shared> {
         .route("/runs", get(list))
         .route("/threads/{id}/runs", post(start))
         .route("/threads/{id}/runs/{run_id}/steer", post(steer))
+        .route(
+            "/threads/{id}/runs/{run_id}/steering/{submission}",
+            get(control::steering_receipt_route),
+        )
         .route("/threads/{id}/runs/{run_id}/retry", post(retry))
         .route("/threads/{id}/runs/{run_id}/cancel", post(cancel))
         .route("/threads/{id}/runs/{run_id}/approvals", post(approve))

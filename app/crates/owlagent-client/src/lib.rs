@@ -21,7 +21,7 @@ pub struct Local {
 
 mod api;
 mod realtime;
-pub use realtime::RealtimeSession;
+pub use realtime::{DraftMessage, DraftSocket, RealtimeSession};
 
 #[derive(Clone)]
 pub struct Client {

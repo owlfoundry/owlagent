@@ -83,16 +83,23 @@ CREATE TABLE attachments (
 CREATE INDEX idx_attachments_thread ON attachments(thread_id);
 
 CREATE TABLE composer_drafts (
-    scope_key TEXT NOT NULL PRIMARY KEY,             -- 'thread:<thread_id>' or 'new:<project_or_global>'
+    scope_key TEXT PRIMARY KEY NOT NULL,
     thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
-    draft_text TEXT NOT NULL DEFAULT '',
-    attachment_ids_json TEXT NOT NULL DEFAULT '[]',
-    revision INTEGER NOT NULL DEFAULT 1,
-    updated_by_client_id TEXT,
-    updated_at TEXT NOT NULL
-);
+    draft_id TEXT NOT NULL UNIQUE,
+    content_v1 BLOB NOT NULL,
+    options_v1 BLOB NOT NULL,
+    unsent_since TEXT,
+    updated_at TEXT NOT NULL,
+    preview_text TEXT NOT NULL DEFAULT '' CHECK(length(preview_text) <= 120),
+    attachment_count INTEGER NOT NULL DEFAULT 0 CHECK(attachment_count BETWEEN 0 AND 8),
+    CHECK((thread_id IS NOT NULL AND scope_key = 'thread:' || thread_id)
+       OR (thread_id IS NULL AND substr(scope_key, 1, 4) = 'new:')),
+    CHECK(unsent_since IS NOT NULL OR (attachment_count = 0 AND preview_text = ''))
+) STRICT;
 
-CREATE INDEX idx_drafts_thread ON composer_drafts(thread_id);
+CREATE UNIQUE INDEX idx_drafts_thread ON composer_drafts(thread_id);
+CREATE INDEX idx_drafts_unsent ON composer_drafts(unsent_since DESC, scope_key) WHERE unsent_since IS NOT NULL;
+CREATE INDEX idx_configs_project ON thread_configs(project_id, thread_id);
 
 CREATE TABLE thread_cleanup (
     thread_id TEXT NOT NULL PRIMARY KEY

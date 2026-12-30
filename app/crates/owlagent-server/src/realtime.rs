@@ -1,7 +1,7 @@
 //! Focus attachment is a job on the same FIFO as display publication. No
 //! snapshot/read race, and no socket I/O holds up the SQLite writer.
 use crate::{
-    display, drafts,
+    display,
     http::{ApiResult, Shared, require},
     mcp::interactions::{self, FocusRun, PendingRows},
     runs,
@@ -19,7 +19,7 @@ use axum::{
     response::Response,
     routing::get,
 };
-use owlagent_protocol::{Control, Draft, DraftUpdate};
+use owlagent_protocol::Control;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -43,18 +43,26 @@ struct Summary {
 }
 pub struct LiveThreadHub {
     instance: String,
+    pub(crate) drafts: crate::drafts::Rooms,
     summary: Mutex<Summary>,
     global: Feed,
     focus: Mutex<HashMap<String, Feed>>,
+    guest: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    guest_authority: tokio::sync::watch::Sender<u64>,
+    pub(crate) presence: crate::presence::Directory,
     goal_owners: Mutex<HashMap<String, String>>,
 }
 impl LiveThreadHub {
     pub fn new(instance: String) -> Self {
         Self {
             instance,
+            drafts: crate::drafts::Rooms::default(),
             summary: Mutex::default(),
             global: broadcast::channel(256).0,
             focus: Mutex::default(),
+            guest: Mutex::default(),
+            guest_authority: tokio::sync::watch::channel(0).0,
+            presence: crate::presence::Directory::default(),
             goal_owners: Mutex::default(),
         }
     }
@@ -73,6 +81,9 @@ impl LiveThreadHub {
         self.invalidate_with(kind, id, None);
     }
     pub fn invalidate_with(&self, kind: &str, id: &str, metadata: Option<Value>) {
+        if matches!(kind, "thread" | "config" | "project") {
+            self.guest_authority_changed();
+        }
         let mut s = self.summary.lock().unwrap();
         s.sequence += 1;
         let mut frame = json!({"op":"summary.invalidation","kind":kind,"id":id,"cursor":format!("{}:{}",self.instance,s.sequence)});
@@ -86,15 +97,28 @@ impl LiveThreadHub {
         s.recent.push_back(frame.clone());
         let _ = self.global.send(frame);
     }
-    pub fn changed(&self, draft: &Draft) {
-        let mut v = json!(draft);
-        v["op"] = json!("draft.changed");
-        let _ = self.global.send(Arc::new(v));
-    }
+
     pub fn focus(&self, id: &str, v: Value) {
         self.focus_shared(id, Arc::new(v));
     }
+    pub(crate) fn guest_authority_changed(&self) {
+        self.guest_authority
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+    pub(crate) fn guest_authority(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.guest_authority.subscribe()
+    }
+    pub(crate) fn attach_guest(&self, id: &str) -> tokio::sync::watch::Receiver<u64> {
+        let mut map = self.guest.lock().unwrap();
+        map.retain(|_, tx| tx.receiver_count() > 0);
+        map.entry(id.to_owned())
+            .or_insert_with(|| tokio::sync::watch::channel(0).0)
+            .subscribe()
+    }
     pub(crate) fn focus_shared(&self, id: &str, v: Arc<Value>) {
+        if let Some(signal) = self.guest.lock().unwrap().get(id) {
+            signal.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
         if let Some(feed) = self.focus.lock().unwrap().get(id) {
             let _ = feed.send(v);
         }
@@ -285,9 +309,7 @@ async fn deliver(
     thread: Option<&String>,
     mut v: Value,
 ) -> Result<()> {
-    if v["op"] != "draft.changed" {
-        v["channel"] = json!(channel);
-    }
+    v["channel"] = json!(channel);
     if let Some(id) = thread
         && v["op"] == "focus.frame"
     {
@@ -304,10 +326,6 @@ async fn deliver(
     }
     send(socket, v).await
 }
-#[expect(
-    clippy::too_many_lines,
-    reason = "keep socket protocol and subscription ordering together"
-)]
 async fn session(app: &Shared, socket: &mut WebSocket) -> Result<()> {
     let mut channels = Channels::new();
     let mut focus = HashMap::new();
@@ -382,59 +400,11 @@ async fn session(app: &Shared, socket: &mut WebSocket) -> Result<()> {
                 channels.remove(&channel);
                 focus.remove(&channel);
             }
-            Control::DraftUpdate {
-                scope_key,
-                base_revision,
-                draft_text,
-                attachment_ids,
-                client_id,
-            } => {
-                let update = DraftUpdate {
-                    base_revision,
-                    draft_text,
-                    attachment_ids,
-                    client_id,
-                };
-                update_draft(
-                    app,
-                    socket,
-                    scope_key,
-                    update,
-                    channels.len() == focus.len(),
-                )
-                .await?;
-            }
             Control::Pong { .. } => (),
             Control::Auth { api_key } if first && app.auth.matches(&api_key) => (),
             Control::Auth { .. } => break,
         }
         first = false;
-    }
-    Ok(())
-}
-
-// Summary subscribers receive the broadcast; a focus-only client needs a direct acknowledgement.
-async fn update_draft(
-    app: &Shared,
-    socket: &mut WebSocket,
-    scope_key: String,
-    update: DraftUpdate,
-    direct: bool,
-) -> Result<()> {
-    match drafts::save(app, scope_key.clone(), update).await {
-        Err(e) => {
-            send(
-                socket,
-                json!({"op":"draft.error","scope_key":scope_key,"status":e.0.as_u16()}),
-            )
-            .await?;
-        }
-        Ok(d) if direct => {
-            let mut v = json!(d);
-            v["op"] = json!("draft.changed");
-            send(socket, v).await?;
-        }
-        _ => (),
     }
     Ok(())
 }

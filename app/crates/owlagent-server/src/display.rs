@@ -675,6 +675,66 @@ impl Serialize for ConversationItems {
     }
 }
 
+pub(crate) async fn guest_window(
+    app: &Shared,
+    guest: crate::sharing::GuestSession,
+    id: String,
+    before: Option<u64>,
+    limit: usize,
+) -> Result<owlagent_protocol::sharing::GuestDisplay> {
+    let cas = app.db.cas.clone();
+    let authority = app.clone();
+    let (heads, leases) = app
+        .db
+        .read(move |db| {
+            guest.thread(db, &authority, &id, false, false)?;
+            let snapshot = window_rows(db, &id, limit.clamp(1, 50), before)?;
+            let leases = snapshot
+                .heads
+                .iter()
+                .map(|head| {
+                    head.pages
+                        .iter()
+                        .map(|digest| cas.lease(Kind::DisplayPage, digest.clone()))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((snapshot.heads, leases))
+        })
+        .await?;
+    let cache = app.display_cache.clone();
+    tokio::task::spawn_blocking(move || {
+        use owlagent_protocol::sharing::{GuestDisplay, GuestDisplayRun};
+        let before = heads.last().map_or(before, |head| Some(head.ordinal));
+        let runs = heads
+            .into_iter()
+            .zip(leases)
+            .map(|(head, pages)| {
+                let mut items = Vec::new();
+                for lease in pages {
+                    items.extend(
+                        cache
+                            .load(&lease)?
+                            .items
+                            .iter()
+                            .filter_map(crate::sharing::project::item),
+                    );
+                }
+                let tail: Vec<Item> = serde_json::from_str(&head.tail)?;
+                items.extend(tail.iter().filter_map(crate::sharing::project::item));
+                Ok(GuestDisplayRun {
+                    run_id: head.run,
+                    ordinal: head.ordinal,
+                    watermark: head.watermark,
+                    items,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(GuestDisplay { before, runs })
+    })
+    .await?
+}
+
 async fn window(
     State(app): State<Shared>,
     Path(id): Path<String>,

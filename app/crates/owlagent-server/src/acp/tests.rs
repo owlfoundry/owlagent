@@ -113,11 +113,11 @@ fn chunk(text: &str) -> Observation {
 async fn closing_during_setup_rejects_only_offers_still_in_the_buffer() {
     let (_, peer) = PromptControls::new(CancellationToken::new());
     let (steer, mut offers) = Steer::channel(peer);
-    let dispatched = steer.send(vec![], None, "dispatched".into(), None);
+    let dispatched = steer.send(vec![], None, "dispatched".into());
     tokio::pin!(dispatched);
     assert!(poll!(&mut dispatched).is_pending());
     let in_flight = offers.receive.try_recv().unwrap();
-    let buffered = steer.send(vec![], None, "buffered".into(), None);
+    let buffered = steer.send(vec![], None, "buffered".into());
     tokio::pin!(buffered);
     assert!(poll!(&mut buffered).is_pending());
 
