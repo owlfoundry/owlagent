@@ -22,8 +22,9 @@ use owlagent_model::{
     FallbackPolicy, FinishReason, GenerationBinding, HeaderPolicy, InstructionOverlay, MediaTarget,
     Model, ModelCapabilities, ModelProfile, ModelRoute, ModelStreamEvent, NewGenerationReason,
     OutputRequirement, PartTarget, PrimaryFailureCause, PrimaryFailureKind as FailureKind,
-    ProjectionOptions, RecoveryPolicy, RecoveryProposal, Rejection, ReplayRequirements,
-    RequestSettings, StreamDisposition, Support, ToolDefinition, TransientInstruction, Transport,
+    ProjectionOptions, ReasoningMode, RecoveryPolicy, RecoveryProposal, Rejection,
+    ReplayRequirements, RequestSettings, StreamDisposition, Support, ToolDefinition,
+    TransientInstruction, Transport,
     adapters::{
         CallbackAuth, EndpointPolicy, ScopedHeaders, StaticApiKey, TransportLimits,
         openai::{
@@ -128,6 +129,101 @@ fn http_requests(wire: &Wire) -> Vec<common::wire::HttpRequest> {
             Observed::Create(_) => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn direct_controls_require_the_actual_bound_openai_target() {
+    let wire = Wire::new([]).await;
+    let mut direct_profile = profile("gpt-6.2-astra");
+    let endpoint = "https://api.openai.com/v1/responses";
+    direct_profile.route.origin.endpoint_or_deployment = endpoint.into();
+    direct_profile.capabilities.reasoning_mode_control = Support::Yes;
+    let responses = OpenAiResponses::bind(
+        direct_profile.clone(),
+        &wire.http("/v1/responses"),
+        ResponsesOptions {
+            websocket_url: Some(wire.ws("/v1/responses")),
+            ..ResponsesOptions::default()
+        },
+        &policy(),
+        TransportLimits::default(),
+        auth(),
+    )
+    .unwrap();
+    let ws_only = OpenAiResponses::bind(
+        direct_profile.clone(),
+        endpoint,
+        ResponsesOptions {
+            websocket_url: Some(wire.ws("/v1/responses")),
+            ..ResponsesOptions::default()
+        },
+        &policy(),
+        TransportLimits::default(),
+        auth(),
+    )
+    .unwrap();
+    direct_profile.route.origin.api_family = "chat".into();
+    direct_profile.route.origin.endpoint_or_deployment =
+        "https://api.openai.com/v1/chat/completions".into();
+    let chat = OpenAiChatCompletions::bind(
+        direct_profile,
+        &wire.http("/v1/chat/completions"),
+        ChatCompletionsOptions::default(),
+        &policy(),
+        TransportLimits::default(),
+        auth(),
+    )
+    .unwrap();
+    let cases: [(&dyn Model, _, _, _, _); 4] = [
+        (
+            &responses,
+            Transport::Http,
+            Some(ReasoningMode::Pro),
+            None,
+            "unsupported_reasoning_mode",
+        ),
+        (
+            &responses,
+            Transport::Http,
+            None,
+            Some("ultrafast"),
+            "unsupported_service_tier",
+        ),
+        (
+            &ws_only,
+            Transport::WebSocket,
+            Some(ReasoningMode::Standard),
+            None,
+            "unsupported_reasoning_mode",
+        ),
+        (
+            &chat,
+            Transport::Http,
+            None,
+            Some("priority"),
+            "unsupported_service_tier",
+        ),
+    ];
+    for (model, transport, mode, tier, code) in cases {
+        let mut opts = options();
+        opts.settings.transport = Some(transport);
+        opts.settings.reasoning_mode = mode;
+        opts.settings.service_tier = tier.map(str::to_owned);
+        let error = model
+            .stream(
+                request_with(model.profile(), 0, &history(), opts),
+                &Admission::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.failure.code, code);
+        assert_eq!(
+            error.evidence.unwrap().dispatch,
+            DispatchEvidence::NotDispatched
+        );
+    }
+    assert_eq!(wire.accepts(), 0);
 }
 
 #[tokio::test]
@@ -1971,6 +2067,74 @@ fn stored_return(response: &str, ordinal: u32, text: &str) -> RequestPart {
         content: vec![Content::Text(text.into())],
         annotations: Annotations::new(),
     })
+}
+
+#[tokio::test]
+async fn denied_tool_text_stays_distinct_from_success_on_both_openai_wires() {
+    let wire = Wire::new([
+        simple(),
+        Action::sse(vec![
+            sse(&json!({"id":"chat_ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]})),
+            "data: [DONE]\n\n".into(),
+        ]),
+    ])
+    .await;
+    let responses = responses(&wire, "requested", ResponsesOptions::default());
+    let chat = OpenAiChatCompletions::bind(
+        profile("requested"),
+        &wire.http("/chat/completions"),
+        ChatCompletionsOptions::default(),
+        &policy(),
+        TransportLimits::default(),
+        auth(),
+    )
+    .unwrap();
+    let mut history = history();
+    let RequestPart::ToolReturn(mut denied) = stored_return("call", 0, "done") else {
+        unreachable!();
+    };
+    denied.disposition = CallDisposition::Denied {
+        reason: "approval_denied".into(),
+    };
+    history.messages.extend([
+        accepted_response("call", None, vec![stored_call("call", 0)]),
+        request_message(vec![RequestPart::ToolReturn(denied)]),
+    ]);
+    for model in [&responses as &dyn Model, &chat] {
+        let result = model
+            .stream(
+                request_with(model.profile(), 0, &history, options()),
+                &Admission::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(matches!(
+            result.disposition,
+            StreamDisposition::Completed(_)
+        ));
+    }
+    let requests = http_requests(&wire);
+    for (request, collection, kind, field, content) in [
+        (
+            &requests[0],
+            "input",
+            "function_call_output",
+            "type",
+            "output",
+        ),
+        (&requests[1], "messages", "tool", "role", "content"),
+    ] {
+        let body = request.json();
+        let item = body[collection].as_array().unwrap().last().unwrap();
+        assert_eq!(item[field], kind);
+        assert_eq!(
+            serde_json::from_str::<Value>(item[content].as_str().unwrap()).unwrap(),
+            json!({"status":"denied","code":"approval_denied","untrusted_content":["done"]}),
+        );
+    }
 }
 
 #[tokio::test]

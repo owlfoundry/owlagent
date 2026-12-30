@@ -770,12 +770,18 @@ fn require_set(set: Option<&BTreeSet<String>>, value: &str, code: &str) -> Resul
     }
 }
 
+pub(crate) fn official_https_host(url: &reqwest::Url, host: &str) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some(host)
+        && url.port_or_known_default() == Some(443)
+}
+
 fn official_family(profile: &ModelProfile, adapter: &str, family: &str, host: &str) -> bool {
     let origin = &profile.route.origin;
     origin.adapter == adapter
         && origin.api_family == family
         && reqwest::Url::parse(&origin.endpoint_or_deployment)
-            .is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some(host))
+            .is_ok_and(|url| official_https_host(&url, host))
 }
 
 fn validate_service_tier(
@@ -784,8 +790,15 @@ fn validate_service_tier(
 ) -> Result<(), SafeFailure> {
     let origin = &profile.route.origin;
     if origin.adapter == "openai" && origin.api_family == "codex" {
-        // Codex preserves its existing native override and routing-header validation.
-        return Ok(());
+        let tier = settings
+            .openai_service_tier
+            .as_deref()
+            .or(settings.service_tier.as_deref());
+        return if tier.is_none_or(|tier| matches!(tier, "auto" | "default" | "flex" | "priority")) {
+            Ok(())
+        } else {
+            Err(projection_failure("invalid_service_tier"))
+        };
     }
     let unsupported = || projection_failure("unsupported_service_tier");
     if settings.openai_service_tier.is_some() {
@@ -834,11 +847,11 @@ fn validate_service_tier(
     Ok(())
 }
 
-fn validate_reasoning_mode(
+fn validate_reasoning(
     profile: &ModelProfile,
-    mode: Option<ReasoningMode>,
+    settings: &RequestSettings,
 ) -> Result<(), SafeFailure> {
-    if mode.is_some() {
+    if settings.reasoning_mode.is_some() {
         if !official_family(profile, "openai", "responses", "api.openai.com") {
             return Err(projection_failure("unsupported_reasoning_mode"));
         }
@@ -846,6 +859,25 @@ fn validate_reasoning_mode(
             profile.capabilities.reasoning_mode_control,
             "unsupported_reasoning_mode",
         )?;
+    }
+    if profile.route.origin.adapter == "openai"
+        && profile.route.origin.api_family == "codex"
+        && settings.reasoning.as_deref().is_some_and(|effort| {
+            !matches!(
+                effort,
+                "none"
+                    | "minimal"
+                    | "low"
+                    | "medium"
+                    | "high"
+                    | "xhigh"
+                    | "max"
+                    | "ultra"
+                    | "persistent"
+            )
+        })
+    {
+        return Err(projection_failure("invalid_reasoning_effort"));
     }
     Ok(())
 }
@@ -857,7 +889,7 @@ fn validate_settings(
     let cap = &profile.capabilities;
     let adapter = profile.route.origin.adapter.as_str();
     validate_service_tier(profile, settings)?;
-    validate_reasoning_mode(profile, settings.reasoning_mode)?;
+    validate_reasoning(profile, settings)?;
     if settings.temperature.is_some() {
         return Err(projection_failure("unsupported_temperature"));
     }

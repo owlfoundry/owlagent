@@ -82,7 +82,7 @@ impl SchemaCompiler for Host {
 
 impl McpHost for Host {
     fn supports_mcp_apps(&self) -> bool {
-        self.mode == "apps"
+        matches!(self.mode, "apps" | "apps_invalid_media")
     }
 
     fn on_app_tool_result(&self, capture: owlagent_harness::mcp::McpAppToolCapture<'_>) {
@@ -315,6 +315,36 @@ async fn app_client_and_capture_preserve_host_only_payloads() {
         .unwrap();
     let capabilities = &discover["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"];
     assert!(capabilities.get("elicitation").is_none());
+}
+
+#[tokio::test]
+async fn malformed_app_media_is_neither_projected_nor_captured() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = subprocess_host(
+        fixture_python(),
+        directory.path(),
+        false,
+        "apps_invalid_media",
+    );
+    let scripted = model([argument_turn("local_native_tool", &json!({})), text("done")]);
+    let host = TestHost::new(scripted.clone())
+        .with_execution(Arc::new(super::TestExecution::default()), false);
+    let cap = Arc::new(McpCapability::new("fixture", "local").unwrap());
+    let agent = builder().capability_arc(cap.clone()).build().unwrap();
+    let result = agent
+        .run(input())
+        .host(
+            host.bindings()
+                .0
+                .with_erased_capability_input(cap.id().clone(), McpRunInput(server.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert!(server.app_captures.lock().unwrap().is_empty());
+    let history = serde_json::to_string(scripted.received()[1].0.history()).unwrap();
+    assert!(history.contains("mcp_result_unavailable"));
+    assert!(!history.contains("invalid-base64!"));
 }
 
 #[tokio::test]

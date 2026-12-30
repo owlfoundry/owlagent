@@ -113,6 +113,7 @@ fn reasoning_modes_and_service_tiers_are_route_specific() {
     for (family, host, support) in [
         ("codex", "chatgpt.com", Support::Yes),
         ("responses", "api.openai.com", Support::Unknown),
+        ("responses", "api.openai.com:8443", Support::Yes),
         ("responses", "proxy.example", Support::Yes),
     ] {
         assert_eq!(
@@ -129,6 +130,19 @@ fn reasoning_modes_and_service_tiers_are_route_specific() {
             "unsupported_reasoning_mode"
         );
     }
+    assert_eq!(
+        request(
+            "openai",
+            "responses",
+            "api.openai.com:8443",
+            "gpt-6.2-sol",
+            Some("ultrafast"),
+            None,
+            Support::Yes
+        )
+        .unwrap_err(),
+        "unsupported_service_tier"
+    );
     assert_eq!(
         request(
             "openai",

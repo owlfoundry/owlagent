@@ -392,10 +392,12 @@ impl Subscription {
                     .send()
                     .await
                     .map_err(|_| ConnectionError::Transport)?;
-                if response.status() == reqwest::StatusCode::UNAUTHORIZED && rejected.is_none() {
+                if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                     self.owner.note_access_rejection(grant.generation);
-                    rejected = Some(grant.generation);
-                    continue;
+                    if rejected.is_none() {
+                        rejected = Some(grant.generation);
+                        continue;
+                    }
                 }
                 if !response.status().is_success() {
                     return Err(ConnectionError::Rejected);

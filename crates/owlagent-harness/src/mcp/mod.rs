@@ -683,7 +683,12 @@ impl Server {
         let mut request = self.client.message(method, params, self.caps(tasks));
         request.allow_redirects = matches!(
             method,
-            "tools/list" | "skills/list" | "skills/get" | "resources/read"
+            "tools/list"
+                | "skills/list"
+                | "skills/get"
+                | "resources/list"
+                | "resources/templates/list"
+                | "resources/read"
         );
         self.client.rpc(request, deadline, cancel).await
     }

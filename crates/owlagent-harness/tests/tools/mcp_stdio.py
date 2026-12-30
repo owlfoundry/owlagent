@@ -65,7 +65,7 @@ with Path("wire.ndjson").open("w", encoding="utf-8", buffering=1) as wire:
         elif method == "server/discover" and MODE == "invalid":
             result = {"capabilities": {}}
         elif method == "server/discover":
-            if MODE == "apps":
+            if MODE in ("apps", "apps_invalid_media"):
                 caps = request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
                 assert caps["extensions"]["io.modelcontextprotocol/ui"] == {
                     "mimeTypes": ["text/html;profile=mcp-app"]
@@ -81,9 +81,9 @@ with Path("wire.ndjson").open("w", encoding="utf-8", buffering=1) as wire:
             }
         elif method == "tools/list":
             tools = [{"name": "native_tool", "description": "Fixture screenshot", "inputSchema": SCHEMA}]
-            if MODE in ("legacy", "layer", "screenshot", "apps"):
+            if MODE in ("legacy", "layer", "screenshot", "apps", "apps_invalid_media"):
                 tools[0]["_meta"] = {"ui": {"visibility": ["app", "model"]}}
-                if MODE == "apps":
+                if MODE in ("apps", "apps_invalid_media"):
                     tools[0]["_meta"]["ui"]["resourceUri"] = "ui://fixture/view.html"
                 for key, visibility in [("hidden", ["app"]), ("invalid", ["model", 1]), ("empty", [])]:
                     tools.append({"name": key, "inputSchema": SCHEMA, "_meta": {"ui": {"visibility": visibility}}})
@@ -98,6 +98,11 @@ with Path("wire.ndjson").open("w", encoding="utf-8", buffering=1) as wire:
             result = {**CACHE, "resourceTemplates": [{"uriTemplate": "ui://fixture/{name}", "name": "Fixture"}]}
         elif method == "resources/read" and MODE == "apps":
             result = {**CACHE, "contents": [{"uri": request["params"]["uri"], "text": "<p>Fixture</p>"}]}
+        elif method == "tools/call" and MODE == "apps_invalid_media":
+            assert request["params"]["name"] == "native_tool"
+            result = {**CACHE, "content": [
+                {"type": "image", "mimeType": "image/png", "data": "invalid-base64!", "annotations": {"audience": ["assistant"]}},
+            ]}
         elif method == "tools/call" and MODE == "apps":
             assert request["params"]["name"] in ("native_tool", "hidden")
             result = {**CACHE, "content": [

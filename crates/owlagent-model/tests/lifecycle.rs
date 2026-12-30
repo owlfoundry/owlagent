@@ -511,6 +511,50 @@ async fn suspension_rebinds_open_assembler_and_usage_to_same_generation() {
 }
 
 #[tokio::test]
+async fn resumes_a_v1_suspension_saved_before_reasoning_mode_control() {
+    // Saved by suspension_rebinds_open_assembler_and_usage_to_same_generation at 5796126.
+    let checkpoint: Box<ProviderSuspension> =
+        serde_json::from_str(include_str!("fixtures/provider-suspension-v1.json")).unwrap();
+    let model = ScriptedModel::from_steps([vec![
+        Step::Emit(ProviderEvent::PartEnd { id: 0, value: None }),
+        Step::Emit(ProviderEvent::PartEnd { id: 1, value: None }),
+        finished(),
+    ]]);
+    let admission = Admission::default();
+    let mut changed_profile = model.profile().clone();
+    changed_profile.capabilities.reasoning_mode_control = Support::Yes;
+    let changed = ScriptedModel::from_steps([]).with_profile(changed_profile);
+    let mut req = continuation_request(changed.profile(), &history(), options());
+    req.path = GenerationPath::ProviderContinuation(rebind(&req, checkpoint.clone(), &admission));
+    let rejected = changed
+        .stream(req, &admission, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.failure.code, "usage_resume_required");
+    assert!(changed.received().is_empty());
+
+    let mut req = continuation_request(model.profile(), &history(), options());
+    let call_id = checkpoint.call_id().clone();
+    req.path = GenerationPath::ProviderContinuation(rebind(&req, checkpoint, &admission));
+    let resumed = model
+        .stream(req, &admission, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Completed(candidate) = resumed.disposition else {
+        panic!("expected resumed completion");
+    };
+    assert_eq!(resumed.metadata.call_id, call_id);
+    assert_eq!(admission.calls(), 0);
+    assert_eq!(candidate.usage.counts.output_tokens, Some(80));
+    assert_eq!(
+        candidate.parts[0],
+        ResponsePart::Content(Content::Text("partial".into()))
+    );
+}
+
+#[tokio::test]
 async fn continuation_preserves_original_conversation_and_passes_verified_predecessor() {
     let mut profile = fixture_profile();
     profile.capabilities.conversation = Support::Yes;

@@ -2443,6 +2443,22 @@ async fn detached_text_replay_is_opt_in_and_separately_admitted() {
 }
 
 #[tokio::test]
+async fn settled_text_prefix_rejects_a_provider_session() {
+    let mut profile = owlagent_model::testing::fixture_profile();
+    profile.route.origin.session = Some("provider-session".into());
+    let source = TestHost::new(Arc::new(
+        ScriptedModel::from_steps([turn("settled")]).with_profile(profile),
+    ));
+    let settled = agent()
+        .run(input("source request"))
+        .host(source.bindings().0.with_settled_text_prefix())
+        .await
+        .unwrap();
+    assert_eq!(settled.outcome.disposition(), &RunDisposition::Completed);
+    assert!(settled.settled_text_prefix.is_none());
+}
+
+#[tokio::test]
 async fn double_overflow_rebuilds_the_active_task_under_budget_and_retains_wrapped_evidence() {
     use owlagent_harness::run::ContextRecoveryOptions;
 

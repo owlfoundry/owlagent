@@ -913,14 +913,26 @@ impl HistoryLower {
                 .map_or_else(|| json!("retry requested"), |value| json!(value))
                 .to_string()
         };
-        let text = if content.is_empty() {
-            fallback()
-        } else {
-            content
+        let (text, text_output) = if content.is_empty() {
+            (fallback(), true)
+        } else if let Some(owlagent_core::CallDisposition::Denied { reason: code }) = disposition {
+            let untrusted_content = content
                 .iter()
                 .map(text_content)
                 .collect::<Option<Vec<_>>>()
-                .map_or_default(|pieces| pieces.join("\n"))
+                .ok_or_else(unsupported)?;
+            (
+                json!({"status":"denied","code":code,"untrusted_content":untrusted_content})
+                    .to_string(),
+                true,
+            )
+        } else {
+            let text = content
+                .iter()
+                .map(text_content)
+                .collect::<Option<Vec<_>>>()
+                .map_or_default(|pieces| pieces.join("\n"));
+            (text, false)
         };
         let body = match self.dialect {
             Dialect::Chat => {
@@ -930,7 +942,7 @@ impl HistoryLower {
                 json!({"role":"tool","tool_call_id":id,"content":text})
             }
             Dialect::Responses => {
-                let output = if content.is_empty() {
+                let output = if text_output {
                     json!(text)
                 } else {
                     json!(

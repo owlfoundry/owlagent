@@ -56,6 +56,7 @@ impl SettledTextPrefix {
         selector: ModelSelector,
     ) -> Option<Self> {
         if prepared.requires_predecessor()
+            || prepared.profile().route.origin.session.is_some()
             || prepared
                 .instructions()
                 .iter()

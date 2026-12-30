@@ -127,15 +127,24 @@ async fn service_tier_fails_closed_before_dispatch_for_invalid_codex_and_other_r
     let model = session
         .responses("demo", TransportLimits::default())
         .unwrap();
-    let mut opts = options();
-    opts.settings.service_tier = Some("priority;injected".into());
-    let request = request_with(model.profile(), 0, &history(), opts);
-    let admission = Admission::default();
-    let error = model
-        .stream(request, &admission, CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert_eq!(error.failure.code, "invalid_service_tier");
+    for (unified, native) in [
+        ("priority;injected", None),
+        ("ultrafast", None),
+        ("priority", Some("ultrafast")),
+        ("priority", Some("unknown-tier")),
+    ] {
+        let mut opts = options();
+        opts.settings.service_tier = Some(unified.into());
+        opts.settings.openai_service_tier = native.map(str::to_owned);
+        let error = owlagent_model::prepare(&history(), model.profile(), opts).unwrap_err();
+        assert_eq!(error.code, "invalid_service_tier");
+    }
+    for effort in ["off", "arbitrary-effort"] {
+        let mut opts = options();
+        opts.settings.reasoning = Some(effort.into());
+        let error = owlagent_model::prepare(&history(), model.profile(), opts).unwrap_err();
+        assert_eq!(error.code, "invalid_reasoning_effort");
+    }
 
     let model = responses(
         &wire,
@@ -146,7 +155,7 @@ async fn service_tier_fails_closed_before_dispatch_for_invalid_codex_and_other_r
     opts.settings.service_tier = Some("priority".into());
     let error = owlagent_model::prepare(&history(), model.profile(), opts).unwrap_err();
     assert_eq!(error.code, "unsupported_service_tier");
-    assert!(http(&wire).is_empty());
+    assert_eq!(wire.accepts(), 0);
 }
 
 #[tokio::test]
@@ -169,10 +178,11 @@ async fn codex_replays_one_401_and_keeps_turn_state_out_of_other_runs() {
         .unwrap();
     for n in 0..4 {
         let mut opts = options();
-        opts.settings.service_tier = Some("priority".into());
+        opts.settings.service_tier = Some(if n == 0 { "ultrafast" } else { "priority" }.into());
         if n == 0 {
             opts.settings.openai_service_tier = Some("auto".into());
         }
+        opts.settings.reasoning = Some("xhigh".into());
         opts.settings.max_output_tokens = Some(123);
         opts.settings.temperature = Some(1.into());
         opts.request_headers
@@ -229,6 +239,7 @@ async fn codex_replays_one_401_and_keeps_turn_state_out_of_other_runs() {
         } else {
             assert!(!headers.contains_key("x-codex-turn-state"));
         }
+        assert_eq!(req.json()["reasoning"], json!({"effort": "xhigh"}));
         assert_eq!(req.json()["store"], false);
         assert_eq!(req.json()["stream"], true);
         for field in ["temperature", "top_p", "max_tokens", "max_output_tokens"] {
@@ -1098,12 +1109,16 @@ async fn subscription_account_fallback_requires_pre_content_refusal() {
 }
 
 fn copilot_set(rotating: bool) -> CredentialSet {
+    copilot_set_at(1, ACCESS_OLD, rotating)
+}
+
+fn copilot_set_at(generation: u64, token: &str, rotating: bool) -> CredentialSet {
     copilot::CopilotCredentials {
         login: "alice".into(),
         issuer: "https://github.com".into(),
         client_id: "public".into(),
         source: "github".into(),
-        access_token: ACCESS_OLD.into(),
+        access_token: token.into(),
         refresh_token: rotating.then(|| REFRESH_OLD.into()),
         access_expires_at: Some(if rotating {
             SystemTime::UNIX_EPOCH
@@ -1112,7 +1127,7 @@ fn copilot_set(rotating: bool) -> CredentialSet {
         }),
         refresh_expires_at: None,
     }
-    .into_set(1)
+    .into_set(generation)
     .unwrap()
 }
 
@@ -1221,6 +1236,53 @@ async fn quota_queries_keep_fixed_targets_and_access_only_never_refreshes() {
         [format!("token {ACCESS_OLD}")]
     );
     assert!(traffic[1].headers.contains_key("x-github-api-version"));
+}
+
+#[tokio::test]
+async fn quota_does_not_resend_the_rejected_retry_grant() {
+    struct AdvancingSource(AtomicUsize);
+
+    impl AccessGrantSource for AdvancingSource {
+        fn load<'a>(
+            &'a self,
+            _: &'a CredentialScope,
+        ) -> ModelFuture<'a, Result<CredentialSet, StoreError>> {
+            Box::pin(async {
+                let load = self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(if load == 0 {
+                    copilot_set(false)
+                } else {
+                    copilot_set_at(2, ACCESS_NEW, false)
+                })
+            })
+        }
+    }
+
+    let wire = Wire::new([denial(json!({})), denial(json!({}))]).await;
+    let source = Arc::new(AdvancingSource(AtomicUsize::new(0)));
+    let session = copilot::connect_access_only(
+        client(&wire),
+        copilot_set(false).scope().clone(),
+        source.clone(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            copilot::query_usage(&session).await.unwrap_err(),
+            owlagent_model::ConnectionError::Rejected
+        );
+    }
+    assert_eq!(source.0.load(Ordering::SeqCst), 3);
+    assert_eq!(wire.accepts(), 2);
+    let requests = http(&wire);
+    assert_eq!(
+        requests[0].headers["authorization"],
+        [format!("token {ACCESS_OLD}")]
+    );
+    assert_eq!(
+        requests[1].headers["authorization"],
+        [format!("token {ACCESS_NEW}")]
+    );
 }
 
 #[tokio::test]

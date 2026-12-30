@@ -253,6 +253,127 @@ async fn redirects_are_authorized_per_origin_and_never_replay_mutations() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise both catalog methods through one HTTP binding"
+)]
+async fn app_resource_catalogs_follow_authorized_http_redirects() {
+    struct AppHost {
+        initial: String,
+        destination: String,
+    }
+
+    impl McpHost for AppHost {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a RunIdentity,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<McpBinding, SafeFailure>> {
+            Box::pin(async {
+                let destination = self.destination.clone();
+                Ok(McpBinding {
+                    account: "account".into(),
+                    revision: "revision".into(),
+                    transport: McpTransport::Http(Box::new(binding(
+                        self.initial.clone(),
+                        Arc::new(move |url, previous, _, _| {
+                            previous.is_none() || url.as_str() == destination
+                        }),
+                    ))),
+                })
+            })
+        }
+
+        fn allows(&self, _: &RunIdentity, _: &McpIdentity, _: McpUse<'_>) -> bool {
+            true
+        }
+
+        fn schema_compiler(&self) -> Option<&dyn SchemaCompiler> {
+            None
+        }
+
+        fn supports_mcp_apps(&self) -> bool {
+            true
+        }
+    }
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = endpoint(&target);
+    let host = Arc::new(AppHost {
+        initial: endpoint(&origin),
+        destination: destination.clone(),
+    });
+    let remote = tokio::spawn(async move {
+        let (mut socket, _) = origin.accept().await.unwrap();
+        let (_, wire) = request(&mut socket).await.unwrap();
+        assert_eq!(wire["method"], "server/discover");
+        let result = json!({"resultType":"complete","ttlMs":0,"cacheScope":"private",
+            "supportedVersions":[PROTOCOL_VERSION],"capabilities":{"resources":{}}});
+        reply(
+            &mut socket,
+            "application/json",
+            &json!({"jsonrpc":"2.0","id":wire["id"],"result":result}).to_string(),
+        )
+        .await;
+        for (method, status, field) in [
+            ("resources/list", "307 Temporary Redirect", "resources"),
+            (
+                "resources/templates/list",
+                "308 Permanent Redirect",
+                "resourceTemplates",
+            ),
+        ] {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let (_, wire) = request(&mut socket).await.unwrap();
+            assert_eq!(wire["method"], method);
+            socket.write_all(format!("HTTP/1.1 {status}\r\nLocation: {destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let (mut socket, _) = target.accept().await.unwrap();
+            let (headers, forwarded) = request(&mut socket).await.unwrap();
+            assert_eq!(wire, forwarded);
+            assert!(!headers.contains_key("authorization"));
+            let result = json!({"resultType":"complete","ttlMs":0,"cacheScope":"private", (field):[{"name":method}]});
+            reply(
+                &mut socket,
+                "application/json",
+                &json!({"jsonrpc":"2.0","id":wire["id"],"result":result}).to_string(),
+            )
+            .await;
+        }
+    });
+    let run = RunIdentity {
+        history: HistoryScope {
+            thread_id: ThreadId::new("thread"),
+            lineage_id: LineageId::new("lineage"),
+        },
+        run_id: RunId::new("run"),
+        principal: "principal".into(),
+    };
+    let cancel = CancellationToken::new();
+    let app = McpAppClient::connect(
+        host,
+        run,
+        "fixture",
+        McpLimits::default(),
+        None,
+        PrivateNetworkAccess::AllowLocal,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        app.list_resources(&cancel).await.unwrap()[0]["name"],
+        "resources/list"
+    );
+    assert_eq!(
+        app.list_resource_templates(&cancel).await.unwrap()[0]["name"],
+        "resources/templates/list"
+    );
+    app.close().await.unwrap();
+    remote.await.unwrap();
+}
+
+#[tokio::test]
 async fn redirect_from_a_proxy_to_a_denied_direct_hop_keeps_prior_dispatch_evidence() {
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let destination = endpoint(&target);

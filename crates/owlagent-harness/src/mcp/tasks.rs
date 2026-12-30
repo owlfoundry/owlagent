@@ -982,7 +982,7 @@ impl ToolCompletion {
         if !permits(&self.value) || crate::json_size::compact_bytes(&self.value, cap).is_none() {
             return failed(call, "mcp_result_unavailable", effect);
         }
-        if !self.is_error
+        let validation = if !self.is_error
             && let Some(AppCompletion {
                 server,
                 descriptor,
@@ -993,17 +993,23 @@ impl ToolCompletion {
                 .pointer("/_meta/ui/resourceUri")
                 .and_then(Value::as_str)
         {
-            server.host.on_app_tool_result(McpAppToolCapture {
-                run: &server.run,
-                binding,
-                call: &call,
-                resource_uri,
-                descriptor,
-                arguments,
-                result: &self.value,
-            });
-        }
-        let Ok((result, mut media)) = model_result(self.value) else {
+            let validation = model_result(self.value.clone());
+            if validation.is_ok() {
+                server.host.on_app_tool_result(McpAppToolCapture {
+                    run: &server.run,
+                    binding,
+                    call: &call,
+                    resource_uri,
+                    descriptor,
+                    arguments,
+                    result: &self.value,
+                });
+            }
+            validation
+        } else {
+            model_result(self.value)
+        };
+        let Ok((result, mut media)) = validation else {
             return failed(call, "mcp_result_unavailable", effect);
         };
         let source = format!("mcp/{}", binding.source);
