@@ -357,7 +357,7 @@ impl Client {
                 "mode": "append", "content": [{"type": "text", "text": text}]
             });
         }
-        let (session_id, result) = if let Some(association) = setup.existing {
+        let (session_id, result, forked) = if let Some(association) = setup.existing {
             let method = if session["resume"].is_object() {
                 "session/resume"
             } else if caps["loadSession"] == true {
@@ -367,12 +367,15 @@ impl Client {
             };
             params["sessionId"] = json!(association.session_id);
             let result = self.request(method, params).await?;
-            (association.session_id, result)
+            (association.session_id, result, false)
         } else {
             self.create_session(params, setup.fork.as_ref(), &session["fork"])
                 .await?
         };
         self.settings.setup(&result)?;
+        if forked {
+            self.fork_outcome = ForkOutcome::Forked;
+        }
         Ok(Association {
             key: setup.key,
             session_id,
@@ -384,7 +387,7 @@ impl Client {
         mut params: Value,
         fork: Option<&SessionFork>,
         advertised_fork: &Value,
-    ) -> Result<(String, Value), AcpError> {
+    ) -> Result<(String, Value, bool), AcpError> {
         let method = match fork {
             Some(fork) if advertised_fork.is_object() => {
                 params["sessionId"] = json!(fork.source_session_id);
@@ -406,10 +409,7 @@ impl Client {
             .filter(|id| valid_id(id) && source != Some(*id))
             .ok_or(AcpError::Protocol)?
             .to_owned();
-        if forking {
-            self.fork_outcome = ForkOutcome::Forked;
-        }
-        Ok((id, result))
+        Ok((id, result, forking))
     }
 
     /// Close an idle session only when the method was negotiated.

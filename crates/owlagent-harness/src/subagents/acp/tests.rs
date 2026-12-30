@@ -395,7 +395,7 @@ async fn fork_fallback_rejects_a_malformed_offer_or_a_nonfresh_session() {
 }
 
 #[tokio::test]
-async fn fork_rejects_invalid_ids_and_reports_refusal_without_creating_a_session() {
+async fn fork_rejects_invalid_responses_and_reports_refusal_without_creating_a_session() {
     for (result, expected, outcome) in [
         (
             Ok(json!({"sessionId":"source"})),
@@ -404,6 +404,11 @@ async fn fork_rejects_invalid_ids_and_reports_refusal_without_creating_a_session
         ),
         (
             Ok(json!({"sessionId":""})),
+            AcpError::Protocol,
+            ForkOutcome::NotAttempted,
+        ),
+        (
+            Ok(json!({"sessionId":"copy", "configOptions":{}})),
             AcpError::Protocol,
             ForkOutcome::NotAttempted,
         ),
@@ -421,6 +426,7 @@ async fn fork_rejects_invalid_ids_and_reports_refusal_without_creating_a_session
             vec![("session/fork", params, result)],
         );
         assert_eq!(client.open(setup).await, Err(expected));
+        assert_eq!(client.association, None);
         assert_eq!(client.fork_outcome(), outcome);
         client.close().await.unwrap();
         peer.await.unwrap();
