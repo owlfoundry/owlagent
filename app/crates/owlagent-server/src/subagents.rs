@@ -447,7 +447,13 @@ impl Operator {
                     default_model_id: (runtime == AgentRuntime::Native)
                         .then(|| child_model(agent, &self.parent_model).to_owned()),
                     environment_profile_id: base.config.environment_profile_id,
-                    model_controls: base.config.model_controls,
+                    // Native children can filter inheritance using their own model profile.
+                    // ACP peers configure the controls they advertise for the child agent.
+                    model_controls: if runtime == AgentRuntime::Native {
+                        base.config.model_controls
+                    } else {
+                        owlagent_protocol::ModelControls::default()
+                    },
                     workspace_roots: self
                         .workspace_roots
                         .clone()
@@ -755,13 +761,13 @@ fn child_model<'a>(agent: &'a crate::config::AgentConfig, parent: &'a str) -> &'
 pub fn roster(
     app: &Shared,
     snapshot: &Config,
-    owner: &str,
+    parent: &ThreadConfig,
     parent_model: &str,
     scope: &ThreadId,
     mount: Option<MountId>,
 ) -> Result<(Operator, Inline)> {
     let root = &snapshot.resolved.root;
-    let config = &root.agents[owner];
+    let config = &root.agents[&parent.agent_id];
     let mut edges = BTreeMap::new();
     let mut models = BTreeMap::new();
     let readers = BTreeSet::from([Action::List, Action::Read, Action::Search, Action::Stat]);
@@ -781,7 +787,23 @@ pub fn roster(
             && let Some(model) = candidates.into_iter().next()
             && let ModelAdapter::Unary(adapter) = model.adapter()
         {
-            builder = builder.model_settings(runs::model_settings(root, model_id, &model));
+            let child = ThreadConfig {
+                agent_id: name.into(),
+                model_controls: parent.model_controls.clone(),
+                ..ThreadConfig::default()
+            };
+            let profile = model.adapter().profile();
+            let controls =
+                crate::model_controls::resolve_child(root, &child, Some(model_id), None, profile)?;
+            let mut settings = owlagent::harness::run::ModelSettingsPatch {
+                max_output_tokens: root
+                    .models
+                    .get(model_id)
+                    .and_then(|preset| preset.max_output_tokens),
+                ..Default::default()
+            };
+            crate::model_controls::lower(profile, &controls, &mut settings)?;
+            builder = builder.model_settings(settings);
             if borrowed.is_some() {
                 builder = builder
                     .capability(owlagent::EnvironmentCapability::default())

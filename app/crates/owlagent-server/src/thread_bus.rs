@@ -445,7 +445,7 @@ impl ThreadBus {
         let inbox = app.db.read(move |db| {
             Ok(db.prepare("SELECT to_thread_id FROM thread_mailbox WHERE delivered_at IS NULL
                 UNION SELECT t.thread_id FROM threads t WHERE (SELECT json_extract(r.goal_json,'$.status')
-                FROM runs r WHERE r.thread_id=t.thread_id AND r.history_revision=t.history_revision ORDER BY r.rowid DESC LIMIT 1) IN ('running','waiting')")?
+                FROM runs r WHERE r.thread_id=t.thread_id AND r.history_revision=t.history_revision AND r.purpose!='manual_compact' ORDER BY r.rowid DESC LIMIT 1) IN ('running','waiting')")?
                 .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
         }).await?;
         for id in inbox {

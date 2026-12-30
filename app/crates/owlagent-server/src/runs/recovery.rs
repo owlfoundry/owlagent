@@ -74,6 +74,14 @@ pub async fn recover(app: &Shared) -> Result<()> {
         tx.execute("DELETE FROM pending_interactions", [])?;
         tx.execute("UPDATE envd_sessions SET status='detached' WHERE status='active'", [])?;
         let failed_at = now()?;
+        let compacted = tx.prepare(&format!("UPDATE runs SET status='completed', ended_at=?,
+            pending_approvals_json=NULL, safe_failure_json=NULL WHERE ended_at IS NULL AND {}
+            RETURNING thread_id", super::context::COMMITTED_COMPACT))?
+            .query_map([&failed_at], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in compacted {
+            crate::drafts::clear_prediction(tx, format!("thread:{id}"))?;
+        }
         tx.execute(
             "UPDATE runs SET status='failed', ended_at=?, pending_approvals_json=NULL,
              safe_failure_json=json_object('code','daemon_restarted'),
@@ -185,7 +193,7 @@ fn recover_waiting(tx: &rusqlite::Transaction<'_>, cas: &Cas, soft_limit: i64) -
             let public = d
                 .targets
                 .iter()
-                .map(|t| json!({"request_id": t.request.request_id, "target": t.request.target}))
+                .map(|t| json!({"request_id": t.request.request_id, "target": t.request.target, "override_allowed": false}))
                 .collect::<Vec<_>>();
             tx.execute(
                 "UPDATE runs SET ended_at=NULL, status='waiting_approval', approval_revision=1,

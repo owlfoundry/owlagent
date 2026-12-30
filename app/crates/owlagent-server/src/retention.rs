@@ -40,7 +40,7 @@ const PROTECTED: &str = "SELECT EXISTS(
     SELECT 1 FROM threads WHERE thread_id=?1 AND (starred OR pinned_at IS NOT NULL)
     UNION ALL SELECT 1 FROM runs r WHERE r.run_id=(SELECT head.run_id FROM runs head
       JOIN threads t USING(thread_id) WHERE head.thread_id=?1 AND head.history_revision=t.history_revision
-      ORDER BY head.writer_epoch DESC LIMIT 1) AND json_extract(r.goal_json,'$.status') IN ('running','waiting')
+      AND head.purpose!='manual_compact' ORDER BY head.writer_epoch DESC LIMIT 1) AND json_extract(r.goal_json,'$.status') IN ('running','waiting')
     UNION ALL SELECT 1 FROM thread_mailbox WHERE to_thread_id=?1 AND delivered_at IS NULL
     UNION ALL SELECT 1 FROM composer_drafts WHERE thread_id=?1
       AND unsent_since IS NOT NULL
@@ -59,7 +59,7 @@ fn active(db: &Connection, id: &str) -> Result<bool> {
         .query_row([id], |row| row.get(0))?)
 }
 
-fn busy(db: &Connection, id: &str) -> Result<bool> {
+pub(crate) fn busy(db: &Connection, id: &str) -> Result<bool> {
     Ok(db.prepare_cached(BUSY)?.query_row([id], |r| r.get(0))?)
 }
 
@@ -254,6 +254,7 @@ async fn remove_owned(
                 }
                 for member in members {
                     state.auxiliary.cancel_before(member, u64::MAX);
+                    state.auxiliary.cancel_title(member);
                     state.hub.focus(
                         member,
                         serde_json::json!({"op":"focus.reset","reason":"thread_deleted"}),
@@ -277,6 +278,7 @@ async fn remove_owned(
 async fn stop_family(app: &Shared, ids: &[String]) -> Result<()> {
     for id in ids {
         app.auxiliary.cancel_before(id, u64::MAX);
+        app.auxiliary.cancel_title(id);
         app.side.cleanup(app, id).await;
         crate::executions::stop_for_delete(app, id).await?;
     }
@@ -459,18 +461,16 @@ async fn apply_family(app: &Shared, root: String, policy: Policy) -> Result<()> 
     if outside_busy(app, &ids).await {
         return Ok(());
     }
-    let key = ids.clone();
-    let change = app
-        .db
-        .write(move |tx| {
-            if family(tx, &root)? != key {
+    let state = app.clone();
+    app.db
+        .publish(move |tx| {
+            if family(tx, &root)? != ids {
                 return Ok(None);
             }
-            let change = transition(tx, &key, &policy)?;
-            match change {
-                Some(Transition::Delete) => delete_rows(tx, &key)?,
+            match transition(tx, &ids, &policy)? {
+                Some(Transition::Delete) => delete_rows(tx, &ids)?,
                 Some(Transition::Archive) => {
-                    for id in &key {
+                    for id in &ids {
                         tx.execute(
                             "UPDATE threads SET archived=1,archived_at=?2,updated_at=?2,
                     metadata_version=metadata_version+1,prediction_generation=prediction_generation+1 WHERE thread_id=?1 AND archived=0",
@@ -478,17 +478,19 @@ async fn apply_family(app: &Shared, root: String, policy: Policy) -> Result<()> 
                         )?;
                     }
                 }
-                None => (),
+                None => return Ok(None),
             }
-            Ok(change)
+            Ok(Some((ids, crate::inbox::summary(tx)?)))
+        }, move |change| {
+            if let Some((ids, counts)) = change {
+                for id in ids {
+                    state.auxiliary.cancel_before(id, u64::MAX);
+                    state.auxiliary.cancel_title(id);
+                    state.hub.invalidate_with("thread", id, Some(serde_json::json!(counts)));
+                }
+            }
         })
         .await?;
-    if change.is_some() {
-        for id in ids {
-            app.auxiliary.cancel_before(&id, u64::MAX);
-            app.hub.invalidate("thread", &id);
-        }
-    }
     Ok(())
 }
 

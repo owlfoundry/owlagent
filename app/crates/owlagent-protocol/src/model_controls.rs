@@ -1,12 +1,26 @@
 //! Sparse model-control layers and their resolved public projection.
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
-use utoipa::ToSchema;
+use utoipa::{
+    ToSchema,
+    openapi::{
+        RefOr, Schema,
+        schema::{ObjectBuilder, SchemaType, Type},
+    },
+};
 
 macro_rules! control_values {
-    ($name:ident { $($variant:ident = $wire:literal),+ $(,)? }) => {
+    ($name:ident, $axis_schema:ident { $($variant:ident = $wire:literal),+ $(,)? }) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
-        pub enum $name { $(#[serde(rename = $wire)] $variant),+ }
+        #[serde(rename_all = "lowercase")]
+        pub enum $name { $($variant),+ }
+
+        fn $axis_schema() -> RefOr<Schema> {
+            ObjectBuilder::new()
+                .schema_type([Type::String, Type::Null].into_iter().collect::<SchemaType>())
+                .enum_values(Some([$(serde_json::json!($wire)),+, serde_json::json!("default"), serde_json::Value::Null]))
+                .into()
+        }
         impl $name {
             #[must_use]
             pub const fn as_str(self) -> &'static str {
@@ -16,9 +30,9 @@ macro_rules! control_values {
     };
 }
 
-control_values!(Thinking { Off = "off", Minimal = "minimal", Low = "low", Medium = "medium", High = "high", Xhigh = "xhigh" });
-control_values!(Fast { On = "on", Off = "off", Ultrafast = "ultrafast" });
-control_values!(ReasoningMode { Standard = "standard", Pro = "pro" });
+control_values!(Thinking, thinking_schema { Off = "off", Minimal = "minimal", Low = "low", Medium = "medium", High = "high", Xhigh = "xhigh" });
+control_values!(Fast, fast_schema { On = "on", Off = "off", Ultrafast = "ultrafast" });
+control_values!(ReasoningMode, reasoning_mode_schema { Standard = "standard", Pro = "pro" });
 
 /// An omitted axis is unchanged in a patch. Null or "default" removes the axis
 /// from that layer, allowing the next lower layer to supply it.
@@ -26,12 +40,16 @@ control_values!(ReasoningMode { Standard = "standard", Pro = "pro" });
 #[serde(default, deny_unknown_fields)]
 pub struct ModelControls {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
+    #[schema(schema_with = thinking_schema)]
     pub thinking: Option<Option<Thinking>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
+    #[schema(schema_with = fast_schema)]
     pub fast: Option<Option<Fast>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
+    #[schema(schema_with = reasoning_mode_schema)]
     pub reasoning_mode: Option<Option<ReasoningMode>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
+    #[schema(example = "default")]
     pub service_tier: Option<Option<String>>,
 }
 

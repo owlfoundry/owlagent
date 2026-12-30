@@ -306,7 +306,19 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
         .context("load Run inputs")??;
     }
     if let Some(patch) = &offer.patch {
-        p.thread.config = threads::preview_config(&p.snapshot.resolved.root, &p.thread, patch)?;
+        let next = threads::preview_config(&p.snapshot.resolved.root, &p.thread, patch)?;
+        if next.agent_runtime == AgentRuntime::Native
+            && let Some(update) = &patch.model_controls
+        {
+            crate::model_controls::validate_native_patch(
+                app,
+                &p.snapshot,
+                &p.thread,
+                &next,
+                update,
+            )?;
+        }
+        p.thread.config = next;
     }
     if let Some(roots) = &offer.workspace_roots {
         require(
@@ -648,23 +660,17 @@ async fn admit_acp(
             offer.model_controls.as_ref(),
         )?,
     };
-    let (sticky, run_options) = if sticky.is_empty() && effective.is_empty() {
-        (
-            std::collections::BTreeMap::new(),
-            std::collections::BTreeMap::new(),
-        )
-    } else {
+    if !sticky.is_empty() || !effective.is_empty() {
         let key = id.clone();
-        let specs = app
+        if let Some(specs) = app
             .db
-            .read(move |db| crate::model_controls::advertised(db, &key))
-            .await?;
-        (
-            crate::model_controls::peer_options(&specs, &sticky)?,
-            crate::model_controls::peer_options(&specs, &effective)?,
-        )
-    };
-    plan.sticky_controls(sticky);
+            .read(move |db| crate::model_controls::advertisement(db, &key))
+            .await?
+        {
+            crate::model_controls::peer_options(&specs, &sticky)?;
+            crate::model_controls::peer_options(&specs, &effective)?;
+        }
+    }
     let mut content = acp::content(offer.prompt.take().ok_or_else(|| fail(Code::BAD_REQUEST))?)?;
     let mut guidance = prepared.skills.guidance(
         offer
@@ -708,6 +714,7 @@ async fn admit_acp(
         "workspace_roots_override":prepared.workspace_roots,"system_prompt_append":prepared.system_prompt_append,
         "acp_ancestry":prepared.acp_ancestry,"model_controls":effective}),
     )?;
+    plan.model_controls(sticky, effective);
     let cas = app.db.cas.clone();
     let composition =
         tokio::task::spawn_blocking(move || cas.store(Kind::Composition, &raw)).await??;
@@ -733,7 +740,6 @@ async fn admit_acp(
         content,
         initial,
         controls,
-        run_options,
         steering: steering_offers,
         broker: broker.clone(),
         cancel: cancel.clone(),
@@ -1026,6 +1032,7 @@ async fn reserve(
                 drop((composition, rebind));
                 draft.publish(&hub);
                 if let Some((id, counts)) = edited {
+                    auxiliary.auxiliary.cancel_title(id);
                     hub.focus(id, json!({"op":"focus.reset","reason":"history_rewound"}));
                     hub.invalidate_with("thread", id, Some(json!(counts)));
                 }

@@ -631,8 +631,16 @@ pub(crate) fn head(db: &Connection, id: &str) -> Result<Option<HeadRow>> {
 #[derive(Deserialize)]
 struct Window {
     before: Option<u64>,
+    history_revision: Option<u64>,
     limit: Option<usize>,
     view: Option<String>,
+}
+
+fn check_generation(before: Option<u64>, expected: Option<u64>, current: u64) -> Result<()> {
+    require(
+        (before.is_none() && expected.is_none()) || expected == Some(current),
+        Code::CONFLICT,
+    )
 }
 
 #[derive(Serialize)]
@@ -687,10 +695,6 @@ pub(crate) enum GuestWindow {
     },
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the Guest snapshot acquires page leases and projects the same revision"
-)]
 pub(crate) async fn guest_window(
     app: &Shared,
     guest: crate::sharing::GuestSession,
@@ -724,10 +728,7 @@ pub(crate) async fn guest_window(
                     limit,
                     history_revision,
                 } => {
-                    require(
-                        history_revision.is_none_or(|revision| revision == thread.history_revision),
-                        Code::CONFLICT,
-                    )?;
+                    check_generation(before, history_revision, thread.history_revision)?;
                     (before, limit.clamp(1, 50))
                 }
                 GuestWindow::Live { seen_history } => (
@@ -817,6 +818,7 @@ async fn window(
         .db
         .read(move |db| {
             let mut snapshot = window_rows(db, &id, w.limit.unwrap_or(10).clamp(1, 50), w.before)?;
+            check_generation(w.before, w.history_revision, snapshot.history)?;
             if !conversation || w.before.is_some() {
                 snapshot.context = None;
             }

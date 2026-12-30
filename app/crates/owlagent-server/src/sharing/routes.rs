@@ -592,6 +592,7 @@ pub(crate) async fn guest_send(
 #[serde(deny_unknown_fields)]
 struct Replay {
     after: Option<u64>,
+    history_revision: Option<u64>,
 }
 
 async fn subscribe(
@@ -637,7 +638,13 @@ async fn stream(
             )
             .await??;
             let op = match seen_history {
-                None if replay.after.is_some() => "guest.replay",
+                None if replay.after.is_some() || replay.history_revision.is_some() => {
+                    if replay.history_revision == Some(display.history_revision) {
+                        "guest.replay"
+                    } else {
+                        "guest.reset"
+                    }
+                }
                 None => "guest.snapshot",
                 Some(revision) if revision != display.history_revision => "guest.reset",
                 Some(_) => "guest.display",

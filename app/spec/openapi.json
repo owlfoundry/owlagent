@@ -1338,6 +1338,7 @@
           {
             "name": "history_revision",
             "in": "query",
+            "description": "Required with before; use the revision returned with that cursor",
             "required": false,
             "schema": {
               "type": "integer",
@@ -3651,6 +3652,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "history_revision",
+            "in": "query",
+            "description": "Required with before; use the revision returned with that cursor",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
           }
         ],
         "responses": {
@@ -3665,6 +3677,9 @@
             }
           },
           "404": {
+            "description": ""
+          },
+          "409": {
             "description": ""
           }
         }
@@ -6528,14 +6543,6 @@
         },
         "additionalProperties": false
       },
-      "Fast": {
-        "type": "string",
-        "enum": [
-          "On",
-          "Off",
-          "Ultrafast"
-        ]
-      },
       "ForkThread": {
         "type": "object",
         "required": [
@@ -7893,44 +7900,53 @@
         "description": "An omitted axis is unchanged in a patch. Null or \"default\" removes the axis\nfrom that layer, allowing the next lower layer to supply it.",
         "properties": {
           "fast": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/Fast"
-              }
+            "type": [
+              "string",
+              "null"
             ],
-            "default": null
+            "enum": [
+              "on",
+              "off",
+              "ultrafast",
+              "default",
+              null
+            ]
           },
           "reasoning_mode": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/ReasoningMode"
-              }
+            "type": [
+              "string",
+              "null"
             ],
-            "default": null
+            "enum": [
+              "standard",
+              "pro",
+              "default",
+              null
+            ]
           },
           "service_tier": {
             "type": [
               "string",
               "null"
             ],
-            "default": null
+            "default": null,
+            "example": "default"
           },
           "thinking": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/Thinking"
-              }
+            "type": [
+              "string",
+              "null"
             ],
-            "default": null
+            "enum": [
+              "off",
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "default",
+              null
+            ]
           }
         },
         "additionalProperties": false
@@ -8120,13 +8136,6 @@
             ]
           }
         }
-      },
-      "ReasoningMode": {
-        "type": "string",
-        "enum": [
-          "Standard",
-          "Pro"
-        ]
       },
       "ResolveCwd": {
         "type": "object",
@@ -8907,17 +8916,6 @@
             "$ref": "#/components/schemas/InboxCounts"
           }
         }
-      },
-      "Thinking": {
-        "type": "string",
-        "enum": [
-          "Off",
-          "Minimal",
-          "Low",
-          "Medium",
-          "High",
-          "Xhigh"
-        ]
       },
       "Thread": {
         "type": "object",

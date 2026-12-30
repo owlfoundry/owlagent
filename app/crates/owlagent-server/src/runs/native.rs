@@ -482,6 +482,20 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
     let mcp_config: BTreeMap<_, _> = mcp.iter().map(mcp::Selected::revision).collect();
     let controls = match &p.model_controls {
         Some(controls) => controls.clone(),
+        None if p.thread.kind == owlagent_protocol::ThreadKind::AsyncChild => {
+            // Keep the profile lookup local: the SDK binding is not Send.
+            let models = select_models(app, p, model_id)?;
+            let binding = models
+                .first()
+                .ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
+            crate::model_controls::resolve_child(
+                root,
+                &conf,
+                Some(model_id),
+                offer.model_controls.as_ref(),
+                binding.adapter().profile(),
+            )?
+        }
         None => crate::model_controls::resolve(
             root,
             &conf,
@@ -892,7 +906,7 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
     let (mut subagents, inline) = subagents::roster(
         app,
         &snapshot,
-        &conf.agent_id,
+        &conf,
         model_id,
         &s.scope.thread_id,
         borrowed_mount,

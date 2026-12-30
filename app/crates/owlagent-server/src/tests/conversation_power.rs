@@ -247,7 +247,11 @@ async fn first_title_uses_its_own_job_and_does_not_change_touch_time() {
     let (mut barrier, wait) = StepBarrier::pair();
     let mut title = text("A focused title");
     title.insert(0, Step::Pause(wait));
-    let model = Arc::new(ScriptedModel::from_steps([text("Finished reply"), title]));
+    let model = Arc::new(ScriptedModel::from_steps([
+        text("Finished reply"),
+        title,
+        text("The answer in the fork"),
+    ]));
     let (server, client, app) = configured(
         dir.path(),
         json!({"defaults":{"model":"openai/gpt-5-fixture"}}),
@@ -268,6 +272,25 @@ async fn first_title_uses_its_own_job_and_does_not_change_touch_time() {
     assert_eq!(titled.title.as_deref(), Some("A focused title"));
     assert_eq!(before.touched_at, titled.touched_at);
     assert_eq!(client.runs().await.unwrap().len(), 1);
+    let fork = client.fork(&titled).await.unwrap();
+    let key = fork.thread_id.clone();
+    let inherited = app
+        .db
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT first_human_completed FROM threads WHERE thread_id=?",
+                [key],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(inherited);
+    chat(&server, &fork.thread_id, "Continue in the fork").await;
+    assert_eq!(
+        client.thread(&fork.thread_id).await.unwrap().title,
+        titled.title
+    );
     drop(app);
     server.stop().await;
 }
@@ -329,6 +352,10 @@ async fn family_delete_stops_worker_without_removing_the_project_root() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "live and reconnect pagination share the same rewound Thread"
+)]
 async fn rewind_resets_guest_cache_and_replaces_the_first_auto_title() {
     use super::{sharing::Guest, until};
     use reqwest::Method;
@@ -372,16 +399,56 @@ async fn rewind_resets_guest_cache_and_replaces_the_first_auto_title() {
     assert!(!reset.to_string().contains("Discarded"), "{reset}");
     let access = data(guest.request(&server, Method::GET, "access")).await;
     assert_eq!(access["title"], "Replacement question");
-    let stale = guest
-        .request(
-            &server,
-            Method::GET,
-            &format!("threads/{id}/display?before=1&history_revision={revision}"),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(stale.status(), 409);
+    for query in [
+        "before=1".to_owned(),
+        format!("before=1&history_revision={revision}"),
+    ] {
+        let page = format!("threads/{id}/display?{query}");
+        assert_eq!(server.get(&page).send().await.unwrap().status(), 409);
+        assert_eq!(
+            guest
+                .request(&server, Method::GET, &page)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+    }
+    for query in [
+        "after=1".to_owned(),
+        format!("after=1&history_revision={revision}"),
+    ] {
+        let mut reconnected = guest
+            .socket(&server, &format!("ws/threads/{id}?{query}"))
+            .await
+            .unwrap();
+        let reset = until(&mut reconnected, "guest.reset").await;
+        assert_eq!(reset["display"]["history_revision"], revision + 1);
+        assert!(!reset.to_string().contains("Discarded"));
+    }
+    let page = format!(
+        "threads/{id}/display?before=1&history_revision={}",
+        revision + 1
+    );
+    assert!(
+        server
+            .get(&page)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        guest
+            .request(&server, Method::GET, &page)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
     barrier.release();
     assert_eq!(
         ledger_status(&app, edit["run_id"].as_str().unwrap(), "chat_title").await,
@@ -537,5 +604,185 @@ async fn native_compaction_is_silent_and_only_success_replaces_the_head() {
     let received = model.received();
     assert!(format!("{:?}", received[3].0.instructions()).contains("Keep the older context"));
     drop((focus, app));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn unresolved_effects_and_admitted_or_lost_executions_fence_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::from_steps([text("The first answer")]));
+    let (server, client, app) =
+        configured(dir.path(), json!({"auto_chat_title":false}), model).await;
+    let id = root(&server, json!({})).await.thread_id;
+    let first = chat(&server, &id, "The first question").await;
+    let clean = client.branch_points(&id).await.unwrap();
+    assert!(clean.points[0].editable);
+    for unresolved in ["unknown_effect", "admitted", "lost"] {
+        let (thread, run) = (id.clone(), first["run_id"].as_str().unwrap().to_owned());
+        app.db.write(move |tx| {
+            tx.execute("DELETE FROM effects WHERE thread_id=?", [&thread])?;
+            tx.execute("DELETE FROM retained_executions WHERE thread_id=?", [&thread])?;
+            if unresolved == "unknown_effect" {
+                tx.execute("INSERT INTO effects VALUES(?,'fixture_operation',?,'fixture_intent',json_array('unknown_effect'))", rusqlite::params![thread, run])?;
+            } else {
+                tx.execute("INSERT INTO retained_executions(execution_id,thread_id,origin_run_id,kind,status,target_json,updated_at)
+                    VALUES('fixture_execution',?,?,'mcp_task',?,'{}',?)",
+                    rusqlite::params![thread, run, unresolved, crate::now()?])?;
+            }
+            Ok(())
+        }).await.unwrap();
+        let points = client.branch_points(&id).await.unwrap();
+        assert!(!points.points[0].editable, "{unresolved}");
+        let refused = server.post(&format!("threads/{id}/edit-message"),
+          &json!({"head":clean.head,"turn_key":clean.points[0].turn_key,"parts":["Try to replace the first turn"]})).send().await.unwrap();
+        assert_eq!(refused.status(), 409, "{unresolved}");
+        assert_eq!(
+            client.thread(&id).await.unwrap().history_revision,
+            clean.head.history_revision.unwrap()
+        );
+    }
+    drop(app);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn renaming_cancels_the_running_title_provider_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut barrier, wait) = StepBarrier::pair();
+    let mut title = text("Title that must never be applied");
+    title.insert(0, Step::Pause(wait));
+    let model = Arc::new(ScriptedModel::from_steps([text("Finished reply"), title]));
+    let (server, client, app) = configured(
+        dir.path(),
+        json!({"defaults":{"model":"openai/gpt-5-fixture"}}),
+        model,
+    )
+    .await;
+    let id = root(&server, json!({})).await.thread_id;
+    let run = chat(&server, &id, "Generate a title").await;
+    timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
+    let thread = client.thread(&id).await.unwrap();
+    client
+        .patch_metadata(
+            &id,
+            &owlagent_protocol::MetadataPatch {
+                expected_metadata_version: u64::try_from(thread.metadata_version).unwrap(),
+                title: Some("Owner title".into()),
+                archived: None,
+                starred: None,
+                pinned: None,
+            },
+        )
+        .await
+        .unwrap();
+    // Don't release the fake provider: cancellation must settle it before its normal deadline.
+    let status = timeout(
+        Duration::from_secs(8),
+        ledger_status(&app, run["run_id"].as_str().unwrap(), "chat_title"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, "cancelled");
+    assert_eq!(
+        client.thread(&id).await.unwrap().title.as_deref(),
+        Some("Owner title")
+    );
+    drop((barrier, app));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn restart_settles_a_compaction_whose_cut_was_already_selected() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::from_steps([
+        text("The older answer contains background that can be condensed."),
+        text("The latest answer"),
+        text("Earlier background summarized."),
+    ]));
+    let (server, client, app) =
+        configured(dir.path(), json!({"auto_chat_title":false}), model).await;
+    let id = root(&server, json!({})).await.thread_id;
+    chat(
+        &server,
+        &id,
+        "A longer early question with background detail",
+    )
+    .await;
+    chat(&server, &id, "A recent question").await;
+    let before = client.thread(&id).await.unwrap();
+    let mut focus = server.focus(&id).await;
+    let run = client.compact_thread(&before, None).await.unwrap();
+    timeout(LIMIT, async {
+        loop {
+            let frame = super::until(&mut focus, "focus.approval_state").await;
+            if frame["run_id"] == run.run_id && frame["status"] != "running" {
+                assert_eq!(frame["status"], "completed", "{frame}");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let selected = client.thread(&id).await.unwrap().selected_cut_id;
+    assert_ne!(selected, before.selected_cut_id);
+    drop((focus, app));
+    server.stop().await;
+
+    // Restore the metadata state at the crash point, leaving the real checkpoint committed.
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    db.execute(
+        "UPDATE runs SET status='running',ended_at=NULL WHERE run_id=?",
+        [&run.run_id],
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let restored = data(server.get(&format!("threads/{id}"))).await;
+    assert_eq!(restored["selected_cut_id"], json!(selected));
+    let state = db
+        .query_row(
+            "SELECT status,ended_at IS NOT NULL,safe_failure_json FROM runs WHERE run_id=?",
+            [&run.run_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(state, ("completed".into(), true, None));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn run_override_cannot_admit_an_invalid_sticky_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = owlagent::model::testing::fixture_profile();
+    profile.route.origin.adapter = "openai".into();
+    profile.route.origin.api_family = "responses".into();
+    profile.route.origin.endpoint_or_deployment = "https://api.openai.com/v1".into();
+    let model =
+        Arc::new(ScriptedModel::from_steps([text("Never dispatch this")]).with_profile(profile));
+    let (server, client, app) =
+        configured(dir.path(), json!({"auto_chat_title":false}), model.clone()).await;
+    let thread = root(&server, json!({})).await;
+    let refused = server.post(&format!("threads/{}/runs", thread.thread_id), &json!({
+        "parts":["Use a valid per-Run control"], "run_model_id":"openai/gpt-5-fixture",
+        "model_controls":{"fast":"on"},
+        "config_patch":{"expected_config_version":thread.config_version,"model_controls":{"service_tier":"ultrafast"}}
+    })).send().await.unwrap();
+    assert_eq!(refused.status(), 422);
+    assert_eq!(
+        client
+            .thread(&thread.thread_id)
+            .await
+            .unwrap()
+            .config_version,
+        thread.config_version
+    );
+    assert!(client.runs().await.unwrap().is_empty());
+    assert!(model.received().is_empty());
+    drop(app);
     server.stop().await;
 }

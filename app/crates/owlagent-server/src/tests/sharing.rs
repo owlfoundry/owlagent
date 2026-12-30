@@ -539,7 +539,9 @@ async fn project_guest_does_not_receive_canaries_in_pages_tail_live_or_reconnect
     };
     check(until(&mut socket, "guest.display").await);
     let window = format!("threads/{id}/display");
-    check(data(guest.request(&server, Method::GET, &window)).await);
+    let current = data(guest.request(&server, Method::GET, &window)).await;
+    let revision = current["history_revision"].as_u64().unwrap();
+    check(current);
     assert_eq!(
         guest
             .request(&server, Method::GET, &format!("{window}/pages/{digest}"))
@@ -550,7 +552,10 @@ async fn project_guest_does_not_receive_canaries_in_pages_tail_live_or_reconnect
         404
     );
     let mut replay = guest
-        .socket(&server, &format!("{thread_ws}?after=1"))
+        .socket(
+            &server,
+            &format!("{thread_ws}?after=1&history_revision={revision}"),
+        )
         .await
         .unwrap();
     check(until(&mut replay, "guest.replay").await);

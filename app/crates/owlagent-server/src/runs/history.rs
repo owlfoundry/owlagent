@@ -30,7 +30,12 @@ const POINTS: &str = "SELECT r.run_id,r.input_json,r.predecessor_cut_id,s.ordina
     FROM turn_display s JOIN runs r ON r.run_id=s.run_id
     WHERE s.thread_id=?1 AND s.active=1 AND s.history_revision=?2 AND (r.run_id=r.turn_key OR r.purpose='fork_projection') AND r.input_json IS NOT NULL";
 
-fn point(db: &Connection, thread: &Thread, row: &rusqlite::Row) -> Result<(BranchPoint, u64)> {
+fn point(
+    db: &Connection,
+    thread: &Thread,
+    row: &rusqlite::Row,
+    busy: bool,
+) -> Result<(BranchPoint, u64)> {
     let input: AuthoredInput = serde_json::from_str(&row.get::<_, String>(1)?)?;
     let parent: Option<String> = row.get(2)?;
     let owner = thread.role == ThreadRole::Ordinary && !thread.archived;
@@ -48,6 +53,7 @@ fn point(db: &Connection, thread: &Thread, row: &rusqlite::Row) -> Result<(Branc
         && !input.connection_bound
         && !mailbox
         && !steering
+        && !busy
         && has_parent;
     let forkable = !acp && owner && settled.is_some();
     let reason = if inherited {
@@ -62,6 +68,8 @@ fn point(db: &Connection, thread: &Thread, row: &rusqlite::Row) -> Result<(Branc
         Some("mailbox_input")
     } else if steering {
         Some("steered_turn")
+    } else if busy {
+        Some("thread_busy_or_unresolved")
     } else if !has_parent {
         Some("historical_parent_unavailable")
     } else if !forkable {
@@ -94,11 +102,12 @@ pub(super) async fn branch_points(
         .read(move |db| {
             threads::require_root(db, &id)?;
             let thread = threads::find(db, &id)?;
+            let busy = crate::retention::busy(db, &id)?;
             let mut q = db.prepare(&format!("{POINTS} ORDER BY s.ordinal DESC LIMIT 200"))?;
             let mut rows = q.query(params![id, thread.history_revision])?;
             let mut points = vec![];
             while let Some(row) = rows.next()? {
-                points.push(point(db, &thread, row)?.0);
+                points.push(point(db, &thread, row, busy)?.0);
             }
             Ok(BranchPoints {
                 head: HeadFence {
@@ -168,13 +177,7 @@ pub(super) fn edit_target(db: &Connection, thread: &Thread, edit: &Rewind) -> Re
     )?;
     threads::idle_tree(db, &thread.thread_id)?;
     require(
-        !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM effects WHERE thread_id=?1 AND evidence_json IS NULL
-        UNION ALL SELECT 1 FROM restart_handoffs h JOIN runs r USING(run_id)
-         WHERE r.thread_id=?1 AND h.state!='consumed')",
-            [&thread.thread_id],
-            |r| r.get(0),
-        )?,
+        !crate::retention::busy(db, &thread.thread_id)?,
         Code::CONFLICT,
     )?;
     let mut q = db.prepare(&format!("{POINTS} AND r.turn_key=?3"))?;
@@ -184,7 +187,7 @@ pub(super) fn edit_target(db: &Connection, thread: &Thread, edit: &Rewind) -> Re
         edit.turn_key
     ])?;
     let row = rows.next()?.ok_or_else(|| fail(Code::CONFLICT))?;
-    let (point, ordinal) = point(db, thread, row)?;
+    let (point, ordinal) = point(db, thread, row, false)?;
     require(point.editable, Code::CONFLICT)?;
     let parent = point
         .parent_cut_id

@@ -94,16 +94,19 @@ fn apply(out: &mut Resolved, layer: &ModelControls, source: Source) -> Result<()
         ),
     ] {
         if let Some(value) = value {
-            if key == "fast" {
-                out.remove("service_tier");
-            }
-            if key == "service_tier" {
-                out.remove("fast");
-            }
-            out.insert(key.to_owned(), (value.to_owned(), source));
+            set_axis(out, key.to_owned(), value.to_owned(), source);
         }
     }
     Ok(())
+}
+
+fn set_axis(out: &mut Resolved, axis: String, value: String, source: Source) {
+    if axis == "fast" {
+        out.remove("service_tier");
+    } else if axis == "service_tier" {
+        out.remove("fast");
+    }
+    out.insert(axis, (value, source));
 }
 
 pub(crate) fn resolve(
@@ -111,6 +114,26 @@ pub(crate) fn resolve(
     thread: &owlagent_protocol::ThreadConfig,
     model: Option<&str>,
     overrides: Option<&ModelControls>,
+) -> Result<Resolved> {
+    resolve_layers(root, thread, model, overrides, None)
+}
+
+pub(crate) fn resolve_child(
+    root: &RootConfig,
+    thread: &owlagent_protocol::ThreadConfig,
+    model: Option<&str>,
+    overrides: Option<&ModelControls>,
+    profile: &ModelProfile,
+) -> Result<Resolved> {
+    resolve_layers(root, thread, model, overrides, Some(profile))
+}
+
+fn resolve_layers(
+    root: &RootConfig,
+    thread: &owlagent_protocol::ThreadConfig,
+    model: Option<&str>,
+    overrides: Option<&ModelControls>,
+    child_profile: Option<&ModelProfile>,
 ) -> Result<Resolved> {
     let mut out = Resolved::new();
     if let Some(preset) = model.and_then(|id| root.models.get(id)) {
@@ -131,10 +154,21 @@ pub(crate) fn resolve(
         &root.defaults.model_controls,
         Source::GlobalDefaults,
     )?;
+    if let Some(profile) = child_profile {
+        let mut inherited = Resolved::new();
+        apply(&mut inherited, &thread.model_controls, Source::Thread)?;
+        for (axis, (value, source)) in inherited {
+            if choices(profile, &axis).contains(&value.as_str()) {
+                set_axis(&mut out, axis, value, source);
+            }
+        }
+    }
     if let Some(agent) = root.agents.get(&thread.agent_id) {
         apply(&mut out, &agent.model_controls, Source::Agent)?;
     }
-    apply(&mut out, &thread.model_controls, Source::Thread)?;
+    if child_profile.is_none() {
+        apply(&mut out, &thread.model_controls, Source::Thread)?;
+    }
     if let Some(layer) = overrides {
         apply(&mut out, layer, Source::Run)?;
     }
@@ -344,41 +378,58 @@ pub(crate) fn validate_thread_patch(
     next: &owlagent_protocol::ThreadConfig,
     update: &ModelControls,
 ) -> Result<()> {
-    // A clear operation must always be possible even if the old route is gone.
+    if next.agent_runtime == AgentRuntime::Native {
+        return validate_native_patch(app, snapshot, thread, next, update);
+    }
+    let mut edited = Resolved::new();
+    apply(&mut edited, update, Source::Thread)?;
+    if !edited.is_empty() {
+        peer_options(&advertised(db, &thread.thread_id)?, &edited)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_native_patch(
+    app: &Shared,
+    snapshot: &crate::config::Config,
+    thread: &owlagent_protocol::Thread,
+    next: &owlagent_protocol::ThreadConfig,
+    update: &ModelControls,
+) -> Result<()> {
+    // Clears remain possible even if the old route is gone.
     let mut edited = Resolved::new();
     apply(&mut edited, update, Source::Thread)?;
     if edited.is_empty() {
         return Ok(());
     }
-    if next.agent_runtime == AgentRuntime::Acp {
-        peer_options(&advertised(db, &thread.thread_id)?, &edited)?;
-    } else {
-        let model = next
-            .default_model_id
-            .as_deref()
-            .or_else(|| snapshot.default_model(&next.agent_id, thread.project_id.as_deref()))
-            .or_else(|| app.credentials.fixture_model_id())
-            .ok_or_else(|| crate::http::fail(Code::UNPROCESSABLE_ENTITY))?;
-        let binding = app
-            .credentials
-            .model(
-                &snapshot.resolved.root,
-                model,
-                &owlagent::ThreadId::new(&thread.thread_id),
-            )?
-            .into_iter()
-            .next()
-            .ok_or_else(|| crate::http::fail(Code::SERVICE_UNAVAILABLE))?;
-        lower(
-            binding.adapter().profile(),
-            &edited,
-            &mut ModelSettingsPatch::default(),
-        )?;
-    }
-    Ok(())
+    let model = next
+        .default_model_id
+        .as_deref()
+        .or_else(|| snapshot.default_model(&next.agent_id, thread.project_id.as_deref()))
+        .or_else(|| app.credentials.fixture_model_id())
+        .ok_or_else(|| crate::http::fail(Code::UNPROCESSABLE_ENTITY))?;
+    let binding = app
+        .credentials
+        .model(
+            &snapshot.resolved.root,
+            model,
+            &owlagent::ThreadId::new(&thread.thread_id),
+        )?
+        .into_iter()
+        .next()
+        .ok_or_else(|| crate::http::fail(Code::SERVICE_UNAVAILABLE))?;
+    lower(
+        binding.adapter().profile(),
+        &edited,
+        &mut ModelSettingsPatch::default(),
+    )
 }
 
 pub(crate) fn advertised(db: &rusqlite::Connection, id: &str) -> Result<Vec<Value>> {
+    Ok(advertisement(db, id)?.unwrap_or_default())
+}
+
+pub(crate) fn advertisement(db: &rusqlite::Connection, id: &str) -> Result<Option<Vec<Value>>> {
     let data = db
         .query_row(
             "SELECT options_json FROM acp_sessions WHERE thread_id=?",
@@ -387,10 +438,7 @@ pub(crate) fn advertised(db: &rusqlite::Connection, id: &str) -> Result<Vec<Valu
         )
         .optional()?
         .flatten();
-    Ok(data
-        .map(|data| serde_json::from_str(&data))
-        .transpose()?
-        .unwrap_or_default())
+    Ok(data.map(|data| serde_json::from_str(&data)).transpose()?)
 }
 
 #[derive(Deserialize)]
@@ -440,7 +488,16 @@ pub(crate) async fn get(
         })
         .transpose()?
         .and_then(|models| models.into_iter().next());
-    let selected = resolve(root, &thread.config, model_id.as_deref(), None)?;
+    let selected = match &binding {
+        Some(binding) if thread.kind == owlagent_protocol::ThreadKind::AsyncChild => resolve_child(
+            root,
+            &thread.config,
+            model_id.as_deref(),
+            None,
+            binding.adapter().profile(),
+        )?,
+        _ => resolve(root, &thread.config, model_id.as_deref(), None)?,
+    };
     let controls = AXES
         .into_iter()
         .map(|axis| {
@@ -519,6 +576,41 @@ mod tests {
         assert_eq!(view["thinking"], ("medium".into(), Source::Agent));
         assert_eq!(view["service_tier"], ("flex".into(), Source::ModelPreset));
         assert!(!view.contains_key("fast"));
+    }
+
+    #[test]
+    fn child_controls_override_supported_inheritance_and_ignore_unsupported_hints() {
+        let root: RootConfig =
+            from_value(json!({"agents":{"child":{"model_controls":{"thinking":"medium"}}}}))
+                .unwrap();
+        let thread = owlagent_protocol::ThreadConfig {
+            agent_id: "child".into(),
+            model_controls: from_value(json!({"thinking":"high","fast":"ultrafast"})).unwrap(),
+            ..owlagent_protocol::ThreadConfig::default()
+        };
+        let mut profile = owlagent::model::testing::fixture_profile();
+        profile.capabilities.reasoning_control = Support::Yes;
+        let resolved = resolve_child(&root, &thread, None, None, &profile).unwrap();
+        assert_eq!(
+            resolved,
+            Resolved::from([("thinking".into(), ("medium".into(), Source::Agent))])
+        );
+        let mut settings = ModelSettingsPatch::default();
+        lower(&profile, &resolved, &mut settings).unwrap();
+        assert_eq!(settings.reasoning.as_deref(), Some("medium"));
+        assert!(settings.service_tier.is_none());
+        let inherited =
+            resolve_child(&RootConfig::default(), &thread, None, None, &profile).unwrap();
+        assert_eq!(
+            inherited,
+            Resolved::from([("thinking".into(), ("high".into(), Source::Thread))])
+        );
+        profile.capabilities.reasoning_control = Support::No;
+        assert!(
+            resolve_child(&RootConfig::default(), &thread, None, None, &profile)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

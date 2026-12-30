@@ -74,7 +74,7 @@ pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_v
            AND coalesce(json_extract(r.safe_failure_json,'$.code'), '') NOT IN ('configuration', 'invalid_configuration')
            THEN r.run_id END FROM runs r WHERE r.thread_id=threads.thread_id ORDER BY r.writer_epoch DESC LIMIT 1),
     (SELECT r.goal_json FROM runs r WHERE r.thread_id=threads.thread_id
-        AND r.history_revision=threads.history_revision ORDER BY r.writer_epoch DESC LIMIT 1), mounts_json,
+        AND r.history_revision=threads.history_revision AND r.purpose!='manual_compact' ORDER BY r.writer_epoch DESC LIMIT 1), mounts_json,
     threads.kind, pinned_at IS NOT NULL, last_primary_input_tokens, context_limit,
     unread, read_state_version, completion_version, model_controls_json
     FROM threads JOIN
@@ -270,8 +270,8 @@ pub(crate) fn copy_workspace(
 ) -> Result<()> {
     let time = now()?;
     tx.execute(
-        "INSERT INTO threads(thread_id,lineage_id,kind,title,title_source,auto_followup,created_at,updated_at,activity_at,touched_at)
-         SELECT ?1,?2,'root',title,title_source,0,?3,?3,?3,?3 FROM threads WHERE thread_id=?4",
+        "INSERT INTO threads(thread_id,lineage_id,kind,title,title_source,first_human_completed,auto_followup,created_at,updated_at,activity_at,touched_at)
+         SELECT ?1,?2,'root',title,title_source,first_human_completed,0,?3,?3,?3,?3 FROM threads WHERE thread_id=?4",
         params![dest, new_id("lineage"), time, source],
     )?;
     tx.execute(
@@ -703,6 +703,7 @@ async fn metadata(
     Path(id): Path<String>,
     Json(m): Json<MetadataPatch>,
 ) -> ApiResult<Json<Thread>> {
+    let cancel_title = m.title.is_some() || m.archived == Some(true);
     let state = app.clone();
     let (t, _, _, _) = app
         .db
@@ -734,6 +735,7 @@ async fn metadata(
             let generation = tx.query_row("SELECT prediction_generation FROM threads WHERE thread_id=?",[&id],|r|r.get(0))?;
             Ok((find(tx, &id)?, crate::inbox::summary(tx)?, cleared, generation))
         }, move |(thread, counts, cleared, generation)| {
+            if cancel_title { state.auxiliary.cancel_title(&thread.thread_id); }
             if let Some(cleared) = cleared {
                 state.auxiliary.cancel_before(&thread.thread_id,*generation);
                 if let Some(effect) = cleared { effect.publish(&state.hub); }
@@ -1033,6 +1035,7 @@ async fn clear(
             let generation = tx.query_row("SELECT prediction_generation FROM threads WHERE thread_id=?",[&id],|r|r.get(0))?;
             Ok((find(tx, &id)?,generation,prediction))
         },move |(thread,generation,prediction)| {
+            state.auxiliary.cancel_title(&thread.thread_id);
             state.auxiliary.cancel_before(&thread.thread_id,*generation);
             if let Some(effect) = prediction { effect.publish(&state.hub); }
             drop(draft);

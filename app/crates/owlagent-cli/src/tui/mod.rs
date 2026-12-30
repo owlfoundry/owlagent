@@ -790,6 +790,13 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
         }
         Effect::Load(id, before) => match client.display(&id, before).await {
             Ok(window) => Action::Loaded(generation, window, before.is_some()),
+            Err(e)
+                if e.downcast_ref::<reqwest::Error>()
+                    .and_then(reqwest::Error::status)
+                    == Some(reqwest::StatusCode::CONFLICT) =>
+            {
+                Action::DisplayReset(generation)
+            }
             Err(e) => Action::LoadFailed(generation, e.to_string()),
         },
         Effect::Files(root) => Action::Entries(

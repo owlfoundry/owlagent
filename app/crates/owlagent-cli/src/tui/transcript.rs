@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use owlagent::stream_protocol::display::{
     Item, ItemKind, ItemList, ItemPatch, ItemStatus, ItemValue,
 };
-use owlagent_protocol::DisplayWindow;
+use owlagent_protocol::{DisplayCursor, DisplayWindow};
 use ratatui::{
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
@@ -26,7 +26,8 @@ pub struct Transcript {
     pub scroll: Option<usize>,
     pub unread: bool,
     pub loading: Option<Vec<Delta>>,
-    pub before: Option<u64>,
+    pub before: Option<DisplayCursor>,
+    history_revision: u64,
 }
 pub struct Delta {
     pub id: String,
@@ -36,7 +37,19 @@ pub struct Delta {
 impl Transcript {
     pub fn install(&mut self, window: DisplayWindow, older: bool) -> Result<()> {
         let mut segments = vec![];
-        self.before = window.before.filter(|n| *n > 1 && !window.runs.is_empty());
+        ensure!(
+            !older || self.history_revision == window.history_revision,
+            "display history changed"
+        );
+        if self.history_revision != window.history_revision {
+            self.expanded.clear();
+            self.scroll = None;
+            self.unread = false;
+        }
+        self.history_revision = window.history_revision;
+        self.before = window
+            .cursor()
+            .filter(|c| c.before > 1 && !window.runs.is_empty());
         for run in window.runs.into_iter().rev() {
             let items = run
                 .items

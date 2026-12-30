@@ -74,7 +74,7 @@ pub fn close_exhausted_wait(db: &Connection, id: &str) -> Result<bool> {
     let run = db
         .query_row(
             "SELECT r.run_id,r.goal_json FROM runs r JOIN threads t USING(thread_id)
-             WHERE r.thread_id=? AND r.history_revision=t.history_revision ORDER BY r.rowid DESC LIMIT 1",
+             WHERE r.thread_id=? AND r.history_revision=t.history_revision AND r.purpose!='manual_compact' ORDER BY r.rowid DESC LIMIT 1",
             [id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
         )

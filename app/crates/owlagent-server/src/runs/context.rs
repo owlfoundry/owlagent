@@ -17,9 +17,17 @@ use owlagent_protocol::{
 };
 use rusqlite::OptionalExtension;
 
+// A retained compact cut is recorded only for a clean completed terminal boundary.
+// Match the selected cut and its owning Run, not just the current Thread head.
+pub(super) const COMMITTED_COMPACT: &str = "runs.purpose='manual_compact' AND EXISTS(
+    SELECT 1 FROM turn_cuts c JOIN threads t USING(thread_id)
+    WHERE c.thread_id=runs.thread_id AND c.run_id=runs.run_id
+      AND c.cut_id=runs.latest_cut_id AND c.cut_id=t.selected_cut_id AND c.active=1 AND c.kind='compact')";
+
 pub(super) fn check_head(thread: &Thread, input: &CompactThread) -> Result<()> {
     require(
         !thread.archived
+            && !thread.goal.as_ref().is_some_and(crate::goal::active)
             && input
                 .writer_epoch
                 .is_none_or(|epoch| epoch == thread.writer_epoch)

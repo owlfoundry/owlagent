@@ -730,6 +730,18 @@ pub async fn fork(
         writer_epoch: 1,
     };
     let blob = Some(app.blobs.as_ref() as &dyn owlagent::storage::state::StateBlobStore);
+    // The SDK may create this pin before returning. Register retirement before
+    // that call while the blob-user guard prevents GC from racing publication.
+    let pin = target.pin_id().as_str().to_owned();
+    app.db
+        .write(move |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO blob_pin_retirements(pin_id) VALUES(?)",
+                [pin],
+            )?;
+            Ok(())
+        })
+        .await?;
     let next = cut
         .fork(
             &target,
@@ -776,11 +788,11 @@ pub async fn fork(
             let dest = target.scope.thread_id.as_str();
             let (input_tokens, context_limit) = context(&next);
             tx.execute(
-                "INSERT INTO threads(thread_id, lineage_id, kind, title, title_source, selected_cut_id,
+                "INSERT INTO threads(thread_id, lineage_id, kind, title, title_source, first_human_completed, selected_cut_id,
                  selected_checkpoint_digest, selected_state_pin_id, base_revision,
                  writer_epoch, created_at, updated_at, activity_at, touched_at, history_revision,
                  last_primary_input_tokens, context_limit) SELECT ?1, ?2,
-                 'root', title, title_source, ?3, ?4, ?5, 1, 1, ?6, ?6, ?6, ?6, history_revision+1, ?8, ?9
+                 'root', title, title_source, first_human_completed, ?3, ?4, ?5, 1, 1, ?6, ?6, ?6, ?6, history_revision+1, ?8, ?9
                  FROM threads
                  WHERE thread_id=?7",
                 params![
@@ -853,6 +865,7 @@ pub async fn fork(
                 params![dest,next.cut_id().as_str(),digest,target.pin_id().as_str(),target.scope.lineage_id.as_str(),
                     source.history_revision+1,display.through])?;
             receipt_insert(tx, &next, &digest, 1)?;
+            tx.execute("DELETE FROM blob_pin_retirements WHERE pin_id=?", [target.pin_id().as_str()])?;
             threads::find(tx, dest)
         })
         .await;

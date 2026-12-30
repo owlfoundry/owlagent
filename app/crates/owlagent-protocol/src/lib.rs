@@ -496,8 +496,8 @@ fn clear_context() {}
 #[utoipa::path(
     get,
     path = "/api/v1/threads/{id}/display",
-    params(("id" = String, Path), ("before" = Option<u64>, Query), ("limit" = Option<u32>, Query), ("view" = Option<String>, Query)),
-    responses((status = 200, body = DisplayWindow), (status = 404))
+    params(("id" = String, Path), ("before" = Option<u64>, Query), ("limit" = Option<u32>, Query), ("view" = Option<String>, Query), ("history_revision" = Option<u64>, Query, description = "Required with before; use the revision returned with that cursor")),
+    responses((status = 200, body = DisplayWindow), (status = 404), (status = 409))
 )]
 fn display() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

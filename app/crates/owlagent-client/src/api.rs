@@ -4,8 +4,8 @@ use super::Client;
 use anyhow::{Result, ensure};
 use owlagent_protocol::{
     Account, AccountPatch, Accounts, AcpOptions, AcpOptionsUpdate, AcpPresetStatus, AcpProbe,
-    Approval, Callback, CompactThread, ConfigPatch, ConfigStatus, DisplayPage, DisplayWindow,
-    EnvdStatus, HeadFence, Inbox, InboxBulk, InboxItem, InboxSection, InboxState,
+    Approval, Callback, CompactThread, ConfigPatch, ConfigStatus, DisplayCursor, DisplayPage,
+    DisplayWindow, EnvdStatus, HeadFence, Inbox, InboxBulk, InboxItem, InboxSection, InboxState,
     InteractionResponse, KeyInput, Login, LoginChallenge, LoginStatus, McpOAuthLogin, McpProbe,
     McpServer, McpTrustRequest, MetadataPatch, ModelControlView, ModelDiscovery, ModelRequest,
     Project, ResolveCwd, Run, Selectors, StartRun, Steer, SteeringReceipt, Summary, Thread,
@@ -418,21 +418,30 @@ impl Client {
         )
         .await
     }
-    pub async fn display(&self, id: &str, before: Option<u64>) -> Result<DisplayWindow> {
-        read(
-            self.endpoint(Method::GET, &["threads", id, "display"])?
-                .query(&[("before", before)])
-                .query(&[("view", "conversation")]),
-        )
-        .await
+    pub async fn display(&self, id: &str, cursor: Option<DisplayCursor>) -> Result<DisplayWindow> {
+        self.display_window(id, cursor, 10).await
     }
-    pub async fn display_replay(&self, id: &str, before: Option<u64>) -> Result<DisplayWindow> {
-        read(
-            self.endpoint(Method::GET, &["threads", id, "display"])?
-                .query(&[("before", before)])
-                .query(&[("view", "conversation"), ("limit", "5")]),
-        )
-        .await
+    pub async fn display_replay(
+        &self,
+        id: &str,
+        cursor: Option<DisplayCursor>,
+    ) -> Result<DisplayWindow> {
+        self.display_window(id, cursor, 5).await
+    }
+    async fn display_window(
+        &self,
+        id: &str,
+        cursor: Option<DisplayCursor>,
+        limit: usize,
+    ) -> Result<DisplayWindow> {
+        let mut request = self
+            .endpoint(Method::GET, &["threads", id, "display"])?
+            .query(&[("view", "conversation")])
+            .query(&[("limit", limit)]);
+        if let Some(cursor) = cursor {
+            request = request.query(&cursor);
+        }
+        read(request).await
     }
     pub async fn context_percent(&self, id: &str) -> Result<Option<u64>> {
         Ok(self.thread(id).await?.context_percent())

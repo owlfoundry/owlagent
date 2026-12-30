@@ -268,6 +268,31 @@ async fn settle(
     old: Option<String>,
     terminal: Terminal,
 ) -> Result<()> {
+    // Selection was committed while this Run held the writer fence. If its
+    // terminal metadata write fails, retry as completed, not as a failed Run.
+    let terminal = if terminal.status != "completed" && terminal.status != "waiting_approval" {
+        let key = run.clone();
+        let committed = app
+            .db
+            .read(move |db| {
+                Ok(db.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id=? AND {})",
+                        super::context::COMMITTED_COMPACT
+                    ),
+                    [key],
+                    |r| r.get(0),
+                )?)
+            })
+            .await?;
+        if committed {
+            Terminal::new("completed")
+        } else {
+            terminal
+        }
+    } else {
+        terminal
+    };
     let Terminal {
         status,
         approvals,

@@ -62,7 +62,19 @@ impl ForkDisplay {
                     let output = to.join(&item.attachment_id);
                     // Uploads are immutable. A new hard link is owned by the fork
                     // and remains available after source unlink and cleanup.
-                    std::fs::hard_link(input, &output)?;
+                    if let Err(error) = std::fs::hard_link(&input, &output) {
+                        // A fork may cross mounts or use storage without hard links.
+                        // Publish a private, complete copy before recording its metadata.
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
+                            return Err(error.into());
+                        }
+                        let bytes = std::fs::read(&input)?;
+                        ensure!(bytes.len() == item.size, "attachment size changed");
+                        if let Err(error) = crate::files::publish(&output, &bytes) {
+                            let _ = std::fs::remove_file(&output);
+                            return Err(error.into());
+                        }
+                    }
                     staged.files.push(output);
                     mapping.insert(old, item.attachment_id.clone());
                     staged.attachments.push(item);

@@ -170,9 +170,6 @@ impl Catalog {
             .enumerate()
             .filter_map(|(i, p)| p.as_str().or_else(|| p["text"].as_str()).map(|t| (i, t)))
         {
-            if text.trim_start().starts_with('/') {
-                continue;
-            }
             for (start, word) in words(text) {
                 let Some(id) = word
                     .strip_prefix('$')
@@ -474,11 +471,12 @@ mod tests {
         assert_eq!(catalog.0["sample"].info.shadowed_sources, ["project:0"]);
         let parts = [
             Value::from("字 $sample\n$PATH $sample, x$sample"),
-            Value::from("/help $sample"),
+            Value::from("/tmp/input.txt $sample"),
         ];
         let refs = catalog.mentions(&parts, None).unwrap();
-        assert_eq!(refs.len(), 1);
+        assert_eq!(refs.len(), 2);
         assert_eq!((refs[0].part, refs[0].start, refs[0].end), (0, 4, 11));
+        assert_eq!((refs[1].part, refs[1].start, refs[1].end), (1, 15, 22));
         let mut stale = refs;
         stale[0].revision.clear();
         assert!(catalog.mentions(&parts, Some(&stale)).is_err());

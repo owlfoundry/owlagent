@@ -890,7 +890,15 @@ async fn restart_recovers_a_waiting_cut_without_its_lost_prompt_owner() {
     assert!(failure.is_none());
     assert_eq!(recovered["goal"]["status"], "unverified_stop");
     assert!(recovered["goal"].get("prompt_run_id").is_none());
-    assert_eq!(snapshot["pending_approvals"].as_array().unwrap().len(), 1);
+    let approvals = snapshot["pending_approvals"].as_array().unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0]["override_allowed"], false);
+    let edited = server.post(&format!("threads/{id}/runs/{run}/approvals"), &json!({
+        "expected_cut_id":recovered["latest_cut_id"],
+        "expected_approval_revision":recovered["approval_revision"],
+        "entries":[{"request_id":approvals[0]["request_id"],"decision":"approve","edited_arguments":{"key":"edit","value":"not editable"}}]
+    })).send().await.unwrap();
+    assert_eq!(edited.status(), 422);
     let recovered = serde_json::from_value(recovered.clone()).unwrap();
     api.cancel(&recovered).await.unwrap();
     segment(&mut ws, "cancelled").await;

@@ -94,6 +94,23 @@ pub struct DisplayWindow {
     pub before: Option<u64>,
 }
 
+/// A display position is valid only in the history generation that produced it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct DisplayCursor {
+    pub before: u64,
+    pub history_revision: u64,
+}
+
+impl DisplayWindow {
+    #[must_use]
+    pub fn cursor(&self) -> Option<DisplayCursor> {
+        self.before.map(|before| DisplayCursor {
+            before,
+            history_revision: self.history_revision,
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DisplayPage {
     pub page_index: usize,

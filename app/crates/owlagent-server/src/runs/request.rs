@@ -556,6 +556,12 @@ pub(super) async fn approve(
                  AND approval_revision=? AND ended_at IS NULL AND status='waiting_approval'",
                 rusqlite::params![key, prior, cut, revision], |row| row.get(0),
             ).map_err(|_| fail(Code::CONFLICT))?;
+            let snapshots: Vec<serde_json::Value> = serde_json::from_str(&raw)?;
+            // Restart recovery publishes identifiers only. Treat both current
+            // and legacy recovery snapshots as unavailable for argument edits.
+            if snapshots.iter().any(|item| item["override_allowed"] == false || item.get("kind").is_none()) {
+                return Err(fail(Code::UNPROCESSABLE_ENTITY));
+            }
             Ok(serde_json::from_str(&raw)?)
         }).await?
     } else {

@@ -133,7 +133,6 @@ pub struct Turn {
     pub content: Vec<Value>,
     pub initial: Option<String>,
     pub controls: PromptControls,
-    pub(crate) run_options: super::Options,
     pub steering: SteeringOffers,
     pub broker: Arc<AcpApprovalBroker>,
     pub cancel: CancellationToken,
@@ -198,10 +197,7 @@ impl Turn {
         let mut started_prompt = false;
         let mut restored_options = true;
         let result = match window
-            .wait(
-                self.plan
-                    .configure(app, &run, self.epoch, &mut peer, &self.run_options),
-            )
+            .wait(self.plan.configure(app, &run, self.epoch, &mut peer))
             .await
         {
             Ok((session, prompt_options)) => {

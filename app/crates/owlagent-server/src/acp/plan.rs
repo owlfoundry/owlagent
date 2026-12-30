@@ -34,7 +34,8 @@ pub struct Plan {
     environment: BTreeMap<String, String>,
     pub(super) authenticate: Option<String>,
     pub(super) options: Options,
-    controls: Options,
+    sticky_controls: crate::model_controls::Resolved,
+    effective_controls: crate::model_controls::Resolved,
     pub(super) surface: Surface,
     pub(super) project_id: Option<String>,
     pub(super) scope: PeerScope,
@@ -243,7 +244,8 @@ impl Plan {
             environment,
             authenticate: agent.authenticate.clone(),
             options,
-            controls: Options::new(),
+            sticky_controls: BTreeMap::new(),
+            effective_controls: BTreeMap::new(),
             surface: Surface {
                 file_memory: snapshot.resolved.root.capabilities.file_memory,
                 questions: snapshot.resolved.root.capabilities.user_interaction,
@@ -415,7 +417,6 @@ impl Plan {
         run: &str,
         epoch: u64,
         peer: &mut Peer,
-        effective: &Options,
     ) -> Result<(String, Options)> {
         let association = peer
             .association
@@ -427,24 +428,26 @@ impl Plan {
         let session = association.session_id.clone();
         let stored = session.clone();
         let owner = run.to_owned();
+        let advertised = serde_json::to_string(peer.client.config_options())?;
         let baseline = app.db.write(move |tx| {
             let n = tx.execute(
-                "INSERT INTO acp_sessions(thread_id,agent_id,config_digest,peer_session_id,updated_at)
-                 SELECT ?,?,?,?,? FROM runs JOIN threads USING(thread_id) WHERE run_id=?
+                "INSERT INTO acp_sessions(thread_id,agent_id,config_digest,peer_session_id,updated_at,options_json)
+                 SELECT ?,?,?,?,?,? FROM runs JOIN threads USING(thread_id) WHERE run_id=?
                  AND thread_id=? AND runs.writer_epoch=? AND threads.writer_epoch=? AND ended_at IS NULL
-                 ON CONFLICT(thread_id) DO UPDATE SET updated_at=excluded.updated_at
+                 ON CONFLICT(thread_id) DO UPDATE SET updated_at=excluded.updated_at, options_json=excluded.options_json
                  WHERE acp_sessions.agent_id=excluded.agent_id AND acp_sessions.config_digest=excluded.config_digest
                  AND acp_sessions.peer_session_id=excluded.peer_session_id",
-                params![key.thread.as_str(),key.peer,key.configuration,stored,now()?,owner,key.thread.as_str(),epoch,epoch],
+                params![key.thread.as_str(),key.peer,key.configuration,stored,now()?,advertised,owner,key.thread.as_str(),epoch,epoch],
             )?;
             require(n == 1, Code::CONFLICT)?;
             Ok(tx.query_row("SELECT control_baseline_json FROM acp_sessions WHERE thread_id=?", [key.thread.as_str()], |row| row.get::<_, String>(0))?)
         }).await?;
         self.apply_options(peer).await?;
         let mut baseline: Options = serde_json::from_str(&baseline)?;
-        validate_peer_options(peer.client.config_options(), &self.controls)
+        let specs = peer.client.config_options();
+        let controls = crate::model_controls::peer_options(specs, &self.sticky_controls)
             .context(OptionConfiguration)?;
-        validate_peer_options(peer.client.config_options(), effective)
+        let effective = crate::model_controls::peer_options(specs, &self.effective_controls)
             .context(OptionConfiguration)?;
         baseline.retain(|name, _| {
             peer.client
@@ -452,7 +455,7 @@ impl Plan {
                 .iter()
                 .any(|spec| spec["id"] == name.as_str())
         });
-        for name in self.controls.keys().chain(effective.keys()) {
+        for name in controls.keys().chain(effective.keys()) {
             if !baseline.contains_key(name) {
                 baseline.insert(name.clone(), Self::current_option(peer, name)?);
             }
@@ -476,7 +479,7 @@ impl Plan {
             }
         }
         let mut sticky = baseline.clone();
-        sticky.extend(self.controls.clone());
+        sticky.extend(controls);
         Self::set_options(peer, &sticky).await?;
         let encoded = serde_json::to_string(peer.client.config_options())?;
         let tid = self.key.thread.as_str().to_owned();
@@ -489,13 +492,18 @@ impl Plan {
                 Ok(())
             })
             .await?;
-        baseline.extend(effective.clone());
+        baseline.extend(effective);
         baseline.retain(|name, value| sticky.get(name) != Some(value));
         Ok((session, baseline))
     }
 
-    pub(crate) fn sticky_controls(&mut self, options: Options) {
-        self.controls = options;
+    pub(crate) fn model_controls(
+        &mut self,
+        sticky: crate::model_controls::Resolved,
+        effective: crate::model_controls::Resolved,
+    ) {
+        self.sticky_controls = sticky;
+        self.effective_controls = effective;
     }
 
     pub(super) async fn apply_options(&self, peer: &mut Peer) -> Result<()> {

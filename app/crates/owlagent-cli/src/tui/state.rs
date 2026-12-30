@@ -6,7 +6,7 @@ use super::{
 use anyhow::Result;
 use crossterm::event::{KeyCode as Key, KeyEvent, KeyModifiers as Mod};
 use owlagent_protocol::{
-    AcpOptionValue, AgentRuntime, Decision, DisplayWindow, Frame, InteractionAction,
+    AcpOptionValue, AgentRuntime, Decision, DisplayCursor, DisplayWindow, Frame, InteractionAction,
     InteractionResponse, McpPreview, McpServer, McpTrust, Position, Prediction, Run, Selectors,
     SideEvent, Thread, ThreadKind,
 };
@@ -180,6 +180,7 @@ pub enum Action {
     PromotionLookupFailed(u64, String, String),
     NewFailed(u64, String),
     LoadFailed(u64, String),
+    DisplayReset(u64),
     Entries(u64, Kind, Vec<Entry>),
     McpRows(u64, Option<String>, Vec<McpServer>),
     Sent(String, Option<Run>),
@@ -200,7 +201,7 @@ pub enum Effect {
     Quit,
     Refresh,
     Focus(Option<String>),
-    Load(String, Option<u64>),
+    Load(String, Option<DisplayCursor>),
     Context(String, u64),
     Files(String),
     Accounts,
@@ -388,6 +389,10 @@ impl AppState {
             Action::LoadFailed(g, message) if g == self.generation => {
                 self.view.log.loading = None;
                 self.toast = Some(message);
+            }
+            Action::DisplayReset(g) if g == self.generation => {
+                self.view.log = Transcript::default();
+                self.resync(&mut effects);
             }
             Action::NewFailed(g, message) if g == self.generation => {
                 self.view.pending = None;
