@@ -53,12 +53,12 @@ async fn selectors(
     let default_agent = project
         .and_then(|p| p.agent.as_deref())
         .unwrap_or(&root.defaults.agent);
-    let default_model_id =
-        (root.agents[default_agent].runtime() == AgentRuntime::Native).then(|| {
-            project
-                .and_then(|p| p.model.clone())
-                .unwrap_or_else(|| c.default_model(default_agent).to_owned())
-        });
+    let default_model_id = if root.agents[default_agent].runtime() == AgentRuntime::Native {
+        c.default_model(default_agent, project_id.as_deref())
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let mcp_servers = crate::mcp::summaries(&app, &c, project_id, true).await?;
     Ok(Json(Selectors {
         default_model_id,
@@ -77,8 +77,11 @@ async fn selectors(
                 id: id.clone(),
                 name: agent.name.clone().unwrap_or_else(|| id.clone()),
                 runtime: agent.runtime(),
-                default_model: (agent.runtime() == AgentRuntime::Native)
-                    .then(|| c.default_model(id).to_owned()),
+                default_model: if agent.runtime() == AgentRuntime::Native {
+                    c.default_model(id, None).map(str::to_owned)
+                } else {
+                    None
+                },
                 preset: agent.preset,
             })
             .collect(),

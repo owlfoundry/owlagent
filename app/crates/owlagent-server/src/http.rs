@@ -463,10 +463,10 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
         }
     }
     drop(listener);
+    app.tasks.close();
     app.runs.cancel_all();
     if tokio::time::timeout(Duration::from_secs(15), async {
         while connections.join_next().await.is_some() {}
-        app.tasks.close();
         app.tasks.wait().await;
     })
     .await
@@ -474,6 +474,7 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
     {
         connections.shutdown().await;
     }
+    app.side.shutdown(&app).await;
     app.acp.shutdown().await;
     app.envd.shutdown().await;
     Ok(())

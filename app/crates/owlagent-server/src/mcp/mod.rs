@@ -39,7 +39,7 @@ use owlagent::{
     },
 };
 use owlagent_protocol::{
-    McpHealth, McpProbe, McpServer, McpTransportKind, McpTrust, McpTrustRequest, Thread,
+    McpHealth, McpPreview, McpProbe, McpServer, McpTransportKind, McpTrust, McpTrustRequest, Thread,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
@@ -85,6 +85,39 @@ impl Source {
         })
     }
 
+    fn configured_value(&self, raw: &str) -> Result<String> {
+        if self.project_root.is_some() {
+            Ok(raw.to_owned())
+        } else {
+            expand(raw)
+        }
+    }
+
+    fn working_directory(&self) -> Option<PathBuf> {
+        let cwd = self.config.cwd.as_deref();
+        self.project_root.as_ref().map_or_else(
+            || cwd.map(PathBuf::from),
+            |root| Some(cwd.map_or_else(|| root.clone(), |dir| root.join(dir))),
+        )
+    }
+
+    fn preview(&self) -> Option<McpPreview> {
+        let project_root = self.project_root.as_ref()?.display().to_string();
+        if let Some(command) = &self.config.command {
+            Some(McpPreview::Stdio {
+                project_root,
+                command: command.clone(),
+                args: self.config.args.clone(),
+                cwd: self.working_directory()?.display().to_string(),
+            })
+        } else {
+            Some(McpPreview::Http {
+                project_root,
+                url: self.config.url.clone()?,
+            })
+        }
+    }
+
     async fn transport(&self, app: &Shared, id: &str) -> Result<McpTransport> {
         let c = &self.config;
         if let Some(command) = &c.command {
@@ -93,29 +126,22 @@ impl Source {
             let mut environment = clean_environment();
             for (key, template) in &c.env {
                 ensure!(valid_env_name(key), "Invalid MCP environment name");
-                environment.insert(key.clone(), expand(template)?);
+                environment.insert(key.clone(), self.configured_value(template)?);
             }
             for (key, reference) in &c.env_refs {
                 ensure!(valid_env_name(key), "Invalid MCP environment name");
                 environment.insert(key.clone(), app.credentials.secret(reference)?);
             }
-            let cwd = self.project_root.as_ref().map_or_else(
-                || c.cwd.as_ref().map(PathBuf::from),
-                |root| {
-                    Some(
-                        c.cwd
-                            .as_ref()
-                            .map_or_else(|| root.clone(), |dir| root.join(dir)),
-                    )
-                },
-            );
-            if let Some(cwd) = &cwd {
-                ensure!(cwd.is_absolute(), "MCP cwd must be absolute");
+            let mut cwd = self.working_directory();
+            if let Some(dir) = &cwd {
+                ensure!(dir.is_absolute(), "MCP cwd must be absolute");
                 if let Some(root) = &self.project_root {
+                    let directory = crate::acp_scope::canonical_workspace_path(dir)?;
                     ensure!(
-                        cwd.canonicalize()?.starts_with(root.canonicalize()?),
+                        directory.starts_with(root),
                         "Project MCP cwd escapes the project"
                     );
+                    cwd = Some(directory);
                 }
             }
             return Ok(McpTransport::Stdio(StdioBinding {
@@ -128,7 +154,7 @@ impl Source {
         let endpoint = endpoint(c)?;
         let mut headers = HeaderMap::new();
         for (name, value) in &c.headers {
-            insert_header(&mut headers, name, &expand(value)?)?;
+            insert_header(&mut headers, name, &self.configured_value(value)?)?;
         }
         for (name, reference) in &c.header_refs {
             insert_header(&mut headers, name, &app.credentials.secret(reference)?)?;
@@ -325,6 +351,7 @@ impl McpManager {
         };
         McpServer {
             oauth: oauth::status(&app.root, &id, &source),
+            preview: source.preview(),
             id,
             name: source.config.name,
             transport: if source.config.command.is_some() {
@@ -793,32 +820,37 @@ async fn probe_server(
         require(approved.get(&id) == Some(&source.digest), Code::CONFLICT)?;
         source
     };
-    let result = match source.transport(&app, &id).await {
-        Ok(transport) => {
-            let access = if source
-                .config
-                .url
-                .as_ref()
-                .and_then(|raw| Url::parse(raw).ok())
-                .is_some_and(|url| is_loopback(&url) && url.scheme() == "http")
-            {
-                PrivateNetworkAccess::AllowLocal
-            } else {
-                PrivateNetworkAccess::Deny
+    let state = app.clone();
+    let result = app
+        .tasks
+        .spawn(async move {
+            let probe = async {
+                let transport = source.transport(&state, &id).await?;
+                let access = if source
+                    .config
+                    .url
+                    .as_ref()
+                    .and_then(|raw| Url::parse(raw).ok())
+                    .is_some_and(|url| is_loopback(&url) && url.scheme() == "http")
+                {
+                    PrivateNetworkAccess::AllowLocal
+                } else {
+                    PrivateNetworkAccess::Deny
+                };
+                state
+                    .mcp
+                    .negotiate(&id, &source, &transport, access, true)
+                    .await
             };
-            let state = app.clone();
-            app.tasks
-                .spawn(async move {
-                    state
-                        .mcp
-                        .negotiate(&id, &source, &transport, access, true)
-                        .await
-                })
-                .await
-                .context("MCP probe")?
-        }
-        Err(e) => Err(e),
-    };
+            tokio::select! {
+                biased;
+                () = state.stop.cancelled() => Err(fail(Code::SERVICE_UNAVAILABLE)),
+                result = tokio::time::timeout(Duration::from_secs(10), probe) =>
+                    result.context("MCP probe timed out")?,
+            }
+        })
+        .await
+        .context("MCP probe")?;
     Ok(Json(match result {
         Ok(result) => McpProbe {
             ok: true,

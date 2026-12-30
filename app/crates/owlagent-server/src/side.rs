@@ -74,6 +74,18 @@ struct Admission {
 }
 
 impl SideSessionManager {
+    pub async fn shutdown(&self, app: &Shared) {
+        let sessions = std::mem::take(&mut self.0.lock().unwrap().sessions);
+        for session in sessions.into_values() {
+            if let Some(active) = session.active {
+                active.token.cancel();
+            }
+            if let Some(peer) = session.peer {
+                peer.close(app).await;
+            }
+        }
+    }
+
     fn begin(
         &self,
         thread: &Thread,
@@ -83,6 +95,7 @@ impl SideSessionManager {
         ancestry: Option<&[String]>,
     ) -> Result<Admission> {
         let mut state = self.0.lock().unwrap();
+        require(!stop.is_cancelled(), Code::SERVICE_UNAVAILABLE)?;
         let key = &thread.thread_id;
         if let Some(request) = request_id {
             require(
@@ -484,7 +497,9 @@ fn native_stream(
         .config
         .default_model_id
         .as_deref()
-        .unwrap_or_else(|| snapshot.default_model(&thread.config.agent_id));
+        .or_else(|| snapshot.default_model(&thread.config.agent_id, thread.project_id.as_deref()))
+        .or_else(|| app.credentials.fixture_model_id())
+        .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
     let scope = HistoryScope {
         thread_id: ThreadId::new(threads::new_id("side")),
         lineage_id: LineageId::new(threads::new_id("lineage")),

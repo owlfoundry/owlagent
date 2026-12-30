@@ -1315,7 +1315,7 @@ async fn observe(
                     });
                     if !delivered { return Ok(value); }
                     // The receipt and draft must commit before the accepted text becomes observable.
-                    crate::runs::persist_steering(app, thread.clone(), run.clone(), offer.submission, offer.revision, &value).await?;
+                    crate::runs::persist_acp_steering(app, thread.clone(), run.clone(), offer.submission, offer.revision, &value).await?;
                     if projecting && let Some(text) = offer.text.as_deref()
                         && sink.write(app, messages.interrupt(), &[], vec![], Some(text)).await.is_err()
                     {
@@ -1607,7 +1607,11 @@ async fn probe(
             let key = threads::new_id("acp_probe");
             let launch = Launch::new(&agent, &key, &id, cwd.path().to_owned(), "local")?;
             let plan = Plan::bind(&state, &snapshot, &agent, launch, &Options::new(), None)?;
-            let peer = plan.connect(&state, None, None).await?;
+            let window = AcpWindow {
+                deadline: Instant::now() + Duration::from_secs(10),
+                cancel: state.stop.clone(),
+            };
+            let peer = plan.connect(&state, None, Some(&window)).await?;
             let config_options = peer.client.config_options().to_vec();
             state.acp.retire(peer).await;
             Ok::<_, anyhow::Error>(config_options)

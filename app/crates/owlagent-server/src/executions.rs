@@ -57,7 +57,7 @@ impl ExecutionRecordHead for Db {
         Box::pin(async move {
             self.write(move |tx| {
                 tx.execute(
-                    "INSERT OR REPLACE INTO execution_head VALUES(1,?)",
+                    "INSERT OR REPLACE INTO execution_head(singleton,pointer) VALUES(1,?)",
                     [serde_json::to_string(&pointer)?],
                 )?;
                 Ok(())

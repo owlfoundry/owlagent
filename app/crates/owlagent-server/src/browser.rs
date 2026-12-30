@@ -293,7 +293,7 @@ async fn save(
             )?;
             let epoch = input.writer_epoch + 1;
             tx.execute(
-                "INSERT OR REPLACE INTO computer_head VALUES(1,?,?,?,?)",
+                "INSERT OR REPLACE INTO computer_head(singleton,cut_id,writer_epoch,checkpoint_digest,display_digest) VALUES(1,?,?,?,?)",
                 params![id, epoch, c, d],
             )?;
             Ok(json!({"cut_id":id,"writer_epoch":epoch}))

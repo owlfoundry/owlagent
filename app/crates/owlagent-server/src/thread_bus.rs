@@ -129,6 +129,7 @@ impl ThreadBus {
         let (created, message) = threads::create_root(
             app,
             CreateThread {
+                consume_draft_scope: None,
                 workspace: None,
                 title,
                 project_id: None,
@@ -525,10 +526,25 @@ pub fn worker_settled(
         return Ok(None);
     };
     let reported: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM thread_mailbox WHERE from_thread_id=? AND from_run_id=? AND kind='report')", params![worker, run], |r| r.get(0))?;
+    let existing: Option<(String,String)> = db.query_row("SELECT message_id,meta_json FROM thread_mailbox WHERE to_thread_id=? AND kind='lifecycle' AND delivered_at IS NULL", [&coordinator], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     if status == "completed" && reported {
+        if let Some((id, raw)) = existing {
+            let mut metadata: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
+            if metadata
+                .get(worker)
+                .is_some_and(|entry| entry["status"] == "failed")
+            {
+                metadata.remove(worker);
+                if let Some((other, outcome)) = metadata.iter().next() {
+                    db.execute("UPDATE thread_mailbox SET from_thread_id=?, from_run_id=?, meta_json=? WHERE message_id=?",
+                        params![other, outcome["run_id"].as_str(), serde_json::to_string(&metadata)?, id])?;
+                } else {
+                    db.execute("DELETE FROM thread_mailbox WHERE message_id=?", [id])?;
+                }
+            }
+        }
         return Ok(Some(coordinator));
     }
-    let existing: Option<(String,String)> = db.query_row("SELECT message_id,meta_json FROM thread_mailbox WHERE to_thread_id=? AND kind='lifecycle' AND delivered_at IS NULL", [&coordinator], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let update = json!({"run_id":run,"status":status});
     if let Some((id, raw)) = existing {
         let mut metadata: Value = serde_json::from_str(&raw)?;
@@ -568,8 +584,8 @@ mod tests {
             ("two", "root", "worker", Some("coord")),
             ("child", "async_child", "async_child", None),
         ] {
-            db.execute("INSERT INTO threads(thread_id,lineage_id,kind,role,coordinator_thread_id,created_at,updated_at,activity_at,touched_at)
-                VALUES(?1,?1,?2,?3,?4,'now','now','now','now')", params![id,kind,role,owner]).unwrap();
+            db.execute("INSERT INTO threads(thread_id,lineage_id,kind,role,coordinator_thread_id,parent_thread_id,created_at,updated_at,activity_at,touched_at)
+                VALUES(?1,?1,?2,?3,?4,?5,'now','now','now','now')", params![id,kind,role,owner,(kind == "async_child").then_some("root")]).unwrap();
             db.execute("INSERT INTO thread_configs(thread_id,agent_id,environment_profile_id) VALUES(?,'default','local')", [id]).unwrap();
         }
         (dir, db)

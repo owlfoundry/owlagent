@@ -25,7 +25,6 @@ CREATE TABLE display_journal (
     run_id TEXT NOT NULL REFERENCES display_runs(run_id) ON DELETE CASCADE,
     position INTEGER NOT NULL,              -- 1-based FramePosition::Durable(position)
     event_json TEXT NOT NULL,
-    correlation_json TEXT NOT NULL,
     patch_json TEXT NOT NULL,
     PRIMARY KEY (run_id, position)
 );

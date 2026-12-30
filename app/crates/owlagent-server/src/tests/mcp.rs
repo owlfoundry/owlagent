@@ -117,6 +117,10 @@ async fn mcp_auto_caches_legacy_handshake_for_sdk_runs() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one MCP peer observes the configuration change and root move"
+)]
 async fn changed_project_mcp_digest_revokes_execution_without_launching_it() {
     let (endpoint, peer, peer_task) = peer().await;
     let dir = tempfile::tempdir().unwrap();
@@ -180,6 +184,36 @@ async fn changed_project_mcp_digest_revokes_execution_without_launching_it() {
             .status(),
         StatusCode::CONFLICT
     );
+    assert_eq!(
+        server
+            .post(probe, &json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(peer.0.lock().unwrap().len(), count);
+    server.stop().await;
+
+    // Identical declarations at another canonical root do not carry approval.
+    write(&endpoint);
+    let other = dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::copy(project.join(".mcp.json"), other.join(".mcp.json")).unwrap();
+    fs::write(
+        dir.path().join("owlagent.yaml"),
+        json!({
+            "pricing":{"auto_refresh":false},"projects":{"demo":{"roots":[other]}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let moved = data(server.get("projects/demo/mcp")).await;
+    assert_eq!(moved[0]["trust"], "untrusted_changed");
+    assert_ne!(moved[0]["config_sha256"], hash);
+    assert_eq!(moved[0]["preview"]["url"], endpoint);
     assert_eq!(
         server
             .post(probe, &json!({}))

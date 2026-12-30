@@ -6,7 +6,9 @@ use owlagent::model::{
     FinishReason, PartKind, PartValue,
     testing::{ScriptedModel, Step, StepBarrier},
 };
-use owlagent_protocol::{CoordinationPatch, LinkKind, LinkResource, SideEvent, ThreadRole};
+use owlagent_protocol::{
+    CoordinationPatch, CoordinationRole, LinkKind, LinkResource, SideEvent, ThreadRole,
+};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
@@ -88,7 +90,8 @@ async fn coordinator_creates_owned_and_independent_threads_and_posts_inbox() {
         .coordination(
             id,
             &CoordinationPatch {
-                role: Some(ThreadRole::Coordinator),
+                expected_metadata_version: root["metadata_version"].as_u64().unwrap(),
+                role: Some(CoordinationRole::Coordinator),
                 auto_followup: Some(false),
             },
         )
@@ -129,6 +132,7 @@ async fn coordinator_creates_owned_and_independent_threads_and_posts_inbox() {
     assert_eq!(independent.role, ThreadRole::Ordinary);
     assert_eq!(independent.project_id.as_deref(), Some("fixture"));
     assert!(independent.coordinator_thread_id.is_none());
+    assert_demotion_conflicts(&server, &client, id).await;
     let inbox = client.inbox(None).await.unwrap();
     assert_eq!(inbox.unread_count, 1);
     assert_eq!(inbox.items[0].thread_id, id);
@@ -162,6 +166,35 @@ async fn coordinator_creates_owned_and_independent_threads_and_posts_inbox() {
     drop(focus);
     drop(summary);
     server.stop().await;
+}
+
+async fn assert_demotion_conflicts(server: &Server, client: &owlagent_client::Client, id: &str) {
+    let url = server.url(&format!("threads/{id}"));
+    let version = client.thread(id).await.unwrap().metadata_version;
+    let patch = |input: Value| {
+        server
+            .client
+            .patch(&url)
+            .bearer_auth(&server.file.api_key)
+            .json(&input)
+    };
+    let stale = patch(json!({"expected_metadata_version":version-1,"auto_followup":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 409);
+    let restricted = patch(json!({"expected_metadata_version":version,"role":"worker"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restricted.status(), 422);
+    let demotion = patch(json!({"expected_metadata_version":version,"role":"ordinary"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(demotion.status(), 409);
+    assert!(demotion.text().await.unwrap().contains("owned Workers"));
+    assert_eq!(client.thread(id).await.unwrap().metadata_version, version);
 }
 
 #[tokio::test]
@@ -375,7 +408,8 @@ async fn waiting_coordinator_keeps_goal_through_user_guidance_and_drain_then_ver
         .coordination(
             id,
             &CoordinationPatch {
-                role: Some(ThreadRole::Coordinator),
+                expected_metadata_version: root["metadata_version"].as_u64().unwrap(),
+                role: Some(CoordinationRole::Coordinator),
                 auto_followup: None,
             },
         )
@@ -541,5 +575,160 @@ async fn cancelling_side_releases_the_slot_before_a_replacement_request() {
         SideEvent::Cancelled
     ));
     assert!(!barrier.release());
+    server.stop().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise a committed Worker cut across daemon instances"
+)]
+async fn restart_recovers_worker_after_a_crash_before_the_successor_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let config =
+        json!({"pricing":{"auto_refresh":false},"projects":{"fixture":{"roots":[dir.path()]}}});
+    let start = |steps| {
+        native(
+            dir.path(),
+            config.clone(),
+            Arc::new(ScriptedModel::from_steps(steps)),
+        )
+    };
+    let server = start(vec![
+        tool("create_worker", &json!({"title":"Worker fixture"})),
+        done(),
+    ])
+    .await;
+    let api = client(&server).await;
+    let thread = data(server.post("threads", &json!({"project_id":"fixture"}))).await;
+    let owner = thread["thread_id"].as_str().unwrap();
+    api.coordination(
+        owner,
+        &CoordinationPatch {
+            expected_metadata_version: 1,
+            role: Some(CoordinationRole::Coordinator),
+            auto_followup: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    let mut focus = server.focus(owner).await;
+    data(server.post(
+        &format!("threads/{owner}/runs"),
+        &json!({"parts":["Create a Worker"]}),
+    ))
+    .await;
+    status(&mut focus, "completed").await;
+    let worker = api
+        .threads()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.role == ThreadRole::Worker)
+        .unwrap()
+        .thread_id;
+    drop(focus);
+    server.stop().await;
+
+    let (mut barrier, wait) = StepBarrier::pair();
+    let mut step = vec![Step::Pause(wait)];
+    step.extend(done());
+    let server = start(vec![step]).await;
+    let mut focus = server.focus(&worker).await;
+    data(server.post(
+        &format!("threads/{worker}/runs"),
+        &json!({"parts":["Work before the crash"]}),
+    ))
+    .await;
+    timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
+    let crash = dir.path().join("crash.db");
+    {
+        let store = db(dir.path());
+        assert_eq!(
+            store
+                .query_row(
+                    "SELECT count(*) FROM restart_handoffs WHERE state='watching'",
+                    [],
+                    |row| row.get::<_, usize>(0)
+                )
+                .unwrap(),
+            1
+        );
+        // Capture the committed ReadyForModel cut without killing an in-process test daemon.
+        store
+            .execute("VACUUM INTO ?", [crash.to_str().unwrap()])
+            .unwrap();
+    }
+    assert!(barrier.release());
+    status(&mut focus, "completed").await;
+    drop(focus);
+    server.stop().await;
+    fs::copy(crash, dir.path().join("data/state.db")).unwrap();
+    // Model a second crash after reserving a successor, before it publishes a cut.
+    db(dir.path()).execute_batch(
+        "UPDATE runs SET status='failed',ended_at='first-crash' WHERE run_id IN (SELECT batch_id FROM restart_handoffs WHERE state='watching');
+         UPDATE threads SET writer_epoch=writer_epoch+1 WHERE role='worker';
+         INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,predecessor_cut_id,status,started_at)
+         SELECT 'second-crash',thread_id,instance_id,writer_epoch+1,composition_digest,latest_cut_id,'running','second-crash'
+         FROM runs WHERE run_id IN (SELECT batch_id FROM restart_handoffs WHERE state='watching');",
+    ).unwrap();
+
+    let (mut resumed, wait) = StepBarrier::pair();
+    let mut step = vec![Step::Pause(wait)];
+    step.extend(done());
+    let server = start(vec![step]).await;
+    let mut focus = server.focus(&worker).await;
+    timeout(LIMIT, resumed.arrived()).await.unwrap().unwrap();
+    assert_eq!(
+        client(&server)
+            .await
+            .thread(owner)
+            .await
+            .unwrap()
+            .pending_mailbox_count,
+        0
+    );
+    assert!(resumed.release());
+    status(&mut focus, "completed").await;
+    let store = db(dir.path());
+    let notices = crate::thread_bus::pending(&store, owner).unwrap();
+    assert_eq!(notices.len(), 1);
+    let notice: Value = serde_json::from_str(&notices[0].text()).unwrap();
+    assert_eq!(notice["meta"][&worker]["status"], "completed");
+    drop(focus);
+    drop(store);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn inbox_cursor_survives_read_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let thread = thread["thread_id"].as_str().unwrap();
+    let api = client(&server).await;
+    for title in ["one", "two", "three"] {
+        data(server.post(
+            &format!("threads/{thread}/inbox"),
+            &json!({"kind":"result","title":title,"message":"fixture"}),
+        ))
+        .await;
+    }
+    let all = api.inbox(None).await.unwrap();
+    let first = api.inbox(Some(1)).await.unwrap();
+    let cursor = first.before.as_deref().unwrap();
+    assert_eq!(first.items[0].item_id, all.items[0].item_id);
+    api.read_inbox_item(cursor).await.unwrap();
+    let second = api.inbox_before(Some(2), Some(cursor)).await.unwrap();
+    assert_eq!(second.unread_count, 2);
+    assert!(second.before.is_none());
+    assert!(
+        second
+            .items
+            .iter()
+            .zip(&all.items[1..])
+            .all(|(a, b)| a.item_id == b.item_id)
+    );
+    assert_eq!(second.items.len(), 2);
     server.stop().await;
 }

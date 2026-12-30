@@ -2,8 +2,8 @@ use super::{CANCELED, Capabilities, Error, Rpc, Service, Wire, input, observe, s
 use futures_util::{StreamExt, future::join_all};
 use owlagent_client::{Client, RealtimeSession};
 use owlagent_protocol::{
-    Approval, Decision, Frame, GoalStatus, InteractionAction, InteractionResponse, Run, SideEvent,
-    SidePrompt, StartRun, Steer, SteerMode, SteeringReceipt, ThreadRole,
+    Approval, Decision, Frame, GoalStatus, InteractionAction, InteractionResponse, Run, RunMode,
+    SideEvent, SidePrompt, StartRun, Steer, SteerMode, SteeringReceipt, ThreadRole,
 };
 use serde_json::{Value, json};
 use std::{
@@ -324,7 +324,7 @@ impl Turn {
                 }
                 self.run_prompt(StartRun {
                     parts: parts?,
-                    mode: goal.then(|| "goal".to_owned()),
+                    mode: goal.then_some(owlagent_protocol::RunMode::Goal),
                     workspace_roots_override: Some(scope.roots),
                     system_prompt_append: scope.append,
                     acp_ancestry: Some(self.ancestry.clone()),
@@ -358,7 +358,7 @@ impl Turn {
 
     async fn run_prompt(&self, input: StartRun) -> Rpc {
         let reserved = reserved_run();
-        let mut ws = if input.mode.as_deref() == Some("goal") {
+        let mut ws = if input.mode == Some(RunMode::Goal) {
             self.client
                 .realtime_for_goal(&self.thread, &reserved)
                 .await?
@@ -470,9 +470,9 @@ impl Turn {
                 frame = ws.recv_terminal() => frame?,
             };
             match frame {
-                Frame::Reset { .. } | Frame::Snapshot { .. } | Frame::Ready { .. } => {
-                    return Err(Error::output_lost());
-                }
+                // A same-connection Ready can finish replay after lag; only a gap
+                // or a replacement snapshot invalidates the output already sent to ACP.
+                Frame::Reset { .. } | Frame::Snapshot { .. } => return Err(Error::output_lost()),
                 Frame::Event {
                     run_id,
                     position,
@@ -519,7 +519,7 @@ impl Turn {
                                 Ok(end())
                             };
                         }
-                        "running" | "waiting_approval" => (),
+                        "preparing" | "running" | "waiting_approval" => (),
                         "failed" | "provider_suspended"
                             if self.cancel.is_cancelled() && cancel_accepted && !closing =>
                         {

@@ -165,7 +165,34 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
         ));
     }
     footer(frame, app, row(body, area.height.saturating_sub(1)));
-    if let Some(picker) = &app.picker {
+    if let Some(review) = &app.mcp_review {
+        map.hits.clear();
+        let width = body.width.min(84);
+        let panel = Rect::new(middle(body, width).x, 0, width, divider);
+        let block = Block::bordered()
+            .title(" Review Project MCP ")
+            .title_bottom(" y Trust · Esc Cancel · ↑↓ Scroll ");
+        let area = block.inner(panel);
+        frame.render_widget(Clear, panel);
+        frame.render_widget(block, panel);
+        if area.width > 0 && area.height > 0 {
+            let mut rows = Vec::new();
+            for line in review.text.lines() {
+                wrap(
+                    &mut rows,
+                    vec![Span::raw(line.to_owned())],
+                    Span::raw(""),
+                    usize::from(area.width),
+                );
+            }
+            let lines = rows.into_iter().map(|row| row.line).collect::<Vec<_>>();
+            let max_scroll = n(lines.len()).saturating_sub(area.height);
+            frame.render_widget(
+                Paragraph::new(lines).scroll((review.scroll.min(max_scroll), 0)),
+                area,
+            );
+        }
+    } else if let Some(picker) = &app.picker {
         overlay(frame, picker, body, divider, &mut map);
     } else if let Some(pane) = &app.side {
         side_pane(frame, body, pane);

@@ -1,8 +1,7 @@
 CREATE TABLE config_generations (
     generation_digest TEXT PRIMARY KEY,
     accepted_at TEXT NOT NULL,
-    is_current INTEGER NOT NULL CHECK (is_current IN (0, 1)),
-    diagnostics_json TEXT NOT NULL
+    is_current INTEGER NOT NULL CHECK (is_current IN (0, 1))
 );
 
 CREATE UNIQUE INDEX idx_config_current ON config_generations(is_current) WHERE is_current = 1;
@@ -13,7 +12,7 @@ CREATE TABLE threads (
     parent_thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('root', 'async_child', 'computer')),
     role TEXT NOT NULL DEFAULT 'ordinary' CHECK (role IN ('ordinary', 'coordinator', 'worker', 'async_child')),
-    coordinator_thread_id TEXT REFERENCES threads(thread_id) ON DELETE SET NULL,
+    coordinator_thread_id TEXT REFERENCES threads(thread_id) ON DELETE RESTRICT,
     auto_followup INTEGER NOT NULL DEFAULT 1,
     history_revision INTEGER NOT NULL DEFAULT 0,
     metadata_version INTEGER NOT NULL DEFAULT 1,
@@ -34,10 +33,13 @@ CREATE TABLE threads (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     activity_at TEXT NOT NULL,
-    touched_at TEXT NOT NULL
+    touched_at TEXT NOT NULL,
+    CHECK ((role = 'worker') = (coordinator_thread_id IS NOT NULL)),
+    CHECK ((role = 'async_child') = (parent_thread_id IS NOT NULL))
 );
 
 CREATE INDEX idx_threads_nav ON threads(kind, archived, touched_at DESC, thread_id DESC);
+CREATE INDEX idx_threads_parent ON threads(parent_thread_id);
 
 CREATE TABLE thread_configs (
     thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
@@ -47,7 +49,6 @@ CREATE TABLE thread_configs (
     agent_id TEXT NOT NULL,
     default_model_id TEXT,
     environment_profile_id TEXT NOT NULL,
-    working_directory_mode TEXT NOT NULL DEFAULT 'project' CHECK (working_directory_mode IN ('project', 'custom')),
     mounts_json TEXT NOT NULL DEFAULT '[]',
     mcp_servers_json TEXT,
     acp_options_json TEXT NOT NULL DEFAULT '{}',
@@ -65,7 +66,9 @@ CREATE TABLE project_mcp_trust (
 CREATE TABLE attachments (
     attachment_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,
-    size INTEGER NOT NULL
+    size INTEGER NOT NULL,
+    filename TEXT,
+    media_type TEXT
 );
 
 CREATE TABLE composer_drafts (
@@ -75,7 +78,6 @@ CREATE TABLE composer_drafts (
     attachment_ids_json TEXT NOT NULL DEFAULT '[]',
     revision INTEGER NOT NULL DEFAULT 1,
     updated_by_client_id TEXT,
-    unsent_since TEXT,
     updated_at TEXT NOT NULL
 );
 
@@ -104,4 +106,5 @@ CREATE TABLE inbox_items (
     created_at TEXT NOT NULL,
     UNIQUE (thread_id, run_id, tool_call_id)
 );
-CREATE INDEX idx_inbox_unread ON inbox_items(created_at DESC) WHERE read_at IS NULL;
+CREATE INDEX idx_inbox_read_order ON inbox_items(read_at, created_at DESC, item_id DESC);
+CREATE INDEX idx_inbox_page ON inbox_items(created_at DESC, item_id DESC);

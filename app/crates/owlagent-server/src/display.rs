@@ -220,7 +220,6 @@ impl DisplaySink {
             updates.push((
                 self.position,
                 serde_json::to_value(event)?,
-                serde_json::to_string(&correlation)?,
                 serde_json::to_value(observed.patch)?,
             ));
         }
@@ -249,7 +248,7 @@ impl DisplaySink {
         &mut self,
         app: &Shared,
         from: u64,
-        updates: Vec<(u64, Value, String, Value)>,
+        updates: Vec<(u64, Value, Value)>,
     ) -> Result<()> {
         let mut cut = self.fold.export_paged_snapshot();
         let changed = cut
@@ -305,7 +304,7 @@ impl DisplaySink {
                     )?;
                     for p in pages {
                         tx.execute(
-                            "INSERT INTO display_pages VALUES(?,?,?,?,?)",
+                            "INSERT INTO display_pages(run_id,page_index,first_ordinal,last_ordinal,digest_sha256) VALUES(?,?,?,?,?)",
                             params![
                                 run,
                                 p.page_index,
@@ -316,10 +315,10 @@ impl DisplaySink {
                         )?;
                     }
                     let mut frames = vec![];
-                    for (pos, event, corr, patch) in updates {
+                    for (pos, event, patch) in updates {
                         tx.execute(
-                            "INSERT INTO display_journal VALUES(?,?,?,?,?)",
-                            params![run, pos, event.to_string(), corr, patch.to_string()],
+                            "INSERT INTO display_journal(run_id,position,event_json,patch_json) VALUES(?,?,?,?)",
+                            params![run, pos, event.to_string(), patch.to_string()],
                         )?;
                         frames.push(frame(&run, pos, &event, &patch));
                     }
@@ -396,9 +395,9 @@ pub fn replay(db: &Connection, run: &str, after: u64) -> Result<Vec<Value>> {
 pub fn head(db: &Connection, id: &str, before: Option<u64>) -> Result<Option<Value>> {
     let h = db
         .query_row(
-            "SELECT run_id, run_ordinal, watermark, active_tail_json
-             FROM display_runs
-             WHERE thread_id=?1 AND (?2 IS NULL OR run_ordinal<?2)
+            "SELECT run_id, run_ordinal, watermark, active_tail_json, runs.history_revision
+             FROM display_runs d JOIN runs USING(run_id)
+             WHERE d.thread_id=?1 AND (?2 IS NULL OR run_ordinal<?2)
              ORDER BY run_ordinal DESC LIMIT 1",
             params![id, before],
             |r| {
@@ -407,11 +406,12 @@ pub fn head(db: &Connection, id: &str, before: Option<u64>) -> Result<Option<Val
                     r.get::<_, u64>(1)?,
                     r.get::<_, u64>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, u64>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((run, ordinal, watermark, tail)) = h else {
+    let Some((run, ordinal, watermark, tail, history_revision)) = h else {
         return Ok(None);
     };
     let pages = db
@@ -421,6 +421,7 @@ pub fn head(db: &Connection, id: &str, before: Option<u64>) -> Result<Option<Val
     Ok(Some(json!({
         "run_id":run, "run_ordinal":ordinal, "watermark":watermark,
         "active_tail":serde_json::from_str::<Value>(&tail)?, "sealed_page_digests":pages,
+        "history_revision":history_revision,
     })))
 }
 #[derive(Deserialize)]
@@ -472,13 +473,17 @@ async fn window(
                     } else {
                         None
                     };
-                let turns = db.prepare("SELECT d.run_id,d.run_ordinal,json_extract(r.input_json,'$.excerpt')
-                    FROM display_runs d JOIN runs r USING(run_id) WHERE d.thread_id=?1
-                    AND r.history_revision=?2
-                    AND json_extract(r.input_json,'$.excerpt') IS NOT NULL ORDER BY d.run_ordinal DESC LIMIT 100")?
-                    .query_map(params![id, thread.history_revision], |r| Ok(owlagent_protocol::TurnAnchor {
-                        run_id:r.get(0)?, ordinal:r.get(1)?, input_excerpt:r.get(2)?,
-                    }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let turns = if list.is_empty() {
+                    Vec::new()
+                } else {
+                    db.prepare("SELECT d.run_id,d.run_ordinal,json_extract(r.input_json,'$.excerpt')
+                        FROM display_runs d JOIN runs r USING(run_id) WHERE d.thread_id=?1
+                        AND r.history_revision=?2 AND d.run_ordinal>=?3 AND (?4 IS NULL OR d.run_ordinal<?4)
+                        AND json_extract(r.input_json,'$.excerpt') IS NOT NULL ORDER BY d.run_ordinal DESC")?
+                        .query_map(params![id, thread.history_revision, before, w.before], |r| Ok(owlagent_protocol::TurnAnchor {
+                            run_id:r.get(0)?, ordinal:r.get(1)?, input_excerpt:r.get(2)?,
+                        }))?.collect::<rusqlite::Result<Vec<_>>>()?
+                };
                 Ok(json!({"runs":list,"before":before,"context_percent":context_percent,
                     "history_revision":thread.history_revision,"turns":turns}))
             })

@@ -87,6 +87,8 @@ pub struct Project {
 #[derive(Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateThread {
+    /// Move an existing `new:{key}` draft into the Thread at this revision.
+    pub consume_draft_scope: Option<DraftTransfer>,
     pub title: Option<String>,
     pub project_id: Option<String>,
     pub workspace: Option<SessionWorkspace>,
@@ -155,7 +157,15 @@ pub struct CancelRun {
     pub successor: Option<Run>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    Normal,
+    Goal,
+}
+
 #[derive(Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StartRun {
     #[serde(default)]
     pub parts: Vec<Value>,
@@ -163,7 +173,7 @@ pub struct StartRun {
     pub goal_predecessor: Option<String>,
     pub config_patch: Option<ConfigPatch>,
     pub run_model_id: Option<String>,
-    pub mode: Option<String>,
+    pub mode: Option<RunMode>,
     pub max_iterations: Option<u32>,
     pub consume_draft_revision: Option<u64>,
     pub workspace_roots_override: Option<Vec<String>>,
@@ -271,6 +281,8 @@ pub enum Frame {
         revision: u64,
         draft_text: String,
         attachment_ids: Vec<String>,
+        #[serde(default)]
+        attachments: Vec<Attachment>,
         updated_by_client_id: String,
     },
 }
@@ -301,10 +313,14 @@ pub enum BrowserAction {
 #[utoipa::path(get, path = "/api/v1/status", responses((status = 200, body = Status)))]
 fn status() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(post, path = "/api/v1/auth/session", request_body = Session, responses((status = 204), (status = 401), (status = 403)))]
+#[utoipa::path(post, path = "/api/v1/auth/session", request_body = Session,
+    params(("Origin" = String, Header, description = "Same or explicitly allowed origin"),
+           ("X-OwlAgent-Csrf" = String, Header, description = "Set to 1")),
+    responses((status = 204, headers(("Set-Cookie" = String, description = "owlagent_session; HttpOnly; SameSite=Lax; Path=/api; Secure on HTTPS"))),
+              (status = 401), (status = 403), (status = 503)))]
 fn session() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(post, path = "/api/v1/auth/logout", responses((status = 204)))]
+#[utoipa::path(post, path = "/api/v1/auth/logout", responses((status = 204), (status = 401), (status = 403), (status = 503)))]
 fn logout() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(post, path = "/api/v1/daemon/shutdown", request_body = Shutdown, responses((status = 202), (status = 409)))]
@@ -319,7 +335,7 @@ fn projects() {}
 #[utoipa::path(get, path = "/api/v1/threads", params(("archived" = Option<bool>, Query), ("include_archived" = Option<bool>, Query), ("project_id" = Option<String>, Query), ("q" = Option<String>, Query), ("sort" = Option<String>, Query), ("before" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = [Thread])))]
 fn threads() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(post, path = "/api/v1/threads", request_body = CreateThread, responses((status = 201, body = Thread)))]
+#[utoipa::path(post, path = "/api/v1/threads", request_body = CreateThread, responses((status = 201, body = Thread), (status = 400), (status = 409, description = "Stale or consumed draft revision"), (status = 422)))]
 fn create() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/threads/{id}", params(("id" = String, Path)), responses((status = 200, body = Thread), (status = 404)))]
@@ -328,7 +344,7 @@ fn thread() {}
 #[utoipa::path(get, path = "/api/v1/runs", params(("active" = Option<bool>, Query), ("run_id" = Option<String>, Query)), responses((status = 200, body = [Run])))]
 fn runs() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(post, path = "/api/v1/threads/{id}/runs", params(("id" = String, Path), ("x-owlagent-run-id" = Option<String>, Header)), request_body = StartRun, responses((status = 202, body = Run), (status = 409), (status = 422)))]
+#[utoipa::path(post, path = "/api/v1/threads/{id}/runs", params(("id" = String, Path), ("x-owlagent-run-id" = Option<String>, Header)), request_body = StartRun, responses((status = 202, body = Run), (status = 400), (status = 401), (status = 403), (status = 404), (status = 409), (status = 413), (status = 422)))]
 fn start() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
@@ -451,9 +467,9 @@ fn display_page() {}
 #[utoipa::path(
     post,
     path = "/api/v1/threads/{id}/attachments",
-    params(("id" = String, Path)),
+    params(("id" = String, Path), ("filename" = Option<String>, Query), ("media_type" = Option<String>, Query)),
     request_body(content = Vec<u8>, content_type = "application/octet-stream"),
-    responses((status = 201, body = Attachment), (status = 409), (status = 413))
+    responses((status = 201, body = Attachment), (status = 400), (status = 404), (status = 413))
 )]
 fn upload() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -809,7 +825,7 @@ fn respond_to_interaction() {}
     path = "/api/v1/threads/{id}",
     params(("id" = String, Path)),
     request_body = CoordinationPatch,
-    responses((status = 200, body = Thread), (status = 409))
+    responses((status = 200, body = Thread), (status = 409, description = "Stale metadata revision, running Thread, or owned Workers prevent the change"), (status = 422))
 )]
 fn coordinate() {}
 
@@ -835,8 +851,8 @@ fn retry() {}
 #[utoipa::path(
     get,
     path = "/api/v1/inbox",
-    params(("limit" = Option<u16>, Query)),
-    responses((status = 200, body = Inbox))
+    params(("limit" = Option<u16>, Query), ("before" = Option<String>, Query)),
+    responses((status = 200, body = Inbox), (status = 404, description = "Cursor item not found"))
 )]
 fn inbox() {}
 
@@ -927,7 +943,11 @@ fn side_delete() {}
 
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "OwlAgent", version = "1"),
+    info(
+        title = "OwlAgent",
+        version = "1",
+        description = "Use Bearer authorization for API clients. Browsers exchange the key for an owlagent_session cookie. Cookie-authenticated mutations require an allowed Origin and X-OwlAgent-Csrf: 1; cookie-authenticated WebSocket upgrades require an allowed Origin. Credentials are rejected in URL query parameters."
+    ),
     paths(
         status,
         session,

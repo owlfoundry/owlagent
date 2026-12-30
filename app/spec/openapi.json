@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "OwlAgent",
-    "description": "",
+    "description": "Use Bearer authorization for API clients. Browsers exchange the key for an owlagent_session cookie. Cookie-authenticated mutations require an allowed Origin and X-OwlAgent-Csrf: 1; cookie-authenticated WebSocket upgrades require an allowed Origin. Credentials are rejected in URL query parameters.",
     "license": {
       "name": "BSD-3-Clause",
       "identifier": "BSD-3-Clause"
@@ -355,6 +355,15 @@
         "responses": {
           "204": {
             "description": ""
+          },
+          "401": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "503": {
+            "description": ""
           }
         }
       }
@@ -423,6 +432,26 @@
       "post": {
         "tags": [],
         "operationId": "session",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "description": "Same or explicitly allowed origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-OwlAgent-Csrf",
+            "in": "header",
+            "description": "Set to 1",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -435,12 +464,23 @@
         },
         "responses": {
           "204": {
-            "description": ""
+            "description": "",
+            "headers": {
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "owlagent_session; HttpOnly; SameSite=Lax; Path=/api; Secure on HTTPS"
+              }
+            }
           },
           "401": {
             "description": ""
           },
           "403": {
+            "description": ""
+          },
+          "503": {
             "description": ""
           }
         }
@@ -898,6 +938,14 @@
               "format": "int32",
               "minimum": 0
             }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -910,6 +958,9 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "Cursor item not found"
           }
         }
       }
@@ -1619,6 +1670,15 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": ""
+          },
+          "409": {
+            "description": "Stale or consumed draft revision"
+          },
+          "422": {
+            "description": ""
           }
         }
       }
@@ -1783,6 +1843,9 @@
             }
           },
           "409": {
+            "description": "Stale metadata revision, running Thread, or owned Workers prevent the change"
+          },
+          "422": {
             "description": ""
           }
         }
@@ -1938,6 +2001,22 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "filename",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "media_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -1966,7 +2045,10 @@
               }
             }
           },
-          "409": {
+          "400": {
+            "description": ""
+          },
+          "404": {
             "description": ""
           },
           "413": {
@@ -2697,7 +2779,22 @@
               }
             }
           },
+          "400": {
+            "description": ""
+          },
+          "401": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
           "409": {
+            "description": ""
+          },
+          "413": {
             "description": ""
           },
           "422": {
@@ -3555,6 +3652,18 @@
           "attachment_id": {
             "type": "string"
           },
+          "filename": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "media_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "size": {
             "type": "integer",
             "minimum": 0
@@ -3696,6 +3805,14 @@
             "items": {
               "type": "string"
             }
+          },
+          "clear_default_model": {
+            "type": "boolean",
+            "description": "Clear the Thread override and resume inheriting the model."
+          },
+          "clear_mcp_servers": {
+            "type": "boolean",
+            "description": "Clear the Thread override and resume inheriting MCP servers."
           },
           "default_model_id": {
             "type": [
@@ -3881,6 +3998,9 @@
       },
       "CoordinationPatch": {
         "type": "object",
+        "required": [
+          "expected_metadata_version"
+        ],
         "properties": {
           "auto_followup": {
             "type": [
@@ -3888,22 +4008,45 @@
               "null"
             ]
           },
+          "expected_metadata_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "role": {
             "oneOf": [
               {
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/ThreadRole"
+                "$ref": "#/components/schemas/CoordinationRole"
               }
             ]
           }
         },
         "additionalProperties": false
       },
+      "CoordinationRole": {
+        "type": "string",
+        "enum": [
+          "ordinary",
+          "coordinator"
+        ]
+      },
       "CreateThread": {
         "type": "object",
         "properties": {
+          "consume_draft_scope": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DraftTransfer",
+                "description": "Move an existing `new:{key}` draft into the Thread at this revision."
+              }
+            ]
+          },
           "project_id": {
             "type": [
               "string",
@@ -3998,6 +4141,7 @@
         "type": "object",
         "required": [
           "run_id",
+          "history_revision",
           "run_ordinal",
           "watermark",
           "active_tail",
@@ -4007,6 +4151,11 @@
           "active_tail": {
             "type": "array",
             "items": {}
+          },
+          "history_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "items": {
             "type": "array",
@@ -4128,6 +4277,12 @@
               "type": "string"
             }
           },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            }
+          },
           "draft_text": {
             "type": "string"
           },
@@ -4143,6 +4298,24 @@
             "type": "string"
           }
         }
+      },
+      "DraftTransfer": {
+        "type": "object",
+        "required": [
+          "scope_key",
+          "expected_revision"
+        ],
+        "properties": {
+          "expected_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "scope_key": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "DraftUpdate": {
         "type": "object",
@@ -4517,6 +4690,12 @@
                   "type": "string"
                 }
               },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Attachment"
+                }
+              },
               "draft_text": {
                 "type": "string"
               },
@@ -4615,6 +4794,12 @@
           "items"
         ],
         "properties": {
+          "before": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "items": {
             "type": "array",
             "items": {
@@ -4894,6 +5079,65 @@
           "authorized"
         ]
       },
+      "McpPreview": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "project_root",
+              "command",
+              "args",
+              "cwd",
+              "transport"
+            ],
+            "properties": {
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "command": {
+                "type": "string"
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "project_root": {
+                "type": "string"
+              },
+              "transport": {
+                "type": "string",
+                "enum": [
+                  "stdio"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "project_root",
+              "url",
+              "transport"
+            ],
+            "properties": {
+              "project_root": {
+                "type": "string"
+              },
+              "transport": {
+                "type": "string",
+                "enum": [
+                  "http"
+                ]
+              },
+              "url": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
       "McpProbe": {
         "type": "object",
         "required": [
@@ -4954,6 +5198,17 @@
           },
           "oauth": {
             "$ref": "#/components/schemas/McpOAuthStatus"
+          },
+          "preview": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/McpPreview",
+                "description": "Project declaration preview. Environment variables and headers are omitted."
+              }
+            ]
           },
           "protocol_version": {
             "type": [
@@ -5232,6 +5487,13 @@
             "type": "string"
           }
         }
+      },
+      "RunMode": {
+        "type": "string",
+        "enum": [
+          "normal",
+          "goal"
+        ]
       },
       "Selectors": {
         "type": "object",
@@ -5539,9 +5801,13 @@
             "minimum": 0
           },
           "mode": {
-            "type": [
-              "string",
-              "null"
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunMode"
+              }
             ]
           },
           "parts": {
@@ -5569,7 +5835,8 @@
               "type": "string"
             }
           }
-        }
+        },
+        "additionalProperties": false
       },
       "StartUpdate": {
         "allOf": [

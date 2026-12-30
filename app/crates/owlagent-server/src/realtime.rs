@@ -89,7 +89,6 @@ impl LiveThreadHub {
         let mut v = json!(draft);
         v["op"] = json!("draft.changed");
         let _ = self.global.send(Arc::new(v));
-        self.invalidate("draft", &draft.scope_key);
     }
     pub fn focus(&self, id: &str, v: Value) {
         if let Some(feed) = self.focus.lock().unwrap().get(id) {
@@ -100,7 +99,7 @@ impl LiveThreadHub {
         let mut map = self.focus.lock().unwrap();
         map.retain(|_, f| f.receiver_count() > 0);
         map.entry(id.into())
-            .or_insert_with(|| broadcast::channel(256).0)
+            .or_insert_with(|| broadcast::channel(1024).0)
             .subscribe()
     }
     fn summary(&self, after: Option<&str>) -> Subscription {
@@ -135,7 +134,7 @@ impl LiveThreadHub {
         let cursor = format!("{prefix}{mark}");
         let active = db
             .query_row(
-                "SELECT run_id, status, approval_revision, latest_cut_id, pending_approvals_json
+                "SELECT run_id, status, approval_revision, latest_cut_id, pending_approvals_json, goal_json
              FROM runs WHERE thread_id=? AND ended_at IS NULL",
                 [id],
                 |r| {
@@ -143,6 +142,7 @@ impl LiveThreadHub {
                         "run_id": r.get::<_,String>(0)?, "thread_id": id,
                         "status": r.get::<_,String>(1)?, "approval_revision": r.get::<_,u64>(2)?,
                         "latest_cut_id": r.get::<_,Option<String>>(3)?,
+                        "goal": threads::json_field::<Value>(r, 5, "null")?,
                     });
                     Ok((run, r.get::<_, Option<String>>(4)?))
                 },
@@ -171,6 +171,14 @@ impl LiveThreadHub {
                 "display":h, "resume_cursor":cursor,
             })]
         };
+        // When replaying, order the sampled state for this exact display head
+        // after its durable frames, even if a successor is already active.
+        if after.is_some()
+            && active["run_id"] != run
+            && let Some(state) = crate::mcp::interactions::focus(db, id, Some(run))?
+        {
+            frames.push(state);
+        }
         if !active.is_null() {
             frames.push(json!({
                 "op":"focus.approval_state", "run_id":active["run_id"],
@@ -178,10 +186,6 @@ impl LiveThreadHub {
                 "approval_revision":active["approval_revision"],
                 "pending_approvals":pending, "pending_interactions":interactions,
             }));
-        } else if after.is_some()
-            && let Some(state) = crate::mcp::interactions::focus(db, id)?
-        {
-            frames.push(state);
         }
         frames.push(json!({"op":"focus.ready","resume_cursor":cursor}));
         Ok((frames, Some(rx)))

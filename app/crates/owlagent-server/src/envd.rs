@@ -364,7 +364,8 @@ impl AcquisitionStore for Binding {
                         _ => ("", 0, "retired"),
                     };
                     tx.execute(
-                        "INSERT OR REPLACE INTO envd_sessions VALUES(?,?,?,?,?,?,?,?,?)",
+                        "INSERT OR REPLACE INTO envd_sessions(binding_key,thread_id,device_id,device_generation,
+                         eip_session_id,eip_owner_epoch,environment_state_json,status,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
                         params![
                             key,
                             thread,

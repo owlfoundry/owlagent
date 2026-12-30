@@ -121,6 +121,8 @@ mkdir -p "$bin_dir"
 stage=$(mktemp "$bin_dir/.owlagent.install.XXXXXXXX")
 cp "$tmp/owlagent" "$stage"
 chmod 755 "$stage"
+"$stage" --version
+"$stage" __codeact-worker --self-test
 mv -f "$stage" "$bin_dir/owlagent"
 stage=
 printf 'Installed %s at %s\n' "$tag" "$bin_dir/owlagent"

@@ -39,6 +39,11 @@ pub async fn read(root: PathBuf) -> Result<BTreeMap<String, Source>> {
 
 fn read_file(root: &Path) -> Result<BTreeMap<String, Source>> {
     const LIMIT: u64 = 256 * 1024;
+    let root = match crate::acp_scope::canonical_workspace_path(root) {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error.into()),
+    };
     let path = root.join(".mcp.json");
     match fs::symlink_metadata(&path) {
         Ok(meta) => ensure!(meta.is_file(), ".mcp.json must be a regular file"),
@@ -75,13 +80,13 @@ fn read_file(root: &Path) -> Result<BTreeMap<String, Source>> {
                 "project MCP cannot reference Host credentials"
             );
             super::validate_transport(&config)?;
-            let digest = checkpoint::hash(&serde_json::to_vec(&config)?);
+            let digest = checkpoint::hash(&serde_json::to_vec(&(&root, &config))?);
             Ok((
                 id,
                 Source {
                     config,
                     digest,
-                    project_root: Some(root.to_owned()),
+                    project_root: Some(root.clone()),
                 },
             ))
         })
@@ -110,19 +115,50 @@ pub async fn trust(app: &Shared, project: String, server: String, expected: Stri
     if source.digest != expected || snapshot.resolved.root.mcp.contains_key(&server) {
         return Err(fail(Code::CONFLICT));
     }
+    let changed = project.clone();
     app.db.write(move |tx| {
         tx.execute("INSERT INTO project_mcp_trust(project_id,server_id,config_sha256,approved_at) VALUES (?,?,?,?)
             ON CONFLICT(project_id,server_id) DO UPDATE SET config_sha256=excluded.config_sha256,approved_at=excluded.approved_at",
             params![project,server,expected,now()?])?;
         Ok(())
-    }).await
+    }).await?;
+    app.hub.invalidate("mcp", &changed);
+    Ok(())
 }
 
 pub async fn revoke(app: &Shared, project: String, server: String) -> Result<()> {
+    let changed = project.clone();
     app.db.write(move |tx| {
         let row: Option<String> = tx.query_row("DELETE FROM project_mcp_trust WHERE project_id=? AND server_id=? RETURNING server_id",
             params![project,server], |r| r.get(0)).optional()?;
         row.ok_or_else(|| fail(Code::NOT_FOUND))?;
         Ok(())
-    }).await
+    }).await?;
+    app.hub.invalidate("mcp", &changed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_values_are_literal_and_preview_omits_them() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join(".mcp.json"), serde_json::json!({"mcpServers": {
+        "local":{"command":"test-command","args":["--fixture"],"env":{"NOT_FOR_PREVIEW":"${PATH}"}},
+        "remote":{"url":"https://example.com/mcp","headers":{"X-Fixture":"${PATH}"}}
+    }}).to_string())?;
+    let servers = read(dir.path().to_path_buf()).await?;
+    for (id, value) in [
+        ("local", &servers["local"].config.env["NOT_FOR_PREVIEW"]),
+        ("remote", &servers["remote"].config.headers["X-Fixture"]),
+    ] {
+        assert_eq!(servers[id].configured_value(value)?, "${PATH}");
+        let preview = serde_json::to_string(&servers[id].preview())?;
+        assert!(!preview.contains("${PATH}"));
+        assert!(!preview.contains("X-Fixture"));
+        assert!(!preview.contains("NOT_FOR_PREVIEW"));
+    }
+    assert_eq!(
+        serde_json::to_value(servers["local"].preview())?["command"],
+        "test-command"
+    );
+    Ok(())
 }

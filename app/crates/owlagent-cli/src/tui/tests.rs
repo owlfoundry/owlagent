@@ -83,6 +83,7 @@ fn display(app: &mut AppState, prompt: &str) {
                 context_percent: Some(18),
                 before: None,
                 runs: vec![DisplayHead {
+                    history_revision: 0,
                     run_id: "run-one".into(),
                     run_ordinal: 1,
                     watermark: 4,
@@ -288,6 +289,7 @@ fn display_cutover_ignores_overlap_and_applies_the_suffix_once() {
             context_percent: None,
             before: None,
             runs: vec![DisplayHead {
+                history_revision: 0,
                 run_id: "run-one".into(),
                 run_ordinal: 1,
                 watermark: 2,
@@ -552,6 +554,7 @@ fn expanded_tool_output_is_bounded_and_footer_prioritizes_connection_state() {
                 context_percent: None,
                 before: None,
                 runs: vec![DisplayHead {
+                    history_revision: 0,
                     run_id: "run-one".into(),
                     run_ordinal: 1,
                     watermark: 1,
@@ -742,4 +745,37 @@ fn side_dismissal_cancels_only_the_active_pane_and_respects_picker_priority() {
     app.reduce(Action::Side(*request, owlagent_protocol::SideEvent::Done))
         .unwrap();
     assert!(app.reduce(Action::Key(Key::Esc.into())).unwrap().is_empty());
+}
+
+#[test]
+fn project_mcp_trust_requires_confirmation_of_the_displayed_digest() {
+    let mut app = sample();
+    app.picker = Some(picker::Picker::new(Kind::Mcp, vec![], false));
+    let server = serde_json::from_value(json!({
+        "id":"fixture", "transport":"stdio", "trust":"untrusted_changed", "config_sha256":"reviewed-digest",
+        "preview":{"transport":"stdio","project_root":"/work","command":"fixture","args":["--inspect"],"cwd":"/work/child"},
+        "health":"unknown", "oauth":"not_configured"
+    })).unwrap();
+    app.reduce(Action::McpRows(
+        app.generation,
+        app.project.clone(),
+        vec![server],
+    ))
+    .unwrap();
+    let enter = || Action::Key(Key::Enter.into());
+    assert!(app.reduce(enter()).unwrap().is_empty());
+    let view = screen(&mut app, 80, 24);
+    for value in [
+        "Review Project MCP",
+        "--inspect",
+        "/work/child",
+        "reviewed-digest",
+    ] {
+        assert!(view.contains(value), "missing {value}");
+    }
+    assert!(app.reduce(enter()).unwrap().is_empty());
+    let effects = app.reduce(key('y')).unwrap();
+    assert!(
+        matches!(&effects[..], [Effect::McpSelect(Some(project), server)] if project == "OwlAgent" && server.config_sha256 == "reviewed-digest")
+    );
 }

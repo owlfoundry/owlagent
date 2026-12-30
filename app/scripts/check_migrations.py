@@ -88,8 +88,8 @@ def check_migrations(app: Path, base_ref: str | None = None, *, require_locked: 
     current = {name: sha256((directory / name).read_bytes()).hexdigest() for name in names}
     locked = baseline_hashes((directory / BASELINE).read_bytes())
     verify_prefix(current, locked)
-    if require_locked and not locked:
-        raise ValueError(f"{BASELINE}: release requires a locked baseline")
+    if require_locked and locked != current:
+        raise ValueError(f"{BASELINE}: release requires every current migration to be locked")
     if base_ref is not None:
         files, published = base_migrations(app, base_ref)
         if published:

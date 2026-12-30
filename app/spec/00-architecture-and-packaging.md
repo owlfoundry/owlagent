@@ -37,6 +37,6 @@ Publish `SHA256SUMS`, `install.sh` and `install.ps1` alongside the archives. Ins
 
 ## Self-update contract
 
-`owlagent upgrade` (alias `update`) selects a compatible application release. Download over HTTPS and verify the archive against its exact `SHA256SUMS` entry before extraction or installation. Stage and validate the replacement on the same filesystem. Atomically rename it into place on Unix. On Windows, rename the running executable aside, install the replacement, restore the prior file on failure and remove the old image once unused. Missing or mismatched checksums leave the installed binary unchanged.
+`owlagent update` verifies signed release metadata and installs a compatible replacement through the [upgrade transaction](07-upgrade-and-distribution.md). Bootstrap installers use the origin's checksum list and validate the staged executable before promoting it.
 
 Restart only a verified, idle local daemon through the instance-fenced shutdown protocol. Defer restart while Runs are active. Operators maintain foreground and remote servers. The updater, installers and embedded UI are distribution contracts; the foundation binary exposes server, daemon, Thread and worker operations.

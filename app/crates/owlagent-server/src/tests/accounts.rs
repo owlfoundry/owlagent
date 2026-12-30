@@ -32,6 +32,7 @@ async fn device_grant_discovery_and_reservation_survive_restart() {
         data(server.get("auth/keys/example")).await,
         json!({"configured":true})
     );
+    assert_eq!(invalidation(&mut ws, "account").await, "example");
     let challenge = data(server.post(
         "auth/login/copilot_subscription",
         &json!({"flow":"device_code"}),

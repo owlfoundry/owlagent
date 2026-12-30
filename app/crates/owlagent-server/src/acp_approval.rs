@@ -158,11 +158,12 @@ impl AcpApprovalBroker {
                  RETURNING approval_revision",
                 params![raw,run,thread,epoch], |r| r.get::<_, u64>(0),
             ).optional()?.ok_or_else(|| fail(Code::CONFLICT))?;
-            Ok((thread,run,revision))
-        }, move |(thread,run,revision)| {
+            let interactions = crate::mcp::interactions::pending(tx, &thread)?;
+            Ok((thread,run,revision,interactions))
+        }, move |(thread,run,revision,interactions)| {
             hub.invalidate("run", thread);
             hub.focus(thread, json!({"op":"focus.approval_state", "run_id":run, "status":"waiting_approval",
-                "latest_cut_id":null,"approval_revision":revision,"pending_approvals":public,"pending_interactions":[]}));
+                "latest_cut_id":null,"approval_revision":revision,"pending_approvals":public,"pending_interactions":interactions}));
         }).await?;
         *pending = Some(Pending {
             options: choices,
@@ -231,17 +232,19 @@ impl AcpApprovalBroker {
                  AND approval_revision=? AND ended_at IS NULL",
                 params![run,thread,epoch,revision],
             )? == 1, Code::CONFLICT)?;
-            Ok(Run { run_id: run, thread_id: thread, approval_revision: revision, latest_cut_id: None, goal: None, status: "running".into() })
-        }, move |run| {
+            let interactions = crate::mcp::interactions::pending(tx, &thread)?;
+            let goal = tx.query_row("SELECT goal_json FROM runs WHERE run_id=?", [&run], |r| crate::threads::json_field(r, 0, "null"))?;
+            Ok((Run { run_id: run, thread_id: thread, approval_revision: revision, latest_cut_id: None, goal, status: "running".into() }, interactions))
+        }, move |(run,interactions)| {
             hub.invalidate("run", &run.thread_id);
             hub.focus(&run.thread_id, json!({"op":"focus.approval_state","run_id":run.run_id, "status":run.status,
-                "latest_cut_id":null,"approval_revision":run.approval_revision,"pending_approvals":[],"pending_interactions":[]}));
+                "latest_cut_id":null,"approval_revision":run.approval_revision,"pending_approvals":[],"pending_interactions":interactions}));
         }).await?;
         let current = pending
             .take()
             .expect("pending owner held through compare and swap");
         require(current.answer.send(selected).is_ok(), Code::CONFLICT)?;
-        Ok(output)
+        Ok(output.0)
     }
 }
 

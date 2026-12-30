@@ -1,6 +1,6 @@
 //! Owner Inbox and Thread resource references. Links never acquire a mount or fetch a URL.
 use crate::{
-    http::{ApiResult, Shared, require},
+    http::{ApiResult, Shared, fail, require},
     now,
     thread_bus::Source,
     threads::{self, new_id},
@@ -107,6 +107,7 @@ async fn post_inbox(
 #[derive(serde::Deserialize)]
 struct InboxQuery {
     limit: Option<u16>,
+    before: Option<String>,
 }
 
 async fn list_inbox(
@@ -121,15 +122,43 @@ async fn list_inbox(
                     [],
                     |row| row.get(0),
                 )?;
-                let items = db
-                    .prepare(&format!(
-                        "{ITEMS} ORDER BY read_at IS NOT NULL, created_at DESC,rowid DESC LIMIT ?"
-                    ))?
-                    .query_map([query.limit.unwrap_or(100).min(100)], item)?
-                    .collect::<rusqlite::Result<_>>()?;
+                let limit = query.limit.unwrap_or(100).min(200);
+                let before = query
+                    .before
+                    .map(|id| {
+                        db.query_row(
+                            "SELECT created_at,item_id FROM inbox_items WHERE item_id=?",
+                            [id],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                        .ok_or_else(|| fail(Code::NOT_FOUND))
+                    })
+                    .transpose()?;
+                let filter = if before.is_some() {
+                    "WHERE (created_at,item_id)<(?1,?2)"
+                } else {
+                    ""
+                };
+                let mut statement = db.prepare(&format!(
+                    "{ITEMS} {filter} ORDER BY created_at DESC,item_id DESC LIMIT ?"
+                ))?;
+                let mut items: Vec<InboxItem> = if let Some((created_at, id)) = before {
+                    statement.query_map(params![created_at, id, limit + 1], item)?
+                } else {
+                    statement.query_map([limit + 1], item)?
+                }
+                .collect::<rusqlite::Result<_>>()?;
+                let before = if items.len() > usize::from(limit) {
+                    items.pop();
+                    items.last().map(|item| item.item_id.clone())
+                } else {
+                    None
+                };
                 Ok(Inbox {
                     unread_count,
                     items,
+                    before,
                 })
             })
             .await?,

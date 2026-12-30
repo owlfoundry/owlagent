@@ -41,12 +41,29 @@ pub struct McpOAuthLogin {
 }
 
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub enum McpPreview {
+    Stdio {
+        project_root: String,
+        command: String,
+        args: Vec<String>,
+        cwd: String,
+    },
+    Http {
+        project_root: String,
+        url: String,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct McpServer {
     pub id: String,
     pub name: Option<String>,
     pub transport: McpTransportKind,
     pub trust: McpTrust,
     pub config_sha256: String,
+    /// Project declaration preview. Environment variables and headers are omitted.
+    pub preview: Option<McpPreview>,
     pub protocol_version: Option<String>,
     pub health: McpHealth,
     pub oauth: McpOAuthStatus,
