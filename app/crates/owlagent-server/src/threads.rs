@@ -65,8 +65,19 @@ pub(crate) fn json_field<T: DeserializeOwned>(
     index: usize,
     default: &str,
 ) -> rusqlite::Result<T> {
-    let raw: Option<String> = r.get(index)?;
-    serde_json::from_str(raw.as_deref().unwrap_or(default)).map_err(|e| {
+    decode_field(
+        r.get::<_, Option<String>>(index)?.as_deref(),
+        index,
+        default,
+    )
+}
+
+fn decode_field<T: DeserializeOwned>(
+    raw: Option<&str>,
+    index: usize,
+    default: &str,
+) -> rusqlite::Result<T> {
+    serde_json::from_str(raw.unwrap_or(default)).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
     })
 }
@@ -78,59 +89,102 @@ const fn runtime_name(runtime: AgentRuntime) -> &'static str {
     }
 }
 
-pub(crate) fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
-    Ok(Thread {
-        thread_id: r.get(0)?,
-        title: r.get(1)?,
-        project_id: r.get(2)?,
-        metadata_version: r.get(3)?,
-        config_version: r.get(4)?,
-        created_at: r.get(5)?,
-        archived: r.get(6)?,
-        starred: r.get(7)?,
-        selected_cut_id: r.get(8)?,
-        writer_epoch: r.get(9)?,
-        config: ThreadConfig {
-            agent_runtime: if r.get::<_, String>(17)? == "acp" {
-                AgentRuntime::Acp
-            } else {
-                AgentRuntime::Native
+pub(crate) struct ThreadRow {
+    thread: Thread,
+    browser_bindings: Option<String>,
+    mcp_servers: Option<String>,
+    acp_options: Option<String>,
+    workspace_roots: Option<String>,
+    goal: Option<String>,
+}
+
+impl ThreadRow {
+    pub(crate) fn decode(mut self) -> rusqlite::Result<Thread> {
+        self.thread.config.browser_bindings =
+            decode_field(self.browser_bindings.as_deref(), 13, "[]")?;
+        self.thread.config.mcp_servers = decode_field(self.mcp_servers.as_deref(), 18, "null")?;
+        self.thread.config.acp_options = decode_field(self.acp_options.as_deref(), 19, "{}")?;
+        self.thread.config.workspace_roots =
+            decode_field(self.workspace_roots.as_deref(), 27, "[]")?;
+        self.thread.goal = decode_field(self.goal.as_deref(), 26, "null")?;
+        Ok(self.thread)
+    }
+}
+
+fn sample_row(r: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
+    Ok(ThreadRow {
+        browser_bindings: r.get(13)?,
+        mcp_servers: r.get(18)?,
+        acp_options: r.get(19)?,
+        workspace_roots: r.get(27)?,
+        goal: r.get(26)?,
+        thread: Thread {
+            thread_id: r.get(0)?,
+            title: r.get(1)?,
+            project_id: r.get(2)?,
+            metadata_version: r.get(3)?,
+            config_version: r.get(4)?,
+            created_at: r.get(5)?,
+            archived: r.get(6)?,
+            starred: r.get(7)?,
+            selected_cut_id: r.get(8)?,
+            writer_epoch: r.get(9)?,
+            config: ThreadConfig {
+                agent_runtime: if r.get::<_, String>(17)? == "acp" {
+                    AgentRuntime::Acp
+                } else {
+                    AgentRuntime::Native
+                },
+                agent_id: r.get(10)?,
+                default_model_id: r.get(11)?,
+                environment_profile_id: r.get(12)?,
+                browser_bindings: vec![],
+                mcp_servers: None,
+                acp_options: std::collections::BTreeMap::new(),
+                workspace_roots: vec![],
             },
-            agent_id: r.get(10)?,
-            default_model_id: r.get(11)?,
-            environment_profile_id: r.get(12)?,
-            browser_bindings: json_field(r, 13, "[]")?,
-            mcp_servers: json_field(r, 18, "null")?,
-            acp_options: json_field(r, 19, "{}")?,
-            workspace_roots: json_field(r, 27, "[]")?,
+            touched_at: r.get(14)?,
+            latest_input_excerpt: r.get(15)?,
+            latest_reply_excerpt: r.get(16)?,
+            role: match r.get::<_, String>(20)?.as_str() {
+                "coordinator" => ThreadRole::Coordinator,
+                "worker" => ThreadRole::Worker,
+                "ordinary" => ThreadRole::Ordinary,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            },
+            coordinator_thread_id: r.get(21)?,
+            auto_followup: r.get(22)?,
+            history_revision: r.get(23)?,
+            pending_mailbox_count: r.get(24)?,
+            retryable_run_id: r.get(25)?,
+            goal: None,
+            kind: match r.get::<_, String>(28)?.as_str() {
+                "root" => ThreadKind::Root,
+                "async_child" => ThreadKind::AsyncChild,
+                "bot" => ThreadKind::Bot,
+                "computer" => ThreadKind::Computer,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            },
+            pinned: r.get(29)?,
+            last_primary_input_tokens: r.get(30)?,
+            context_limit: r.get(31)?,
         },
-        touched_at: r.get(14)?,
-        latest_input_excerpt: r.get(15)?,
-        latest_reply_excerpt: r.get(16)?,
-        role: match r.get::<_, String>(20)?.as_str() {
-            "coordinator" => ThreadRole::Coordinator,
-            "worker" => ThreadRole::Worker,
-            "ordinary" => ThreadRole::Ordinary,
-            _ => return Err(rusqlite::Error::InvalidQuery),
-        },
-        coordinator_thread_id: r.get(21)?,
-        auto_followup: r.get(22)?,
-        history_revision: r.get(23)?,
-        pending_mailbox_count: r.get(24)?,
-        retryable_run_id: r.get(25)?,
-        goal: json_field(r, 26, "null")?,
-        kind: match r.get::<_, String>(28)?.as_str() {
-            "root" => ThreadKind::Root,
-            "async_child" => ThreadKind::AsyncChild,
-            "bot" => ThreadKind::Bot,
-            "computer" => ThreadKind::Computer,
-            _ => return Err(rusqlite::Error::InvalidQuery),
-        },
-        pinned: r.get(29)?,
-        last_primary_input_tokens: r.get(30)?,
-        context_limit: r.get(31)?,
     })
 }
+
+pub(crate) fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
+    sample_row(r)?.decode()
+}
+
+pub(crate) fn sample_visible(c: &Connection, id: &str) -> Result<ThreadRow> {
+    c.prepare_cached(&format!(
+        "{SELECT} WHERE thread_id=? AND kind IN ('root','async_child')"
+    ))?
+    .query_row([id], sample_row)
+    .optional()?
+    .ok_or_else(|| fail(Code::NOT_FOUND))
+}
+
 pub fn find(c: &Connection, id: &str) -> Result<Thread> {
     c.prepare_cached(&format!("{SELECT} WHERE thread_id=?"))?
         .query_row([id], row)
@@ -744,7 +798,7 @@ async fn config(
         })
         .await?;
     if scope.workspace_session {
-        app.acp.invalidate(&t.thread_id).await;
+        app.acp.clear(&t.thread_id).await;
     }
     app.hub.invalidate("thread", &t.thread_id);
     Ok(Json(t))
@@ -774,6 +828,7 @@ async fn clear(
             fenced(tx, &id, &f)?;
             idle_tree(tx, &id)?;
             crate::retention::retire_pin(tx, &id, None)?;
+            crate::checkpoint::retire_selected_handoff(tx, &id)?;
             tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [&id])?;
             tx.execute(
                 "UPDATE threads

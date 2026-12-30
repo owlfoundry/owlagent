@@ -18,7 +18,7 @@ fn recover_steering(tx: &rusqlite::Transaction<'_>, cas: &Cas) -> Result<()> {
     let mut q = tx.prepare(
         "SELECT s.run_id,s.submission_id,s.draft_revision,r.thread_id,r.latest_checkpoint_digest
          FROM steering_submissions s JOIN runs r USING(run_id)
-         WHERE s.receipt_json IS NULL AND r.latest_checkpoint_digest IS NOT NULL",
+         WHERE s.state='pending' AND r.latest_checkpoint_digest IS NOT NULL",
     )?;
     let mut rows = q.query([])?;
     while let Some(row) = rows.next()? {
@@ -34,7 +34,7 @@ fn recover_steering(tx: &rusqlite::Transaction<'_>, cas: &Cas) -> Result<()> {
         {
             tx.execute(
                 "UPDATE steering_submissions
-                 SET receipt_json=?
+                 SET state='accepted', receipt_json=?
                  WHERE run_id=? AND submission_id=?",
                 params![
                     serde_json::to_string(&record.receipt)?,
@@ -68,6 +68,7 @@ pub async fn recover(app: &Shared) -> Result<()> {
     let cas = app.db.cas.clone();
     let batches = app.db.write(move |tx| {
         recover_steering(tx, &cas)?;
+        tx.execute("UPDATE steering_submissions SET state='unconfirmed' WHERE state='pending'", [])?;
         tx.execute("UPDATE generation_admissions SET state='uncertain' WHERE state IN ('admitted','held')", [])?;
         tx.execute("DELETE FROM pending_interactions", [])?;
         tx.execute("UPDATE envd_sessions SET status='detached' WHERE status='active'", [])?;
@@ -87,7 +88,7 @@ pub async fn recover(app: &Shared) -> Result<()> {
         )?;
         // A prompt-owned Goal cannot restart autonomously after losing its socket.
         tx.execute("UPDATE restart_handoffs SET state='consumed' WHERE state<>'consumed'
-            AND batch_id IN (SELECT run_id FROM runs WHERE json_extract(goal_json,'$.prompt_run_id') IS NOT NULL)", [])?;
+            AND run_id IN (SELECT run_id FROM runs WHERE json_extract(goal_json,'$.prompt_run_id') IS NOT NULL)", [])?;
         tx.execute("UPDATE runs SET goal_json=json_remove(
             json_set(goal_json,'$.status','unverified_stop','$.needs_restore_audit',json('false')), '$.prompt_run_id')
             WHERE json_extract(goal_json,'$.prompt_run_id') IS NOT NULL AND json_extract(goal_json,'$.status') IN ('running','waiting')", [])?;
@@ -99,7 +100,7 @@ pub async fn recover(app: &Shared) -> Result<()> {
         tx.execute("UPDATE restart_handoffs SET state='ready' WHERE state='watching'", [])?;
         let interrupted = tx.prepare("SELECT r.thread_id,r.run_id FROM runs r JOIN threads t USING(thread_id)
             WHERE t.role='worker' AND r.status='failed' AND r.ended_at=? AND r.safe_failure_json=json_object('code','daemon_restarted')
-            AND NOT EXISTS (SELECT 1 FROM restart_handoffs h JOIN runs source ON source.run_id=h.batch_id
+            AND NOT EXISTS (SELECT 1 FROM restart_handoffs h JOIN runs source ON source.run_id=h.run_id
                 WHERE h.state='ready' AND source.thread_id=r.thread_id AND source.status='failed'
                 AND source.latest_cut_id=t.selected_cut_id)")?
             .query_map([&failed_at], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -109,7 +110,7 @@ pub async fn recover(app: &Shared) -> Result<()> {
         }
         let mut q = tx.prepare(
             "SELECT r.thread_id, r.run_id FROM restart_handoffs h
-             JOIN runs r ON r.run_id=h.batch_id JOIN threads t USING(thread_id)
+             JOIN runs r ON r.run_id=h.run_id JOIN threads t USING(thread_id)
              WHERE h.state='ready' AND r.latest_cut_id=t.selected_cut_id AND r.status='failed'",
         )?;
         let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;

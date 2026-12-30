@@ -219,8 +219,8 @@ pub(super) async fn prune_checkpoints(app: &Shared) -> Result<()> {
                     AND NOT EXISTS(SELECT 1 FROM threads t WHERE t.thread_id=r.thread_id AND t.selected_cut_id=r.latest_cut_id)
                     AND NOT EXISTS(SELECT 1 FROM runs active WHERE active.thread_id=r.thread_id AND active.ended_at IS NULL
                         AND active.predecessor_cut_id=r.latest_cut_id)
-                    AND NOT EXISTS(SELECT 1 FROM restart_handoffs h WHERE h.batch_id=r.run_id AND h.state!='consumed')
-                    AND NOT EXISTS(SELECT 1 FROM steering_submissions s WHERE s.run_id=r.run_id AND s.receipt_json IS NULL)",
+                    AND NOT EXISTS(SELECT 1 FROM restart_handoffs h WHERE h.run_id=r.run_id AND h.state!='consumed')
+                    AND NOT EXISTS(SELECT 1 FROM steering_submissions s WHERE s.run_id=r.run_id AND s.state='pending')",
                     params![cursor, upper])?;
             }
             Ok(upper)

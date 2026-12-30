@@ -1,5 +1,5 @@
 CREATE TABLE runs (
-    run_id TEXT PRIMARY KEY,                -- 'run_<32hex>'
+    run_id TEXT NOT NULL PRIMARY KEY,                -- 'run_<32hex>'
     thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     parent_execution_id TEXT,
     segment_index INTEGER NOT NULL DEFAULT 0,
@@ -19,12 +19,13 @@ CREATE TABLE runs (
     input_json TEXT,
     input_excerpt TEXT,
     history_revision INTEGER NOT NULL DEFAULT 0,
-    dispatched INTEGER NOT NULL DEFAULT 0,
+    dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1)),
     goal_json TEXT,
     safe_failure_json TEXT,
     usage_summary_json TEXT,
     started_at TEXT NOT NULL,
-    ended_at TEXT
+    ended_at TEXT,
+    UNIQUE (run_id, thread_id)
 );
 
 CREATE INDEX idx_runs_thread ON runs(thread_id, started_at DESC, run_id DESC);
@@ -40,23 +41,26 @@ CREATE INDEX idx_runs_latest_cut ON runs(latest_cut_id) WHERE latest_cut_id IS N
 CREATE UNIQUE INDEX active_segment ON runs(thread_id) WHERE ended_at IS NULL;
 
 CREATE TABLE subagent_executions (
-    execution_id TEXT PRIMARY KEY,
+    execution_id TEXT NOT NULL PRIMARY KEY,
     parent_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     parent_lineage_id TEXT NOT NULL,
     parent_run_id TEXT NOT NULL,
     call_key_json TEXT NOT NULL,
     operation TEXT NOT NULL CHECK (operation IN ('delegate', 'resume')),
-    operands_json TEXT NOT NULL,
+    operands_digest TEXT NOT NULL,
     generation TEXT NOT NULL,
     limits_json TEXT NOT NULL,
     child_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     admitted_run_id TEXT NOT NULL,
-    child_run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    child_run_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
     resumed_from TEXT REFERENCES subagent_executions(execution_id) ON DELETE SET NULL,
     answer_excerpt TEXT,
     detail_expired_at TEXT,
     created_at TEXT NOT NULL,
+    FOREIGN KEY (parent_run_id, parent_thread_id) REFERENCES runs(run_id, thread_id) ON DELETE CASCADE,
+    FOREIGN KEY (admitted_run_id, child_thread_id) REFERENCES runs(run_id, thread_id) ON DELETE CASCADE,
+    FOREIGN KEY (child_run_id, child_thread_id) REFERENCES runs(run_id, thread_id) ON DELETE CASCADE,
     UNIQUE(parent_lineage_id, call_key_json, operation)
 );
 
@@ -76,7 +80,7 @@ CREATE TABLE inline_subagent_claims (
 );
 
 CREATE TABLE acp_sessions (
-    thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
     agent_id TEXT NOT NULL,
     config_digest TEXT NOT NULL,
     peer_session_id TEXT NOT NULL,
@@ -85,13 +89,14 @@ CREATE TABLE acp_sessions (
 );
 
 CREATE TABLE pending_interactions (
-    interaction_id TEXT PRIMARY KEY,
-    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
-    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    interaction_id TEXT NOT NULL PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
     scope_digest TEXT NOT NULL,
     execution_id TEXT,
     metadata_json TEXT NOT NULL,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    FOREIGN KEY (run_id, thread_id) REFERENCES runs(run_id, thread_id) ON DELETE CASCADE
 );
 CREATE INDEX pending_interactions_by_thread ON pending_interactions(thread_id, run_id, scope_digest);
 CREATE INDEX pending_interactions_by_run ON pending_interactions(run_id);
@@ -104,7 +109,7 @@ CREATE TABLE native_image_publications (
 );
 
 CREATE TABLE generation_admissions (
-    call_id TEXT PRIMARY KEY,
+    call_id TEXT NOT NULL PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
     binding_json TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('admitted','held','released','settled','suspended','uncertain')),
@@ -127,11 +132,11 @@ CREATE INDEX idx_usage_writer ON usage_delta_receipts(writer_run);
 CREATE INDEX idx_inline_parent ON inline_subagent_claims(parent_thread_id);
 
 CREATE TABLE blob_pin_retirements (
-    pin_id TEXT PRIMARY KEY
+    pin_id TEXT NOT NULL PRIMARY KEY
 );
 
 CREATE TABLE publication_receipts (
-    cut_id TEXT PRIMARY KEY,
+    cut_id TEXT NOT NULL PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,
     run_id TEXT NOT NULL,
     boundary_seq INTEGER NOT NULL,
@@ -148,14 +153,14 @@ CREATE TABLE effects (
     run_id TEXT NOT NULL,
     intent_digest TEXT NOT NULL,
     evidence_json TEXT,
+    FOREIGN KEY (run_id, thread_id) REFERENCES runs(run_id, thread_id) ON DELETE CASCADE,
     PRIMARY KEY(thread_id,operation)
 );
 
 CREATE TABLE restart_handoffs (
-    batch_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
     instance_id TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('watching', 'ready', 'consumed')),
-    entries_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
@@ -167,18 +172,20 @@ CREATE TABLE computer_head (
     display_digest TEXT NOT NULL
 );
 
--- An offer is not an acknowledgment. The receipt and draft tombstone commit together.
+-- An accepted receipt and matching draft tombstone commit together.
 CREATE TABLE steering_submissions (
     run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,
     submission_id TEXT NOT NULL,
     request_digest TEXT NOT NULL,
     draft_revision INTEGER,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'accepted', 'rejected', 'unconfirmed')),
     receipt_json TEXT,
+    CHECK ((state IN ('pending', 'unconfirmed')) = (receipt_json IS NULL)),
     PRIMARY KEY (run_id, submission_id)
 );
 
 CREATE TABLE thread_mailbox (
-    message_id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL PRIMARY KEY,
     to_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     from_thread_id TEXT,
     from_run_id TEXT,
@@ -190,6 +197,8 @@ CREATE TABLE thread_mailbox (
     delivered_run_id TEXT
 );
 CREATE INDEX idx_mailbox_thread ON thread_mailbox(to_thread_id);
+CREATE INDEX idx_thread_mailbox_delivered_run
+    ON thread_mailbox(delivered_run_id, created_at) WHERE delivered_run_id IS NOT NULL;
 CREATE INDEX idx_mailbox_pending
     ON thread_mailbox(to_thread_id, created_at) WHERE delivered_at IS NULL;
 CREATE INDEX idx_mailbox_reports ON thread_mailbox(from_run_id) WHERE kind = 'report';

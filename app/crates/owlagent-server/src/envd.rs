@@ -89,21 +89,21 @@ impl LocalEnvdManager {
             let source = if let Some(cached) = direct.get(&key) {
                 cached.clone()
             } else {
+                #[cfg(windows)]
+                let shell = NativeShell {
+                    executable: std::env::var_os("ComSpec").context("ComSpec")?.into(),
+                    argv: vec!["/C".into()],
+                };
+                #[cfg(not(windows))]
+                let shell = NativeShell {
+                    executable: "/bin/sh".into(),
+                    argv: vec!["-c".into()],
+                };
+                let source = LocalEnvironmentSource::new(root, root, Some(shell))?;
                 let source = if profile == "local" {
-                    #[cfg(windows)]
-                    let shell = NativeShell {
-                        executable: std::env::var_os("ComSpec").context("ComSpec")?.into(),
-                        argv: vec!["/C".into()],
-                    };
-                    #[cfg(not(windows))]
-                    let shell = NativeShell {
-                        executable: "/bin/sh".into(),
-                        argv: vec!["-c".into()],
-                    };
-                    LocalEnvironmentSource::new(root, root, Some(shell))?
-                        .with_filesystem_scope(FilesystemScope::Host)
+                    source.with_filesystem_scope(FilesystemScope::Host)
                 } else {
-                    LocalEnvironmentSource::new(root, root, None)?
+                    source
                 };
                 let source = Arc::new(source);
                 direct.insert(key, source.clone());
@@ -565,4 +565,23 @@ async fn reverse(State(app): State<Shared>, request: Request) -> ApiResult<Respo
         ],
     )
         .into_response())
+}
+
+#[test]
+fn default_workspace_exposes_the_native_shell_action() -> Result<()> {
+    let manager = LocalEnvdManager::default();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().canonicalize()?;
+    assert!(
+        manager
+            .direct_mounts("default", &[path.to_str().context("test path")?.into()])?
+            .is_some()
+    );
+    let sources = manager.direct.lock().unwrap();
+    assert!(
+        sources
+            .values()
+            .all(|source| source.descriptor().actions.contains(&Action::Shell))
+    );
+    Ok(())
 }

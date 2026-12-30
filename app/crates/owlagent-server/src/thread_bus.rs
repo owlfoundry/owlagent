@@ -259,7 +259,7 @@ impl ThreadBus {
             let mode = match sent.as_ref() {
                 None => MailboxMode::Queued,
                 Some(run) => {
-                    if db.query_row("SELECT EXISTS(SELECT 1 FROM steering_submissions WHERE run_id=?1 AND submission_id='mailbox:'||?2 AND receipt_json IS NOT NULL)", params![run, message], |r| r.get::<_, bool>(0))? {
+                    if db.query_row("SELECT EXISTS(SELECT 1 FROM steering_submissions WHERE run_id=?1 AND submission_id='mailbox:'||?2 AND state='accepted')", params![run, message], |r| r.get::<_, bool>(0))? {
                         MailboxMode::Steered
                     } else { MailboxMode::Run }
                 }
@@ -530,16 +530,34 @@ pub fn claim(db: &Connection, thread: &str, run: &str, message: &Pending, at: &s
     require(changed == 1, Code::CONFLICT)
 }
 
+const MAILBOX_CLAIMS: &str =
+    "SELECT m.message_id,m.to_thread_id,m.kind,m.meta_json FROM thread_mailbox m
+    JOIN runs r ON r.run_id=m.delivered_run_id WHERE r.dispatched=0";
+const PRE_DISPATCH_ORDER: &str = " AND NOT EXISTS(SELECT 1 FROM steering_submissions s WHERE s.run_id=r.run_id
+    AND s.submission_id='mailbox:'||m.message_id AND s.state='accepted') ORDER BY m.created_at DESC,m.rowid DESC";
+
+pub(crate) fn release_claims_sql(single_run: bool) -> String {
+    let selector = if single_run {
+        " AND m.delivered_run_id=?1"
+    } else {
+        " AND r.safe_failure_json=json_object('code','daemon_restarted')"
+    };
+    format!("{MAILBOX_CLAIMS}{selector}{PRE_DISPATCH_ORDER}")
+}
+
 pub fn release_before_dispatch(db: &Connection, run: Option<&str>) -> Result<usize> {
     // A consolidated Run can fail between claiming and its first dispatch.
     // Live steering receipts have their own durable acceptance evidence.
-    let claims = db.prepare("SELECT m.message_id,m.to_thread_id,m.kind,m.meta_json FROM thread_mailbox m
-        JOIN runs r ON r.run_id=m.delivered_run_id WHERE r.dispatched=0
-        AND ((?1 IS NULL AND r.safe_failure_json=json_object('code','daemon_restarted')) OR r.run_id=?1)
-        AND NOT EXISTS(SELECT 1 FROM steering_submissions s WHERE s.run_id=r.run_id
-            AND s.submission_id='mailbox:'||m.message_id AND s.receipt_json IS NOT NULL)
-        ORDER BY m.created_at DESC,m.rowid DESC")?
-        .query_map([run], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?,r.get::<_, String>(3)?)))?
+    let claims = db
+        .prepare_cached(&release_claims_sql(run.is_some()))?
+        .query_map(rusqlite::params_from_iter(run), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, thread, kind, metadata) in &claims {
         if kind == "lifecycle"

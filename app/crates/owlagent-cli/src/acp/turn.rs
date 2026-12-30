@@ -3,7 +3,7 @@ use futures_util::{StreamExt, future::join_all};
 use owlagent_client::{Client, RealtimeSession};
 use owlagent_protocol::{
     Approval, Decision, Frame, GoalStatus, InteractionAction, InteractionResponse, Run, RunMode,
-    SideEvent, SidePrompt, StartRun, Steer, SteerMode, SteeringReceipt, ThreadRole,
+    SideEvent, SidePrompt, StartRun, Steer, SteerMode, SteeringOutcome, ThreadRole,
 };
 use serde_json::{Value, json};
 use std::{
@@ -230,16 +230,12 @@ pub(super) async fn steer(service: &Service, params: &Value) -> Rpc {
         consume_draft_revision: None,
     };
     match service.client.steer(&run, &request).await {
-        Ok(SteeringReceipt::Native { .. }) => Ok(steer_outcome("injected")),
-        Ok(SteeringReceipt::Acp {
-            acp_acknowledgement,
-            ..
-        }) => match owlagent_server::acp_scope::steering_outcome(&acp_acknowledgement) {
-            Some("injected") => Ok(steer_outcome("injected")),
-            None if acp_acknowledgement["accepted"] == true => Ok(steer_outcome("injected")),
-            None if acp_acknowledgement["accepted"] == false => Ok(prompt_required()),
-            Some("promptRequired") => Ok(prompt_required()),
-            _ => Err(Error(-32603, "Peer did not confirm steering delivery")),
+        Ok(receipt) => match receipt.outcome() {
+            SteeringOutcome::Accepted => Ok(steer_outcome("injected")),
+            SteeringOutcome::Rejected => Ok(prompt_required()),
+            SteeringOutcome::Uncertain => {
+                Err(Error(-32603, "Peer did not confirm steering delivery"))
+            }
         },
         Err(_) => Err(Error(
             -32603,

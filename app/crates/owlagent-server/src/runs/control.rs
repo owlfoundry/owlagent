@@ -33,7 +33,7 @@ use owlagent_protocol::Approval;
 use owlagent_protocol::Decision;
 use owlagent_protocol::Run;
 use owlagent_protocol::Steer;
-use owlagent_protocol::SteerMode;
+use owlagent_protocol::{SteerMode, SteeringOutcome, SteeringReceipt};
 use rusqlite::OptionalExtension;
 use rusqlite::params;
 use serde_json::Value;
@@ -264,6 +264,17 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
     let is_acp = control
         .as_ref()
         .is_some_and(|live| matches!(live.control, LiveControl::Acp { .. }));
+    let (acp_offer, native_prompt) = if is_acp {
+        require(
+            matches!(s.mode, SteerMode::BestEffortPreempt),
+            Code::CONFLICT,
+        )?;
+        let text = input_text(&prompt);
+        (Some((acp::content(prompt)?, text)), None)
+    } else {
+        (None, Some(prompt))
+    };
+    let can_offer = control.is_some();
     let gate = if revision.is_some() {
         Some(app.runs.lock_draft(&format!("thread:{id}")).await)
     } else {
@@ -285,10 +296,11 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
                 if let Some(raw) = receipt {
                     return Ok(Some(serde_json::from_str(&raw)?));
                 }
-                // ACP does not accept our idempotency key. A missing receipt
-                // cannot authorize repeating an offer to that peer.
-                require(!is_acp, Code::CONFLICT)?;
+                // Only the caller who inserted this row can dispatch or retire
+                // the offer. A racing retry must not delete another caller's admission.
+                return Err(fail(Code::CONFLICT));
             }
+            require(can_offer, Code::CONFLICT)?;
             if let Some(rev) = revision {
                 require(
                     drafts::has_revision(tx, &format!("thread:{tid}"), rev)?,
@@ -299,9 +311,7 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
                 "INSERT INTO steering_submissions
                  (run_id, submission_id, request_digest, draft_revision)
                  SELECT run_id, ?, ?, ? FROM runs WHERE thread_id=? AND run_id=?
-                 AND status='running' AND ended_at IS NULL
-                 ON CONFLICT(run_id, submission_id) DO UPDATE
-                 SET request_digest=excluded.request_digest",
+                 AND status='running' AND ended_at IS NULL",
                 params![submission, digest, revision, tid, rid],
             )?;
             require(n == 1, Code::CONFLICT)?;
@@ -315,18 +325,64 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
     if let LiveControl::Acp { steering, .. } = live.control {
         // External ACP can block while an editor continues in the same Thread.
         drop(gate);
-        require(
-            matches!(s.mode, SteerMode::BestEffortPreempt),
-            Code::CONFLICT,
-        )?;
-        let text = input_text(&prompt);
-        return steering
-            .send(acp::content(prompt)?, text, s.submission_id, revision)
-            .await;
+        let (content, text) = acp_offer.context("preflight ACP steering")?;
+        match steering
+            .send(content, text, s.submission_id.clone(), revision)
+            .await
+        {
+            Ok(Some(value)) => return Ok(value),
+            Err(error) => {
+                close_offer(app, run, s.submission_id, NoReceipt::Unconfirmed).await?;
+                return Err(error);
+            }
+            Ok(None) => {}
+        }
+        // The local channel refused the offer, so the peer did not see it.
+        let receipt = SteeringReceipt::Acp {
+            submission_id: s.submission_id.clone(),
+            acp_acknowledgement: json!({"accepted":false}),
+        };
+        return persist_acp_steering(app, id, run, s.submission_id, revision, &receipt).await;
     }
-    let value = accept_steering(live, prompt, &s.submission_id, s.mode).await?;
-    persist_steering(app, id, run, s.submission_id, revision, &value).await?;
+    let prompt = native_prompt.context("preflight Native steering")?;
+    let value = match accept_steering(live, prompt, &s.submission_id, s.mode).await {
+        Ok(value) => value,
+        Err(error) => {
+            close_offer(app, run, s.submission_id, NoReceipt::NotAdmitted).await?;
+            return Err(error);
+        }
+    };
+    persist_steering(app, id, run, s.submission_id, revision, &value, "accepted").await?;
     Ok(value)
+}
+
+enum NoReceipt {
+    NotAdmitted,
+    Unconfirmed,
+}
+
+async fn close_offer(
+    app: &Shared,
+    run: String,
+    submission: String,
+    outcome: NoReceipt,
+) -> Result<()> {
+    let sql = match outcome {
+        NoReceipt::NotAdmitted => {
+            "DELETE FROM steering_submissions
+            WHERE run_id=? AND submission_id=? AND state='pending'"
+        }
+        NoReceipt::Unconfirmed => {
+            "UPDATE steering_submissions SET state='unconfirmed'
+            WHERE run_id=? AND submission_id=? AND state='pending'"
+        }
+    };
+    app.db
+        .write(move |tx| {
+            tx.execute(sql, params![run, submission])?;
+            Ok(())
+        })
+        .await
 }
 
 pub(crate) async fn persist_acp_steering(
@@ -335,14 +391,21 @@ pub(crate) async fn persist_acp_steering(
     run: String,
     submission: String,
     revision: Option<u64>,
-    value: &Value,
-) -> Result<()> {
+    receipt: &SteeringReceipt,
+) -> Result<Value> {
+    let state = match receipt.outcome() {
+        SteeringOutcome::Accepted => "accepted",
+        SteeringOutcome::Rejected => "rejected",
+        SteeringOutcome::Uncertain => return Err(fail(Code::CONFLICT)),
+    };
+    let value = serde_json::to_value(receipt)?;
     let _gate = if revision.is_some() {
         Some(app.runs.lock_draft(&format!("thread:{id}")).await)
     } else {
         None
     };
-    persist_steering(app, id, run, submission, revision, value).await
+    persist_steering(app, id, run, submission, revision, &value, state).await?;
+    Ok(value)
 }
 
 async fn persist_steering(
@@ -352,18 +415,21 @@ async fn persist_steering(
     submission: String,
     revision: Option<u64>,
     value: &Value,
+    state: &'static str,
 ) -> Result<()> {
     let raw = value.to_string();
     let hub = app.hub.clone();
     app.db
         .publish(
             move |tx| {
-                tx.execute(
-                    "UPDATE steering_submissions
-                     SET receipt_json=?
-                     WHERE run_id=? AND submission_id=?",
-                    params![raw, run, submission],
+                let changed = tx.execute(
+                    "UPDATE steering_submissions SET state=?, receipt_json=?
+                     WHERE run_id=? AND submission_id=? AND state='pending'",
+                    params![state, raw, run, submission],
                 )?;
+                if changed == 0 || state != "accepted" {
+                    return Ok(None);
+                }
                 if let Some(message) = submission.strip_prefix("mailbox:") {
                     thread_bus::delivered(tx, &id, &run, message, &now()?)?;
                 }

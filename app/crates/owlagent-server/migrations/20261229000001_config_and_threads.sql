@@ -1,5 +1,5 @@
 CREATE TABLE config_generations (
-    generation_digest TEXT PRIMARY KEY,
+    generation_digest TEXT NOT NULL PRIMARY KEY,
     accepted_at TEXT NOT NULL,
     is_current INTEGER NOT NULL CHECK (is_current IN (0, 1))
 );
@@ -7,13 +7,13 @@ CREATE TABLE config_generations (
 CREATE UNIQUE INDEX idx_config_current ON config_generations(is_current) WHERE is_current = 1;
 
 CREATE TABLE threads (
-    thread_id TEXT PRIMARY KEY,             -- 'thread_<32hex>' or reserved 'thread_computer'
+    thread_id TEXT NOT NULL PRIMARY KEY,             -- 'thread_<32hex>' or reserved 'thread_computer'
     lineage_id TEXT NOT NULL,
     parent_thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('root', 'async_child', 'bot', 'computer')),
     role TEXT NOT NULL DEFAULT 'ordinary' CHECK (role IN ('ordinary', 'coordinator', 'worker')),
     coordinator_thread_id TEXT REFERENCES threads(thread_id) ON DELETE RESTRICT,
-    auto_followup INTEGER NOT NULL DEFAULT 1,
+    auto_followup INTEGER NOT NULL DEFAULT 1 CHECK (auto_followup IN (0, 1)),
     history_revision INTEGER NOT NULL DEFAULT 0,
     metadata_version INTEGER NOT NULL DEFAULT 1,
     title TEXT,
@@ -21,7 +21,7 @@ CREATE TABLE threads (
     archived_at TEXT,
     restored_at TEXT,
     pinned_at TEXT,
-    starred INTEGER NOT NULL DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
     first_input_excerpt TEXT,
     latest_input_excerpt TEXT,
     latest_reply_excerpt TEXT,
@@ -51,7 +51,7 @@ CREATE INDEX idx_threads_nav ON threads(kind, archived, touched_at DESC, thread_
 CREATE INDEX idx_threads_parent ON threads(parent_thread_id);
 
 CREATE TABLE thread_configs (
-    thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
     config_version INTEGER NOT NULL DEFAULT 1,
     project_id TEXT,
     agent_runtime TEXT NOT NULL DEFAULT 'native' CHECK (agent_runtime IN ('native', 'acp')),
@@ -73,7 +73,7 @@ CREATE TABLE project_mcp_trust (
 );
 
 CREATE TABLE attachments (
-    attachment_id TEXT PRIMARY KEY,
+    attachment_id TEXT NOT NULL PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,
     size INTEGER NOT NULL,
     filename TEXT,
@@ -83,7 +83,7 @@ CREATE TABLE attachments (
 CREATE INDEX idx_attachments_thread ON attachments(thread_id);
 
 CREATE TABLE composer_drafts (
-    scope_key TEXT PRIMARY KEY,             -- 'thread:<thread_id>' or 'new:<project_or_global>'
+    scope_key TEXT NOT NULL PRIMARY KEY,             -- 'thread:<thread_id>' or 'new:<project_or_global>'
     thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
     draft_text TEXT NOT NULL DEFAULT '',
     attachment_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -95,13 +95,13 @@ CREATE TABLE composer_drafts (
 CREATE INDEX idx_drafts_thread ON composer_drafts(thread_id);
 
 CREATE TABLE thread_cleanup (
-    thread_id TEXT PRIMARY KEY
+    thread_id TEXT NOT NULL PRIMARY KEY
 );
 
 CREATE INDEX idx_threads_coordinator ON threads(coordinator_thread_id) WHERE coordinator_thread_id IS NOT NULL;
 
 CREATE TABLE thread_links (
-    link_id TEXT PRIMARY KEY,
+    link_id TEXT NOT NULL PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('worktree', 'url')),
     target TEXT NOT NULL,
@@ -111,7 +111,7 @@ CREATE TABLE thread_links (
 );
 
 CREATE TABLE inbox_items (
-    item_id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     project_id TEXT,
     run_id TEXT,
@@ -121,6 +121,7 @@ CREATE TABLE inbox_items (
     message TEXT NOT NULL,
     read_at TEXT,
     created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id, thread_id) REFERENCES runs(run_id, thread_id) ON DELETE CASCADE,
     UNIQUE (thread_id, run_id, tool_call_id)
 );
 CREATE INDEX idx_inbox_read_order ON inbox_items(read_at, created_at DESC, item_id DESC);

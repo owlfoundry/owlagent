@@ -2986,7 +2986,7 @@
         },
         "responses": {
           "200": {
-            "description": "",
+            "description": "Durable acceptance or definite ACP rejection. Replaying the same submission returns its saved receipt.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2996,7 +2996,7 @@
             }
           },
           "409": {
-            "description": ""
+            "description": "Steering unavailable, conflicting submission, or an offer without a confirmed outcome. The daemon does not repeat an in-progress or unconfirmed offer."
           }
         }
       }
@@ -6020,7 +6020,9 @@
               "acp_acknowledgement"
             ],
             "properties": {
-              "acp_acknowledgement": {},
+              "acp_acknowledgement": {
+                "description": "Peer acknowledgment, or a local `accepted: false` for a refusal before dispatch."
+              },
               "submission_id": {
                 "type": "string"
               }

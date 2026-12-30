@@ -320,30 +320,121 @@ fn retained_owner<'a>(
     Ok(exists.then_some(execution.as_str()))
 }
 
-pub fn pending(db: &Connection, thread: &str) -> Result<Vec<Value>> {
-    let mut query = db.prepare(
-        "SELECT json_set(metadata_json, '$.run_id', p.run_id) FROM pending_interactions p WHERE p.thread_id=? AND (p.execution_id IS NULL OR EXISTS(
+pub(crate) struct PendingRows(Vec<(String, String)>);
+
+impl PendingRows {
+    pub(crate) fn decode(self) -> Result<Vec<Value>> {
+        self.0
+            .into_iter()
+            .map(|(run, raw)| {
+                let mut presentation: Value = serde_json::from_str(&raw)?;
+                presentation
+                    .as_object_mut()
+                    .context("interaction metadata")?
+                    .insert("run_id".into(), Value::String(run));
+                Ok(presentation)
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn sample_pending(db: &Connection, thread: &str) -> Result<PendingRows> {
+    let mut query = db.prepare_cached(
+        "SELECT p.run_id,p.metadata_json FROM pending_interactions p WHERE p.thread_id=? AND (p.execution_id IS NULL OR EXISTS(
             SELECT 1 FROM retained_executions e WHERE e.execution_id=p.execution_id AND e.status='running')) ORDER BY p.interaction_id",
     )?;
-    let rows = query.query_map([thread], |r| r.get::<_, String>(0))?;
-    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    let rows = query.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(PendingRows(rows.collect::<rusqlite::Result<_>>()?))
+}
+
+pub fn pending(db: &Connection, thread: &str) -> Result<Vec<Value>> {
+    sample_pending(db, thread)?.decode()
+}
+
+const FOCUS_COLUMNS: &str = "SELECT run_id,status,approval_revision,latest_cut_id,pending_approvals_json,goal_json FROM runs";
+
+pub(crate) fn focus_sql(explicit_run: bool) -> String {
+    if explicit_run {
+        format!("{FOCUS_COLUMNS} WHERE run_id=?2 AND thread_id=?1")
+    } else {
+        format!(
+            "{FOCUS_COLUMNS} WHERE thread_id=?1 AND run_id=coalesce(
+            (SELECT run_id FROM runs WHERE thread_id=?1 AND ended_at IS NULL),
+            (SELECT last_completed_run_id FROM threads WHERE thread_id=?1))"
+        )
+    }
+}
+
+pub(crate) struct FocusRun {
+    pub(crate) id: String,
+    status: String,
+    revision: u64,
+    cut: Option<String>,
+    approvals: Option<String>,
+    goal: Option<String>,
+}
+
+impl FocusRun {
+    fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            status: r.get(1)?,
+            revision: r.get(2)?,
+            cut: r.get(3)?,
+            approvals: r.get(4)?,
+            goal: r.get(5)?,
+        })
+    }
+
+    pub(crate) fn view(&self, thread: &str) -> Result<Value> {
+        Ok(
+            json!({"run_id":self.id,"thread_id":thread,"status":self.status,"approval_revision":self.revision,
+            "latest_cut_id":self.cut,"goal":serde_json::from_str::<Value>(self.goal.as_deref().unwrap_or("null"))?}),
+        )
+    }
+
+    pub(crate) fn approvals(&self) -> Result<Value> {
+        Ok(serde_json::from_str(
+            self.approvals.as_deref().unwrap_or("[]"),
+        )?)
+    }
+
+    pub(crate) fn state(&self, approvals: &Value, interactions: &[Value]) -> Value {
+        json!({"op":"focus.approval_state","run_id":self.id,"status":self.status,"approval_revision":self.revision,
+            "latest_cut_id":self.cut,"pending_approvals":approvals,"pending_interactions":interactions})
+    }
+}
+
+pub(crate) fn sample_active(db: &Connection, thread: &str) -> Result<Option<FocusRun>> {
+    Ok(db
+        .prepare_cached(&format!(
+            "{FOCUS_COLUMNS} WHERE thread_id=? AND ended_at IS NULL"
+        ))?
+        .query_row([thread], FocusRun::row)
+        .optional()?)
+}
+
+pub(crate) fn sample_focus(
+    db: &Connection,
+    thread: &str,
+    run: Option<&str>,
+) -> Result<Option<FocusRun>> {
+    Ok(db
+        .prepare_cached(&focus_sql(run.is_some()))?
+        .query_row(
+            rusqlite::params_from_iter(std::iter::once(thread).chain(run)),
+            FocusRun::row,
+        )
+        .optional()?)
 }
 
 pub fn focus(db: &Connection, thread: &str, run: Option<&str>) -> Result<Option<Value>> {
-    let current = db.query_row("SELECT r.run_id,r.status,r.approval_revision,r.latest_cut_id,r.pending_approvals_json FROM runs r JOIN threads t USING(thread_id)
-        WHERE r.thread_id=? AND ((?2 IS NOT NULL AND r.run_id=?2) OR
-            (?2 IS NULL AND (r.ended_at IS NULL OR r.run_id=t.last_completed_run_id)))
-        ORDER BY r.ended_at IS NULL DESC LIMIT 1",
-        params![thread,run], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
-    if let Some((run, status, revision, cut, approvals)) = current {
-        let approvals: Value = serde_json::from_str(approvals.as_deref().unwrap_or("[]"))?;
-        Ok(Some(
-            json!({"op":"focus.approval_state","run_id":run,"status":status,"approval_revision":revision,
-            "latest_cut_id":cut,"pending_approvals":approvals,"pending_interactions":pending(db, thread)?}),
-        ))
-    } else {
-        Ok(None)
-    }
+    let Some(current) = sample_focus(db, thread, run)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        current.state(&current.approvals()?, &pending(db, thread)?),
+    ))
 }
 
 pub async fn respond(

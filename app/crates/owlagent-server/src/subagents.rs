@@ -39,7 +39,7 @@ const SELECT: &str = "SELECT e.execution_id, e.child_thread_id, e.admitted_run_i
     CASE WHEN r.safe_failure_json LIKE '%daemon_restarted%' THEN 'lost' ELSE r.status END,
     CASE WHEN e.detail_expired_at IS NULL AND r.ended_at IS NOT NULL AND r.latest_cut_id=t.selected_cut_id
         AND r.latest_boundary_kind IN ('Terminal', 'Interrupted') THEN r.latest_cut_id END,
-    e.answer_excerpt, r.safe_failure_json, e.operands_json, e.child_run_id
+    e.answer_excerpt, r.safe_failure_json, e.operands_digest, e.child_run_id
     FROM subagent_executions e JOIN runs r ON r.run_id=e.child_run_id
     JOIN threads t ON t.thread_id=e.child_thread_id
     WHERE e.parent_thread_id=?1 AND e.parent_lineage_id=?2";
@@ -51,7 +51,7 @@ pub struct Admission {
     pub thread: Thread,
     pub predecessor: Option<Predecessor>,
     pub limits: PlanLimits,
-    operands: String,
+    operands_digest: String,
 }
 
 impl Admission {
@@ -85,9 +85,9 @@ impl Admission {
     ) -> Result<()> {
         let parent = &self.plan.parent;
         tx.execute("INSERT INTO subagent_executions(execution_id,parent_thread_id,parent_lineage_id,parent_run_id,
-            call_key_json,operation,operands_json,generation,limits_json,child_thread_id,admitted_run_id,child_run_id,agent_id,resumed_from,created_at)
+            call_key_json,operation,operands_digest,generation,limits_json,child_thread_id,admitted_run_id,child_run_id,agent_id,resumed_from,created_at)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14)", params![self.execution,parent.thread.as_str(),parent.lineage.as_str(),
-            parent.run.as_str(),serde_json::to_string(&parent.call)?,operation(self.predecessor.is_some()),self.operands,
+            parent.run.as_str(),serde_json::to_string(&parent.call)?,operation(self.predecessor.is_some()),self.operands_digest,
             self.generation,serde_json::to_string(&self.limits)?,self.thread.thread_id,run,self.plan.definition.id,
             self.predecessor.as_ref().map(|p| p.execution.as_str()),timestamp])?;
         tx.execute(
@@ -278,6 +278,35 @@ fn by_admission(
     .map_err(Into::into)
 }
 
+pub(crate) fn operands_digest(
+    plan: &SubagentPlan,
+    predecessor: Option<&Predecessor>,
+    generation: Option<&str>,
+) -> Result<String> {
+    let mut immutable = plan.clone();
+    // Remaining duration and the current parent segment are observations of the same call.
+    immutable.limits.wall_time = None;
+    immutable.parent.run = RunId::new("");
+    let mut canonical = serde_json::to_value((&immutable, predecessor, generation))?;
+    canonical.sort_all_objects();
+    Ok(crate::checkpoint::hash(&serde_json::to_vec(&canonical)?))
+}
+
+pub(crate) fn replay_admission(
+    db: &Connection,
+    parent: &ParentCall,
+    key: &AdmissionKey,
+    digest: &str,
+) -> Result<Option<AdmissionOutcome>> {
+    Ok(by_admission(db, parent, key)?.map(|(saved, old)| {
+        if old == digest {
+            AdmissionOutcome::Accepted(saved.receipt)
+        } else {
+            AdmissionOutcome::Conflict
+        }
+    }))
+}
+
 fn rejected(code: &str) -> SafeFailure {
     SafeFailure::new(
         ErrorKind::InputOrBinding,
@@ -336,12 +365,12 @@ impl Operator {
         };
         let key = request.parent.key(kind);
         let limits = request.limits.clone();
-        let mut immutable = request.clone();
-        // A remaining-duration observation is not an operand. A replay returns the original cutoff.
-        immutable.limits.wall_time = None;
-        immutable.parent.run = RunId::new("");
-        let operands =
-            serde_json::to_string(&(&immutable, &predecessor, &self.snapshot.status.generation))?;
+        let operands_digest = operands_digest(
+            &request,
+            predecessor.as_ref(),
+            self.snapshot.status.generation.as_deref(),
+        )?;
+        let digest = operands_digest.clone();
         let parent = request.parent.clone();
         let previous = predecessor.clone();
         let generation = self
@@ -371,7 +400,7 @@ impl Operator {
             .db
             .read(move |db| {
                 parent_active(db, &parent)?;
-                let saved = by_admission(db, &parent, &key)?;
+                let saved = replay_admission(db, &parent, &key, &digest)?;
                 let thread = if saved.is_some() {
                     None
                 } else if let Some(previous) = previous {
@@ -382,12 +411,8 @@ impl Operator {
                 Ok((saved, thread))
             })
             .await?;
-        if let (Some((saved, old)), _) = selected {
-            return Ok(if old == operands {
-                AdmissionOutcome::Accepted(saved.receipt)
-            } else {
-                AdmissionOutcome::Conflict
-            });
+        if let (Some(saved), _) = selected {
+            return Ok(saved);
         }
         let base = selected.1.ok_or_else(|| fail(Code::CONFLICT))?;
         let thread = if predecessor.is_some() {
@@ -452,7 +477,7 @@ impl Operator {
                 thread,
                 predecessor: predecessor.clone(),
                 limits,
-                operands: operands.clone(),
+                operands_digest: operands_digest.clone(),
             },
             self.snapshot.clone(),
             prompt,
@@ -476,13 +501,10 @@ impl Operator {
                 let saved = self
                     .app
                     .db
-                    .read(move |db| by_admission(db, &parent, &key))
+                    .read(move |db| replay_admission(db, &parent, &key, &operands_digest))
                     .await?;
                 Ok(match saved {
-                    Some((saved, old)) if old == operands => {
-                        AdmissionOutcome::Accepted(saved.receipt)
-                    }
-                    Some(_) => AdmissionOutcome::Conflict,
+                    Some(saved) => saved,
                     None if err.is::<Code>() => {
                         AdmissionOutcome::Rejected(rejected("child_preflight_rejected"))
                     }

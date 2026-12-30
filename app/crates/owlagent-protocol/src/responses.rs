@@ -115,8 +115,41 @@ pub enum SteeringReceipt {
     },
     Acp {
         submission_id: String,
+        /// Peer acknowledgment, or a local `accepted: false` for a refusal before dispatch.
         acp_acknowledgement: Value,
     },
+}
+
+/// Classifies receipt evidence for transcript and composer updates. Only acceptance consumes input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SteeringOutcome {
+    Accepted,
+    Rejected,
+    Uncertain,
+}
+
+impl SteeringReceipt {
+    #[must_use]
+    pub fn outcome(&self) -> SteeringOutcome {
+        let Self::Acp {
+            acp_acknowledgement: ack,
+            ..
+        } = self
+        else {
+            return SteeringOutcome::Accepted;
+        };
+        match ack
+            .get("outcome")
+            .or_else(|| ack.get("status"))
+            .and_then(Value::as_str)
+        {
+            Some("injected") => SteeringOutcome::Accepted,
+            Some("promptRequired") => SteeringOutcome::Rejected,
+            None if ack["accepted"] == true => SteeringOutcome::Accepted,
+            None if ack["accepted"] == false => SteeringOutcome::Rejected,
+            _ => SteeringOutcome::Uncertain,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]

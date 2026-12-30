@@ -1,10 +1,10 @@
 CREATE TABLE retained_executions (
-    execution_id TEXT PRIMARY KEY,
+    execution_id TEXT NOT NULL PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     origin_run_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('tool', 'shell', 'mcp_task', 'codeact', 'external_question')),
     status TEXT NOT NULL,
-    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
     target_json TEXT NOT NULL,              -- Device/generation/eip_session/process_id or MCP task handle
     updated_at TEXT NOT NULL
 );
@@ -17,7 +17,7 @@ CREATE TABLE execution_head (
 );
 
 CREATE TABLE envd_sessions (
-    binding_key TEXT PRIMARY KEY,           -- sha256(thread_id, profile_digest, device_id, root)
+    binding_key TEXT NOT NULL PRIMARY KEY,           -- sha256(thread_id, profile_digest, device_id, root)
     thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     device_id TEXT NOT NULL,
     device_generation TEXT NOT NULL,

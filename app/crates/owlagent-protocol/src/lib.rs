@@ -510,7 +510,10 @@ fn download() {}
     path = "/api/v1/threads/{id}/runs/{run_id}/steer",
     params(("id" = String, Path), ("run_id" = String, Path)),
     request_body = Steer,
-    responses((status = 200, body = SteeringReceipt), (status = 409))
+    responses(
+        (status = 200, description = "Durable acceptance or definite ACP rejection. Replaying the same submission returns its saved receipt.", body = SteeringReceipt),
+        (status = 409, description = "Steering unavailable, conflicting submission, or an offer without a confirmed outcome. The daemon does not repeat an in-progress or unconfirmed offer.")
+    )
 )]
 fn steer() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

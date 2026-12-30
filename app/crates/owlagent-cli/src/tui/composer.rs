@@ -114,6 +114,15 @@ impl Composer {
         let i = self.buffer.cursor;
         self.buffer.replace(i..i, text);
     }
+    pub fn restore(&mut self, text: &str) {
+        if self.text().is_empty() {
+            self.insert(text);
+        } else {
+            let cursor = self.buffer.cursor;
+            self.buffer.replace(0..0, &format!("{text}\n"));
+            self.buffer.cursor += cursor;
+        }
+    }
     pub fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let start = self.buffer.cursor;

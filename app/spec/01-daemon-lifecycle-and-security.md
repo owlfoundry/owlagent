@@ -31,7 +31,7 @@ Loopback uses an explicit key from `--api-key-file` or `OWLAGENT_API_KEY`, other
 
 ## Environment ownership
 
-The default Direct Local profile binds project roots. The `local` profile adds native shell and Host filesystem authority. Register [private paths](02-configuration-and-storage.md) before opening them. Shell access carries separate authority.
+Both Direct Local profiles bind shell execution to the normal tool approval policy. The `default` profile scopes file operations and shell working directories to the configured workspace roots. The `local` profile adds Host filesystem paths. Native shell commands run as the daemon account. Register [private paths](02-configuration-and-storage.md) before opening them. Shell access carries separate authority.
 
 `POST /api/v1/envd/start` starts the configured binary over SDK stdio. `GET /api/v1/envd` and `POST /api/v1/envd/check` report child liveness and connected devices. Stop releases the carrier and reaps the child, terminating it if the bounded wait expires.
 

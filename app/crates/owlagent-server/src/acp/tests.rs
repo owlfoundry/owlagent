@@ -1,6 +1,5 @@
-use super::{
-    AcpRunStream, DisplaySink, Observation, ObservedSession, PromptControls, Steer, observe,
-};
+use super::{Steer, observe};
+use crate::display::DisplaySink;
 use crate::{
     WorkerCommand,
     codeact::SubprocessCodeActRuntime,
@@ -13,6 +12,10 @@ use futures_util::poll;
 use owlagent::{
     core::{HistoryScope, LineageId, RunId, ThreadId},
     storage::{reference::LocalDirStateBlobStore, state::StateStoreConfig},
+};
+use owlagent::{
+    harness::subagents::acp::{Observation, ObservedSession, PromptControls},
+    stream_protocol::acp::AcpRunStream,
 };
 use serde_json::json;
 use std::{path::Path, sync::Arc, time::Duration};
@@ -82,7 +85,7 @@ async fn display_app(root: &Path) -> (Shared, Writer) {
         runs: crate::runs::RunSupervisor::default(),
         thread_bus: crate::thread_bus::ThreadBus::default(),
         side: crate::side::SideSessionManager::default(),
-        acp: super::AcpSessionPool::default(),
+        acp: crate::acp::AcpSessionPool::default(),
         mcp: crate::mcp::McpManager::default(),
         interactions: crate::mcp::interactions::McpInteractionBroker::default(),
         tasks: tokio_util::task::TaskTracker::new(),
@@ -104,6 +107,24 @@ fn chunk(text: &str) -> Observation {
         session: ObservedSession::Root,
         update: json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
     }
+}
+
+#[tokio::test]
+async fn closing_during_setup_rejects_only_offers_still_in_the_buffer() {
+    let (_, peer) = PromptControls::new(CancellationToken::new());
+    let (steer, mut offers) = Steer::channel(peer);
+    let dispatched = steer.send(vec![], None, "dispatched".into(), None);
+    tokio::pin!(dispatched);
+    assert!(poll!(&mut dispatched).is_pending());
+    let in_flight = offers.receive.try_recv().unwrap();
+    let buffered = steer.send(vec![], None, "buffered".into(), None);
+    tokio::pin!(buffered);
+    assert!(poll!(&mut buffered).is_pending());
+
+    drop(offers);
+    assert!(buffered.await.unwrap().is_none());
+    drop(in_flight);
+    assert!(dispatched.await.is_err());
 }
 
 #[tokio::test]

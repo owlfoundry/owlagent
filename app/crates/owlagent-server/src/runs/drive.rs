@@ -14,7 +14,7 @@ use owlagent::RunEvent;
 use owlagent::RunResult;
 use owlagent::RunResultView;
 use owlagent::RunStream;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use serde_json::json;
 
@@ -84,7 +84,7 @@ pub(super) async fn finish(
     run: String,
     old: Option<String>,
     outcome: Result<RunResult<String>>,
-) -> Result<()> {
+) {
     let mut approvals = json!([]);
     let mut usage = None;
     let mut reply = None;
@@ -116,7 +116,7 @@ pub(super) async fn finish(
         error = Some(json!({"code":"stream_truncated"}).to_string());
         "failed"
     };
-    settle(
+    settle_with_recovery(
         app,
         id,
         run,
@@ -130,7 +130,85 @@ pub(super) async fn finish(
             error,
         },
     )
-    .await
+    .await;
+}
+
+pub(super) async fn settle_with_recovery(
+    app: &Shared,
+    id: String,
+    run: String,
+    old: Option<String>,
+    terminal: Terminal,
+) {
+    let recovery = if terminal.status == "waiting_approval" {
+        // A Native deferred cut is already durable and needs its same public
+        // approval slot. Failing the Run would strand that cut until restart.
+        Terminal {
+            approvals: terminal.approvals.clone(),
+            ..Terminal::new("waiting_approval")
+        }
+    } else {
+        Terminal::failure("terminal_settlement_failed")
+    };
+    if let Err(error) = settle(app, id.clone(), run.clone(), old.clone(), terminal).await {
+        recover_settlement(app, id, run, old, recovery, error).await;
+    }
+}
+
+/// Resolve an uncertain terminal write against SQLite before attempting metadata-only recovery.
+async fn recover_settlement(
+    app: &Shared,
+    id: String,
+    run: String,
+    old: Option<String>,
+    recovery: Terminal,
+    error: anyhow::Error,
+) {
+    let key = run.clone();
+    let result = app
+        .db
+        .read(move |db| {
+            Ok(db
+                .query_row(
+                    "SELECT ended_at IS NULL AND (status IN ('running','preparing') OR
+             (status='waiting_approval' AND latest_cut_id IS NULL)) FROM runs WHERE run_id=?",
+                    [&key],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false))
+        })
+        .await;
+    match result {
+        Ok(false) => {
+            // The commit may have landed even though its acknowledgement did not.
+            app.runs.remove(&id, &run);
+            app.interactions.clear_run(&run);
+            announce(app, &id).await;
+        }
+        Ok(true) => {
+            eprintln!(
+                "owlagent: Run {run} terminal settlement failed; recording {} without replay: {error:#}",
+                recovery.status,
+            );
+            if let Err(recovery) = settle(app, id.clone(), run.clone(), old, recovery).await {
+                app.runs.remove(&id, &run);
+                app.interactions.clear_run(&run);
+                eprintln!(
+                    "owlagent: Run {run} recovery could not be committed; restart recovery is required: {recovery:#}"
+                );
+                app.hub.invalidate("recovery_blocked", &id);
+            }
+        }
+        Err(probe) => {
+            app.runs.remove(&id, &run);
+            app.interactions.clear_run(&run);
+            eprintln!(
+                "owlagent: Run {run} terminal settlement failed and could not be verified: {error:#}; {probe:#}"
+            );
+            app.hub.invalidate("recovery_blocked", &id);
+        }
+    }
 }
 
 pub(super) struct Terminal {
@@ -161,11 +239,16 @@ impl Terminal {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the writer orders terminal state, delivery bookkeeping and notifications"
-)]
-pub(super) async fn settle(
+// A recovery successor can settle before publishing its first cut. The still
+// armed predecessor is identified by that cut, without scanning Thread history.
+pub(crate) const SETTLE_HANDOFFS: &str =
+    "UPDATE restart_handoffs SET state='consumed' WHERE run_id IN (
+         SELECT ?1 UNION ALL
+         SELECT source.run_id FROM runs source WHERE source.thread_id=?2
+         AND source.latest_cut_id=(SELECT predecessor_cut_id FROM runs WHERE run_id=?1)
+     ) AND (run_id=?1 OR state='watching')";
+
+async fn settle(
     app: &Shared,
     id: String,
     run: String,
@@ -235,10 +318,7 @@ pub(super) async fn settle(
                      WHERE thread_id=?4",
                     params![excerpt, run, timestamp, id],
                 )?;
-                tx.execute(
-                    "UPDATE restart_handoffs SET state='consumed' WHERE batch_id=?",
-                    [&run],
-                )?;
+                tx.execute(SETTLE_HANDOFFS, params![run, id])?;
                 let (latest, revision): (Option<String>, u64) = tx.query_row(
                     "SELECT latest_cut_id,approval_revision FROM runs WHERE run_id=?",
                     [&run],

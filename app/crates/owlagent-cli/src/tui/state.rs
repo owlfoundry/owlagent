@@ -397,9 +397,7 @@ impl AppState {
             Action::Rejected(id, text, message) => {
                 let view = self.view_for(&id);
                 view.pending = None;
-                if view.composer.text().is_empty() {
-                    view.composer.insert(&text);
-                }
+                view.composer.restore(&text);
                 self.toast = Some(message);
                 effects.push(Effect::Refresh);
             }
