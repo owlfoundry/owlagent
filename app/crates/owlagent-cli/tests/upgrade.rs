@@ -18,14 +18,16 @@ use std::{
     collections::HashMap,
     fs,
     path::Path,
-    process::Stdio,
-    sync::{Arc, Mutex},
+    process::{Output, Stdio},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 use tokio::{net::TcpListener, process::Command};
 
 const BIN: &str = env!("CARGO_BIN_EXE_owlagent");
 const TIMEOUT: Duration = Duration::from_secs(120);
+// A concurrent fork can briefly inherit fs::copy's executable write handle, even with CLOEXEC.
+static EXEC_IO_LOCK: RwLock<()> = RwLock::new(());
 // Signed fixtures use the same account-level transaction lock even with separate data roots.
 static SIGNED_UPGRADE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -42,7 +44,10 @@ impl Installation {
         } else {
             "owlagent"
         });
-        fs::copy(BIN, &exe).unwrap();
+        {
+            let _copy = EXEC_IO_LOCK.write().unwrap();
+            fs::copy(BIN, &exe).unwrap();
+        }
         let install = Install {
             root: tmp.path().join("data"),
             config: tmp.path().join("owlagent.yaml"),
@@ -83,11 +88,20 @@ impl Installation {
     }
 }
 
-async fn checked(mut command: Command) -> Vec<u8> {
-    let output = tokio::time::timeout(TIMEOUT, command.output())
+async fn output(command: &mut Command) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = {
+        let _spawn = EXEC_IO_LOCK.read().unwrap();
+        command.spawn().unwrap()
+    };
+    tokio::time::timeout(TIMEOUT, child.wait_with_output())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+}
+
+async fn checked(mut command: Command) -> Vec<u8> {
+    let output = output(&mut command).await;
     assert!(
         output.status.success(),
         "{command:?}: {}",
@@ -180,14 +194,18 @@ impl Mirror {
 
     async fn apply(&self, install: &Install) -> owlagent_protocol::UpdateStatus {
         let _serial = SIGNED_UPGRADE.lock().await;
+        let mirror = format!("{}/mirror/", self.url);
+        let github = format!("{}/github/", self.url);
+        let apply = fixtures::apply(install.clone(), &mirror, &github, self.pubkey);
+        tokio::pin!(apply);
+        // The in-process upgrade helper also spawns probation and replacement daemons.
+        // Exclude fixture copies during its synchronous polls, not while it awaits I/O.
         tokio::time::timeout(
             TIMEOUT,
-            fixtures::apply(
-                install.clone(),
-                &format!("{}/mirror/", self.url),
-                &format!("{}/github/", self.url),
-                self.pubkey,
-            ),
+            std::future::poll_fn(|cx| {
+                let _spawn = EXEC_IO_LOCK.read().unwrap();
+                apply.as_mut().poll(cx)
+            }),
         )
         .await
         .unwrap()
@@ -396,10 +414,7 @@ async fn stale_foreground_discovery_does_not_own_the_service() {
     fs::rename(&database, fixture.install.root.join("state.test-backup")).unwrap();
     fs::create_dir(database).unwrap();
     write_stale(&path, &stale);
-    let failed = tokio::time::timeout(TIMEOUT, fixture.command(&["service", "start"]).output())
-        .await
-        .unwrap()
-        .unwrap();
+    let failed = output(&mut fixture.command(&["service", "start"])).await;
     if failed.status.success() {
         fixture.cli(&["service", "stop"]).await;
         panic!("a stale file must not make startup succeed");

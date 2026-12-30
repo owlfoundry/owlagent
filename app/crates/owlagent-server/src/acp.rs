@@ -1,4 +1,7 @@
 //! Owns the local ACP peer, its durable association, and the active prompt.
+#[cfg(test)]
+mod tests;
+
 pub use crate::acp_approval::AcpApprovalBroker;
 
 use crate::{
