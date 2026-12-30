@@ -38,6 +38,20 @@ pub(crate) fn env_profile(
     endpoint: &str,
 ) -> crate::ModelProfile {
     let model_id = model_id.into();
+    let mode = provider == "openai"
+        && dialect == "responses"
+        && matches!(
+            model_id.as_str(),
+            "gpt-5.6-sol"
+                | "gpt-5.6-terra"
+                | "gpt-5.6-luna"
+                | "gpt-6-astra"
+                | "gpt-6-sol"
+                | "gpt-6-luna"
+                | "gpt-6.1-sol"
+                | "gpt-6.2-astra"
+                | "gpt-6.2-sol"
+        );
     let instruction_role = if provider == "openai" {
         "developer"
     } else {
@@ -60,6 +74,11 @@ pub(crate) fn env_profile(
         capabilities: crate::ModelCapabilities {
             http: crate::Support::Yes,
             function_tools: crate::Support::Yes,
+            reasoning_mode_control: if mode {
+                crate::Support::Yes
+            } else {
+                crate::Support::Unknown
+            },
             native_json_schema: crate::Support::Yes,
             instruction_roles: Some([instruction_role.into()].into()),
             ..crate::ModelCapabilities::default()

@@ -1,0 +1,189 @@
+{
+    "assembler": {
+        "response_id": "response-0",
+        "origin": {
+            "adapter": "testing",
+            "api_family": "fixture",
+            "endpoint_or_deployment": "in-memory",
+            "account": null,
+            "model": "test-model",
+            "session": null
+        },
+        "slots": [
+            {
+                "id": 0,
+                "kind": "Text",
+                "ordinal": null,
+                "value": {
+                    "Open": {
+                        "Text": "partial"
+                    }
+                }
+            },
+            {
+                "id": 1,
+                "kind": "PrivateReasoning",
+                "ordinal": null,
+                "value": {
+                    "Open": {
+                        "Private": [
+                            112,
+                            114,
+                            105,
+                            118,
+                            97,
+                            116,
+                            101,
+                            45,
+                            112,
+                            114,
+                            101,
+                            102,
+                            105,
+                            120
+                        ]
+                    }
+                }
+            }
+        ]
+    },
+    "requirements": {
+        "predecessor": "p1",
+        "continuation": "private-provider-cursor"
+    },
+    "projection": {
+        "V1": [
+            103,
+            93,
+            177,
+            86,
+            170,
+            188,
+            37,
+            126,
+            128,
+            199,
+            104,
+            169,
+            128,
+            125,
+            172,
+            175,
+            123,
+            97,
+            136,
+            122,
+            64,
+            197,
+            144,
+            112,
+            32,
+            164,
+            188,
+            13,
+            157,
+            116,
+            206,
+            231
+        ]
+    },
+    "origin": {
+        "adapter": "testing",
+        "api_family": "fixture",
+        "endpoint_or_deployment": "in-memory",
+        "account": null,
+        "model": "test-model",
+        "session": null
+    },
+    "call_id": "call-0",
+    "contribution": {
+        "usage_id": "usage",
+        "record_id": "record-0",
+        "response_ordinal": 0
+    },
+    "binding": {
+        "run": "run",
+        "attempt": "attempt",
+        "response": "response-0",
+        "route": {
+            "scope": "testing",
+            "dialect": "fixture",
+            "model_id": "test-model",
+            "origin": {
+                "adapter": "testing",
+                "api_family": "fixture",
+                "endpoint_or_deployment": "in-memory",
+                "account": null,
+                "model": "test-model",
+                "session": null
+            }
+        },
+        "contribution": {
+            "usage_id": "usage",
+            "record_id": "record-0",
+            "response_ordinal": 0
+        }
+    },
+    "usage": {
+        "usage": {
+            "counts": {
+                "input_tokens": null,
+                "output_tokens": 80,
+                "cache_read_tokens": null,
+                "cache_write_tokens": null,
+                "reasoning_tokens": null,
+                "input_modalities": {
+                    "audio_tokens": null,
+                    "other_tokens": null
+                },
+                "output_modalities": {
+                    "audio_tokens": null,
+                    "other_tokens": null
+                },
+                "intersections": {
+                    "cache_read_audio": null,
+                    "cache_read_other": null,
+                    "cache_write_audio": null,
+                    "cache_write_other": null,
+                    "reasoning_audio": null,
+                    "reasoning_other": null
+                }
+            },
+            "issues": []
+        },
+        "last_position": 1,
+        "last_update": {
+            "position": 1,
+            "mode": "cumulative",
+            "usage": {
+                "counts": {
+                    "input_tokens": null,
+                    "output_tokens": 80,
+                    "cache_read_tokens": null,
+                    "cache_write_tokens": null,
+                    "reasoning_tokens": null,
+                    "input_modalities": {
+                        "audio_tokens": null,
+                        "other_tokens": null
+                    },
+                    "output_modalities": {
+                        "audio_tokens": null,
+                        "other_tokens": null
+                    },
+                    "intersections": {
+                        "cache_read_audio": null,
+                        "cache_read_other": null,
+                        "cache_write_audio": null,
+                        "cache_write_other": null,
+                        "reasoning_audio": null,
+                        "reasoning_other": null
+                    }
+                },
+                "issues": []
+            }
+        }
+    },
+    "native_effects": [],
+    "provider_response_id": null,
+    "served_id": "test-model"
+}

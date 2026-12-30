@@ -91,6 +91,8 @@ pub(super) struct RunDriver {
     pub(super) step_ordinal: u32,
     pub(super) last_input_tokens: Option<u64>,
     pub(super) background_compaction: Option<super::compaction::BackgroundCompaction>,
+    pub(super) manual_compaction: Option<super::ManualCompaction>,
+    pub(super) settled_text_prefix: Option<super::SettledTextPrefix>,
     pub(super) next_reason: NewGenerationReason,
     pub(super) tool_calls: u64,
     pub(super) tool_corrections: BTreeMap<String, u32>,
@@ -189,6 +191,8 @@ impl RunDriver {
             step_ordinal: 0,
             last_input_tokens: None,
             background_compaction: None,
+            manual_compaction: None,
+            settled_text_prefix: None,
             next_reason: NewGenerationReason::Primary,
             tool_corrections: BTreeMap::new(),
             tool_calls: 0,
@@ -249,6 +253,19 @@ impl RunDriver {
                 .expect("confirmed deferred batch")
                 .public_requests()
         });
+        let execution_obligations = self
+            .ordering
+            .as_ref()
+            .map_or_else(Vec::new, |ordering| ordering.obligations());
+        let settled_text_prefix = if output.is_some()
+            && outcome.cleanup_issues().is_empty()
+            && execution_obligations.is_empty()
+            && self.unresolved_primary.is_none()
+        {
+            self.settled_text_prefix.take()
+        } else {
+            None
+        };
         let event = RunResultEvent {
             header: self.delivery.next_header(OffsetDateTime::now_utc()),
             result: RunResult {
@@ -261,10 +278,8 @@ impl RunDriver {
                 usage,
                 usage_snapshot,
                 pending_usage: pending,
-                execution_obligations: self
-                    .ordering
-                    .as_ref()
-                    .map_or_else(Vec::new, |ordering| ordering.obligations()),
+                execution_obligations,
+                settled_text_prefix,
                 checkpoint: self.boundary.handle.clone(),
                 steering: self.steering.0.clone(),
                 unresolved_primary: self.unresolved_primary.take(),
@@ -360,13 +375,23 @@ impl RunDriver {
         self.emit_steering().await;
         let started = self.started;
         // A required unknown cut fences subsequent publication by this Run.
-        if started && result.is_err() && !self.suspended() && !self.boundary.blocked {
+        if started
+            && result.is_err()
+            && !self.suspended()
+            && !self.boundary.blocked
+            && self.manual_compaction.is_none()
+        {
             let _ = self
                 .save(&live, entered.state(), Frontier::Interrupted)
                 .await;
         }
         let disposition = self.disposition(result.as_ref().err());
         let output = result.ok().flatten();
+        if let Some(prefix) = self.settled_text_prefix.take()
+            && let Some(Message::Response(response)) = self.history.messages.last()
+        {
+            self.settled_text_prefix = prefix.settle(response);
+        }
         let required = live.configuration.requires_usage_reporting();
         let state_valid = self.commit_exit_state(&mut entered);
         let mut outcome = entered
@@ -387,14 +412,41 @@ impl RunDriver {
             self.report_usage(&live, required, true).await;
             outcome.add_cleanup(std::mem::take(&mut self.issues));
         }
-        if state_valid && !self.boundary.blocked {
+        let manual = self.manual_compaction.is_some();
+        if manual {
+            outcome.cancel_if_clean(&self.cancellation);
+        }
+        if state_valid
+            && !self.boundary.blocked
+            && (!manual
+                || (matches!(outcome.disposition(), RunDisposition::Completed)
+                    && outcome.cleanup_issues().is_empty()))
+        {
             let frontier = Frontier::Terminal {
                 disposition: outcome.disposition().clone(),
                 cleanup: outcome.cleanup_issues().to_vec(),
             };
-            let _ = self.save(&live, outcome.state(), frontier).await;
-            outcome.cancel_if_clean(&self.cancellation);
+            let saved = self.save(&live, outcome.state(), frontier).await;
+            if manual {
+                if !matches!(saved, Ok(Some(_))) {
+                    self.issues.push(CleanupIssue {
+                        owner: CapabilityId::new("owlagent.checkpoint"),
+                        required: true,
+                        failure: saved.err().unwrap_or_else(|| {
+                            state_failure("context_compaction_publication_unconfirmed")
+                        }),
+                    });
+                }
+            } else {
+                outcome.cancel_if_clean(&self.cancellation);
+            }
             outcome.add_cleanup(std::mem::take(&mut self.issues));
+        } else if manual && matches!(outcome.disposition(), RunDisposition::Completed) {
+            outcome.add_cleanup(vec![CleanupIssue {
+                owner: CapabilityId::new("owlagent.checkpoint"),
+                required: true,
+                failure: state_failure("context_compaction_publication_unconfirmed"),
+            }]);
         }
         if !self.children.release_pins(&self.boundary.handle).await {
             outcome.add_cleanup(vec![CleanupIssue {
@@ -448,6 +500,23 @@ impl RunDriver {
         &mut self,
         entered: &mut EnteredRun,
     ) -> Result<Option<AcceptedOutput>, SafeFailure> {
+        if self.manual_compaction.is_some() {
+            let live = entered.live();
+            if live
+                .execution
+                .ordering
+                .as_ref()
+                .is_some_and(|ordering| !ordering.obligations().is_empty())
+            {
+                return Err(super::compaction::error("context_compaction_unsettled"));
+            }
+            let timeout = super::ManualCompaction::timeout(live)
+                .ok_or_else(|| super::compaction::error("context_compaction_binding_required"))?;
+            return self
+                .compact(entered, Some(timeout), None)
+                .await
+                .map(|()| None);
+        }
         let chain = entered.live().chain.clone();
         chain
             .around(RunDraft { _sealed: () }, |_| {
@@ -504,6 +573,9 @@ impl RunDriver {
         plan: BindPlan,
         mut request: RestoreRequest,
     ) -> Result<BoundRun, SafeFailure> {
+        if let Some(action) = &self.manual_compaction {
+            action.validate(&plan.live)?;
+        }
         let restore::DetachedRestore {
             mut state,
             suspension,
@@ -627,7 +699,8 @@ impl RunDriver {
                 })
                 .collect();
         }
-        if self.pending_native.is_none()
+        if self.manual_compaction.is_none()
+            && self.pending_native.is_none()
             && suspension.is_none()
             && !matches!(state.frontier, Frontier::ReadyForModel { .. })
         {

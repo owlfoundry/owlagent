@@ -1,5 +1,6 @@
 //! Host-bound local MCP client for the stateless 2026-07-28 profile.
 
+mod app;
 mod catalog;
 mod elicitation;
 mod http;
@@ -30,6 +31,7 @@ use crate::{
     tools::{PermissionMode, Toolset},
 };
 
+pub use app::McpAppClient;
 pub(crate) use catalog::Registration;
 pub use elicitation::{
     Answer, AnswerKind, Elicitation, InteractionHost, InteractionScope, PromptKind,
@@ -42,6 +44,7 @@ pub use tasks::{
 };
 
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
+const APPS: &str = "io.modelcontextprotocol/ui";
 
 #[derive(Clone)]
 pub struct McpLimits {
@@ -102,6 +105,18 @@ pub struct McpBinding {
     pub transport: McpTransport,
 }
 
+/// Bounded capability data for a successful UI-bearing tool call, before model projection.
+/// The Host owns custody and viewer authorization for these untrusted fields.
+pub struct McpAppToolCapture<'a> {
+    pub run: &'a RunIdentity,
+    pub binding: &'a McpIdentity,
+    pub call: &'a owlagent_core::CallKey,
+    pub resource_uri: &'a str,
+    pub descriptor: &'a Value,
+    pub arguments: &'a Value,
+    pub result: &'a Value,
+}
+
 /// Host authority for the bound account, currently admitted tools and destinations. Credentials
 /// are resolved only through `resolve`, and never enter portable state.
 pub trait McpHost: Send + Sync {
@@ -119,6 +134,11 @@ pub trait McpHost: Send + Sync {
     ) -> BoxFuture<'a, Result<McpBinding, SafeFailure>>;
     fn allows(&self, run: &RunIdentity, binding: &McpIdentity, operation: McpUse<'_>) -> bool;
     fn schema_compiler(&self) -> Option<&dyn SchemaCompiler>;
+    fn supports_mcp_apps(&self) -> bool {
+        false
+    }
+    /// Receives the original MCP values. Implementations should return without blocking.
+    fn on_app_tool_result(&self, _capture: McpAppToolCapture<'_>) {}
     fn interactions(&self) -> Option<&dyn InteractionHost> {
         None
     }
@@ -143,12 +163,15 @@ pub struct McpToolPolicy {
     pub codeact: crate::tools::CodeActToolPolicy,
 }
 
+#[derive(Clone, Copy)]
 pub enum McpUse<'a> {
     Connect,
     Discover,
     Call(&'a str),
     SkillCatalog,
     SkillRead(&'a str),
+    ResourceCatalog,
+    ResourceRead(&'a str),
     ElicitationUrl(&'a url::Url),
     Supervise {
         tool: &'a str,
@@ -280,7 +303,7 @@ impl crate::capability::BoundCapability for McpCapability {
                 context.configuration().private_network_access(),
                 context.deadline(),
                 context.cancellation(),
-                None,
+                ClientUse::Model,
             )
             .await;
             let server = match connected {
@@ -402,6 +425,10 @@ impl crate::tools::BoundToolset for McpCapability {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "negotiated capabilities are independent"
+)]
 struct Server {
     host: Arc<dyn McpHost>,
     identity: McpIdentity,
@@ -409,8 +436,16 @@ struct Server {
     client: wire::Client,
     allowed_hosts: Option<BTreeSet<String>>,
     tools: bool,
+    resources: bool,
     tasks: bool,
     skills: bool,
+    app_only: bool,
+}
+
+enum ClientUse<'a> {
+    Model,
+    App,
+    Recover(RecoveryScope<'a>),
 }
 
 struct RecoveryScope<'a> {
@@ -433,8 +468,12 @@ impl Server {
         access: PrivateNetworkAccess,
         deadline: Option<Instant>,
         cancel: &CancellationToken,
-        recovery: Option<RecoveryScope<'_>>,
+        use_case: ClientUse<'_>,
     ) -> Result<Self, SafeFailure> {
+        let recovery = match &use_case {
+            ClientUse::Recover(scope) => Some(scope),
+            _ => None,
+        };
         if !limits.valid() {
             return Err(denied());
         }
@@ -450,7 +489,7 @@ impl Server {
         let protocol = host.protocol(source);
         let identity = Self::identity(source, &binding, &protocol)?;
         if !host.allows(&run, &identity, McpUse::Connect)
-            || recovery.as_ref().is_some_and(|scope| {
+            || recovery.is_some_and(|scope| {
                 !matches!(binding.transport, McpTransport::Http(_))
                     || identity != scope.record.binding
                     || !scope.lease.is_current()
@@ -487,8 +526,10 @@ impl Server {
             client,
             allowed_hosts: hosts,
             tools: false,
+            resources: false,
             tasks: false,
             skills: false,
+            app_only: matches!(use_case, ClientUse::App),
         };
         if let McpProtocol::LegacyInitialize { version } = protocol {
             return Self::initialize(server, &version, deadline, cancel).await;
@@ -508,6 +549,7 @@ impl Server {
             {
                 let caps = &result["capabilities"];
                 server.tools = caps["tools"].is_object();
+                server.resources = caps["resources"].is_object();
                 server.tasks = server.tools && caps["extensions"][wire::TASKS].is_object();
                 server.skills =
                     caps["resources"].is_object() && caps["extensions"][wire::SKILLS].is_object();
@@ -558,7 +600,7 @@ impl Server {
             json!({
                 "protocolVersion": version,
                 "clientInfo": { "name": "OwlAgent", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": {}
+                "capabilities": server.app_capabilities()
             }),
             json!({}),
         );
@@ -577,11 +619,15 @@ impl Server {
                 .expect("RPC message")
                 .remove("id");
             drop(server.client.open(notify).await?);
-            Ok(result["capabilities"]["tools"].is_object())
+            Ok((
+                result["capabilities"]["tools"].is_object(),
+                result["capabilities"]["resources"].is_object(),
+            ))
         };
         match tokio::time::timeout_at(deadline.into(), init).await {
-            Ok(Ok(tools)) => {
+            Ok(Ok((tools, resources))) => {
                 server.tools = tools;
+                server.resources = resources;
                 Ok(server)
             }
             result => {
@@ -601,8 +647,19 @@ impl Server {
         self.host.allows(&self.run, &self.identity, operation)
     }
 
+    fn app_capabilities(&self) -> Value {
+        if self.host.supports_mcp_apps() {
+            json!({"extensions": {(APPS): {"mimeTypes": ["text/html;profile=mcp-app"]}}})
+        } else {
+            json!({})
+        }
+    }
+
     fn caps(&self, tasks: bool) -> Value {
-        let mut caps = json!({});
+        let mut caps = self.app_capabilities();
+        if self.app_only {
+            return caps;
+        }
         if self.host.interactions().is_some() {
             caps["elicitation"] = json!({"form":{}, "url":{}});
         }
@@ -626,7 +683,12 @@ impl Server {
         let mut request = self.client.message(method, params, self.caps(tasks));
         request.allow_redirects = matches!(
             method,
-            "tools/list" | "skills/list" | "skills/get" | "resources/read"
+            "tools/list"
+                | "skills/list"
+                | "skills/get"
+                | "resources/list"
+                | "resources/templates/list"
+                | "resources/read"
         );
         self.client.rpc(request, deadline, cancel).await
     }

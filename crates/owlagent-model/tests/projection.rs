@@ -20,6 +20,145 @@ use serde_json::json;
 use common::{failure, history, options};
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise the route and capability matrix"
+)]
+fn reasoning_modes_and_service_tiers_are_route_specific() {
+    use owlagent_model::ReasoningMode;
+
+    let request = |adapter: &str,
+                   family: &str,
+                   host: &str,
+                   model: &str,
+                   tier: Option<&str>,
+                   mode,
+                   support| {
+        let mut profile = fixture_profile();
+        profile.route.origin.adapter = adapter.into();
+        profile.route.origin.api_family = family.into();
+        profile.route.origin.endpoint_or_deployment = format!("https://{host}/v1");
+        profile.route.origin.model = Some(model.into());
+        profile.route.model_id = model.into();
+        profile.capabilities.reasoning_mode_control = support;
+        let mut options = options();
+        options.settings.service_tier = tier.map(str::to_owned);
+        options.settings.reasoning_mode = mode;
+        prepare(&history(), &profile, options)
+            .map(|_| ())
+            .map_err(|failure| failure.code)
+    };
+    for (adapter, family, host, model, tier) in [
+        (
+            "openai",
+            "responses",
+            "api.openai.com",
+            "gpt-6.2-sol",
+            "ultrafast",
+        ),
+        ("openai", "chat", "api.openai.com", "gpt-6.2-sol", "fast"),
+        (
+            "google",
+            "google-gla",
+            "generativelanguage.googleapis.com",
+            "gemini",
+            "priority",
+        ),
+        (
+            "anthropic",
+            "anthropic-messages",
+            "api.anthropic.com",
+            "claude-opus-5",
+            "fast",
+        ),
+    ] {
+        assert_eq!(
+            request(
+                adapter,
+                family,
+                host,
+                model,
+                Some(tier),
+                None,
+                Support::Unknown
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            request(
+                adapter,
+                family,
+                host,
+                model,
+                Some("not-a-tier"),
+                None,
+                Support::Unknown
+            )
+            .unwrap_err(),
+            "invalid_service_tier"
+        );
+    }
+    assert_eq!(
+        request(
+            "openai",
+            "responses",
+            "api.openai.com",
+            "gpt-6.2-sol",
+            None,
+            Some(ReasoningMode::Pro),
+            Support::Yes
+        ),
+        Ok(())
+    );
+    for (family, host, support) in [
+        ("codex", "chatgpt.com", Support::Yes),
+        ("responses", "api.openai.com", Support::Unknown),
+        ("responses", "api.openai.com:8443", Support::Yes),
+        ("responses", "proxy.example", Support::Yes),
+    ] {
+        assert_eq!(
+            request(
+                "openai",
+                family,
+                host,
+                "gpt-6.2-sol",
+                None,
+                Some(ReasoningMode::Standard),
+                support
+            )
+            .unwrap_err(),
+            "unsupported_reasoning_mode"
+        );
+    }
+    assert_eq!(
+        request(
+            "openai",
+            "responses",
+            "api.openai.com:8443",
+            "gpt-6.2-sol",
+            Some("ultrafast"),
+            None,
+            Support::Yes
+        )
+        .unwrap_err(),
+        "unsupported_service_tier"
+    );
+    assert_eq!(
+        request(
+            "openai",
+            "chat",
+            "api.openai.com",
+            "gpt-6.2-sol",
+            Some("ultrafast"),
+            None,
+            Support::Yes
+        )
+        .unwrap_err(),
+        "invalid_service_tier"
+    );
+}
+
+#[test]
 fn catalog_scope_dialect_and_authority_resolve_exactly() {
     let mut catalog = ProviderCatalog::default();
     let profile = fixture_profile();

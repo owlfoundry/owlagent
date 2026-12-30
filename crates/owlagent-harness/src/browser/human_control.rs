@@ -19,6 +19,14 @@ pub enum ControlState {
     Retired,
 }
 
+/// Outcome of observing the runtime and registering under the same lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandbackRegistration {
+    AlreadyAvailable,
+    Registered { control_epoch: u64 },
+    Retired,
+}
+
 /// Registration is keyed by Host thread, runtime, and the closed control epoch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HandbackNotice {
@@ -210,6 +218,22 @@ impl Control {
             self.deliver(thread, epoch, &notify);
         }
         Ok(())
+    }
+
+    pub fn register_current(&self, thread: &str, notify: Notice) -> HandbackRegistration {
+        let mut state = self.state.lock().expect("browser control lock");
+        match state.snapshot.state {
+            ControlState::Automated => HandbackRegistration::AlreadyAvailable,
+            ControlState::Retired => HandbackRegistration::Retired,
+            ControlState::Draining | ControlState::Human | ControlState::Handback => {
+                let control_epoch = state.snapshot.epoch;
+                state
+                    .notices
+                    .entry((thread.to_owned(), control_epoch))
+                    .or_insert(Some(notify));
+                HandbackRegistration::Registered { control_epoch }
+            }
+        }
     }
 
     pub fn register(&self, thread: &str, epoch: u64, notify: &Notice) {

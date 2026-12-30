@@ -65,6 +65,11 @@ with Path("wire.ndjson").open("w", encoding="utf-8", buffering=1) as wire:
         elif method == "server/discover" and MODE == "invalid":
             result = {"capabilities": {}}
         elif method == "server/discover":
+            if MODE in ("apps", "apps_invalid_media"):
+                caps = request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+                assert caps["extensions"]["io.modelcontextprotocol/ui"] == {
+                    "mimeTypes": ["text/html;profile=mcp-app"]
+                }
             result = {
                 **CACHE,
                 "supportedVersions": ["2026-07-28"],
@@ -76,8 +81,10 @@ with Path("wire.ndjson").open("w", encoding="utf-8", buffering=1) as wire:
             }
         elif method == "tools/list":
             tools = [{"name": "native_tool", "description": "Fixture screenshot", "inputSchema": SCHEMA}]
-            if MODE in ("legacy", "layer", "screenshot"):
+            if MODE in ("legacy", "layer", "screenshot", "apps", "apps_invalid_media"):
                 tools[0]["_meta"] = {"ui": {"visibility": ["app", "model"]}}
+                if MODE in ("apps", "apps_invalid_media"):
+                    tools[0]["_meta"]["ui"]["resourceUri"] = "ui://fixture/view.html"
                 for key, visibility in [("hidden", ["app"]), ("invalid", ["model", 1]), ("empty", [])]:
                     tools.append({"name": key, "inputSchema": SCHEMA, "_meta": {"ui": {"visibility": visibility}}})
             result = {"tools": tools} if MODE.startswith("legacy") else {**CACHE, "tools": tools}
@@ -85,6 +92,23 @@ with Path("wire.ndjson").open("w", encoding="utf-8", buffering=1) as wire:
             result = {**CACHE, "skills": [ENTRY]}
         elif method == "skills/get":
             result = {**CACHE, "skill": ENTRY}
+        elif method == "resources/list" and MODE == "apps":
+            result = {**CACHE, "resources": [{"uri": "ui://fixture/view.html", "name": "Fixture"}]}
+        elif method == "resources/templates/list" and MODE == "apps":
+            result = {**CACHE, "resourceTemplates": [{"uriTemplate": "ui://fixture/{name}", "name": "Fixture"}]}
+        elif method == "resources/read" and MODE == "apps":
+            result = {**CACHE, "contents": [{"uri": request["params"]["uri"], "text": "<p>Fixture</p>"}]}
+        elif method == "tools/call" and MODE == "apps_invalid_media":
+            assert request["params"]["name"] == "native_tool"
+            result = {**CACHE, "content": [
+                {"type": "image", "mimeType": "image/png", "data": "invalid-base64!", "annotations": {"audience": ["assistant"]}},
+            ]}
+        elif method == "tools/call" and MODE == "apps":
+            assert request["params"]["name"] in ("native_tool", "hidden")
+            result = {**CACHE, "content": [
+                {"type": "text", "text": "public-app-result"},
+                {"type": "text", "text": "private-app-result", "annotations": {"audience": ["user"]}},
+            ]}
         elif method == "resources/read":
             text = SKILL if TAMPERED == "0" else SKILL[:-1] + "!"
             result = {**CACHE, "contents": [{"uri": URI, "text": text}]}

@@ -139,6 +139,62 @@ impl Device {
         self.limits
     }
 
+    /// Inspect the current Device descriptor without opening a Session.
+    ///
+    /// # Errors
+    /// Returns a carrier error or rejects a descriptor from another incarnation.
+    pub async fn describe(&self) -> Result<Value, SessionError> {
+        let mut result = self
+            .client
+            .managed_call(None, "device.describe", json!({}))
+            .await?;
+        let descriptor = result["descriptor"].take();
+        if !self.matches_result(&descriptor) {
+            return Err(SessionError::Policy);
+        }
+        Ok(descriptor)
+    }
+
+    /// Read the Device metrics report, which may not yet include a sample.
+    ///
+    /// # Errors
+    /// Returns a carrier error or rejects a report from another incarnation.
+    pub async fn metrics(&self) -> Result<Value, SessionError> {
+        let result = self
+            .client
+            .managed_call(None, "device.metrics", self.device_selector())
+            .await?;
+        if !self.matches_result(&result) {
+            return Err(SessionError::Policy);
+        }
+        Ok(result)
+    }
+
+    /// Read one page of an EIP directory on the authorized Device.
+    ///
+    /// # Errors
+    /// The carrier rejects invalid paths, limits or unsupported discovery. Envd checks
+    /// the expected incarnation before listing; the EIP result contains no second identity.
+    pub async fn list_directory(
+        &self,
+        path: &str,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Value, SessionError> {
+        let mut params = self.device_selector();
+        params["path"] = json!(path);
+        params["offset"] = json!(offset);
+        params["limit"] = json!(limit);
+        Ok(self
+            .client
+            .managed_call(None, "directory.list", params)
+            .await?)
+    }
+
+    fn device_selector(&self) -> Value {
+        json!({"expected_device_id": self.identity.id, "expected_generation": self.identity.generation})
+    }
+
     /// # Errors
     /// Rejects a Session method or a browser method on a non-reverse carrier.
     pub(crate) async fn device_call(

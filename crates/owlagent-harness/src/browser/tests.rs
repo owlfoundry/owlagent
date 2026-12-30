@@ -314,6 +314,8 @@ async fn takeover_closes_send_admission_before_waiting_writer_commits() {
 
 #[tokio::test]
 async fn handback_notifications_coalesce_on_both_sides_of_reopening() {
+    use super::HandbackRegistration::{AlreadyAvailable, Registered, Retired};
+
     let (transport, _commands, _replies) = carrier(None);
     let runtime = BrowserRuntime::new(Source::new(transport));
     runtime.takeover().await.unwrap();
@@ -325,11 +327,28 @@ async fn handback_notifications_coalesce_on_both_sides_of_reopening() {
             received.fetch_add(1, Ordering::Relaxed);
         }
     });
-    runtime.control.register("thread", epoch, &notify);
+    assert_eq!(
+        runtime.register_handback_notice("thread", notify.clone()),
+        Registered {
+            control_epoch: epoch
+        }
+    );
     runtime.control.register("thread", epoch, &notify);
     runtime.handback().unwrap();
+    assert_eq!(
+        runtime.register_handback_notice("another", notify.clone()),
+        AlreadyAvailable
+    );
     runtime.control.register("thread", epoch, &notify);
     runtime.control.register("other", epoch, &notify);
+    assert_eq!(received.load(Ordering::Relaxed), 2);
+    runtime.takeover().await.unwrap();
+    assert!(matches!(
+        runtime.register_handback_notice("thread", notify.clone()),
+        Registered { .. }
+    ));
+    runtime.retire();
+    assert_eq!(runtime.register_handback_notice("thread", notify), Retired);
     assert_eq!(received.load(Ordering::Relaxed), 2);
 }
 
@@ -380,6 +399,11 @@ async fn late_create_is_owned_by_global_caller_and_scope_cleanup_preserves_borro
     takeover.await.unwrap().unwrap();
     assert_eq!(runtime.control_state(), ControlState::Human);
     runtime.handback().unwrap();
+    let snapshot = scope.snapshot();
+    assert_eq!(snapshot.access, TabAccess::Global);
+    assert_eq!(snapshot.selected_target_id, None);
+    assert!(snapshot.owned_target_ids.contains("created"));
+    assert!(!snapshot.owned_target_ids.contains("user"));
     let close = tokio::spawn({
         let scope = scope.clone();
         async move { scope.close().await }

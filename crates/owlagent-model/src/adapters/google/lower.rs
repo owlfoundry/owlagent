@@ -26,6 +26,9 @@ pub(super) fn request(
 ) -> Result<Value, SafeFailure> {
     let mut body = json!({});
     configure(prepared, options, &mut body)?;
+    if let Some(tier) = &prepared.settings().service_tier {
+        body["serviceTier"] = json!(tier);
+    }
     let mut system = Vec::new();
     for instruction in prepared.instructions() {
         if instruction.role.as_deref() != Some("system") {

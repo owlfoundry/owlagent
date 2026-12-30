@@ -122,6 +122,18 @@ Indicate destructive or contradictory hints as high risk and unopposed read-only
 risk in approval prompts, even when ignored for policy. Missing hints leave risk unspecified.
 These hints never grant resource access, replay eligibility or CodeAct admission.
 
+### MCP Apps
+
+An opted-in Host advertises the MCP Apps UI extension. For successful, admitted results whose
+tool declares a UI resource URI, the SDK calls the Host with the original descriptor, arguments
+and result before model-facing redaction. The callback is live and borrowed: a replacement
+worker cannot reconstruct a capture when the original descriptor or arguments are unavailable.
+
+`McpAppClient` uses the bound MCP transport and validates arguments against the discovered tool
+schema. It exposes app-visible tools (including app-only tools) and separately authorized
+resource discovery and reads. It does not run model tools, accept elicitation or submit
+recoverable tasks. App metadata alone never grants permission to fetch a resource.
+
 ## Elicitation and recoverable tasks
 
 A direct elicitation belongs to the active request under its negotiated MCP profile. Bind the

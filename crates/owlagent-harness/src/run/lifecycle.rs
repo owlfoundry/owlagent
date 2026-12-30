@@ -501,6 +501,7 @@ impl BindPlan {
             request_context: bindings.request_context,
             skill_mounts: Arc::default(),
             compaction: bindings.compaction,
+            capture_settled_text_prefix: bindings.capture_settled_text_prefix,
             context_recovery: bindings.context_recovery,
             compaction_operator,
             model_recovery: bindings.model_recovery,
@@ -946,6 +947,23 @@ impl EnteredRun {
                     allows_objects: owner.requirements.object_store.declared(),
                 }
             }));
+        }
+        if core.children.is_empty()
+            && live.subagent_operator.is_some()
+            && live.execution.local_only.is_none()
+        {
+            candidates.extend(
+                crate::subagents::delegation_tools(false, false, true)
+                    .0
+                    .into_iter()
+                    .map(|tool| Candidate {
+                        tool,
+                        owner: CapabilityId::new(crate::subagents::DELEGATION_OWNER),
+                        allows_dependencies: false,
+                        allows_objects: false,
+                        grant_declared: true,
+                    }),
+            );
         }
         self.apply_layers(candidates).await
     }

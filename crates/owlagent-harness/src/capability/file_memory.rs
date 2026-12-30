@@ -1,8 +1,8 @@
-//! Run-bound tools for Host-authorized UTF-8 trees.
+//! Run-bound and detached access to Host-authorized UTF-8 trees.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
-use owlagent_core::SafeFailure;
+use owlagent_core::{Content, HistoryScope, SafeFailure};
 use owlagent_storage::{
     StoreError,
     memory::file::{
@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use super::{
     Binding, Capability, CapabilityId, CapabilityRequirements, ResourceRequirement, StateCodec,
     memory::{
-        self, Guards, MemoryAccess, MemoryCodec, MemoryResult, MemoryRuntime, safe, store_error,
+        self, FrozenBlock, Guards, MemoryAccess, MemoryCodec, MemoryResult, MemoryRuntime, safe,
+        store_error,
     },
 };
 use crate::{run::BindContext, tools::Toolset};
@@ -77,13 +78,7 @@ impl Capability for FileMemoryCapability {
             .input::<FileMemoryMounts>()
             .ok_or_else(memory::binding_invalid)?
             .0;
-        if mounts
-            .iter()
-            .flat_map(|mount| &mount.always_load)
-            .any(|path| validate_path(path).is_err())
-        {
-            return Err(memory::binding_invalid());
-        }
+        validate_mounts(mounts)?;
         let state = MemoryRuntime::bind(
             &context,
             mounts.iter().map(|mount| {
@@ -150,6 +145,152 @@ impl crate::tools::BoundToolset for FileMemoryCapability {
     }
 }
 
+fn validate_mounts(mounts: &[FileMemoryMount]) -> Result<(), SafeFailure> {
+    if mounts
+        .iter()
+        .flat_map(|mount| &mount.always_load)
+        .any(|path| validate_path(path).is_err())
+    {
+        return Err(memory::binding_invalid());
+    }
+    Ok(())
+}
+
+/// File memory for an independently authorized Host bridge. No Run or checkpoint is needed.
+/// The Host owns peer tool authorization and uses one session for one conversation and mount scope.
+pub struct FileMemorySession(BoundFiles);
+
+impl FileMemorySession {
+    /// # Errors
+    /// Rejects invalid mount identities, paths, or backends outside the supplied egress ceiling.
+    pub fn new(
+        history: &HistoryScope,
+        mounts: FileMemoryMounts,
+        allowed_hosts: Option<&BTreeSet<String>>,
+    ) -> Result<Self, SafeFailure> {
+        validate_mounts(&mounts.0)?;
+        let state = MemoryRuntime::from_mounts(
+            CapabilityId::new(memory::FILE_OWNER),
+            history,
+            None,
+            allowed_hosts,
+            mounts.0.iter().map(|mount| {
+                (
+                    mount.name.as_str(),
+                    mount.cursor_key.as_str(),
+                    mount.store.egress(),
+                )
+            }),
+        )?;
+        Ok(Self(BoundFiles {
+            mounts: mounts.0,
+            state,
+            conversation: history.thread_id.as_str().to_owned(),
+        }))
+    }
+
+    /// The same schemas and access-filtered tool inventory as the Run capability.
+    #[must_use]
+    pub fn declarations(&self) -> Vec<crate::tools::ToolDeclaration> {
+        self.0.operations().map(Operation::declaration).collect()
+    }
+
+    /// Project current memory. Commit only after the peer accepts the corresponding turn.
+    pub async fn project_context(&mut self) -> FileMemoryProjection<'_> {
+        FileMemoryProjection {
+            blocks: self.0.context().await,
+            state: &self.0.state,
+        }
+    }
+
+    /// Clear cursors and guards when the peer replaces its context or loses it.
+    pub fn reset_context(&mut self) {
+        self.0.state.reset_detached();
+    }
+
+    /// Execute a declared command. Read observations become pending only on confirmed delivery.
+    /// Successful mutations update already tracked versions even if reply delivery fails.
+    ///
+    /// # Errors
+    /// Unknown, invalid, disallowed, or unsuccessful store operations fail without a reply.
+    pub async fn call(
+        &mut self,
+        name: &str,
+        args: Value,
+    ) -> Result<FileMemoryReply<'_>, SafeFailure> {
+        let operation = self
+            .0
+            .operations()
+            .find(|op| op.spec().0 == name)
+            .ok_or_else(|| store_error(StoreError::Denied, false))?;
+        let declaration = operation.declaration();
+        if declaration
+            .max_dispatch_bytes
+            .is_some_and(|limit| crate::json_size::compact_bytes(&args, limit).is_none())
+        {
+            return Err(store_error(StoreError::InvalidLimit, false));
+        }
+        memory::validate_arguments(&declaration.schema, &args)?;
+        let mut result = memory::bound_result(
+            self.0.call(operation, args).await?,
+            declaration.max_result_bytes,
+        );
+        if let Some(evidence) = result.evidence.take_if(|evidence| evidence.own_write) {
+            self.0.state.fold(evidence);
+        }
+        Ok(FileMemoryReply {
+            result,
+            state: &self.0.state,
+        })
+    }
+}
+
+/// A sampled projection. Dropping it does not acknowledge context or promote pending reads.
+pub struct FileMemoryProjection<'a> {
+    blocks: Vec<FrozenBlock>,
+    state: &'a MemoryRuntime,
+}
+
+impl FileMemoryProjection<'_> {
+    /// Indices identify only the current projection, plus their logical mounts and escaped text.
+    pub fn blocks(&self) -> impl Iterator<Item = (usize, &str, &str)> {
+        self.blocks.iter().enumerate().filter_map(|(index, block)| {
+            Some((index, block.mount.as_str(), block.text.as_deref()?))
+        })
+    }
+
+    /// Commit exactly the blocks delivered to the admitted peer turn and promote prior reads.
+    #[must_use]
+    pub fn confirm_delivery(self, delivered: &BTreeSet<usize>) -> Vec<crate::run::MemoryDelivery> {
+        self.state.accept_detached(self.blocks, delivered)
+    }
+}
+
+/// A bounded tool result, including an optional conflict snapshot with untrusted content.
+pub struct FileMemoryReply<'a> {
+    result: MemoryResult,
+    state: &'a MemoryRuntime,
+}
+
+impl FileMemoryReply<'_> {
+    #[must_use]
+    pub fn content(&self) -> &[Content] {
+        &self.result.content
+    }
+
+    #[must_use]
+    pub fn error(&self) -> Option<&SafeFailure> {
+        self.result.error.as_ref()
+    }
+
+    /// Track observations from the exact result the peer received. Dropping it tracks no reads.
+    pub fn confirm_delivery(self) {
+        if let Some(evidence) = self.result.evidence {
+            self.state.fold(evidence);
+        }
+    }
+}
+
 pub(crate) struct BoundFiles {
     pub mounts: Vec<FileMemoryMount>,
     pub state: MemoryRuntime,
@@ -168,6 +309,21 @@ enum Operation {
 }
 
 impl Operation {
+    const ALL: [Self; 7] = [
+        Self::View,
+        Self::Grep,
+        Self::Create,
+        Self::Edit,
+        Self::Append,
+        Self::Move,
+        Self::Delete,
+    ];
+
+    fn declaration(self) -> crate::tools::ToolDeclaration {
+        let (name, description, fields) = self.spec();
+        memory::declaration(name, description, fields, self.read(), true)
+    }
+
     fn read(self) -> bool {
         matches!(self, Self::View | Self::Grep)
     }
@@ -233,32 +389,23 @@ impl Operation {
 }
 
 impl BoundFiles {
-    fn tools(self: &Arc<Self>) -> Toolset {
+    fn operations(&self) -> impl Iterator<Item = Operation> {
         let writable = self
             .mounts
             .iter()
             .any(|mount| mount.access == MemoryAccess::ReadWrite);
-        [
-            Operation::View,
-            Operation::Grep,
-            Operation::Create,
-            Operation::Edit,
-            Operation::Append,
-            Operation::Move,
-            Operation::Delete,
-        ]
-        .into_iter()
-        .filter(|op| op.read() || writable)
-        .fold(Toolset::default(), |tools, op| {
-            let (name, description, fields) = op.spec();
+        Operation::ALL
+            .into_iter()
+            .filter(move |op| op.read() || writable)
+    }
+
+    fn tools(self: &Arc<Self>) -> Toolset {
+        self.operations().fold(Toolset::default(), |tools, op| {
             let bound = self.clone();
-            tools.tool(memory::tool(
-                memory::declaration(name, description, fields, op.read(), true),
-                move |args| {
-                    let bound = bound.clone();
-                    Box::pin(async move { bound.call(op, args).await })
-                },
-            ))
+            tools.tool(memory::tool(op.declaration(), move |args| {
+                let bound = bound.clone();
+                Box::pin(async move { bound.call(op, args).await })
+            }))
         })
     }
 
@@ -272,6 +419,10 @@ impl BoundFiles {
         let path = args["path"].as_str().unwrap_or_default();
         if !path.is_empty() || !op.read() {
             validate_path(path).map_err(|error| store_error(error, false))?;
+        }
+        if matches!(op, Operation::Move) {
+            let destination = args["destination"].as_str().expect("validated destination");
+            validate_path(destination).map_err(|error| store_error(error, false))?;
         }
         let guards = self.state.guards(&mount.name);
         if op.read() {

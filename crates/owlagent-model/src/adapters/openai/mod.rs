@@ -26,13 +26,13 @@ use crate::{
     ModelFuture, ModelProfile, ModelStream, ModelStreamRequest, PreparedModelRequest,
     PrimaryFailureCause, ProviderEvent, Rejection, Support, Transport,
     interface::establish_trusted,
-    projection::{is_protected_header, projection_digest, projection_failure},
+    projection::{is_protected_header, official_https_host, projection_digest, projection_failure},
     stream::protocol,
 };
 
 use super::{
     AuthSource, EndpointPolicy, TransportLimits,
-    endpoint::{BoundEndpoint, IoScope, scoped_client},
+    endpoint::{AuthorizedTarget, BoundEndpoint, IoScope, scoped_client},
     http::{
         ReadFailure, SseConnection, SseOperation, SseResponse, account_refusal_envelope,
         after_send, before_send, extract_http_cause, headers, stream_error_cause,
@@ -48,6 +48,14 @@ pub use lower::RetainedPrefix;
 use lower::{InputSource, ResponsesRequest};
 
 const REASONING_REPLAY_ARTIFACT: &str = "openai_responses_reasoning_item";
+
+fn is_direct_target(target: &AuthorizedTarget, family: &str, path: &str) -> bool {
+    let url = target.parsed_url();
+    target.origin.adapter == "openai"
+        && target.origin.api_family == family
+        && official_https_host(url, "api.openai.com")
+        && url.path() == path
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ModelAffinity(Uuid);
@@ -383,19 +391,20 @@ impl OpenAiResponses {
         )
     }
 
+    fn target(&self, transport: Transport) -> Result<&AuthorizedTarget, SafeFailure> {
+        match transport {
+            Transport::Http => Ok(&self.common.http.endpoint.target),
+            Transport::WebSocket => self
+                .websocket
+                .as_ref()
+                .map(|(endpoint, _)| &endpoint.target)
+                .ok_or_else(|| projection_failure("unsupported_transport")),
+            Transport::InMemory => Err(projection_failure("unsupported_transport")),
+        }
+    }
+
     fn destination(&self, transport: Transport) -> Result<[u8; 32], SafeFailure> {
-        let target = match transport {
-            Transport::Http => &self.common.http.endpoint.target,
-            Transport::WebSocket => {
-                &self
-                    .websocket
-                    .as_ref()
-                    .ok_or_else(|| projection_failure("unsupported_transport"))?
-                    .0
-                    .target
-            }
-            Transport::InMemory => return Err(projection_failure("unsupported_transport")),
-        };
+        let target = self.target(transport)?;
         projection_digest(
             b"owlagent:openai-destination:v1\0",
             &(target.url.as_str(), &target.origin),
@@ -417,6 +426,27 @@ impl OpenAiResponses {
         prepared: &PreparedModelRequest,
         transport: Transport,
     ) -> Result<ResponsesRequest, SafeFailure> {
+        let settings = prepared.settings();
+        let direct = is_direct_target(self.target(transport)?, "responses", "/v1/responses");
+        if settings.reasoning_mode.is_some() && !direct {
+            return Err(projection_failure("unsupported_reasoning_mode"));
+        }
+        let codex = {
+            #[cfg(feature = "oauth")]
+            {
+                matches!(self.common.http.plan, Some(subscription::Plan::Codex(_)))
+            }
+            #[cfg(not(feature = "oauth"))]
+            {
+                false
+            }
+        };
+        if (settings.service_tier.is_some() || settings.openai_service_tier.is_some())
+            && !direct
+            && !codex
+        {
+            return Err(projection_failure("unsupported_service_tier"));
+        }
         let lowered = lower::responses(
             prepared,
             &self.options,
@@ -865,6 +895,24 @@ impl Model for OpenAiChatCompletions {
                         transport,
                         move |dispatch| async move {
                             no_continuation(&dispatch)?;
+                            let settings = dispatch.prepared.settings();
+                            if settings.reasoning_mode.is_some() {
+                                return Err(before_send(projection_failure(
+                                    "unsupported_reasoning_mode",
+                                )));
+                            }
+                            if (settings.service_tier.is_some()
+                                || settings.openai_service_tier.is_some())
+                                && !is_direct_target(
+                                    &self.common.http.endpoint.target,
+                                    "chat",
+                                    "/v1/chat/completions",
+                                )
+                            {
+                                return Err(before_send(projection_failure(
+                                    "unsupported_service_tier",
+                                )));
+                            }
                             let body = lower::chat(&dispatch.prepared, &self.options)
                                 .map_err(before_send)?;
                             let decoder = Decoder::Chat(ChatDecoder::new(

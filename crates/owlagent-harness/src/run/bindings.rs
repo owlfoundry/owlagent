@@ -164,6 +164,7 @@ pub struct RunBindings<'a> {
     pub(crate) generation_admission: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) cost_catalog: Option<Arc<dyn CostCatalog>>,
     pub(crate) compaction: Option<Arc<super::CompactionBinding>>,
+    pub(crate) capture_settled_text_prefix: bool,
     pub(crate) context_recovery: super::ContextRecoveryOptions,
     pub(crate) compaction_operator: Option<Box<super::CompactionOperator<'a>>>,
     pub(crate) request_context: Option<Arc<super::RequestContext>>,
@@ -242,6 +243,7 @@ impl<'a> RunBindings<'a> {
             generation_admission: None,
             cost_catalog: None,
             compaction: None,
+            capture_settled_text_prefix: false,
             context_recovery: super::ContextRecoveryOptions::default(),
             compaction_operator: None,
             request_context: None,
@@ -308,6 +310,13 @@ impl<'a> RunBindings<'a> {
     #[must_use]
     pub fn with_native_image_saver(mut self, saver: Arc<dyn NativeImageSaver>) -> Self {
         self.native_image_saver = Some(saver);
+        self
+    }
+
+    /// Opt into private, process-local settled text capture for this Run.
+    #[must_use]
+    pub fn with_settled_text_prefix(mut self) -> Self {
+        self.capture_settled_text_prefix = true;
         self
     }
 
@@ -736,6 +745,7 @@ pub(crate) struct LiveRun {
     pub(crate) native_image_saver: Option<Arc<dyn NativeImageSaver>>,
     pub(crate) generation_admission: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) compaction: Option<Arc<super::CompactionBinding>>,
+    pub(crate) capture_settled_text_prefix: bool,
     pub(crate) context_recovery: super::ContextRecoveryOptions,
     pub(crate) compaction_operator: Option<Arc<super::compaction::BoundCompactionOperator>>,
     pub(crate) request_context: Option<Arc<super::RequestContext>>,

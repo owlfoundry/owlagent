@@ -237,6 +237,15 @@ second injection. A primary history replacement requests fresh context on the ne
    `unavailable`), applicable cursor and SHA-256 of each delivered always-loaded UTF-8 prefix.
    Limit source details to 32 KiB and mark truncation. The observation carries no file text.
 
+### Detached file-memory session
+
+A Host bridge can bind a `FileMemorySession` to existing mounts without running an Agent. The
+session uses the same command decoder, path scope, read-before-write guards and response limits
+as the file tools. The bridge explicitly acknowledges delivered projections or read results.
+Dropping them leaves cursors and read observations unchanged. Confirmed mutations update session
+observations immediately; dropping their reply does not undo the mutation. Cursors and guards
+belong to the current session; if the session is lost, rebuild the peer's memory context.
+
 ## Record memory
 
 `RecordMemoryStore` exposes named, scope-isolated collections with `read` or `write` access.

@@ -114,7 +114,9 @@ only owned targets.
   verified exclusive window ownership. Otherwise report `unsupported`.
 - Losing a selected target invalidates that selection. A Host may select another eligible owned
   page for future work under explicit fallback policy. A queued or approved action bound to the
-  lost page fails rather than following that selection.
+  lost page fails rather than following that selection. `BrowserScope::snapshot` reports its
+  cleanup-owned targets, tab access, and the latest selection in a live Run binding, if that
+  target is still visible. It performs no CDP call and grants no access.
 - Serialize operations on a binding and on a shared page. Recheck admission when each operation
   reaches dispatch. Different bindings on independent pages may progress concurrently. A change
   of reference owner on a shared page expires the prior owner's page observations.
@@ -238,7 +240,10 @@ The default `HumanControlPolicy` returns immediately with `dispatch: "not_dispat
 `verification: "unverified"`, `reason: "human_control"` and Host handback guidance. The Host
 registers interest against `(thread_id, runtime_id, control_epoch)` and rechecks the gate so a
 concurrent handback cannot be missed. Coalesce registrations and deliver one authorized notice
-per key, including when handback just won. Retirement clears obsolete interest. A notice invites
+per key, including when handback just won. Hosts can also register directly via
+`BrowserRuntime::register_handback_notice`: it returns the registered epoch, `AlreadyAvailable`
+when automation is open, or `Retired` when the runtime cannot reopen. Retirement clears obsolete
+interest. A notice invites
 fresh observation; it does not resume the refused action.
 
 ### Per-call waiting
@@ -322,7 +327,16 @@ profile's output ceiling still applies. Reject other explicit request settings.
 `guide` permits screen observation and guidance only. `control`
 requires a current input grant for the selected Environment mount and display. Host-pushed
 `offer_frame(jpeg, w, h)` content alone permits guidance; control also requires a trusted
-association between the delivered frame and that exact native target.
+association between the delivered frame and that exact native target. A Host starting in Guide
+can opt into a stable input tool declaration with `with_control_capable(true)` and upgrade the
+controller without opening a new socket. Each mutation still requires a current Control grant.
+`yield_control` returns to Guide, advances the control epoch, drops queued input, and clears the
+current overlay.
+
+`subscribe_frames` observes the same JPEGs admitted for the model at up to one frame per second.
+The latest-only channel identifies the overlay target, native display when known, image size,
+and a monotonically increasing delivery sequence. The Host authorizes viewers; the channel
+opens no additional screen stream and gives no input authority.
 
 `Agent::resume_live(cut, realtime_model)` opens a fresh OpenAI Realtime or Gemini Live socket from an authorized
 closed checkpoint. The initial text seed projects canonical history, including tool evidence,

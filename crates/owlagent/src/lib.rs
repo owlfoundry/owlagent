@@ -44,9 +44,10 @@ pub use owlagent_harness::{
         BindContext, CheckpointBinding, CompactionBinding, CompactionOperator, CompactionTarget,
         ContextBlock, ContextBudget, ContextContribution, ContextRecoveryOptions, ContextRetention,
         EmbeddedHost, EnvironmentSkillSource, InstructionBlock, InstructionPlacement,
-        IntoOutputError, ModelRecoveryPolicy, ModelSettingsPatch, OmittedMediaKind,
-        PublicResultPart, RequestContext, RunAuthority, RunBindings, RunBuilder, RunDisposition,
-        RunIdentity, RunLimits, RunOverrides, RunResultView, RunUse, StepFacts,
+        IntoOutputError, ManualCompaction, ModelRecoveryPolicy, ModelSettingsPatch,
+        OmittedMediaKind, PublicResultPart, RequestContext, RunAuthority, RunBindings, RunBuilder,
+        RunDisposition, RunIdentity, RunLimits, RunOverrides, RunResultView, RunUse,
+        SettledTextPrefix, StepFacts, TextReplayBindings, TextReplayResult,
     },
     subagents::{
         ExecutionInfo, ExecutionPage, Info, Query, SubagentOperator, SubagentWaitMode, WaitRequest,
@@ -69,6 +70,9 @@ pub use owlagent_harness::capability::{
         StructuredOutputAutoToolChoiceCapability, ToolDiscoveryCapability, WebCapability,
         WorkingStateCapability, WorkspaceOutlineCapability,
     },
+    file_memory::{
+        FileMemoryMount, FileMemoryMounts, FileMemoryProjection, FileMemoryReply, FileMemorySession,
+    },
     media::{FileUnderstandingPolicy, NativeImageSaver, NativeImageStatus},
 };
 pub use owlagent_harness::{
@@ -81,8 +85,9 @@ pub use owlagent_harness::{
 // Tool registration, presentation, review and owned execution.
 #[cfg(feature = "mcp")]
 pub use owlagent_harness::mcp::{
-    HttpBinding, McpBinding, McpCapability, McpHost, McpIdentity, McpLimits, McpOnError,
-    McpProtocol, McpRunInput, McpToolPolicy, McpTransport, McpUse, StdioBinding,
+    HttpBinding, McpAppClient, McpAppToolCapture, McpBinding, McpCapability, McpHost, McpIdentity,
+    McpLimits, McpOnError, McpProtocol, McpRunInput, McpToolPolicy, McpTransport, McpUse,
+    StdioBinding,
 };
 #[cfg(feature = "acp")]
 pub use owlagent_harness::subagents::acp::{
@@ -98,27 +103,32 @@ pub use owlagent_harness::{
         },
     },
     tools::{
-        BlobBackedExecutionRecordStore, BoundToolset, DefinitionAuthority, ExecutionAction,
-        ExecutionAuthorizer, ExecutionRecordHead, ExecutionRecordPointer, ExecutionRecordStore,
-        ExternalContractResolver, InMemoryExecutionRecordStore, IntoToolOutput, Inventory, Json,
-        LocalExecutionLimits, LocalExecutionSummary, LocalToolExecutionRuntime, ModelToolReviewer,
-        ReviewRequest, TargetHandle, Tool, ToolAdapter, ToolCallContext, ToolDeclaration,
-        ToolExecutionCapability, ToolExecutionRuntime, ToolGroup, ToolPresentation, ToolReviewer,
-        ToolSource, ToolTransport, Toolset, ToolsetLayer, ValidatedInvocation,
+        ApprovalDecision, BlobBackedExecutionRecordStore, BoundToolset, DefinitionAuthority,
+        ExecutionAction, ExecutionAuthorizer, ExecutionRecordHead, ExecutionRecordPointer,
+        ExecutionRecordStore, ExternalContractResolver, InMemoryExecutionRecordStore,
+        IntoToolOutput, Inventory, Json, LocalExecutionLimits, LocalExecutionSummary,
+        LocalToolExecutionRuntime, ModelToolReviewer, ReviewRequest, TargetHandle, Tool,
+        ToolAdapter, ToolCallContext, ToolDeclaration, ToolExecutionCapability,
+        ToolExecutionRuntime, ToolGroup, ToolPresentation, ToolReviewer, ToolSource, ToolTransport,
+        Toolset, ToolsetLayer, ValidatedInvocation,
     },
 };
+
+#[cfg(feature = "browser")]
+pub use owlagent_harness::browser::{BrowserScopeSnapshot, HandbackNotice, HandbackRegistration};
 
 // Models, provider adapters and recovery policy.
 #[cfg(feature = "realtime")]
 pub use owlagent_harness::{
     realtime::{
-        DesktopController, DesktopMode, LiveDesktopConfig, LiveHandle, LiveOutput, LiveSession,
+        DesktopController, DesktopError, DesktopMode, LiveDesktopConfig, LiveHandle, LiveOutput,
+        LiveSession, ObservedDesktopFrame,
     },
     run::LiveRunBuilder,
 };
 pub use owlagent_model::{
-    CancellationToken, InstructionStability, Model, ModelBinding, ModelProfile, RecoveryProposal,
-    Strictness, ToolChoice, ToolDefinition,
+    CancellationToken, InstructionStability, Model, ModelBinding, ModelProfile, ReasoningMode,
+    RecoveryProposal, Strictness, ToolChoice, ToolDefinition,
     adapters::{
         anthropic::AnthropicMessages,
         google::GoogleGenerateContent,
@@ -141,10 +151,18 @@ pub use owlagent_model::{
     },
 };
 
+#[cfg(feature = "oauth")]
+pub use owlagent_model::oauth::{
+    AccessGrantSource, RotationOwner,
+    codex::{CodexAdditionalRateLimit, CodexQuotaWindow, CodexRateLimit, CodexUsage},
+    copilot::{CopilotQuota, CopilotUsage},
+};
+
 // Persistence, observation and optional integrations.
 #[cfg(feature = "envd-client")]
 pub use owlagent_envd_client::{
     EgressDestinations, EgressSecret, EgressSecretStatus, EgressStatus, EgressUpdateParams,
+    session::{Device, DeviceIdentity, SessionError},
 };
 #[cfg(feature = "prices-refresh")]
 pub use owlagent_prices::PriceCache;

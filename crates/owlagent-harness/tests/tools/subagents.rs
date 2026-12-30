@@ -506,6 +506,87 @@ fn assert_page_returned_to_model(scripted: &ScriptedModel) {
 }
 
 #[tokio::test]
+async fn host_controls_and_resolved_leaf_admission_need_no_static_roster() {
+    let parent = builder().build().unwrap();
+    let leaf = builder().build().unwrap();
+    let scripted = model([
+        argument_turn(
+            "subagent_info",
+            &json!({"cursor":"opaque","limit":1,"status":"running"}),
+        ),
+        argument_turn("subagent_cancel", &json!({"execution":"job"})),
+        text("done"),
+    ]);
+    let host =
+        TestHost::new(scripted.clone()).with_execution(Arc::new(TestExecution::default()), true);
+    let child_host = TestHost::new(model([text("child")]));
+    let child_bindings = child_host.bindings().0;
+    let operator = Arc::new(OperatorFixture {
+        initial: subagents::Receipt {
+            execution: ExecutionId::new("job"),
+            thread: child_bindings.identity().history.thread_id.clone(),
+            run: child_bindings.identity().run_id.clone(),
+            resumed_from: None,
+        },
+        child_host,
+        queue: Mutex::default(),
+        head: Mutex::default(),
+        admissions: Mutex::default(),
+        waiting: Notify::new(),
+        cancelled: AtomicUsize::new(0),
+    });
+    let bindings = host.bindings().0;
+    let parent_call = ParentCall::new(
+        bindings.identity(),
+        owlagent_core::CallKey {
+            response_id: owlagent_core::ResponseId::new("fixture"),
+            ordinal: 0,
+        },
+    );
+    let mut resolved = edge("dynamic", &leaf);
+    let mut parent_limits = owlagent_harness::run::RunLimits::default();
+    parent_limits.budget.requests = Some(2);
+    resolved.limits.budget.requests = Some(5);
+    let plan =
+        subagents::Delegate::for_leaf(resolved, "task only".into(), parent_limits, parent_call)
+            .unwrap();
+    assert_eq!(
+        plan.plan.context,
+        subagents::AppliedContext::Task {
+            task: "task only".into()
+        }
+    );
+    assert_eq!(plan.plan.limits.requests, Some(2));
+    assert_eq!(operator.delegate(plan).await, AdmissionOutcome::Unknown);
+    let result = parent
+        .run(input())
+        .host(bindings.with_subagent_operator(operator.clone()))
+        .await
+        .unwrap();
+    assert_eq!(result.output.as_deref(), Some("done"));
+    let requests = scripted.received();
+    let names: BTreeSet<_> = requests[0]
+        .0
+        .tools()
+        .iter()
+        .map(owlagent_model::ToolDefinition::name)
+        .collect();
+    for name in [
+        "subagent_info",
+        "subagent_wait",
+        "subagent_steer",
+        "subagent_cancel",
+    ] {
+        assert!(names.contains(name));
+    }
+    for name in ["delegate", "delegate_async", "resume_subagent_async"] {
+        assert!(!names.contains(name));
+    }
+    assert_page_returned_to_model(&scripted);
+    assert_eq!(operator.cancelled.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn operator_recovers_lost_admission_and_top_level_wait_yields_only_observation() {
     use super::deferred;
     let calls = Arc::new(AtomicUsize::new(0));

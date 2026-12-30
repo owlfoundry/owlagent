@@ -20,7 +20,7 @@ use super::{
     BrowserBinding, BrowserCatalog, BrowserError, BrowserFilePolicy, COMMAND_TIMEOUT, ControlState,
     Dispatch, JPEG_BYTES, REQUEST_BYTES, RESULT_BYTES,
     catalog::{CleanupMode, CommandTarget, DispatchScope},
-    scope::{DocumentTarget, FrameTarget, InputCleanup, Page, PendingDialog},
+    scope::{DocumentTarget, FrameTarget, InputCleanup, Page, PendingDialog, Selection},
     uploads::{PlanObjects, Staged, host_paths, prepare_upload},
 };
 
@@ -671,7 +671,7 @@ impl Rect {
 struct Lane {
     owner: Uuid,
     refs: Mutex<RefStore>,
-    selected: Mutex<Option<Arc<Page>>>,
+    selected: Arc<Selection>,
     serial: tokio::sync::Mutex<()>,
 }
 
@@ -680,7 +680,7 @@ impl Default for Lane {
         Self {
             owner: Uuid::new_v4(),
             refs: Mutex::default(),
-            selected: Mutex::default(),
+            selected: Arc::default(),
             serial: tokio::sync::Mutex::new(()),
         }
     }
@@ -1121,6 +1121,7 @@ impl BrowserRun {
                 .lock()
                 .expect("selection lock")
                 .replace(page.clone());
+            scope.observe_selection(&lane.selected);
             page
         };
         let page_lane = lock_in_epoch(&page.lane, &call).await?;
@@ -1571,6 +1572,7 @@ async fn tabs(
             {
                 old.invalidate();
             }
+            scope.observe_selection(&lane.selected);
             page.take_reference_owner(owner, scope.id);
             Ok(BrowserOutput::ok(
                 json!({"tab":tab,"verification":"verified"}),
@@ -1605,6 +1607,7 @@ async fn tabs(
                             .expect("selection lock")
                             .replace(page.clone()))
                     })?;
+                    scope.observe_selection(&lane.selected);
                     if let Some(old) = previous.filter(|old| !Arc::ptr_eq(old, page)) {
                         old.invalidate();
                     }

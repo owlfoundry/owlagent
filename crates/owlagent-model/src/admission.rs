@@ -38,6 +38,7 @@ pub enum NewGenerationReason {
     Review,
     Media,
     Compaction,
+    Prediction,
     Realtime,
 }
 

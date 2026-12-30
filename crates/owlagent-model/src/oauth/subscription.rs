@@ -1,6 +1,7 @@
 use super::{
-    AtomicStore, CredentialScope, CredentialSet, OAuthClient, OAuthError, OAuthSource, OAuthTarget,
-    RefreshFailure, Replacement, RotationOwner, SingleOwnerStore, chatgpt, codex, copilot,
+    AccessGrantSource, AtomicStore, CredentialScope, CredentialSet, OAuthClient, OAuthError,
+    OAuthSource, OAuthTarget, RefreshFailure, Replacement, RotationOwner, SingleOwnerStore,
+    chatgpt, codex, copilot,
     google_ai_plan::{self as google, Registration},
     grok,
     identity::{payload, subject},
@@ -11,10 +12,11 @@ use crate::{
     adapters::{
         TransportLimits, env_profile,
         openai::{
-            ChatCompletionsOptions, OpenAiChatCompletions, OpenAiResponses, ResponsesOptions,
+            ChatCompletionsOptions, OpenAiChatCompletions, OpenAiResponses, PromptCacheKeyPolicy,
+            ResponsesOptions,
         },
     },
-    discovery::{DEADLINE, read_json},
+    discovery::{DEADLINE, read_json, read_json_bounded},
 };
 use owlagent_core::SafeFailure;
 use serde::{Deserialize, Serialize};
@@ -312,8 +314,102 @@ pub(super) fn replacement(
 pub struct Subscription {
     client: OAuthClient,
     owner: Arc<RotationOwner>,
+    prompt_cache_key: Option<PromptCacheKeyPolicy>,
 }
+
+pub(super) enum QuotaEndpoint {
+    Codex,
+    Copilot,
+}
+
 impl Subscription {
+    pub(super) fn bind_copilot_access_only(
+        client: OAuthClient,
+        scope: CredentialScope,
+        source: Arc<dyn AccessGrantSource>,
+    ) -> Result<Self, OAuthError> {
+        if scope.issuer != copilot::ISSUER || scope.provider_family != "copilot" {
+            return Err(OAuthError::Incompatible);
+        }
+        let owner = RotationOwner::access_only(scope, source, DEADLINE)?;
+        Ok(Self {
+            client,
+            owner,
+            prompt_cache_key: None,
+        })
+    }
+
+    /// Apply a request-body cache-key policy without changing account or session routing.
+    /// `Auto` derives a key on the supported Responses subscriptions. Chat routes
+    /// without known cache-key support continue to omit it.
+    #[must_use]
+    pub const fn with_prompt_cache_policy(mut self, policy: PromptCacheKeyPolicy) -> Self {
+        self.prompt_cache_key = Some(policy);
+        self
+    }
+
+    pub(super) async fn quota<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: QuotaEndpoint,
+    ) -> Result<T, ConnectionError> {
+        let (family, raw) = match kind {
+            QuotaEndpoint::Codex => ("codex", "https://chatgpt.com/backend-api/wham/usage"),
+            QuotaEndpoint::Copilot => ("copilot", "https://api.github.com/copilot_internal/user"),
+        };
+        if self.family() != family {
+            return Err(ConnectionError::Invalid);
+        }
+        tokio::time::timeout(DEADLINE, async {
+            let url = self.client.url(raw).map_err(|_| ConnectionError::Invalid)?;
+            let mut rejected = None;
+            loop {
+                let grant = self
+                    .owner
+                    .grant(rejected, CancellationToken::new())
+                    .await
+                    .map_err(|_| ConnectionError::Rejected)?;
+                let mut headers = super::grant_headers(&self.owner, &grant)
+                    .map_err(|_| ConnectionError::Invalid)?;
+                if family == "copilot" {
+                    let mut token = reqwest::header::HeaderValue::from_str(&format!(
+                        "token {}",
+                        grant.access_token()
+                    ))
+                    .map_err(|_| ConnectionError::Invalid)?;
+                    token.set_sensitive(true);
+                    headers.insert(reqwest::header::AUTHORIZATION, token);
+                }
+                let response = self
+                    .client
+                    .http
+                    .get(url.clone())
+                    .headers(headers)
+                    .header("accept", "application/json")
+                    .header(
+                        "user-agent",
+                        concat!("owlagent/", env!("CARGO_PKG_VERSION")),
+                    )
+                    .send()
+                    .await
+                    .map_err(|_| ConnectionError::Transport)?;
+                if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    self.owner.note_access_rejection(grant.generation);
+                    if rejected.is_none() {
+                        rejected = Some(grant.generation);
+                        continue;
+                    }
+                }
+                if !response.status().is_success() {
+                    return Err(ConnectionError::Rejected);
+                }
+                let body = read_json_bounded(response, 512 * 1024).await?;
+                return serde_json::from_value(body).map_err(|_| ConnectionError::Malformed);
+            }
+        })
+        .await
+        .map_err(|_| ConnectionError::Timeout)?
+    }
+
     pub(super) fn bind(
         client: OAuthClient,
         scope: CredentialScope,
@@ -350,7 +446,11 @@ impl Subscription {
                 registration,
             },
         )?;
-        Ok(Self { client, owner })
+        Ok(Self {
+            client,
+            owner,
+            prompt_cache_key: None,
+        })
     }
     fn family(&self) -> &str {
         &self.owner.scope().provider_family
@@ -409,11 +509,17 @@ impl Subscription {
         let (mut profile, auth) = self.route(model, api, "openai")?;
         profile.capabilities.request_local_instructions = Support::Yes;
         profile.capabilities.reasoning_replay = Support::Yes;
+        if self.prompt_cache_key.is_some() {
+            profile.capabilities.prompt_cache_key = Support::Yes;
+        }
         let url = profile.route.origin.endpoint_or_deployment.clone();
         let adapter = OpenAiResponses::bind(
             profile,
             &url,
-            ResponsesOptions::default(),
+            ResponsesOptions {
+                prompt_cache_key: self.prompt_cache_key.unwrap_or_default(),
+                ..ResponsesOptions::default()
+            },
             &self.client.policy(),
             limits,
             auth,
@@ -437,7 +543,10 @@ impl Subscription {
         OpenAiChatCompletions::bind(
             profile,
             &url,
-            ChatCompletionsOptions::default(),
+            ChatCompletionsOptions {
+                prompt_cache_key: self.prompt_cache_key.unwrap_or_default(),
+                ..ChatCompletionsOptions::default()
+            },
             &self.client.policy(),
             limits,
             auth,

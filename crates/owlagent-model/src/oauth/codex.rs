@@ -185,6 +185,47 @@ impl CodexDeviceAuthorizationFlow {
         .map_err(|_| LoginError::Expired)?
     }
 }
+/// A provider-reported Codex quota window. `reset_at` is Unix time in seconds.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct CodexQuotaWindow {
+    pub used_percent: f64,
+    pub limit_window_seconds: std::num::NonZeroU64,
+    pub reset_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct CodexRateLimit {
+    pub allowed: bool,
+    pub limit_reached: bool,
+    pub primary_window: Option<CodexQuotaWindow>,
+    pub secondary_window: Option<CodexQuotaWindow>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct CodexAdditionalRateLimit {
+    pub limit_name: String,
+    pub metered_feature: Option<String>,
+    pub normal_model_slug: Option<String>,
+    pub rate_limit: Option<CodexRateLimit>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct CodexUsage {
+    pub plan_type: String,
+    pub rate_limit: Option<CodexRateLimit>,
+    pub additional_rate_limits: Option<Vec<CodexAdditionalRateLimit>>,
+}
+
+/// Read quota windows for the bound Codex account from its fixed read-only endpoint.
+///
+/// # Errors
+/// Rejects other account scopes, denied responses, and invalid or oversized evidence.
+pub async fn query_usage(
+    account: &Subscription,
+) -> std::result::Result<CodexUsage, crate::ConnectionError> {
+    account.quota(subscription::QuotaEndpoint::Codex).await
+}
+
 /// Bind an explicit, account-selected Host store. Construction performs no I/O.
 /// # Errors
 /// Rejects a foreign scope.

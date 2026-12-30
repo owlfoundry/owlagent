@@ -298,6 +298,17 @@ geometry, media limits and allowed output formats. A Run retains at most 32 entr
 Cache hits reuse the prepared bytes; current disclosure and serving policy still apply on each
 projection.
 
+### Detached text replay
+
+A Host may opt in to retain a process-local `SettledTextPrefix` from a successful unary Run with
+an eligible text request and settled text answer. It omits tool declarations, reasoning, artifacts,
+provider linkage and credentials. History containing tools or media does not qualify. The prefix
+is not serialized into checkpoints and grants no authority to replay it.
+
+Replay needs a fresh binding for the serving route, independent admission and metering. It sends
+one text request with tool choice `none`, without tool execution, run continuation or history
+publication. The Host controls disclosure and decides whether to use the returned suggestion.
+
 ## Atomic compaction
 
 A `CompactionPatch` carries a lineage-scoped patch ID, prefix count in whole canonical messages,
@@ -362,6 +373,16 @@ The driver reports application separately from summary completion. The Host reta
 correlation and disposition through publication or retry, and retires a retained result only
 with durable selection evidence. Losing the acknowledgement requires checking the selected
 frontier and original patch receipt before applying again.
+
+### Manual compaction
+
+`ManualCompaction` selects a clean completed cut and requires fresh restore and writer authority,
+a `BoundarySink`, and a metered summary binding or operator. It makes one summary attempt over
+an eligible verified prefix, optionally with Host-provided summary guidance. The protected
+suffix and incorporated input identities are retained. The action does not create a user turn,
+publish an assistant reply, or fall back to lossy recovery. Failure does not publish a
+replacement; success requires confirmation of one closed terminal cut. An unknown publication
+is reconciled by its original cut identity rather than by repeating the operation.
 
 ### Background summaries
 

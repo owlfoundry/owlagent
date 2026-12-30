@@ -23,6 +23,14 @@ pub enum Support {
 }
 
 impl Support {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde skip predicate takes a reference"
+    )]
+    const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
     const fn narrow(self, restriction: Self) -> Self {
         match (self, restriction) {
             (Self::No, _) | (_, Self::No) => Self::No,
@@ -51,13 +59,13 @@ impl ModelRoute {
 }
 
 macro_rules! capabilities {
-    (flags: $($flag:ident),+; sets: $($set:ident),+; bounds: $($bound:ident),+ $(;)?) => {
+    (flags: $($(#[$attribute:meta])* $flag:ident),+; sets: $($set:ident),+; bounds: $($bound:ident),+ $(;)?) => {
         /// Effective serving capabilities. An empty set is evidence of no support;
         /// `None` is absence of capability evidence.
         #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
         #[serde(default)]
         pub struct ModelCapabilities {
-            $(pub $flag: Support,)+
+            $($(#[$attribute])* pub $flag: Support,)+
             $(pub $set: Option<BTreeSet<String>>,)+
             $(pub $bound: Option<u64>,)+
         }
@@ -104,7 +112,10 @@ capabilities! {
         parallel_tools, tool_choice, native_tools, defer_standalone, defer_with_tool_search,
         search_native, search_client, add_by_reference, add_with_definitions,
         native_json_object, native_json_schema, output_tool, forced_output_choice,
-        reasoning_control, thinking_control, reasoning_replay, predecessor, conversation,
+        reasoning_control,
+        // Omit absent evidence to preserve the original V1 continuation projection bytes.
+        #[serde(skip_serializing_if = "Support::is_unknown")] reasoning_mode_control,
+        thinking_control, reasoning_replay, predecessor, conversation,
         http, websocket, duplex, in_memory, request_local_instructions;
     sets: instruction_roles, prompt_cache_retentions, image_mime, audio_mime, video_mime, document_mime,
         native_tool_kinds, schema_dialects;

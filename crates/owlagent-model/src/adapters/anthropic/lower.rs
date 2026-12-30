@@ -40,6 +40,18 @@ pub(super) fn request(
     let mut body =
         json!({"model": prepared.profile().route.model_id, "max_tokens": output, "stream": true});
     tools(prepared, &mut body)?;
+    if let Some(speed) = &settings.service_tier {
+        body["speed"] = json!(speed);
+        if speed == "fast"
+            && prepared.profile().route.model_id == "claude-opus-5"
+            && !options.beta.as_deref().is_some_and(|beta| {
+                beta.split(',')
+                    .any(|option| option.trim() == "fast-mode-2026-02-01")
+            })
+        {
+            return Err(projection_failure("anthropic_fast_mode_requires_beta"));
+        }
+    }
     if let Some(thinking) = &settings.thinking {
         body["thinking"] = match thinking.as_str() {
             "disabled" => json!({"type":"disabled"}),

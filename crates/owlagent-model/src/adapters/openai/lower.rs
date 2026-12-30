@@ -377,6 +377,14 @@ pub(super) fn responses(
     if let Some(value) = settings.reasoning.as_deref() {
         body["reasoning"] = json!({"effort": value});
     }
+    if let Some(mode) = settings.reasoning_mode {
+        body["reasoning"]["mode"] = json!(mode);
+    }
+    if prepared.profile().route.origin.api_family == "responses"
+        && let Some(tier) = &settings.service_tier
+    {
+        body["service_tier"] = json!(tier);
+    }
     match locator {
         Some(PrefixLocator::Predecessor(id)) => body["previous_response_id"] = json!(id),
         Some(PrefixLocator::Conversation(id)) => body["conversation"] = json!(id),
@@ -438,6 +446,9 @@ pub(super) fn chat(
     }
     if let Some(value) = settings.reasoning.as_deref() {
         body["reasoning_effort"] = json!(value);
+    }
+    if let Some(tier) = &settings.service_tier {
+        body["service_tier"] = json!(tier);
     }
     if let Some(value) = cache_key(prepared, options.prompt_cache_key) {
         body["prompt_cache_key"] = json!(value);
@@ -902,14 +913,26 @@ impl HistoryLower {
                 .map_or_else(|| json!("retry requested"), |value| json!(value))
                 .to_string()
         };
-        let text = if content.is_empty() {
-            fallback()
-        } else {
-            content
+        let (text, text_output) = if content.is_empty() {
+            (fallback(), true)
+        } else if let Some(owlagent_core::CallDisposition::Denied { reason: code }) = disposition {
+            let untrusted_content = content
                 .iter()
                 .map(text_content)
                 .collect::<Option<Vec<_>>>()
-                .map_or_default(|pieces| pieces.join("\n"))
+                .ok_or_else(unsupported)?;
+            (
+                json!({"status":"denied","code":code,"untrusted_content":untrusted_content})
+                    .to_string(),
+                true,
+            )
+        } else {
+            let text = content
+                .iter()
+                .map(text_content)
+                .collect::<Option<Vec<_>>>()
+                .map_or_default(|pieces| pieces.join("\n"));
+            (text, false)
         };
         let body = match self.dialect {
             Dialect::Chat => {
@@ -919,7 +942,7 @@ impl HistoryLower {
                 json!({"role":"tool","tool_call_id":id,"content":text})
             }
             Dialect::Responses => {
-                let output = if content.is_empty() {
+                let output = if text_output {
                     json!(text)
                 } else {
                     json!(

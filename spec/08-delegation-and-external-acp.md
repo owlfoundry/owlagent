@@ -145,6 +145,12 @@ final answer text. It does not expose raw child state, private storage paths, pr
 credentials, or a second unbounded copy of output. A public selector confers no read, steer, or
 cancellation authority.
 
+Binding a `SubagentOperator` enables the four async execution controls even on a definition
+with no authored child edges. Declared delegation and resume tools still require authored
+edges. A Host can submit a task-only `Delegate::for_leaf` built from a resolved leaf and the
+current parent's effective limits; the operator still verifies authority and owns admission.
+This path carries no parent history or live resources.
+
 `subagent_info` selects one execution or requests a page of up to 50 items, with an optional
 Host-issued cursor and execution status. The cursor is opaque and remains subject to current
 caller authority. `subagent_wait` takes one to sixteen distinct execution IDs, a budget, and

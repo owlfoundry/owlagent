@@ -200,6 +200,14 @@ pub enum ToolChoice {
     Named(String),
 }
 
+/// Responses execution mode, independent of reasoning effort.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningMode {
+    Standard,
+    Pro,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct RequestSettings {
     pub transport: Option<Transport>,
@@ -220,6 +228,8 @@ pub struct RequestSettings {
     pub addition: Option<ToolAddition>,
     pub schema_dialect: Option<String>,
     pub reasoning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_mode: Option<ReasoningMode>,
     pub thinking: Option<String>,
     pub predecessor: Option<String>,
     pub prompt_cache_key: Option<String>,
@@ -760,17 +770,126 @@ fn require_set(set: Option<&BTreeSet<String>>, value: &str, code: &str) -> Resul
     }
 }
 
+pub(crate) fn official_https_host(url: &reqwest::Url, host: &str) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some(host)
+        && url.port_or_known_default() == Some(443)
+}
+
+fn official_family(profile: &ModelProfile, adapter: &str, family: &str, host: &str) -> bool {
+    let origin = &profile.route.origin;
+    origin.adapter == adapter
+        && origin.api_family == family
+        && reqwest::Url::parse(&origin.endpoint_or_deployment)
+            .is_ok_and(|url| official_https_host(&url, host))
+}
+
+fn validate_service_tier(
+    profile: &ModelProfile,
+    settings: &RequestSettings,
+) -> Result<(), SafeFailure> {
+    let origin = &profile.route.origin;
+    if origin.adapter == "openai" && origin.api_family == "codex" {
+        let tier = settings
+            .openai_service_tier
+            .as_deref()
+            .or(settings.service_tier.as_deref());
+        return if tier.is_none_or(|tier| matches!(tier, "auto" | "default" | "flex" | "priority")) {
+            Ok(())
+        } else {
+            Err(projection_failure("invalid_service_tier"))
+        };
+    }
+    let unsupported = || projection_failure("unsupported_service_tier");
+    if settings.openai_service_tier.is_some() {
+        return Err(unsupported());
+    }
+    let Some(tier) = settings.service_tier.as_deref() else {
+        return Ok(());
+    };
+    let allowed = if official_family(profile, "openai", "responses", "api.openai.com")
+        || official_family(profile, "openai", "chat", "api.openai.com")
+    {
+        matches!(
+            tier,
+            "auto" | "default" | "flex" | "scale" | "priority" | "fast"
+        ) || (tier == "ultrafast"
+            && origin.api_family == "responses"
+            && matches!(
+                profile.route.model_id.as_str(),
+                "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6-astra" | "gpt-6.1-sol"
+            ))
+    } else if official_family(
+        profile,
+        "google",
+        "google-gla",
+        "generativelanguage.googleapis.com",
+    ) {
+        matches!(tier, "unspecified" | "standard" | "flex" | "priority")
+    } else if official_family(
+        profile,
+        "anthropic",
+        "anthropic-messages",
+        "api.anthropic.com",
+    ) {
+        tier == "standard"
+            || (tier == "fast"
+                && matches!(
+                    profile.route.model_id.as_str(),
+                    "claude-fable-5-2" | "claude-mythos-5-2" | "claude-opus-5-5" | "claude-opus-5"
+                ))
+    } else {
+        return Err(unsupported());
+    };
+    if !allowed {
+        return Err(projection_failure("invalid_service_tier"));
+    }
+    Ok(())
+}
+
+fn validate_reasoning(
+    profile: &ModelProfile,
+    settings: &RequestSettings,
+) -> Result<(), SafeFailure> {
+    if settings.reasoning_mode.is_some() {
+        if !official_family(profile, "openai", "responses", "api.openai.com") {
+            return Err(projection_failure("unsupported_reasoning_mode"));
+        }
+        require(
+            profile.capabilities.reasoning_mode_control,
+            "unsupported_reasoning_mode",
+        )?;
+    }
+    if profile.route.origin.adapter == "openai"
+        && profile.route.origin.api_family == "codex"
+        && settings.reasoning.as_deref().is_some_and(|effort| {
+            !matches!(
+                effort,
+                "none"
+                    | "minimal"
+                    | "low"
+                    | "medium"
+                    | "high"
+                    | "xhigh"
+                    | "max"
+                    | "ultra"
+                    | "persistent"
+            )
+        })
+    {
+        return Err(projection_failure("invalid_reasoning_effort"));
+    }
+    Ok(())
+}
+
 fn validate_settings(
     profile: &ModelProfile,
     settings: &RequestSettings,
 ) -> Result<(), SafeFailure> {
     let cap = &profile.capabilities;
     let adapter = profile.route.origin.adapter.as_str();
-    if (settings.openai_service_tier.is_some() || settings.service_tier.is_some())
-        && profile.route.origin.api_family != "codex"
-    {
-        return Err(projection_failure("unsupported_service_tier"));
-    }
+    validate_service_tier(profile, settings)?;
+    validate_reasoning(profile, settings)?;
     if settings.temperature.is_some() {
         return Err(projection_failure("unsupported_temperature"));
     }

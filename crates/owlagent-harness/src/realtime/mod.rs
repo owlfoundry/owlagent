@@ -7,7 +7,7 @@ pub use crate::run::realtime::{LiveHandle, LiveOutput, LiveSession};
 
 pub use desktop::{
     DesktopController, DesktopGrant, DesktopMode, DesktopShare, FrameDelivery,
-    InputReportSubscription, InputSettlement, LiveDesktopConfig,
+    InputReportSubscription, InputSettlement, LiveDesktopConfig, ObservedDesktopFrame,
 };
 pub use overlay::{
     OverlayHandle, OverlayItem, OverlaySnapshot, OverlaySubscription, OverlayTarget, OverlayUpdate,

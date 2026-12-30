@@ -171,6 +171,45 @@ async fn restore(
         .unwrap()
 }
 
+#[tokio::test]
+async fn denial_reason_is_bounded_untrusted_tool_content_and_never_dispatches() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let agent = mutate_agent(&calls);
+    let host = TestHost::new(model([
+        turn(&[("write", json!({}))], true),
+        turn(&[], true),
+    ]))
+    .with_execution(Arc::new(TestExecution::default()), false);
+    let issued = issue(&agent, &host).await;
+    let cut = head(&host, &issued);
+    let denial = |reason: String| {
+        request(&cut, |_| {
+            DeferredFeedback::Approval(ApprovalDecision::DenyWithReason {
+                reason: reason.clone(),
+            })
+        })
+    };
+    let oversized = restore(&agent, &host, denial("é".repeat(2049))).await;
+    assert!(matches!(
+        oversized.outcome.disposition(),
+        RunDisposition::Failed(_)
+    ));
+    assert_eq!(head(&host, &issued).cut_id(), cut.cut_id());
+
+    let reason = "No workspace approval for this operation";
+    let result = restore(&agent, &host, denial(reason.into())).await;
+    assert!(result.output.is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let settled = head(&host, &result);
+    assert!(settled.state().history.messages.iter().any(|message| {
+        matches!(message, owlagent_core::Message::Request(request) if request.parts.iter().any(|part| {
+            matches!(part, owlagent_core::RequestPart::ToolReturn(reply)
+                if reply.disposition == (owlagent_core::CallDisposition::Denied { reason: "approval_denied".into() })
+                && reply.content == [owlagent_core::Content::Text(reason.into())])
+        }))
+    }));
+}
+
 pub(super) fn result_contract() -> ExternalContract {
     ExternalContract::new(
         "fixture",

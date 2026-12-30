@@ -56,14 +56,21 @@ pub enum ConnectionError {
     Malformed,
 }
 
-pub(crate) async fn read_json(mut response: Response) -> Result<Value, ConnectionError> {
+pub(crate) async fn read_json(response: Response) -> Result<Value, ConnectionError> {
+    read_json_bounded(response, MAX_BYTES).await
+}
+
+pub(crate) async fn read_json_bounded(
+    mut response: Response,
+    max_bytes: usize,
+) -> Result<Value, ConnectionError> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| ConnectionError::Transport)?
     {
-        if chunk.len() > MAX_BYTES - bytes.len() {
+        if chunk.len() > max_bytes - bytes.len() {
             return Err(ConnectionError::TooLarge);
         }
         bytes.extend_from_slice(&chunk);

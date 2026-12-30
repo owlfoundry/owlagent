@@ -627,10 +627,13 @@ impl HarnessState {
                                     !decision_ref.is_empty() && entry.operation == target.operation
                                 }
                                 (
-                                    DeferredFeedback::Approval(ApprovalDecision::Deny),
+                                    DeferredFeedback::Approval(
+                                        decision @ (ApprovalDecision::Deny
+                                        | ApprovalDecision::DenyWithReason { .. }),
+                                    ),
                                     DeferredRequestKind::Approval(_),
-                                )
-                                | (
+                                ) => decision.valid() && entry.operation.is_none(),
+                                (
                                     DeferredFeedback::External(_),
                                     DeferredRequestKind::ExternalResult(_),
                                 )
