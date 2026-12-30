@@ -50,6 +50,12 @@ pub struct ConfigPatch {
     pub environment_profile_id: Option<String>,
     pub browser_bindings: Option<Vec<String>>,
     pub mcp_servers: Option<Vec<String>>,
+    /// Clear the Thread override and resume inheriting the model.
+    #[serde(default)]
+    pub clear_default_model: bool,
+    /// Clear the Thread override and resume inheriting MCP servers.
+    #[serde(default)]
+    pub clear_mcp_servers: bool,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct HeadFence {
@@ -122,18 +128,28 @@ pub struct DraftUpdate {
     #[serde(default)]
     pub client_id: String,
 }
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DraftTransfer {
+    pub scope_key: String,
+    pub expected_revision: u64,
+}
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct Draft {
     pub scope_key: String,
     pub revision: u64,
     pub draft_text: String,
     pub attachment_ids: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     pub updated_by_client_id: String,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct Attachment {
     pub attachment_id: String,
     pub size: usize,
+    pub filename: Option<String>,
+    pub media_type: Option<String>,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct ComputerCheckpoint {

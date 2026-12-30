@@ -513,6 +513,16 @@ impl CredentialRegistry {
         api_provider(config).is_some_and(|(kind, config)| self.api_key(id, kind, config).is_ok())
     }
 
+    /// An injected test provider does not use the production model registry.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    pub(crate) fn fixture_model_id(&self) -> Option<&'static str> {
+        #[cfg(test)]
+        if self.fixture.lock().unwrap().is_some() {
+            return Some("fixture");
+        }
+        None
+    }
+
     pub fn model(
         &self,
         root: &RootConfig,
@@ -899,11 +909,12 @@ async fn patch_account(
     Path(id): Path<String>,
     Json(input): Json<AccountPatch>,
 ) -> ApiResult<Json<PublicAccount>> {
-    Ok(Json(
-        tokio::task::spawn_blocking(move || app.credentials.patch_account(&id, input))
-            .await
-            .context("account")??,
-    ))
+    let state = app.clone();
+    let account = tokio::task::spawn_blocking(move || state.credentials.patch_account(&id, input))
+        .await
+        .context("account")??;
+    app.hub.invalidate("account", &account.account_id);
+    Ok(Json(account))
 }
 async fn key_status(State(app): State<Shared>, Path(key): Path<String>) -> Json<Value> {
     Json(json!({"configured":app.credentials.key(&key).is_ok()}))
@@ -913,28 +924,37 @@ async fn put_key(
     Path(key): Path<String>,
     Json(input): Json<KeyInput>,
 ) -> ApiResult<Code> {
-    tokio::task::spawn_blocking(move || app.credentials.save_key(key, Some(input.api_key)))
+    let state = app.clone();
+    let changed = key.clone();
+    tokio::task::spawn_blocking(move || state.credentials.save_key(key, Some(input.api_key)))
         .await
         .context("key")??;
+    app.hub.invalidate("account", &changed);
     Ok(Code::NO_CONTENT)
 }
 async fn delete_key(State(app): State<Shared>, Path(key): Path<String>) -> ApiResult<Code> {
-    tokio::task::spawn_blocking(move || app.credentials.save_key(key, None))
+    let state = app.clone();
+    let changed = key.clone();
+    tokio::task::spawn_blocking(move || state.credentials.save_key(key, None))
         .await
         .context("key")??;
+    app.hub.invalidate("account", &changed);
     Ok(Code::NO_CONTENT)
 }
 async fn logout(
     State(app): State<Shared>,
     Path((provider, id)): Path<(String, String)>,
 ) -> ApiResult<Code> {
+    let state = app.clone();
+    let changed = id.clone();
     tokio::task::spawn_blocking(move || {
         let provider =
             SubscriptionKind::from_name(&provider).ok_or_else(|| fail(Code::NOT_FOUND))?;
-        app.credentials.logout(provider, &id)
+        state.credentials.logout(provider, &id)
     })
     .await
     .context("logout")??;
+    app.hub.invalidate("account", &changed);
     Ok(Code::NO_CONTENT)
 }
 async fn probe(State(app): State<Shared>, Json(q): Json<ModelRequest>) -> ApiResult<Json<Value>> {

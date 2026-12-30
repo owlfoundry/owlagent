@@ -6,8 +6,6 @@ CREATE TABLE retained_executions (
     status TEXT NOT NULL,
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     target_json TEXT NOT NULL,              -- Device/generation/eip_session/process_id or MCP task handle
-    payload_digest TEXT,
-    expires_at TEXT,
     updated_at TEXT NOT NULL
 );
 

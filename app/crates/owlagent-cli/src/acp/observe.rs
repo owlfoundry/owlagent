@@ -211,7 +211,7 @@ pub(super) async fn replay(client: &Client, wire: &Wire, id: &str) -> Rpc<()> {
     let mut runs = vec![];
     let mut before = None;
     let mut size = 0;
-    loop {
+    'pages: loop {
         let window = client.display_replay(id, before).await?;
         if window.history_revision != initial.history_revision {
             return Err(Error::output_lost());
@@ -224,6 +224,12 @@ pub(super) async fn replay(client: &Client, wire: &Wire, id: &str) -> Rpc<()> {
         }
         before = window.before;
         for run in window.runs {
+            if run.history_revision < initial.history_revision {
+                break 'pages;
+            }
+            if run.history_revision != initial.history_revision {
+                return Err(Error::output_lost());
+            }
             size += run
                 .items
                 .iter()

@@ -507,6 +507,8 @@ impl Service {
                         environment_profile_id: env,
                         browser_bindings: None,
                         mcp_servers: None,
+                        clear_default_model: false,
+                        clear_mcp_servers: false,
                     },
                 )
                 .await?;
@@ -547,6 +549,7 @@ impl Service {
         let thread = self
             .client
             .create(&CreateThread {
+                consume_draft_scope: None,
                 title: None,
                 project_id,
                 workspace: Some(SessionWorkspace {
@@ -679,6 +682,8 @@ impl Service {
                 environment_profile_id: None,
                 browser_bindings: None,
                 mcp_servers: None,
+                clear_default_model: false,
+                clear_mcp_servers: false,
             };
             match option.config_id.as_str() {
                 "agent" => {

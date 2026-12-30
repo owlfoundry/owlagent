@@ -8,7 +8,7 @@ mod tui;
 mod turn;
 mod upgrades;
 use owlagent_client::{Client, Local};
-use owlagent_protocol::{CoordinationPatch, CreateThread, ThreadRole};
+use owlagent_protocol::{CoordinationPatch, CoordinationRole, CreateThread};
 use owlagent_server::{Options, codeact::WorkerCommand};
 use std::{
     env,
@@ -57,6 +57,9 @@ enum Command {
         prompt: String,
         #[arg(long)]
         json: bool,
+        /// Model preset or provider/model route for this turn.
+        #[arg(long, value_name = "SPEC")]
+        model: Option<String>,
         /// Start a Goal that continues on the daemon after this Run.
         #[arg(long)]
         goal: bool,
@@ -139,6 +142,9 @@ enum Mcp {
     Trust {
         project_id: String,
         server_id: String,
+        /// Digest of the preview shown by `mcp list` for this Project.
+        #[arg(long)]
+        sha256: String,
     },
 }
 
@@ -162,8 +168,15 @@ enum Envd {
 }
 #[derive(Subcommand)]
 enum Inbox {
-    List,
-    Read { item: String },
+    List {
+        #[arg(long)]
+        limit: Option<u16>,
+        #[arg(long)]
+        before: Option<String>,
+    },
+    Read {
+        item: String,
+    },
     ReadAll,
 }
 
@@ -446,15 +459,19 @@ async fn dispatch(
         Command::Run {
             prompt,
             json,
+            model,
             goal,
             max_iterations,
         } => {
             let mut input = turn::prompt(prompt);
-            input.mode = goal.then(|| "goal".into());
+            input.mode = goal.then_some(owlagent_protocol::RunMode::Goal);
+            input.run_model_id = model;
             input.max_iterations = max_iterations;
             turn::run(&client, thread, project, input, json).await?;
         }
-        Command::Inbox(Inbox::List) => print_json(&client.inbox(None).await?)?,
+        Command::Inbox(Inbox::List { limit, before }) => {
+            print_json(&client.inbox_before(limit, before.as_deref()).await?)?;
+        }
         Command::Inbox(Inbox::Read { item }) => client.read_inbox_item(&item).await?,
         Command::Inbox(Inbox::ReadAll) => client.read_all_inbox().await?,
         Command::Threads(Threads::Drain { id }) => print_json(&client.drain_mailbox(&id).await?)?,
@@ -467,14 +484,19 @@ async fn dispatch(
             auto_followup,
         }) => {
             let role = role.map(|role| match role {
-                Role::Ordinary => ThreadRole::Ordinary,
-                Role::Coordinator => ThreadRole::Coordinator,
+                Role::Ordinary => CoordinationRole::Ordinary,
+                Role::Coordinator => CoordinationRole::Coordinator,
             });
             print_json(
                 &client
                     .coordination(
                         &id,
                         &CoordinationPatch {
+                            expected_metadata_version: client
+                                .thread(&id)
+                                .await?
+                                .metadata_version
+                                .try_into()?,
                             role,
                             auto_followup,
                         },
@@ -506,22 +528,14 @@ async fn dispatch(
         Command::Mcp(Mcp::Trust {
             project_id,
             server_id,
+            sha256,
         }) => {
-            use owlagent_protocol::{McpTrust, McpTrustRequest};
-            let server = client
-                .mcp_servers(Some(&project_id))
-                .await?
-                .into_iter()
-                .find(|s| {
-                    s.id == server_id && !matches!(s.trust, McpTrust::Global | McpTrust::Shadowed)
-                })
-                .context("Project MCP server not found")?;
             client
                 .trust_mcp(
                     &project_id,
                     &server_id,
-                    &McpTrustRequest {
-                        expected_sha256: server.config_sha256,
+                    &owlagent_protocol::McpTrustRequest {
+                        expected_sha256: sha256,
                     },
                 )
                 .await?;
@@ -560,6 +574,7 @@ async fn dispatch(
             serde_json::to_string(
                 &client
                     .create(&CreateThread {
+                        consume_draft_scope: None,
                         workspace: None,
                         title,
                         project_id: project_id.or(project)

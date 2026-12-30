@@ -162,11 +162,17 @@ impl Install {
     }
 
     pub(crate) fn update_lock(&self) -> Result<File> {
-        lock_now(&self.install_state()?.join("update.lock"), false)
+        self.update_lock_with(false)
+    }
+    fn update_lock_with(&self, shared: bool) -> Result<File> {
+        lock_now(&self.install_state()?.join("update.lock"), shared)
     }
     pub(crate) fn root_lock(&self) -> Result<File> {
+        self.root_lock_with(false)
+    }
+    fn root_lock_with(&self, shared: bool) -> Result<File> {
         files::private_dir(&self.updates())?;
-        lock_now(&self.updates().join("upgrade.lock"), false)
+        lock_now(&self.updates().join("upgrade.lock"), shared)
     }
     fn image_lock(&self, shared: bool) -> Result<File> {
         lock_now(&self.install_state()?.join("image.lock"), shared)

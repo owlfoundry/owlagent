@@ -419,7 +419,7 @@ impl Service {
         let Frame::Invalidation { id, kind, .. } = frame else {
             return;
         };
-        if !matches!(kind.as_str(), "thread" | "run" | "mailbox") {
+        if !matches!(kind.as_str(), "thread" | "run") {
             return;
         }
         let Some(session) = self.sessions.get_mut(&id) else {

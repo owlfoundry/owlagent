@@ -471,6 +471,10 @@ async fn replay(server: &Server, id: &str, frames: &[Value], second: &[Value]) {
     for frame in &second[1..] {
         assert_eq!(&until(&mut b, "focus.frame").await, frame);
     }
+    let state = recv(&mut b).await;
+    assert_eq!(state["op"], "focus.approval_state");
+    assert_eq!(state["run_id"], second[0]["run_id"]);
+    assert_eq!(state["status"], "completed");
     assert_eq!(
         until(&mut b, "focus.ready").await["resume_cursor"],
         second.last().unwrap()["resume_cursor"]
@@ -569,12 +573,12 @@ mod mcp;
 mod rebind;
 mod subagents;
 
-#[tokio::test]
-async fn restart_before_claim_reopens_the_slot_and_cancel_preserves_history() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join("agents")).unwrap();
+fn approval_fixture(
+    dir: &Path,
+) -> impl Fn(&Path) -> anyhow::Result<CredentialRegistry> + Clone + Send + 'static {
+    fs::create_dir(dir.join("agents")).unwrap();
     fs::write(
-        dir.path().join("agents/default.yaml"),
+        dir.join("agents/default.yaml"),
         "tool_permissions:\n  tool/native/note_write: ask\n",
     )
     .unwrap();
@@ -587,11 +591,17 @@ async fn restart_before_claim_reopens_the_slot_and_cancel_preserves_history() {
         FinishReason::ToolRequest,
     );
     let model = Arc::new(ScriptedModel::from_steps([proposal, done()]));
-    let open = move |root: &Path| {
+    move |root: &Path| {
         let registry = CredentialRegistry::open(root)?;
         *registry.fixture.lock().unwrap() = Some(model.clone());
         Ok(registry)
-    };
+    }
+}
+
+#[tokio::test]
+async fn restart_before_claim_reopens_the_slot_and_cancel_preserves_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = approval_fixture(dir.path());
     let server = Server::start(dir.path(), open.clone()).await;
     let t = data(server.post("threads", &json!({}))).await;
     let id = t["thread_id"].as_str().unwrap();
@@ -829,3 +839,154 @@ async fn async_question_can_only_be_answered_by_its_thread_after_restart() {
 }
 
 mod coordination;
+
+#[tokio::test]
+async fn new_draft_transfer_is_atomic_and_thread_drafts_keep_attachment_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let new_scope = "drafts/new:fixture";
+    let put = |scope, body: Value| {
+        server
+            .client
+            .put(server.url(scope))
+            .bearer_auth(&server.file.api_key)
+            .json(&body)
+    };
+    let old = data(put(
+        new_scope,
+        json!({"base_revision":0,"draft_text":"first","client_id":"web"}),
+    ))
+    .await;
+    let create = |revision| {
+        server.post("threads", &json!({"consume_draft_scope":{"scope_key":"new:fixture","expected_revision":revision}}))
+    };
+    assert_eq!(create(2).send().await.unwrap().status(), 409);
+    assert_eq!(data(server.get("threads")).await, json!([]));
+    assert_eq!(data(server.get(new_scope)).await, old);
+    let thread = data(create(1)).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let scope = format!("drafts/thread:{id}");
+    let previous = data(server.get(new_scope)).await;
+    assert_eq!(previous["revision"], 2);
+    assert_eq!(previous["draft_text"], "");
+    assert_eq!(data(server.get(&scope)).await["draft_text"], "first");
+
+    let attachment = data(
+        server
+            .client
+            .post(server.url(&format!("threads/{id}/attachments")))
+            .bearer_auth(&server.file.api_key)
+            .query(&[("filename", "notes.txt"), ("media_type", "text/plain")])
+            .body("draft attachment"),
+    )
+    .await;
+    assert_eq!(attachment["filename"], "notes.txt");
+    assert_eq!(attachment["media_type"], "text/plain");
+    let saved = data(put(&scope, json!({"base_revision":1,"draft_text":"first","attachment_ids":[attachment["attachment_id"]]}))).await;
+    assert_eq!(saved["attachments"], json!([attachment]));
+    assert_eq!(data(server.get(&scope)).await, saved);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn restart_recovers_a_waiting_cut_without_its_lost_prompt_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), approval_fixture(dir.path())).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let mut ws = server.focus(id).await;
+    data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Write a note"]}),
+    ))
+    .await;
+    let (_, waiting) = segment(&mut ws, "waiting_approval").await;
+    let run = waiting["run_id"].as_str().unwrap();
+    drop(ws);
+    server.stop().await;
+
+    // Replay a crash between publication of the Waiting cut and settlement of its Run.
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    let mut goal = crate::goal::start(Some("Write a note".into()), None).unwrap();
+    goal.prompt_run_id = Some(run.into());
+    db.execute("UPDATE runs SET status='running',ended_at=NULL,pending_approvals_json=NULL,goal_json=? WHERE run_id=?",
+        rusqlite::params![serde_json::to_string(&goal).unwrap(), run]).unwrap();
+    let server = Server::start(dir.path(), |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(Arc::new(ScriptedModel::from_steps([done()])));
+        Ok(registry)
+    })
+    .await;
+    let api = AppClient::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    let (mut ws, snapshot) = server.focus_snapshot(id).await;
+    let recovered = &snapshot["active_run"];
+    assert_eq!(recovered["run_id"], run);
+    assert_eq!(recovered["status"], "waiting_approval");
+    let failure: Option<String> = db
+        .query_row(
+            "SELECT safe_failure_json FROM runs WHERE run_id=?",
+            [run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(failure.is_none());
+    assert_eq!(recovered["goal"]["status"], "unverified_stop");
+    assert!(recovered["goal"].get("prompt_run_id").is_none());
+    assert_eq!(snapshot["pending_approvals"].as_array().unwrap().len(), 1);
+    let recovered = serde_json::from_value(recovered.clone()).unwrap();
+    api.cancel(&recovered).await.unwrap();
+    segment(&mut ws, "cancelled").await;
+    assert!(api.active_runs().await.unwrap().is_empty());
+    ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn restart_repoints_async_execution_to_the_recovered_approval_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = approval_fixture(dir.path());
+    let server = Server::start(dir.path(), open.clone()).await;
+    let parent = data(server.post("threads", &json!({}))).await;
+    let parent = parent["thread_id"].as_str().unwrap();
+    let child = data(server.post("threads", &json!({}))).await;
+    let child = child["thread_id"].as_str().unwrap();
+    let mut ws = server.focus(child).await;
+    data(server.post(
+        &format!("threads/{child}/runs"),
+        &json!({"parts":["Write a note"]}),
+    ))
+    .await;
+    let (_, waiting) = segment(&mut ws, "waiting_approval").await;
+    let run = waiting["run_id"].as_str().unwrap();
+    drop(ws);
+    server.stop().await;
+
+    // The child publishes a deferred cut before the execution's receipt follows its new segment.
+    let mut db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute("UPDATE threads SET role='async_child',kind='async_child',parent_thread_id=?,auto_followup=0 WHERE thread_id=?",
+        [parent, child]).unwrap();
+    tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at)
+        SELECT 'earlier-child-run',thread_id,instance_id,0,composition_digest,'completed',started_at,started_at FROM runs WHERE run_id=?",
+        [run]).unwrap();
+    tx.execute("INSERT INTO subagent_executions(execution_id,parent_thread_id,parent_lineage_id,parent_run_id,call_key_json,operation,
+        operands_json,generation,limits_json,child_thread_id,admitted_run_id,child_run_id,agent_id,created_at)
+        SELECT 'execution',thread_id,lineage_id,'parent-run','{}','delegate','{}','fixture','{}',?,'earlier-child-run','earlier-child-run','default',created_at
+        FROM threads WHERE thread_id=?", [child, parent]).unwrap();
+    tx.execute("UPDATE runs SET parent_execution_id='execution',status='running',ended_at=NULL,pending_approvals_json=NULL WHERE run_id=?", [run]).unwrap();
+    tx.commit().unwrap();
+    let server = Server::start(dir.path(), open).await;
+    let (_, snapshot) = server.focus_snapshot(child).await;
+    assert_eq!(snapshot["active_run"]["run_id"], run);
+    assert_eq!(snapshot["active_run"]["status"], "waiting_approval");
+    let linked: String = db
+        .query_row("SELECT child_run_id FROM subagent_executions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(linked, run);
+    drop(db);
+    server.stop().await;
+}

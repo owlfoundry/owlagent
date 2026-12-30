@@ -65,6 +65,7 @@ pub struct DiscoveredModel {
 #[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DisplayHead {
     pub run_id: String,
+    pub history_revision: u64,
     pub run_ordinal: u64,
     pub watermark: u64,
     pub active_tail: Vec<Value>,

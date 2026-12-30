@@ -3,7 +3,7 @@
 use super::Client;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
-use owlagent_protocol::{Control, DraftUpdate, Frame};
+use owlagent_protocol::{Control, DraftUpdate, Frame, Position};
 use std::time::Duration;
 use tokio::{
     net::TcpStream,
@@ -240,11 +240,17 @@ impl Subscriptions {
             }
             | Frame::Event {
                 channel,
+                position: Position::Durable(_),
                 resume_cursor,
                 ..
             } if Some(channel) == focus => {
                 self.cursor = Some(resume_cursor.clone());
                 self.resetting = false;
+            }
+            Frame::Reset { channel, reason } if Some(channel) == focus && reason == "lagged" => {
+                // The broadcast fell behind; the durable journal may still cover the gap.
+                self.subscribe(socket, false).await?;
+                return Ok(());
             }
             Frame::Reset { channel, .. } if Some(channel) == focus => {
                 self.cursor = None;
@@ -330,4 +336,94 @@ async fn reconnect(client: &Client, streams: &Subscriptions) -> Result<Socket> {
         }
     }
     bail!("unable to reconnect to daemon")
+}
+
+#[tokio::test]
+async fn focus_lag_reuses_the_last_durable_cursor() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (client, server) = tokio::join!(connect_async(url), async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        tokio_tungstenite::accept_async(tcp).await.unwrap()
+    });
+    let (mut socket, _) = client.unwrap();
+    let mut peer = server;
+    let (events, mut visible) = mpsc::channel(8);
+    let mut sub = Subscriptions {
+        focus: Some(("focus".into(), "thread_example".into())),
+        ..Subscriptions::default()
+    };
+    let frame = |position, cursor: &str| Frame::Event {
+        channel: "focus".into(),
+        run_id: "run_example".into(),
+        position,
+        event: serde_json::Value::Null,
+        patch: None,
+        resume_cursor: cursor.into(),
+    };
+    sub.receive(
+        &mut socket,
+        &events,
+        frame(Position::Durable(7), "last-durable"),
+    )
+    .await
+    .unwrap();
+    sub.receive(
+        &mut socket,
+        &events,
+        frame(Position::Transient, "observed-only"),
+    )
+    .await
+    .unwrap();
+    sub.receive(
+        &mut socket,
+        &events,
+        Frame::Reset {
+            channel: "focus".into(),
+            reason: "lagged".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let request = timeout(Duration::from_secs(5), peer.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let request: serde_json::Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+    assert_eq!(request["after"], "last-durable");
+    assert_eq!(request["thread_id"], "thread_example");
+    assert!(matches!(
+        visible.try_recv().unwrap().unwrap(),
+        Frame::Event {
+            position: Position::Durable(7),
+            ..
+        }
+    ));
+    assert!(matches!(
+        visible.try_recv().unwrap().unwrap(),
+        Frame::Event {
+            position: Position::Transient,
+            ..
+        }
+    ));
+    assert!(
+        visible.try_recv().is_err(),
+        "recoverable lag must not reset consumers"
+    );
+    sub.receive(
+        &mut socket,
+        &events,
+        frame(Position::Durable(8), "replayed"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        visible.try_recv().unwrap().unwrap(),
+        Frame::Event {
+            position: Position::Durable(8),
+            ..
+        }
+    ));
+    assert_eq!(sub.cursor.as_deref(), Some("replayed"));
 }

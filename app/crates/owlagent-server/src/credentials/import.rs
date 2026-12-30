@@ -30,14 +30,15 @@ pub(super) async fn account(
         "grok" => SubscriptionKind::Grok,
         _ => return Err(fail(StatusCode::NOT_FOUND).into()),
     };
-    Ok(Json(
-        tokio::task::spawn_blocking(move || {
-            let path = import_path(provider)?;
-            install(&app.credentials, provider, &path)
-        })
-        .await
-        .context("CLI account import")??,
-    ))
+    let state = app.clone();
+    let account = tokio::task::spawn_blocking(move || {
+        let path = import_path(provider)?;
+        install(&state.credentials, provider, &path)
+    })
+    .await
+    .context("CLI account import")??;
+    app.hub.invalidate("account", &account.account_id);
+    Ok(Json(account))
 }
 
 fn import_path(provider: SubscriptionKind) -> Result<PathBuf> {

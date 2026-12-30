@@ -46,6 +46,8 @@ impl Db {
             c.execute_batch("PRAGMA query_only=ON;")?;
             readers.push(Mutex::new(c));
         }
+        let readers = Arc::new(readers);
+        let checkpoint_readers = readers.clone();
         let (writer, rx) = mpsc::channel::<Job>();
         let handle = thread::Builder::new()
             .name("sqlite-writer".into())
@@ -53,6 +55,14 @@ impl Db {
                 for job in rx {
                     job(&mut conn);
                 }
+                let _readers = checkpoint_readers
+                    .iter()
+                    .map(|reader| {
+                        reader
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("reader poisoned"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let busy: u32 =
                     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
                 ensure!(busy == 0, "WAL checkpoint busy");
@@ -61,7 +71,7 @@ impl Db {
         Ok((
             Self {
                 writer,
-                readers: Arc::new(readers),
+                readers,
                 index: Arc::default(),
             },
             Writer(handle),
@@ -133,7 +143,7 @@ impl Db {
         self.write(move |tx| {
             tx.execute("UPDATE config_generations SET is_current=0 WHERE is_current=1", [])?;
             tx.execute(
-                "INSERT INTO config_generations VALUES(?1,?2,1,'[]')
+                "INSERT INTO config_generations(generation_digest,accepted_at,is_current) VALUES(?1,?2,1)
                  ON CONFLICT(generation_digest) DO UPDATE SET is_current=1, accepted_at=excluded.accepted_at",
                 params![digest, now()?],
             )?;

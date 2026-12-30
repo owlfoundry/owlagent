@@ -23,6 +23,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Validate application migrations
+        if: runner.os == 'Linux'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -n "$BASE_SHA" && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            python3 app/scripts/check_migrations.py --base-ref "$BASE_SHA"
+          else
+            python3 app/scripts/check_migrations.py
+          fi
+          python3 app/scripts/test_check_migrations.py
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
         with:

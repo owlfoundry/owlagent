@@ -36,11 +36,11 @@ use owlagent::{
             file_memory::FileMemoryCapability,
         },
         checkpoint::{
-            BoundaryKind, CheckpointCandidate, CheckpointCompatibility, PublicationSelection,
-            RestoreRequest,
+            BoundaryKind, CheckpointCandidate, CheckpointCompatibility, Frontier,
+            PublicationSelection, RestoreRequest,
         },
         environment::Action,
-        run::{CheckpointBlobs, HostConfiguration, ModelRequirements},
+        run::{CheckpointBlobs, HostConfiguration, ModelRequirements, RunDisposition},
         steering::{HandoffMode, SteeringAdmission, SteeringHandle, SteeringOptions},
         subagents::acp::{PromptControls, StopReason},
         tools::{
@@ -51,13 +51,13 @@ use owlagent::{
     },
 };
 use owlagent_protocol::{
-    AgentRuntime, Approval, ConfigPatch, Decision, Run, StartRun, Steer, SteerMode, Thread,
+    AgentRuntime, Approval, ConfigPatch, Decision, Run, RunMode, StartRun, Steer, SteerMode, Thread,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -74,7 +74,7 @@ pub fn routes() -> Router<Shared> {
 pub struct RunSupervisor {
     live: Mutex<HashMap<String, Live>>,
     admissions: Mutex<HashMap<String, CancellationToken>>,
-    pub draft_gate: tokio::sync::Mutex<()>,
+    draft_gate: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 #[derive(Clone)]
 struct Live {
@@ -94,6 +94,21 @@ enum LiveControl {
     },
 }
 impl RunSupervisor {
+    pub async fn lock_draft(&self, scope: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self.draft_gate.lock().unwrap();
+            if let Some(gate) = gates.get(scope).and_then(Weak::upgrade) {
+                gate
+            } else {
+                gates.retain(|_, gate| gate.strong_count() != 0);
+                let gate = Arc::new(tokio::sync::Mutex::new(()));
+                gates.insert(scope.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.lock_owned().await
+    }
+
     pub fn count(&self) -> u32 {
         u32::try_from(self.live.lock().unwrap().len()).unwrap_or(u32::MAX)
     }
@@ -143,13 +158,16 @@ async fn list(
     Ok(Json(
         app.db
             .read(move |db| {
-                let mut q = db.prepare(
-                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id, goal_json FROM runs
-                     WHERE (?1 IS NULL OR run_id=?1) AND (NOT ?2 OR ended_at IS NULL)
-                     ORDER BY started_at DESC LIMIT ?3",
-                )?;
-                let limit = if filter.active { -1 } else { 200 };
-                Ok(q.query_map(params![filter.run_id, filter.active, limit], |r| {
+                let where_clause = match (filter.run_id.is_some(), filter.active) {
+                    (true, true) => "WHERE run_id=? AND ended_at IS NULL",
+                    (true, false) => "WHERE run_id=?",
+                    (false, true) => "WHERE ended_at IS NULL ORDER BY started_at DESC, run_id DESC",
+                    (false, false) => "ORDER BY started_at DESC, run_id DESC LIMIT 200",
+                };
+                let mut q = db.prepare(&format!(
+                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id, goal_json FROM runs {where_clause}"
+                ))?;
+                Ok(q.query_map(rusqlite::params_from_iter(filter.run_id), |r| {
                     Ok(Run {
                         run_id: r.get(0)?,
                         thread_id: r.get(1)?,
@@ -164,7 +182,12 @@ async fn list(
             .await?,
     ))
 }
-async fn input(app: &Shared, id: String, input_id: String, parts: Vec<Value>) -> Result<RunInput> {
+async fn input(
+    app: &Shared,
+    id: String,
+    input_id: String,
+    parts: Vec<Value>,
+) -> Result<(RunInput, Option<String>)> {
     let root = app.root.clone();
     app.db
         .read(move |c| {
@@ -173,22 +196,27 @@ async fn input(app: &Shared, id: String, input_id: String, parts: Vec<Value>) ->
                 Code::BAD_REQUEST,
             )?;
             let mut content = vec![];
+            let mut attachments = Vec::new();
             let mut size = 0;
             for part in parts {
                 if let Some(text) = part.as_str().or_else(|| part["text"].as_str()) {
                     require(!text.is_empty(), Code::BAD_REQUEST)?;
                     content.push(Content::Text(text.into()));
                 } else if let Some(att) = part["attachment_id"].as_str() {
-                    threads::attachment(c, &id, att)?;
+                    let metadata = threads::attachment(c, &id, att)?;
                     let bytes = std::fs::read(
                         root.join("threads").join(&id).join("attachments").join(att),
                     )?;
                     size += bytes.len();
                     require(size <= 20 * 1024 * 1024, Code::PAYLOAD_TOO_LARGE)?;
-                    let media_type = part["media_type"]
-                        .as_str()
-                        .unwrap_or("application/octet-stream")
-                        .to_owned();
+                    let media_type = metadata
+                        .media_type
+                        .or_else(|| part["media_type"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "application/octet-stream".into());
+                    let filename = metadata
+                        .filename
+                        .or_else(|| part["name"].as_str().map(str::to_owned));
+                    attachments.push(filename.clone().unwrap_or_else(|| media_type.clone()));
                     let source = MediaSource::Bytes(BytesValue::Inline(bytes.into()));
                     content.push(if media_type.starts_with("image/") {
                         Content::Image {
@@ -200,14 +228,15 @@ async fn input(app: &Shared, id: String, input_id: String, parts: Vec<Value>) ->
                         Content::Document {
                             media_type,
                             source,
-                            display_name: part["name"].as_str().map(str::to_owned),
+                            display_name: filename,
                         }
                     });
                 } else {
                     return Err(fail(Code::BAD_REQUEST));
                 }
             }
-            Ok(RunInput::keyed("owner", input_id, content))
+            let excerpt = (!attachments.is_empty()).then(|| attachments.join(", "));
+            Ok((RunInput::keyed("owner", input_id, content), excerpt))
         })
         .await
 }
@@ -235,10 +264,6 @@ async fn start(
     headers: HeaderMap,
     Json(start): Json<StartRun>,
 ) -> ApiResult<(Code, Json<Run>)> {
-    require(
-        matches!(start.mode.as_deref(), None | Some("normal" | "goal")),
-        Code::BAD_REQUEST,
-    )?;
     let _gate = app.thread_bus.lock(&id).await;
     let reserved = reserved_run(&headers)?;
     if let Some(predecessor) = start.goal_predecessor {
@@ -252,7 +277,7 @@ async fn start(
         ));
     }
     require(
-        start.max_iterations.is_none() || start.mode.as_deref() == Some("goal"),
+        start.max_iterations.is_none() || start.mode == Some(RunMode::Goal),
         Code::BAD_REQUEST,
     )?;
     let workspace_roots = start
@@ -266,8 +291,8 @@ async fn start(
             .is_none_or(|s| !s.trim().is_empty() && s.len() <= 64 * 1024),
         Code::UNPROCESSABLE_ENTITY,
     )?;
-    let prompt = input(&app, id.clone(), new_id("input"), start.parts.clone()).await?;
-    let goal = if start.mode.as_deref() == Some("goal") {
+    let (prompt, excerpt) = input(&app, id.clone(), new_id("input"), start.parts.clone()).await?;
+    let goal = if start.mode == Some(RunMode::Goal) {
         let mut goal = goal::start(input_text(&prompt), start.max_iterations)?;
         if start.acp_ancestry.is_some()
             && workspace_roots.is_some()
@@ -282,6 +307,12 @@ async fn start(
     };
     let key = id.clone();
     let mailbox = app.db.read(move |db| thread_bus::pending(db, &key)).await?;
+    let connection_bound = workspace_roots.is_some()
+        || start.system_prompt_append.is_some()
+        || start.acp_ancestry.is_some()
+        || goal
+            .as_ref()
+            .is_some_and(|goal| goal.prompt_run_id.is_some());
     let plan = Offer {
         run_id: reserved,
         prompt: Some(prompt),
@@ -296,7 +327,8 @@ async fn start(
             model: start.run_model_id,
             mode: start.mode,
             max_iterations: start.max_iterations,
-            excerpt: None,
+            excerpt,
+            connection_bound,
         }),
         mailbox,
         goal,
@@ -312,7 +344,7 @@ async fn retry(
     let _gate = app.thread_bus.lock(&id).await;
     let key = id.clone();
     let old = run.clone();
-    let authored = app
+    let mut authored = app
         .db
         .read(move |db| {
             let thread = threads::find(db, &key)?;
@@ -327,8 +359,10 @@ async fn retry(
             Ok(serde_json::from_str::<AuthoredInput>(&raw)?)
         })
         .await?;
-    let prompt = input(&app, id.clone(), new_id("input"), authored.parts.clone()).await?;
-    let goal = if authored.mode.as_deref() == Some("goal") {
+    let (prompt, excerpt) =
+        input(&app, id.clone(), new_id("input"), authored.parts.clone()).await?;
+    authored.excerpt = excerpt;
+    let goal = if authored.mode == Some(RunMode::Goal) {
         Some(goal::start(input_text(&prompt), authored.max_iterations)?)
     } else {
         None
@@ -413,9 +447,11 @@ async fn advance_goal(
 struct AuthoredInput {
     parts: Vec<Value>,
     model: Option<String>,
-    mode: Option<String>,
+    mode: Option<RunMode>,
     max_iterations: Option<u32>,
     excerpt: Option<String>,
+    #[serde(default)]
+    connection_bound: bool,
 }
 
 async fn approve(
@@ -1025,7 +1061,9 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
         .as_deref()
         .or(inherited_model.as_deref())
         .or(conf.default_model_id.as_deref())
-        .unwrap_or_else(|| snapshot.default_model(&conf.agent_id));
+        .or_else(|| snapshot.default_model(&conf.agent_id, p.thread.project_id.as_deref()))
+        .or_else(|| app.credentials.fixture_model_id())
+        .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
     let mcp = mcp::selected(app, &snapshot, &p.thread, agent).await?;
     let mcp_config: BTreeMap<_, _> = mcp.iter().map(mcp::Selected::revision).collect();
     let mut composition = json!({"generation":generation,"config":conf,"project_id":p.thread.project_id,"model_id":model_id});
@@ -1485,7 +1523,13 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     let excerpt = (!offer.automatic)
         .then(|| {
             initial
-                .as_ref()
+                .as_deref()
+                .or_else(|| {
+                    offer
+                        .authored
+                        .as_ref()
+                        .and_then(|authored| authored.excerpt.as_deref())
+                })
                 .map(|text| text.chars().take(240).collect())
         })
         .flatten();
@@ -1718,7 +1762,7 @@ async fn announce(app: &Shared, id: &str) {
         .db
         .publish(
             move |db| {
-                let frame = crate::mcp::interactions::focus(db, &id)?;
+                let frame = crate::mcp::interactions::focus(db, &id, None)?;
                 Ok((id, frame))
             },
             move |(id, frame)| {
@@ -1814,7 +1858,11 @@ async fn reserve(
     let approval = prepared.approval;
     let rev = prepared.thread.config_version;
     let _draft = if offer.draft.is_some() {
-        Some(app.runs.draft_gate.lock().await)
+        Some(
+            app.runs
+                .lock_draft(&format!("thread:{}", prepared.thread.thread_id))
+                .await,
+        )
     } else {
         None
     };
@@ -2170,7 +2218,8 @@ async fn require_prompt_owner(app: &Shared, id: &str, run: &str, reserved: bool)
     let key = id.to_owned();
     let run = run.to_owned();
     let root: Option<String> = app.db.read(move |db| {
-        Ok(db.query_row("SELECT json_extract(goal_json,'$.prompt_run_id') FROM runs WHERE thread_id=? AND run_id=?",
+        Ok(db.query_row("SELECT json_extract(goal_json,'$.prompt_run_id') FROM runs WHERE thread_id=? AND run_id=?
+            AND json_extract(goal_json,'$.status') IN ('running','waiting')",
             [&key, &run], |r| r.get(0)).optional()?.flatten())
     }).await?;
     require(
@@ -2257,7 +2306,7 @@ pub async fn stop_orphaned_goal(
         let id = thread.thread_id.clone();
         let revision = thread.history_revision;
         app.db.read(move |db| Ok(db.query_row(
-            "SELECT run_id FROM runs WHERE thread_id=? AND history_revision=? ORDER BY rowid DESC LIMIT 1",
+            "SELECT run_id FROM runs WHERE thread_id=? AND history_revision=? ORDER BY writer_epoch DESC LIMIT 1",
             params![id, revision], |r| r.get(0),
         )?)).await?
     };
@@ -2280,12 +2329,7 @@ pub(crate) async fn steer(
     let state = app.clone();
     let receipt = app
         .tasks
-        .spawn(async move {
-            // The SDK guard is synchronous and cannot do I/O. Serialize the offer
-            // with other draft writers and journal the durable acknowledgement.
-            let _gate = state.runs.draft_gate.lock().await;
-            submit(&state, id, run, s).await
-        })
+        .spawn(async move { submit(&state, id, run, s).await })
         .await
         .context("steer")??;
     Ok(Json(receipt))
@@ -2297,7 +2341,6 @@ pub async fn steer_mailbox(
     run: &str,
     message: &thread_bus::Pending,
 ) -> Result<()> {
-    let _gate = app.runs.draft_gate.lock().await;
     let admission = Steer {
         submission_id: format!("mailbox:{}", message.id),
         input_id: message.id.clone(),
@@ -2356,7 +2399,7 @@ async fn accept_steering(
 
 async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value> {
     let digest = checkpoint::hash(&serde_json::to_vec(&s)?);
-    let prompt = input(app, id.clone(), s.input_id, s.parts).await?;
+    let (prompt, _) = input(app, id.clone(), s.input_id, s.parts).await?;
     let rid = run.clone();
     let tid = id.clone();
     let submission = s.submission_id.clone();
@@ -2365,6 +2408,11 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
     let is_acp = control
         .as_ref()
         .is_some_and(|live| matches!(live.control, LiveControl::Acp { .. }));
+    let gate = if revision.is_some() {
+        Some(app.runs.lock_draft(&format!("thread:{id}")).await)
+    } else {
+        None
+    };
     let saved = app
         .db
         .write(move |tx| {
@@ -2386,14 +2434,10 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
                 require(!is_acp, Code::CONFLICT)?;
             }
             if let Some(rev) = revision {
-                let current = tx
-                    .query_row(
-                        "SELECT revision FROM composer_drafts WHERE scope_key=?",
-                        [format!("thread:{tid}")],
-                        |r| r.get::<_, u64>(0),
-                    )
-                    .optional()?;
-                require(current == Some(rev), Code::CONFLICT)?;
+                require(
+                    drafts::has_revision(tx, &format!("thread:{tid}"), rev)?,
+                    Code::CONFLICT,
+                )?;
             }
             let n = tx.execute(
                 "INSERT INTO steering_submissions
@@ -2413,6 +2457,8 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
     }
     let live = control.ok_or_else(|| fail(Code::CONFLICT))?;
     if let LiveControl::Acp { steering, .. } = live.control {
+        // External ACP can block while an editor continues in the same Thread.
+        drop(gate);
         require(
             matches!(s.mode, SteerMode::BestEffortPreempt),
             Code::CONFLICT,
@@ -2427,7 +2473,23 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
     Ok(value)
 }
 
-pub(crate) async fn persist_steering(
+pub(crate) async fn persist_acp_steering(
+    app: &Shared,
+    id: String,
+    run: String,
+    submission: String,
+    revision: Option<u64>,
+    value: &Value,
+) -> Result<()> {
+    let _gate = if revision.is_some() {
+        Some(app.runs.lock_draft(&format!("thread:{id}")).await)
+    } else {
+        None
+    };
+    persist_steering(app, id, run, submission, revision, value).await
+}
+
+async fn persist_steering(
     app: &Shared,
     id: String,
     run: String,
@@ -2449,6 +2511,12 @@ pub(crate) async fn persist_steering(
                 if let Some(message) = submission.strip_prefix("mailbox:") {
                     thread_bus::delivered(tx, &id, &run, message, &now()?)?;
                 }
+                let revision = match revision {
+                    Some(rev) if drafts::has_revision(tx, &format!("thread:{id}"), rev)? => {
+                        Some(rev)
+                    }
+                    _ => None,
+                };
                 drafts::consume(tx, &id, revision)
             },
             move |draft| {
@@ -2532,21 +2600,28 @@ pub async fn recover(app: &Shared) -> Result<()> {
              AND latest_cut_id=(SELECT selected_cut_id FROM threads WHERE thread_id=runs.thread_id)",
             [],
         )?;
-        tx.execute("UPDATE runs SET goal_json=json_set(goal_json,'$.status','unverified_stop','$.needs_restore_audit',json('false'))
+        // A prompt-owned Goal cannot restart autonomously after losing its socket.
+        tx.execute("UPDATE restart_handoffs SET state='consumed' WHERE state<>'consumed'
+            AND batch_id IN (SELECT run_id FROM runs WHERE json_extract(goal_json,'$.prompt_run_id') IS NOT NULL)", [])?;
+        tx.execute("UPDATE runs SET goal_json=json_remove(
+            json_set(goal_json,'$.status','unverified_stop','$.needs_restore_audit',json('false')), '$.prompt_run_id')
             WHERE json_extract(goal_json,'$.prompt_run_id') IS NOT NULL AND json_extract(goal_json,'$.status') IN ('running','waiting')", [])?;
+        recover_waiting(tx, &root)?;
         tx.execute("UPDATE subagent_executions AS e SET child_run_id=r.run_id FROM runs AS r
             WHERE r.parent_execution_id=e.execution_id AND r.thread_id=e.child_thread_id
             AND r.status='waiting_approval' AND r.ended_at IS NULL", [])?;
-        recover_waiting(tx, &root)?;
         thread_bus::release_before_dispatch(tx, None)?;
+        tx.execute("UPDATE restart_handoffs SET state='ready' WHERE state='watching'", [])?;
         let interrupted = tx.prepare("SELECT r.thread_id,r.run_id FROM runs r JOIN threads t USING(thread_id)
-            WHERE t.role='worker' AND r.status='failed' AND r.ended_at=? AND r.safe_failure_json=json_object('code','daemon_restarted')")?
+            WHERE t.role='worker' AND r.status='failed' AND r.ended_at=? AND r.safe_failure_json=json_object('code','daemon_restarted')
+            AND NOT EXISTS (SELECT 1 FROM restart_handoffs h JOIN runs source ON source.run_id=h.batch_id
+                WHERE h.state='ready' AND source.thread_id=r.thread_id AND source.status='failed'
+                AND source.latest_cut_id=t.selected_cut_id)")?
             .query_map([&failed_at], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, run) in interrupted {
             thread_bus::worker_settled(tx, &id, &run, "failed", &failed_at)?;
         }
-        tx.execute("UPDATE restart_handoffs SET state='ready' WHERE state='watching'", [])?;
         let mut q = tx.prepare(
             "SELECT r.thread_id, r.run_id FROM restart_handoffs h
              JOIN runs r ON r.run_id=h.batch_id JOIN threads t USING(thread_id)
@@ -2561,32 +2636,47 @@ pub async fn recover(app: &Shared) -> Result<()> {
             app.clone(),
             id.clone(),
             Offer {
-                recovery: Some(batch),
+                recovery: Some(batch.clone()),
                 ..Offer::default()
             },
         )
         .await
         .is_err()
         {
+            let worker = id.clone();
+            app.db
+                .write(move |tx| {
+                    thread_bus::worker_settled(tx, &worker, &batch, "failed", &now()?)?;
+                    Ok(())
+                })
+                .await?;
             app.hub.invalidate("recovery_blocked", &id);
         }
     }
     Ok(())
 }
 
-// A Waiting publication can precede its detached RunResult. Persist only public
+// A pending-batch publication or suspended terminal cut can precede its detached RunResult. Persist only public
 // identifiers here, never the private proposed tool operands.
 fn recover_waiting(tx: &rusqlite::Transaction<'_>, root: &std::path::Path) -> Result<()> {
     let mut waiting = tx.prepare(
         "SELECT r.run_id, r.latest_checkpoint_digest FROM runs r JOIN threads t USING(thread_id)
          WHERE r.latest_cut_id=t.selected_cut_id AND r.status='failed'
-         AND r.latest_boundary_kind='Waiting'",
+         AND r.latest_boundary_kind IN ('Waiting','Terminal')",
     )?;
     let rows = waiting.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
         let (run, digest) = row?;
         let cut = checkpoint::load(root, &digest)?;
-        if let Some(d) = &cut.state().deferred
+        let state = cut.state();
+        if matches!(
+            state.frontier,
+            Frontier::Waiting
+                | Frontier::Terminal {
+                    disposition: RunDisposition::Suspended,
+                    ..
+                }
+        ) && let Some(d) = &state.deferred
             && d.accepted.is_none()
         {
             let public = d
@@ -2596,10 +2686,22 @@ fn recover_waiting(tx: &rusqlite::Transaction<'_>, root: &std::path::Path) -> Re
                 .collect::<Vec<_>>();
             tx.execute(
                 "UPDATE runs SET ended_at=NULL, status='waiting_approval', approval_revision=1,
-                 pending_approvals_json=? WHERE run_id=?",
+                 pending_approvals_json=?, safe_failure_json=NULL WHERE run_id=?",
                 params![serde_json::to_string(&public)?, run],
             )?;
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn a_held_draft_scope_does_not_block_another_editor() {
+    let runs = RunSupervisor::default();
+    let first = runs.lock_draft("thread:first").await;
+    let mut same = Box::pin(runs.lock_draft("thread:first"));
+    assert!(futures_util::poll!(&mut same).is_pending());
+    let mut other = Box::pin(runs.lock_draft("thread:other"));
+    assert!(futures_util::poll!(&mut other).is_ready());
+    drop(first);
+    drop(same.await);
 }

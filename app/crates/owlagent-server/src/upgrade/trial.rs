@@ -79,8 +79,8 @@ pub(crate) struct Boot {
 }
 
 impl Boot {
-    // Hold normal admission locks until daemon.lock has been acquired. A trial instead
-    // enters through the helper's active journal while the helper holds those locks.
+    // Hold shared admission locks until daemon.lock has been acquired. A trial instead
+    // enters through the helper's active journal while the helper holds exclusive locks.
     pub async fn enter(
         install: &Install,
         manager: Option<Supervisor>,
@@ -153,8 +153,8 @@ impl Boot {
             "no active trial for this daemon"
         );
         crate::files::private_dir(&install.state)?;
-        let lock = install.update_lock()?;
-        let root = install.root_lock()?;
+        let lock = install.update_lock_with(true)?;
+        let root = install.root_lock_with(true)?;
         ensure!(install.active()?.is_none(), "upgrade in progress");
         if let Some(registration) = install.registration()? {
             ensure!(
@@ -331,5 +331,65 @@ async fn bind_listener(addr: SocketAddr, fixed_port: bool) -> std::io::Result<Tc
             TcpListener::bind(SocketAddr::new(addr.ip(), 0)).await
         }
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::Path};
+
+    fn installation(dir: &Path) -> Install {
+        let exe = dir.join(if cfg!(windows) {
+            "owlagent.exe"
+        } else {
+            "owlagent"
+        });
+        fs::write(&exe, b"test installation").unwrap();
+        Install {
+            root: dir.join("data"),
+            config: dir.join("owlagent.yaml"),
+            state: dir.join("state"),
+            exe,
+            key_file: None,
+            remote: false,
+        }
+        .normalize()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn normal_boots_at_different_roots_can_hold_admission_locks_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = installation(dir.path());
+        let other = Install {
+            root: install.root.with_file_name("other-data"),
+            ..install.clone()
+        };
+        // Keep the first Boot unadmitted while entering the second; no timing race.
+        let mut first = Boot::enter(&install, None, None, false).await.unwrap();
+        let mut second = Boot::enter(&other, None, None, false).await.unwrap();
+        assert!(install.root_lock().is_err());
+        assert!(other.root_lock().is_err());
+        first.admit();
+        assert!(install.update_lock().is_err());
+        second.admit();
+        assert!(install.update_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn exclusive_update_lock_blocks_normal_boot_before_active_record_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = installation(dir.path());
+        let writer = install.update_lock().unwrap();
+        let error = Boot::enter(&install, None, None, false)
+            .await
+            .err()
+            .expect("exclusive update lock must block boot");
+        let message = error.to_string();
+        assert!(message.starts_with("lock unavailable:"), "{message}");
+        assert!(message.ends_with("update.lock"), "{message}");
+        drop(writer);
+        assert!(Boot::enter(&install, None, None, false).await.is_ok());
     }
 }

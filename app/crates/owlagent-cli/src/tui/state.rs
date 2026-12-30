@@ -7,7 +7,8 @@ use anyhow::Result;
 use crossterm::event::{KeyCode as Key, KeyEvent, KeyModifiers as Mod};
 use owlagent_protocol::{
     AcpOptionValue, AgentRuntime, Decision, DisplayWindow, Frame, InteractionAction,
-    InteractionResponse, McpServer, McpTrust, Position, Run, Selectors, SideEvent, Thread,
+    InteractionResponse, McpPreview, McpServer, McpTrust, Position, Run, Selectors, SideEvent,
+    Thread,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -78,6 +79,7 @@ pub struct AppState {
     cache: HashMap<String, View>,
     pub generation: u64,
     pub picker: Option<Picker>,
+    pub mcp_review: Option<McpReview>,
     pub side: Option<SidePane>,
     next_side: u64,
     mcp_servers: Vec<McpServer>,
@@ -89,6 +91,13 @@ pub struct AppState {
     pub quit_armed: bool,
     pub viewport: Viewport,
 }
+pub struct McpReview {
+    project: String,
+    server: McpServer,
+    pub text: String,
+    pub scroll: u16,
+}
+
 pub struct SidePane {
     pub request: u64,
     pub question: String,
@@ -240,6 +249,7 @@ impl AppState {
         match action {
             Action::Key(key) => self.key(key, &mut effects),
             Action::Click(hit) => self.click(hit, &mut effects),
+            Action::Paste(_) if self.mcp_review.is_some() => (),
             Action::Paste(text) => {
                 if let Some(p) = self.picker.as_mut().filter(|p| !p.inline) {
                     p.search(format!("{}{}", p.query, text.trim()));
@@ -254,7 +264,15 @@ impl AppState {
                     self.view.composer.paste(&text);
                 }
             }
-            Action::Scroll(delta) => self.scroll(delta, &mut effects),
+            Action::Scroll(delta) => {
+                if let Some(review) = &mut self.mcp_review {
+                    review.scroll = review.scroll.saturating_add_signed(
+                        i16::try_from(delta).unwrap_or(if delta > 0 { i16::MAX } else { i16::MIN }),
+                    );
+                } else {
+                    self.scroll(delta, &mut effects);
+                }
+            }
             Action::SidebarScroll(delta) => {
                 self.sidebar.offset = Some(
                     self.viewport
@@ -329,7 +347,19 @@ impl AppState {
                                 ),
                                 detail: match s.trust {
                                     McpTrust::Untrusted | McpTrust::UntrustedChanged => {
-                                        format!("Trust {}", s.config_sha256)
+                                        let target = match &s.preview {
+                                            Some(owlagent_protocol::McpPreview::Stdio {
+                                                command,
+                                                args,
+                                                ..
+                                            }) => format!("{command} {}", args.join(" ")),
+                                            Some(owlagent_protocol::McpPreview::Http {
+                                                url,
+                                                ..
+                                            }) => url.clone(),
+                                            None => "Unknown target".into(),
+                                        };
+                                        format!("Trust · {target}")
                                     }
                                     McpTrust::Shadowed => "Shadowed by global server".into(),
                                     McpTrust::Trusted | McpTrust::Global => format!(
@@ -711,8 +741,28 @@ impl AppState {
         false
     }
 
+    fn mcp_review_key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) -> bool {
+        if let Some(review) = &mut self.mcp_review {
+            match (key.code, key.modifiers) {
+                (Key::Esc, _) | (Key::Char('c'), Mod::CONTROL) => self.mcp_review = None,
+                (Key::Char('y'), Mod::NONE) => {
+                    let review = self.mcp_review.take().unwrap();
+                    out.push(Effect::McpSelect(Some(review.project), review.server));
+                }
+                (Key::Down, _) => review.scroll = review.scroll.saturating_add(1),
+                (Key::Up, _) => review.scroll = review.scroll.saturating_sub(1),
+                (Key::PageDown, _) => review.scroll = review.scroll.saturating_add(8),
+                (Key::PageUp, _) => review.scroll = review.scroll.saturating_sub(8),
+                (Key::Home, _) => review.scroll = 0,
+                _ => (),
+            }
+            return true;
+        }
+        false
+    }
+
     fn key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) {
-        if self.side_key(key, out) {
+        if self.mcp_review_key(key, out) || self.side_key(key, out) {
             return;
         }
         let ctrl = key.modifiers.contains(Mod::CONTROL);
@@ -1185,11 +1235,47 @@ impl AppState {
                     .ok()
                     .and_then(|i| self.mcp_servers.get(i))
                 {
-                    out.push(Effect::McpSelect(self.project.clone(), server.clone()));
+                    self.select_mcp(server.clone(), out);
                 }
             }
             Kind::Accounts => (),
         }
+    }
+
+    fn select_mcp(&mut self, server: McpServer, out: &mut Vec<Effect>) {
+        if !matches!(
+            server.trust,
+            McpTrust::Untrusted | McpTrust::UntrustedChanged
+        ) {
+            out.push(Effect::McpSelect(self.project.clone(), server));
+            return;
+        }
+        let (Some(project), Some(preview)) = (&self.project, &server.preview) else {
+            self.toast = Some("No Project MCP preview is available".into());
+            return;
+        };
+        let target = match preview {
+            McpPreview::Stdio {
+                project_root,
+                command,
+                args,
+                cwd,
+            } => format!(
+                "Project root: {project_root:?}\nCommand: {command:?}\nArguments: {args:?}\nWorking directory: {cwd:?}"
+            ),
+            McpPreview::Http { project_root, url } => {
+                format!("Project root: {project_root:?}\nURL: {url:?}")
+            }
+        };
+        self.mcp_review = Some(McpReview {
+            project: project.clone(),
+            text: format!(
+                "Server: {:?}\n{target}\nSHA-256: {}",
+                server.id, server.config_sha256
+            ),
+            server,
+            scroll: 0,
+        });
     }
 
     fn select_configuration(&self, kind: Kind, id: String, out: &mut Vec<Effect>) {

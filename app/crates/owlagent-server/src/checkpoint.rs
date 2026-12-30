@@ -71,7 +71,7 @@ pub(crate) fn receipt_insert(
     revision: u64,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO publication_receipts VALUES(?,?,?,?,?,?)",
+        "INSERT INTO publication_receipts(cut_id,thread_id,run_id,boundary_seq,committed_revision,digest) VALUES(?,?,?,?,?,?)",
         params![
             cut.cut_id().as_str(),
             cut.state().history.scope.thread_id.as_str(),
@@ -312,7 +312,7 @@ impl Owner {
         {
             let entry = serde_json::json!({"thread_id":id,"cut_id":cid});
             tx.execute(
-                "INSERT OR REPLACE INTO restart_handoffs VALUES(?,?,'watching',?,?)",
+                "INSERT OR REPLACE INTO restart_handoffs(batch_id,instance_id,state,entries_json,updated_at) VALUES(?,?,'watching',?,?)",
                 params![run, instance, entry.to_string(), now()?],
             )?;
         }
@@ -492,7 +492,8 @@ impl EffectGate for Owner {
                     let op = i.effect.operation.as_str();
                     let digest = hash(&serde_json::to_vec(&*i.effect)?);
                     let n = tx.execute(
-                        "INSERT OR IGNORE INTO effects SELECT ?1, ?2, ?3, ?4, NULL
+                        "INSERT OR IGNORE INTO effects(thread_id, operation, run_id, intent_digest, evidence_json)
+                         SELECT ?1, ?2, ?3, ?4, NULL
                          FROM threads
                          WHERE thread_id=?1 AND writer_epoch=?5",
                         params![id, op, i.run.run_id.as_str(), digest, epoch],
@@ -618,6 +619,8 @@ pub async fn fork(
                 environment_profile_id: workspace.environment_profile_id.clone(),
                 browser_bindings: None,
                 mcp_servers: None,
+                clear_default_model: false,
+                clear_mcp_servers: false,
             };
             let thread = app
                 .db
@@ -725,8 +728,11 @@ pub async fn fork(
                 ],
             )?;
             tx.execute(
-                "INSERT INTO thread_configs SELECT ?, 1, project_id, agent_runtime,
-                 agent_id, default_model_id, environment_profile_id, working_directory_mode,
+                "INSERT INTO thread_configs(thread_id, config_version, project_id, agent_runtime,
+                 agent_id, default_model_id, environment_profile_id, mounts_json, mcp_servers_json,
+                 acp_options_json, browser_bindings_json)
+                 SELECT ?, 1, project_id, agent_runtime,
+                 agent_id, default_model_id, environment_profile_id,
                  mounts_json, mcp_servers_json, acp_options_json, browser_bindings_json
                  FROM thread_configs
                  WHERE thread_id=?",
@@ -737,7 +743,7 @@ pub async fn fork(
                 let before = threads::find(tx, dest)?;
                 let changes = owlagent_protocol::ConfigPatch { expected_config_version: 1, agent_id: workspace.agent_id,
                     default_model_id: workspace.model_id, environment_profile_id: workspace.environment_profile_id,
-                    browser_bindings: None, mcp_servers: None };
+                    browser_bindings: None, mcp_servers: None, clear_default_model: false, clear_mcp_servers: false };
                 let config = threads::preview_config(&snapshot.resolved.root, &before, &changes)?;
                 require(config.agent_runtime == owlagent_protocol::AgentRuntime::Native, Code::UNPROCESSABLE_ENTITY)?;
                 crate::acp_scope::environment(false, &config.environment_profile_id)?;

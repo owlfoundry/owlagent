@@ -515,9 +515,17 @@ impl Client {
         read(self.endpoint(Method::POST, &["threads", id, "runs", run, "retry"])?).await
     }
     pub async fn inbox(&self, limit: Option<u16>) -> Result<owlagent_protocol::Inbox> {
+        self.inbox_before(limit, None).await
+    }
+    pub async fn inbox_before(
+        &self,
+        limit: Option<u16>,
+        before: Option<&str>,
+    ) -> Result<owlagent_protocol::Inbox> {
         read(
             self.endpoint(Method::GET, &["inbox"])?
-                .query(&[("limit", limit)]),
+                .query(&[("limit", limit)])
+                .query(&[("before", before)]),
         )
         .await
     }

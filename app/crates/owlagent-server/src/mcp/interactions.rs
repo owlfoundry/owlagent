@@ -136,7 +136,7 @@ impl McpInteractionBroker {
                 tx.execute("INSERT INTO pending_interactions(interaction_id,thread_id,run_id,scope_digest,execution_id,metadata_json,expires_at) VALUES(?,?,?,?,?,?,?)",
                     params![id,thread,run,group_for_db,retained,payload,expiry])?;
             }
-            Ok((thread.clone(), focus(tx, &thread)?))
+            Ok((thread.clone(), focus(tx, &thread, None)?))
         }, move |(thread, update)| {
             if let Some(update) = update { hub.focus(thread, update.clone()); }
         }).await?;
@@ -273,7 +273,7 @@ impl McpInteractionBroker {
             let active = active_owner(tx, &thread, &entry.run)?;
             require(tx.execute("DELETE FROM pending_interactions WHERE interaction_id=? AND thread_id=? AND run_id=? AND (execution_id=? OR (execution_id IS NULL AND ?))",
                 params![id_for_db,thread,entry.run,retained,active])? == 1, Code::CONFLICT)?;
-            Ok((thread.clone(), focus(tx, &thread)?))
+            Ok((thread.clone(), focus(tx, &thread, None)?))
         }, move |(thread, update)| {
             if let Some(update) = update { hub.focus(thread, update.clone()); }
         }).await?;
@@ -329,10 +329,12 @@ pub fn pending(db: &Connection, thread: &str) -> Result<Vec<Value>> {
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }
 
-pub fn focus(db: &Connection, thread: &str) -> Result<Option<Value>> {
+pub fn focus(db: &Connection, thread: &str, run: Option<&str>) -> Result<Option<Value>> {
     let current = db.query_row("SELECT r.run_id,r.status,r.approval_revision,r.latest_cut_id,r.pending_approvals_json FROM runs r JOIN threads t USING(thread_id)
-        WHERE r.thread_id=? AND (r.ended_at IS NULL OR r.run_id=t.last_completed_run_id) ORDER BY r.ended_at IS NULL DESC LIMIT 1",
-        [thread], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
+        WHERE r.thread_id=? AND ((?2 IS NOT NULL AND r.run_id=?2) OR
+            (?2 IS NULL AND (r.ended_at IS NULL OR r.run_id=t.last_completed_run_id)))
+        ORDER BY r.ended_at IS NULL DESC LIMIT 1",
+        params![thread,run], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
     if let Some((run, status, revision, cut, approvals)) = current {
         let approvals: Value = serde_json::from_str(approvals.as_deref().unwrap_or("[]"))?;
         Ok(Some(
@@ -355,7 +357,8 @@ pub async fn respond(
     let interaction = id.clone();
     let root: Option<String> = app.db.read(move |db| {
         Ok(db.query_row("SELECT json_extract(r.goal_json,'$.prompt_run_id') FROM pending_interactions p
-            JOIN runs r ON r.run_id=p.run_id WHERE p.thread_id=? AND p.interaction_id=? AND r.ended_at IS NULL",
+            JOIN runs r ON r.run_id=p.run_id WHERE p.thread_id=? AND p.interaction_id=? AND r.ended_at IS NULL
+            AND json_extract(r.goal_json,'$.status') IN ('running','waiting')",
             [&key, &interaction], |r| r.get(0)).optional()?.flatten())
     }).await?;
     require(

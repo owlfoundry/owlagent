@@ -70,8 +70,8 @@ impl Admission {
             require(selected.thread_id == id, Code::CONFLICT)?;
             return Ok(());
         }
-        tx.execute("INSERT INTO threads(thread_id,lineage_id,parent_thread_id,kind,title,created_at,updated_at,activity_at,touched_at,role)
-            VALUES(?1,?2,?3,'async_child',?4,?5,?5,?5,?5,'async_child')", params![id,writer.scope.lineage_id.as_str(),parent,self.thread.title,now])?;
+        tx.execute("INSERT INTO threads(thread_id,lineage_id,parent_thread_id,kind,title,created_at,updated_at,activity_at,touched_at,role,auto_followup)
+            VALUES(?1,?2,?3,'async_child',?4,?5,?5,?5,?5,'async_child',0)", params![id,writer.scope.lineage_id.as_str(),parent,self.thread.title,now])?;
         let cfg = &self.thread.config;
         tx.execute("INSERT INTO thread_configs(thread_id,project_id,agent_runtime,agent_id,environment_profile_id,default_model_id,mounts_json)
             VALUES(?,?,?,?,?,?,?)", params![id,self.thread.project_id,if cfg.agent_runtime == AgentRuntime::Native { "native" } else { "acp" },cfg.agent_id,cfg.environment_profile_id,cfg.default_model_id,serde_json::to_string(&cfg.workspace_roots)?])?;
@@ -686,7 +686,7 @@ impl InlineHost for Inline {
                 .write(move |db| {
                     parent_active(db, &parent)?;
                     let changed = db.execute(
-                        "INSERT OR IGNORE INTO inline_subagent_claims VALUES(?,?,?,?)",
+                        "INSERT OR IGNORE INTO inline_subagent_claims(parent_thread_id,parent_lineage_id,call_key_json,previous_cut_id) VALUES(?,?,?,?)",
                         params![
                             parent.thread.as_str(),
                             parent.lineage.as_str(),

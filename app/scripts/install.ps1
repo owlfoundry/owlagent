@@ -87,8 +87,13 @@ try {
     $suffix = [Guid]::NewGuid().ToString('N')
     $stage = Join-Path $BinDir ".owlagent.install.$suffix.exe"
     Copy-Item -LiteralPath (Join-Path $temp 'owlagent.exe') -Destination $stage
+    & $stage --version
+    if ($LASTEXITCODE -ne 0) { throw "Staged executable failed --version ($LASTEXITCODE)" }
+    & $stage __codeact-worker --self-test
+    if ($LASTEXITCODE -ne 0) { throw "Staged executable failed worker self-test ($LASTEXITCODE)" }
     if (Test-Path -LiteralPath $destination) {
         $old = Join-Path $BinDir ".owlagent.old.$suffix.exe"
+        # Windows can rename the running image aside without replacing it in place.
         [IO.File]::Move($destination, $old)
     }
     try { [IO.File]::Move($stage, $destination) }

@@ -450,8 +450,7 @@ async fn listen(
                 println!("{}", runtime.url);
             }
         }
-        let serve = http::serve(app, listener);
-        tokio::pin!(serve);
+        let mut serve = Box::pin(http::serve(app, listener));
         tokio::select! {
             res = &mut serve => res?,
             () = signal() => {

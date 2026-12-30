@@ -46,13 +46,17 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn default_model(&self, agent_id: &str) -> &str {
+    pub fn default_model(&self, agent_id: &str, project_id: Option<&str>) -> Option<&str> {
         let root = &self.resolved.root;
-        root.agents
-            .get(agent_id)
-            .and_then(|agent| agent.model.as_deref())
+        project_id
+            .and_then(|id| root.projects.get(id))
+            .and_then(|p| p.model.as_deref())
+            .or_else(|| {
+                root.agents
+                    .get(agent_id)
+                    .and_then(|agent| agent.model.as_deref())
+            })
             .or(root.defaults.model.as_deref())
-            .unwrap_or("default")
     }
 }
 

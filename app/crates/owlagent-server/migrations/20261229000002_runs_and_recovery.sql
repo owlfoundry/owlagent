@@ -26,7 +26,9 @@ CREATE TABLE runs (
     ended_at TEXT
 );
 
-CREATE INDEX idx_runs_thread ON runs(thread_id, started_at DESC);
+CREATE INDEX idx_runs_thread ON runs(thread_id, started_at DESC, run_id DESC);
+CREATE INDEX idx_runs_epoch ON runs(thread_id, writer_epoch DESC);
+CREATE INDEX idx_runs_history ON runs(started_at DESC, run_id DESC);
 
 CREATE UNIQUE INDEX active_segment ON runs(thread_id) WHERE ended_at IS NULL;
 
@@ -52,6 +54,7 @@ CREATE TABLE subagent_executions (
 
 CREATE INDEX subagent_owner_page ON subagent_executions(parent_thread_id, execution_id);
 CREATE INDEX subagent_child ON subagent_executions(child_thread_id);
+CREATE INDEX subagent_child_run ON subagent_executions(child_run_id);
 
 CREATE TABLE inline_subagent_claims (
     parent_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
@@ -82,6 +85,7 @@ CREATE TABLE pending_interactions (
     expires_at TEXT NOT NULL
 );
 CREATE INDEX pending_interactions_by_thread ON pending_interactions(thread_id, run_id, scope_digest);
+CREATE INDEX pending_interactions_by_run ON pending_interactions(run_id);
 
 CREATE TABLE native_image_publications (
     thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
@@ -109,6 +113,8 @@ CREATE TABLE usage_delta_receipts (
     PRIMARY KEY (usage_id, after_sequence, through_sequence)
 );
 
+CREATE INDEX idx_usage_writer ON usage_delta_receipts(writer_run);
+
 CREATE TABLE publication_receipts (
     cut_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,
@@ -118,6 +124,8 @@ CREATE TABLE publication_receipts (
     digest TEXT NOT NULL,
     UNIQUE(run_id, boundary_seq)
 );
+
+CREATE INDEX idx_publication_thread ON publication_receipts(thread_id);
 
 CREATE TABLE effects (
     thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,
@@ -166,6 +174,7 @@ CREATE TABLE thread_mailbox (
     delivered_at TEXT,
     delivered_run_id TEXT
 );
+CREATE INDEX idx_mailbox_thread ON thread_mailbox(to_thread_id);
 CREATE INDEX idx_mailbox_pending
     ON thread_mailbox(to_thread_id, created_at) WHERE delivered_at IS NULL;
 CREATE INDEX idx_mailbox_reports ON thread_mailbox(from_run_id) WHERE kind = 'report';

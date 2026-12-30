@@ -434,6 +434,52 @@ async fn native_stdio_approval_replay_side_and_cancel() {
 }
 
 #[tokio::test]
+async fn session_load_replays_only_the_history_generation_after_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = Provider::start().await;
+    let daemon = model.daemon(dir.path()).await;
+    let mut acp = StdioAcp::spawn(dir.path(), &[]);
+    acp.initialize().await;
+    let id = acp.new_session(dir.path(), json!([])).await;
+    acp.prompt(3, &id, "Old prompt").await;
+    text(model.next().await.1, "old generation answer");
+    assert_eq!(acp.result(3).await["stopReason"], "end_turn");
+    let old = daemon.client.display_replay(&id, None).await.unwrap();
+    assert_eq!(old.runs[0].history_revision, old.history_revision);
+
+    acp.prompt(4, &id, "/clear").await;
+    assert_eq!(acp.result(4).await["stopReason"], "end_turn");
+    acp.prompt(5, &id, "New prompt").await;
+    text(model.next().await.1, "new generation answer");
+    assert_eq!(acp.result(5).await["stopReason"], "end_turn");
+    let new = daemon.client.display_replay(&id, None).await.unwrap();
+    assert!(new.history_revision > old.history_revision);
+    assert_eq!(new.runs[0].history_revision, new.history_revision);
+
+    acp.request(6, "session/close", json!({"sessionId": id}))
+        .await;
+    acp.result(6).await;
+    acp.seen.clear();
+    acp.request(
+        7,
+        "session/load",
+        json!({"sessionId": id, "cwd": dir.path()}),
+    )
+    .await;
+    acp.result(7).await;
+    let replay = |answer| {
+        acp.seen
+            .iter()
+            .any(|frame| frame["params"]["update"]["content"]["text"] == answer)
+    };
+    assert!(replay("new generation answer"));
+    assert!(!replay("old generation answer"));
+    acp.finish().await;
+    daemon.stop().await;
+    model.task.abort();
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "two real daemon and stdio lifecycles share one ACP conversation"
@@ -809,7 +855,7 @@ async fn lost_goal_focus_stops_the_exact_completed_head() {
     let mut observer = daemon.client.realtime().await.unwrap();
     let input = StartRun {
         parts: vec![json!("keep verifying")],
-        mode: Some("goal".into()),
+        mode: Some(owlagent_protocol::RunMode::Goal),
         workspace_roots_override: Some(vec![dir.path().to_string_lossy().into_owned()]),
         acp_ancestry: Some(vec![
             daemon.client.status.acp_instance_root.clone().unwrap(),

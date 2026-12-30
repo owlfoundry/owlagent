@@ -149,3 +149,70 @@ fn only_verified_prefixes_may_advance() {
         MissingEarlierVersion(first)
     );
 }
+
+#[test]
+fn ownership_checks_and_hot_indexes_match_the_baseline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Connection::open(dir.path().join("state.db"))?;
+    apply(&mut db)?;
+    let insert = "INSERT INTO threads(thread_id,lineage_id,kind,role,coordinator_thread_id,parent_thread_id,
+        created_at,updated_at,activity_at,touched_at) VALUES(?1,?1,?2,?3,?4,?5,'now','now','now','now')";
+    let parent = Some("root");
+    let none: Option<&str> = None;
+    db.execute(insert, params!["root", "root", "coordinator", none, none])?;
+    for (kind, role, owner, child_of) in [
+        ("root", "worker", none, none),
+        ("root", "ordinary", parent, none),
+        ("root", "ordinary", none, parent),
+        ("async_child", "async_child", none, none),
+    ] {
+        assert!(
+            db.execute(insert, params!["invalid", kind, role, owner, child_of])
+                .is_err()
+        );
+    }
+    db.execute(insert, params!["worker", "root", "worker", parent, none])?;
+    db.execute(
+        insert,
+        params!["child", "async_child", "async_child", none, parent],
+    )?;
+    assert!(
+        db.execute("DELETE FROM threads WHERE thread_id='root'", [])
+            .is_err()
+    );
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    for (sql, index) in [
+        (
+            "SELECT thread_id FROM threads WHERE kind='root' AND archived=0 ORDER BY touched_at DESC,thread_id DESC LIMIT 100",
+            "idx_threads_nav",
+        ),
+        (
+            "SELECT thread_id FROM threads WHERE parent_thread_id='root'",
+            "idx_threads_parent",
+        ),
+        (
+            "SELECT item_id FROM inbox_items WHERE read_at IS NULL ORDER BY created_at DESC,item_id DESC",
+            "idx_inbox_read_order",
+        ),
+        (
+            "SELECT run_id FROM runs WHERE thread_id='root' ORDER BY writer_epoch DESC LIMIT 1",
+            "idx_runs_epoch",
+        ),
+        (
+            "SELECT run_id FROM runs WHERE ended_at IS NULL",
+            "active_segment",
+        ),
+        (
+            "SELECT status FROM runs WHERE run_id='run'",
+            "sqlite_autoindex_runs_1",
+        ),
+        (
+            "SELECT run_id FROM runs ORDER BY started_at DESC,run_id DESC LIMIT 200",
+            "idx_runs_history",
+        ),
+    ] {
+        let plan: String = db.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))?;
+        assert!(plan.contains(index), "{sql}: {plan}");
+    }
+    Ok(())
+}

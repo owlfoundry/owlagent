@@ -49,8 +49,25 @@ pub async fn run(
         );
         t
     } else {
+        if input.run_model_id.is_none() {
+            let selectors = if let Some(project) = &project {
+                client.project_selectors(project).await?
+            } else {
+                client.selectors().await?
+            };
+            let native = selectors
+                .agents
+                .iter()
+                .find(|agent| Some(agent.id.as_str()) == selectors.default_agent_id.as_deref())
+                .is_some_and(|agent| agent.runtime == owlagent_protocol::AgentRuntime::Native);
+            ensure!(
+                !native || selectors.default_model_id.is_some(),
+                "No default model is configured; set defaults.model or pass --model <spec>"
+            );
+        }
         client
             .create(&CreateThread {
+                consume_draft_scope: None,
                 workspace: None,
                 title: None,
                 project_id: project,
@@ -81,7 +98,10 @@ async fn stream(client: &Client, ws: &mut RealtimeSession, run: &Run, json: bool
     let mut cancel = None;
     loop {
         let frame = tokio::select! {
-            result=ws.recv_terminal()=>result?,
+            result=ws.recv_terminal()=>match result {
+                Ok(frame) => frame,
+                Err(error) => return Err(output_gap(client, run).await.context(error)),
+            },
             signal=tokio::signal::ctrl_c()=>{
                 signal?;
                 ensure!(!interrupted, "interrupted");
@@ -104,7 +124,7 @@ async fn stream(client: &Client, ws: &mut RealtimeSession, run: &Run, json: bool
                 }
             }
             Frame::ApprovalState { run_id, status, .. }
-                if *run_id == run.run_id && status != "running" =>
+                if *run_id == run.run_id && !matches!(status.as_str(), "preparing" | "running") =>
             {
                 if json {
                     super::print_json(&frame)?;
@@ -113,28 +133,26 @@ async fn stream(client: &Client, ws: &mut RealtimeSession, run: &Run, json: bool
                 }
                 return outcome(run, status);
             }
-            // The terminal state is not part of a resumed display suffix.
-            Frame::Ready { .. } => {
-                let current = client
-                    .runs()
-                    .await?
-                    .into_iter()
-                    .find(|r| r.run_id == run.run_id)
-                    .context("run no longer available")?;
-                if current.status != "running" {
-                    if json {
-                        super::print_json(&current)?;
-                    } else {
-                        output.finish_line(&mut io::stdout().lock())?;
-                    }
-                    return outcome(run, &current.status);
-                }
-            }
-            Frame::Reset { .. } => bail!("output gap; reattach with --thread {}", run.thread_id),
+            Frame::Reset { .. } => return Err(output_gap(client, run).await),
             _ => (),
         }
     }
 }
+// A status read can explain a lost stream, but cannot prove its display was drained.
+async fn output_gap(client: &Client, run: &Run) -> anyhow::Error {
+    let status = client
+        .lookup_run(&run.thread_id, &run.run_id)
+        .await
+        .ok()
+        .flatten()
+        .map_or_else(|| "unknown".to_owned(), |run| run.status);
+    anyhow::anyhow!(
+        "output gap for Run {} (status: {status}); reattach with --thread {}",
+        run.run_id,
+        run.thread_id
+    )
+}
+
 fn outcome(run: &Run, status: &str) -> Result<()> {
     match status {
         "completed" => Ok(()),

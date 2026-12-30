@@ -10,8 +10,8 @@ use axum::{
     http::StatusCode as Code,
     routing::{get, put},
 };
-use owlagent_protocol::{Draft, DraftUpdate};
-use rusqlite::{Transaction, params};
+use owlagent_protocol::{Attachment, Draft, DraftTransfer, DraftUpdate};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 
 pub fn routes() -> Router<Shared> {
@@ -31,13 +31,7 @@ async fn one(State(app): State<Shared>, Path(scope): Path<String>) -> ApiResult<
                 let row = rows
                     .next()?
                     .ok_or_else(|| crate::http::fail(Code::NOT_FOUND))?;
-                Ok(Draft {
-                    scope_key: scope,
-                    revision: row.get(0)?,
-                    draft_text: row.get(1)?,
-                    attachment_ids: serde_json::from_str(&row.get::<_, String>(2)?)?,
-                    updated_by_client_id: row.get(3)?,
-                })
+                load(db, scope, row, 0)
             })
             .await?,
     ))
@@ -54,13 +48,7 @@ async fn list(State(app): State<Shared>) -> ApiResult<Json<Vec<Draft>>> {
                 let mut rows = q.query([])?;
                 let mut drafts = vec![];
                 while let Some(r) = rows.next()? {
-                    drafts.push(Draft {
-                        scope_key: r.get(0)?,
-                        revision: r.get(1)?,
-                        draft_text: r.get(2)?,
-                        attachment_ids: serde_json::from_str(&r.get::<_, String>(3)?)?,
-                        updated_by_client_id: r.get(4)?,
-                    });
+                    drafts.push(load(db, r.get(0)?, r, 1)?);
                 }
                 Ok(drafts)
             })
@@ -71,6 +59,64 @@ pub fn consume(tx: &Transaction, id: &str, rev: Option<u64>) -> Result<Option<Dr
     rev.map(|rev| change(tx, format!("thread:{id}"), empty(rev)))
         .transpose()
 }
+pub fn has_revision(db: &Connection, scope: &str, rev: u64) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT revision FROM composer_drafts WHERE scope_key=?",
+            [scope],
+            |row| row.get(0),
+        )
+        .optional()?
+        == Some(rev))
+}
+
+pub fn transfer(tx: &Transaction, transfer: DraftTransfer, id: &str) -> Result<(Draft, Draft)> {
+    let scope = transfer.scope_key;
+    require(
+        scope.starts_with("new:") && scope.len() > 4,
+        Code::BAD_REQUEST,
+    )?;
+    let (draft_text, client_id): (String, String) = tx.query_row(
+        "SELECT draft_text, updated_by_client_id FROM composer_drafts WHERE scope_key=? AND revision=? AND draft_text<>''",
+        params![scope, transfer.expected_revision], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?.ok_or_else(|| crate::http::fail(Code::CONFLICT))?;
+    let old = change(tx, scope, empty(transfer.expected_revision))?;
+    let new = change(
+        tx,
+        format!("thread:{id}"),
+        DraftUpdate {
+            base_revision: 0,
+            draft_text,
+            attachment_ids: Vec::new(),
+            client_id,
+        },
+    )?;
+    Ok((old, new))
+}
+
+fn attachments(db: &Connection, scope: &str, ids: &[String]) -> Result<Vec<Attachment>> {
+    if let Some(id) = scope.strip_prefix("thread:") {
+        ids.iter()
+            .map(|att| threads::attachment(db, id, att))
+            .collect()
+    } else {
+        require(ids.is_empty(), Code::BAD_REQUEST)?;
+        Ok(Vec::new())
+    }
+}
+
+fn load(db: &Connection, scope: String, row: &rusqlite::Row<'_>, offset: usize) -> Result<Draft> {
+    let ids: Vec<String> = serde_json::from_str(&row.get::<_, String>(offset + 2)?)?;
+    Ok(Draft {
+        attachments: attachments(db, &scope, &ids)?,
+        scope_key: scope,
+        revision: row.get(offset)?,
+        draft_text: row.get(offset + 1)?,
+        attachment_ids: ids,
+        updated_by_client_id: row.get(offset + 3)?,
+    })
+}
+
 fn empty(base_revision: u64) -> DraftUpdate {
     DraftUpdate {
         base_revision,
@@ -83,9 +129,6 @@ fn change(tx: &Transaction, scope: String, d: DraftUpdate) -> Result<Draft> {
     let id = scope.strip_prefix("thread:");
     if let Some(id) = id {
         threads::find(tx, id)?;
-        for att in &d.attachment_ids {
-            threads::attachment(tx, id, att)?;
-        }
     } else {
         require(
             scope.strip_prefix("new:").is_some_and(|s| !s.is_empty())
@@ -97,6 +140,7 @@ fn change(tx: &Transaction, scope: String, d: DraftUpdate) -> Result<Draft> {
         scope.len() <= 512 && d.draft_text.len() <= 1024 * 1024 && d.attachment_ids.len() <= 64,
         Code::BAD_REQUEST,
     )?;
+    let attachments = attachments(tx, &scope, &d.attachment_ids)?;
     let n = tx.execute(
         "INSERT INTO composer_drafts(scope_key, thread_id, draft_text,
          attachment_ids_json, revision, updated_by_client_id, updated_at) SELECT ?1,
@@ -125,12 +169,13 @@ fn change(tx: &Transaction, scope: String, d: DraftUpdate) -> Result<Draft> {
         revision: d.base_revision + 1,
         draft_text: d.draft_text,
         attachment_ids: d.attachment_ids,
+        attachments,
         updated_by_client_id: d.client_id,
     })
 }
 pub async fn save(app: &Shared, scope: String, d: DraftUpdate) -> ApiResult<Draft> {
     let hub = app.hub.clone();
-    let _guard = app.runs.draft_gate.lock().await;
+    let _guard = app.runs.lock_draft(&scope).await;
     Ok(app
         .db
         .publish(move |tx| change(tx, scope, d), move |d| hub.changed(d))

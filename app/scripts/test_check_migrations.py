@@ -28,8 +28,8 @@ def fixture(app: Path) -> Path:
     return first
 
 
-def lock(first: Path):
-    hashes = {first.name: sha256(first.read_bytes()).hexdigest()}
+def lock(first: Path, *additional: Path):
+    hashes = {path.name: sha256(path.read_bytes()).hexdigest() for path in (first, *additional)}
     (first.parent / BASELINE).write_text(json.dumps(hashes), encoding="utf-8")
 
 
@@ -61,6 +61,8 @@ def test_migration_history():
         second = create(app, "runs", now)
         rejects(create, app, "duplicate", now)
         assert second.name == "20260101000003_runs.sql"
+        assert check_migrations(app) == 2
+        rejects(check_migrations, app, require_locked=True)
         first.write_bytes(b"changed")
         rejects(check_migrations, app)
         lock(first)
@@ -70,6 +72,15 @@ def test_migration_history():
         second.write_bytes(b"rewritten")
         rejects(check_migrations, app, tree)
         second.write_bytes(b"")
+        lock(first, second)
+        assert check_migrations(app, tree, require_locked=True) == 2
+        original = first.read_bytes()
+        first.write_bytes(b"changed again")
+        lock(first, second)
+        assert check_migrations(app, require_locked=True) == 2
+        rejects(check_migrations, app, tree, require_locked=True)
+        first.write_bytes(original)
+        lock(first, second)
         third = first.parent / "20260101000002_between.sql"
         third.touch()
         rejects(check_migrations, app, tree)

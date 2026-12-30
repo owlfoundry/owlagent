@@ -23,10 +23,27 @@ impl ThreadRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinationRole {
+    Ordinary,
+    Coordinator,
+}
+
+impl From<CoordinationRole> for ThreadRole {
+    fn from(role: CoordinationRole) -> Self {
+        match role {
+            CoordinationRole::Ordinary => Self::Ordinary,
+            CoordinationRole::Coordinator => Self::Coordinator,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CoordinationPatch {
-    pub role: Option<ThreadRole>,
+    pub expected_metadata_version: u64,
+    pub role: Option<CoordinationRole>,
     pub auto_followup: Option<bool>,
 }
 
@@ -127,6 +144,7 @@ pub struct InboxItem {
 pub struct Inbox {
     pub unread_count: u64,
     pub items: Vec<InboxItem>,
+    pub before: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]

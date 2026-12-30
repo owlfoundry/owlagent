@@ -411,6 +411,7 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
         }
         Effect::New(project_id) => match client
             .create(&CreateThread {
+                consume_draft_scope: None,
                 workspace: None,
                 project_id,
                 title: None,
@@ -423,6 +424,7 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
         Effect::NewConfigured(project_id, kind, id) => {
             let t = client
                 .create(&CreateThread {
+                    consume_draft_scope: None,
                     workspace: None,
                     project_id,
                     title: None,
@@ -569,6 +571,8 @@ async fn configure(
                 environment_profile_id: (kind == Kind::Environments).then_some(id),
                 browser_bindings: None,
                 mcp_servers: None,
+                clear_default_model: false,
+                clear_mcp_servers: false,
             },
         )
         .await
