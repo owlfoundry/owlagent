@@ -178,9 +178,9 @@ CREATE TABLE steering_submissions (
     submission_id TEXT NOT NULL,
     request_digest TEXT NOT NULL,
     draft_revision INTEGER,
-    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'accepted', 'rejected')),
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'accepted', 'rejected', 'unconfirmed')),
     receipt_json TEXT,
-    CHECK ((state = 'pending') = (receipt_json IS NULL)),
+    CHECK ((state IN ('pending', 'unconfirmed')) = (receipt_json IS NULL)),
     PRIMARY KEY (run_id, submission_id)
 );
 

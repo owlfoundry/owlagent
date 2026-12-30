@@ -68,6 +68,7 @@ pub async fn recover(app: &Shared) -> Result<()> {
     let cas = app.db.cas.clone();
     let batches = app.db.write(move |tx| {
         recover_steering(tx, &cas)?;
+        tx.execute("UPDATE steering_submissions SET state='unconfirmed' WHERE state='pending'", [])?;
         tx.execute("UPDATE generation_admissions SET state='uncertain' WHERE state IN ('admitted','held')", [])?;
         tx.execute("DELETE FROM pending_interactions", [])?;
         tx.execute("UPDATE envd_sessions SET status='detached' WHERE status='active'", [])?;

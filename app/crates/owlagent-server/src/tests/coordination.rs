@@ -11,7 +11,7 @@ use owlagent_protocol::{
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
 async fn native(dir: &Path, config: Value, model: Arc<ScriptedModel>) -> Server {
@@ -697,6 +697,105 @@ async fn restart_recovers_worker_after_a_crash_before_the_successor_cut() {
     assert_eq!(notice["meta"][&worker]["status"], "completed");
     drop(focus);
     drop(store);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn settling_recovery_before_its_first_cut_retires_the_predecessor() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |steps| {
+        native(
+            dir.path(),
+            json!({"pricing":{"auto_refresh":false}}),
+            Arc::new(ScriptedModel::from_steps(steps)),
+        )
+    };
+    let (mut barrier, wait) = StepBarrier::pair();
+    let mut step = vec![Step::Pause(wait)];
+    step.extend(done());
+    let server = start(vec![step]).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(id).await;
+    let run = data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Remember this cut"]}),
+    ))
+    .await;
+    let run = run["run_id"].as_str().unwrap();
+    timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
+    let crash = dir.path().join("handoff.db");
+    db(dir.path())
+        .execute("VACUUM INTO ?", [crash.to_str().unwrap()])
+        .unwrap();
+    assert!(barrier.release());
+    status(&mut focus, "completed").await;
+    drop(focus);
+    server.stop().await;
+    fs::copy(crash, dir.path().join("data/state.db")).unwrap();
+    let state = db(dir.path());
+    // The paused fixture had already entered the model call. Make the captured
+    // state represent the earlier crash, after the cut but before provider admission.
+    state
+        .execute("DELETE FROM generation_admissions WHERE run_id=?", [run])
+        .unwrap();
+    state
+        .execute("UPDATE runs SET dispatched=0 WHERE run_id=?", [run])
+        .unwrap();
+    state
+        .execute_batch(
+            "CREATE TRIGGER fail_successor_cut BEFORE UPDATE OF selected_cut_id ON threads
+         WHEN OLD.selected_cut_id IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'injected checkpoint write failure'); END;",
+        )
+        .unwrap();
+    let server = start(vec![]).await;
+    timeout(LIMIT, async {
+        while !state
+            .prepare(
+                "SELECT 1 FROM runs WHERE thread_id=?1 AND run_id<>?2 AND ended_at IS NOT NULL",
+            )
+            .unwrap()
+            .exists([id, run])
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("recovery successor did not settle");
+    let settled: (String, Option<String>) = state
+        .query_row(
+            "SELECT status,latest_cut_id FROM runs WHERE thread_id=?1 AND run_id<>?2",
+            [id, run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(settled, ("failed".to_owned(), None));
+    let handoff: String = state
+        .query_row(
+            "SELECT state FROM restart_handoffs WHERE run_id=?",
+            [run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(handoff, "consumed");
+    assert!(
+        !state
+            .query_row(crate::retention::BUSY, [id], |row| row.get::<_, bool>(0))
+            .unwrap()
+    );
+    state
+        .execute_batch("DROP TRIGGER fail_successor_cut")
+        .unwrap();
+    server.stop().await;
+    let server = start(vec![]).await;
+    let runs: u64 = state
+        .query_row("SELECT count(*) FROM runs WHERE thread_id=?", [id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(runs, 2, "startup must not create another successor");
     server.stop().await;
 }
 

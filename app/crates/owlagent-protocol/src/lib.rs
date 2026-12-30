@@ -512,7 +512,7 @@ fn download() {}
     request_body = Steer,
     responses(
         (status = 200, description = "Durable acceptance or definite ACP rejection. Replaying the same submission returns its saved receipt.", body = SteeringReceipt),
-        (status = 409, description = "Steering unavailable, conflicting submission, or unconfirmed outcome. Do not automatically resend an unconfirmed ACP offer.")
+        (status = 409, description = "Steering unavailable, conflicting submission, or an offer without a confirmed outcome. The daemon does not repeat an in-progress or unconfirmed offer.")
     )
 )]
 fn steer() {}

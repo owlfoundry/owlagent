@@ -1221,6 +1221,82 @@ async fn deleting_a_native_thread_closes_and_removes_its_object_catalog() {
 }
 
 #[tokio::test]
+async fn native_steering_rejection_retires_the_unadmitted_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut barrier, wait) = StepBarrier::pair();
+    let mut steps = vec![Step::Pause(wait)];
+    steps.extend(done());
+    let model = Arc::new(ScriptedModel::from_steps([steps]));
+    let server = Server::start(dir.path(), move |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(model);
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(id).await;
+    let run = data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Initial input"]}),
+    ))
+    .await;
+    timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
+    let run = run["run_id"].as_str().unwrap();
+    let path = format!("threads/{id}/runs/{run}");
+    let offer = |submission_id| {
+        json!({"submission_id":submission_id,"input_id":"same-input",
+        "parts":["An input already admitted"],"mode":"queued"})
+    };
+    let accepted = data(server.post(&format!("{path}/steer"), &offer("accepted"))).await;
+    assert_eq!(
+        data(server.post(&format!("{path}/steer"), &offer("accepted"))).await,
+        accepted
+    );
+    let rejected = server
+        .post(&format!("{path}/steer"), &offer("duplicate"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::CONFLICT);
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    assert!(
+        !db.prepare(
+            "SELECT 1 FROM steering_submissions WHERE run_id=? AND submission_id='duplicate'"
+        )
+        .unwrap()
+        .exists([run])
+        .unwrap()
+    );
+    // Hold the exact state after a different request claims this submission.
+    let pending = offer("in-flight");
+    let typed = serde_json::from_value::<owlagent_protocol::Steer>(pending.clone()).unwrap();
+    let digest = crate::checkpoint::hash(&serde_json::to_vec(&typed).unwrap());
+    db.execute(
+        "INSERT INTO steering_submissions(run_id, submission_id, request_digest) VALUES(?,'in-flight',?)",
+        rusqlite::params![run, digest],
+    ).unwrap();
+    let retry = server
+        .post(&format!("{path}/steer"), &pending)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), reqwest::StatusCode::CONFLICT);
+    assert!(db.prepare("SELECT 1 FROM steering_submissions WHERE run_id=? AND submission_id='in-flight' AND state='pending'")
+        .unwrap().exists([run]).unwrap());
+    assert_eq!(
+        response(server.post(&format!("{path}/cancel"), &json!({})))
+            .await
+            .status(),
+        202
+    );
+    segment(&mut focus, "cancelled").await;
+    drop(focus);
+    drop(db);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn terminal_rollback_releases_the_live_slot_without_replaying_the_run() {
     let dir = tempfile::tempdir().unwrap();
     let (mut barrier, wait) = StepBarrier::pair();
@@ -1265,6 +1341,44 @@ async fn terminal_rollback_releases_the_live_slot_without_replaying_the_run() {
         .await
         .unwrap();
     assert!(api.active_runs().await.unwrap().is_empty());
+    drop(focus);
+    drop(db);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_second_settlement_rollback_keeps_the_durable_fence_but_allows_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(Arc::new(ScriptedModel::from_steps([done()])));
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER rollback_every_terminal BEFORE UPDATE OF ended_at ON runs
+         WHEN NEW.ended_at IS NOT NULL BEGIN SELECT RAISE(ROLLBACK, 'terminal rollback'); END;",
+    )
+    .unwrap();
+    let mut focus = server.focus(id).await;
+    let run = data(server.post(&format!("threads/{id}/runs"), &json!({"parts":["Finish"]}))).await;
+    loop {
+        let frame = until(&mut focus, "summary.invalidation").await;
+        if frame["kind"] == "recovery_blocked" && frame["id"] == id {
+            break;
+        }
+    }
+    let run = run["run_id"].as_str().unwrap();
+    assert!(
+        db.prepare("SELECT 1 FROM runs WHERE run_id=? AND ended_at IS NULL")
+            .unwrap()
+            .exists([run])
+            .unwrap()
+    );
     drop(focus);
     drop(db);
     server.stop().await;

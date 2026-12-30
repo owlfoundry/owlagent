@@ -2996,7 +2996,7 @@
             }
           },
           "409": {
-            "description": "Steering unavailable, conflicting submission, or unconfirmed outcome. Do not automatically resend an unconfirmed ACP offer."
+            "description": "Steering unavailable, conflicting submission, or an offer without a confirmed outcome. The daemon does not repeat an in-progress or unconfirmed offer."
           }
         }
       }

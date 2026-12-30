@@ -192,6 +192,8 @@ async fn recover_settlement(
                 recovery.status,
             );
             if let Err(recovery) = settle(app, id.clone(), run.clone(), old, recovery).await {
+                app.runs.remove(&id, &run);
+                app.interactions.clear_run(&run);
                 eprintln!(
                     "owlagent: Run {run} recovery could not be committed; restart recovery is required: {recovery:#}"
                 );
@@ -199,6 +201,8 @@ async fn recover_settlement(
             }
         }
         Err(probe) => {
+            app.runs.remove(&id, &run);
+            app.interactions.clear_run(&run);
             eprintln!(
                 "owlagent: Run {run} terminal settlement failed and could not be verified: {error:#}; {probe:#}"
             );
@@ -235,10 +239,15 @@ impl Terminal {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the writer orders terminal state, delivery bookkeeping and notifications"
-)]
+// A recovery successor can settle before publishing its first cut. The still
+// armed predecessor is identified by that cut, without scanning Thread history.
+pub(crate) const SETTLE_HANDOFFS: &str =
+    "UPDATE restart_handoffs SET state='consumed' WHERE run_id IN (
+         SELECT ?1 UNION ALL
+         SELECT source.run_id FROM runs source WHERE source.thread_id=?2
+         AND source.latest_cut_id=(SELECT predecessor_cut_id FROM runs WHERE run_id=?1)
+     ) AND (run_id=?1 OR state='watching')";
+
 async fn settle(
     app: &Shared,
     id: String,
@@ -309,10 +318,7 @@ async fn settle(
                      WHERE thread_id=?4",
                     params![excerpt, run, timestamp, id],
                 )?;
-                tx.execute(
-                    "UPDATE restart_handoffs SET state='consumed' WHERE run_id=?",
-                    [&run],
-                )?;
+                tx.execute(SETTLE_HANDOFFS, params![run, id])?;
                 let (latest, revision): (Option<String>, u64) = tx.query_row(
                     "SELECT latest_cut_id,approval_revision FROM runs WHERE run_id=?",
                     [&run],

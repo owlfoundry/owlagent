@@ -375,6 +375,15 @@ fn run_lookup_and_recovery_use_point_queries() -> Result<()> {
         retire.contains("idx_runs_latest_cut") && retire.contains("SEARCH restart_handoffs"),
         "{retire}"
     );
+    let settle = details(
+        &db,
+        crate::runs::SETTLE_HANDOFFS,
+        ["run_deep", "thread_deep"],
+    )?;
+    assert!(
+        settle.contains("idx_runs_latest_cut") && settle.contains("SEARCH restart_handoffs"),
+        "{settle}"
+    );
     let release = details(
         &db,
         &crate::thread_bus::release_claims_sql(true),

@@ -397,6 +397,9 @@ while IFS= read -r line; do
     *'"method":"_session/steering"'*'Needs a prompt'*)
       printf '%s\n' prompt-required >> "$1"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"outcome":"promptRequired"}}\n' "$id" ;;
+    *'"method":"_session/steering"'*'No known outcome'*)
+      printf '%s\n' unconfirmed >> "$1"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
     *'"method":"_session/steering"'*'Narrow the topic'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"accepted":true}}\n' "$id"
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"steering-peer","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply to narrowed topic"}}}}' ;;
@@ -498,6 +501,24 @@ done
             *ack
         );
     }
+    let uncertain = Steer {
+        submission_id: "unconfirmed".into(),
+        input_id: "uncertain-input".into(),
+        parts: vec![json!("No known outcome")],
+        mode: SteerMode::BestEffortPreempt,
+        consume_draft_revision: draft["revision"].as_u64(),
+    };
+    let route = format!("threads/{id}/runs/{}/steer", run.run_id);
+    for _ in 0..2 {
+        let response = server.post(&route, &json!(uncertain)).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    }
+    assert_eq!(data(server.get(&scope)).await, draft);
+    let state: (String, Option<String>) = db.query_row(
+        "SELECT state, receipt_json FROM steering_submissions WHERE run_id=? AND submission_id='unconfirmed'",
+        [&run.run_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(state, ("unconfirmed".to_owned(), None));
     drop(db);
     let mid_turn = Steer {
         submission_id: "mid-turn".into(),
@@ -565,10 +586,34 @@ done
         ]
     );
     assert_eq!(
-        fs::read_to_string(wire).unwrap(),
-        "rejected\nprompt-required\naccepted\n"
+        fs::read_to_string(&wire).unwrap(),
+        "rejected\nprompt-required\nunconfirmed\naccepted\n"
     );
+    let check_busy = |db: &rusqlite::Connection| {
+        db.query_row(crate::retention::BUSY, [id], |row| row.get::<_, bool>(0))
+            .unwrap()
+    };
+    let open_db = || rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    assert!(!check_busy(&open_db()));
     drop(focus);
+    server.stop().await;
+
+    // Simulate a daemon lost after the durable offer and before confirmation.
+    let db = open_db();
+    db.execute("UPDATE steering_submissions SET state='pending' WHERE run_id=? AND submission_id='unconfirmed'", [&run.run_id]).unwrap();
+    assert!(check_busy(&db));
+    drop(db);
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    assert!(!check_busy(&open_db()));
+    let response = server.post(&route, &json!(uncertain)).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        fs::read_to_string(wire)
+            .unwrap()
+            .matches("unconfirmed")
+            .count(),
+        1
+    );
     server.stop().await;
 }
 
