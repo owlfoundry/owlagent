@@ -1,8 +1,9 @@
 //! The journal, mutable suffix, and sealed-page references advance together.
 use crate::{
+    cas::{Cas, CasLease, Kind},
     files,
     http::{ApiResult, Shared, require},
-    now, threads,
+    now,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -18,20 +19,24 @@ use owlagent::{
         AguiObserver,
         correlation::CallAssociation,
         display::{
-            DisplayFold, DisplayIdentity, FIELD_CHARS, FrameCorrelation, FramePosition,
+            DisplayFold, DisplayIdentity, FIELD_CHARS, FrameCorrelation, FramePosition, Item,
             SealedDisplayPage,
         },
         wire::{BaseEvent, Event, TextMessageRole},
     },
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq as _};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     fs,
-    path::Path as FsPath,
     sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
 };
 
 pub fn routes() -> Router<Shared> {
@@ -55,9 +60,61 @@ pub struct DisplaySink {
     fold: DisplayFold,
     thread: String,
     run: String,
-    position: u64,
+    committed: u64,
     calls: Calls,
     pages: Vec<String>,
+    pending: Vec<EncodedFrame>,
+    pending_bytes: usize,
+    deadline: Option<Instant>,
+}
+
+const DELTA_MAX_AGE: Duration = Duration::from_millis(80);
+const DELTA_MAX_BYTES: usize = 8 * 1024;
+const DELTA_MAX_FRAMES: usize = 64;
+
+struct EncodedFrame {
+    pos: u64,
+    event: String,
+    patch: String,
+    wire: Value,
+}
+
+#[derive(Clone)]
+pub(crate) struct FlushHandle(mpsc::Sender<oneshot::Sender<()>>);
+
+impl FlushHandle {
+    pub fn channel() -> (Self, mpsc::Receiver<oneshot::Sender<()>>) {
+        let (send, receive) = mpsc::channel(1);
+        (Self(send), receive)
+    }
+
+    // A closed or failed sink leaves approval available; a live sink must acknowledge the barrier.
+    pub async fn flush(&self) {
+        let (ack, received) = oneshot::channel();
+        if self.0.send(ack).await.is_ok() {
+            let _ = received.await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn permission_barrier_waits_for_a_slow_display_commit() {
+    let (flush, mut receiver) = FlushHandle::channel();
+    let requester = tokio::spawn(async move { flush.flush().await });
+    let ack = receiver.recv().await.unwrap();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert!(!requester.is_finished());
+    ack.send(()).unwrap();
+    requester.await.unwrap();
+}
+
+pub(crate) async fn due(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 impl Projection {
     pub async fn new(
@@ -98,7 +155,14 @@ impl Projection {
     pub fn reset(&self, app: &Shared) {
         self.sink.reset(app);
     }
-    pub fn finish(&mut self) -> Result<()> {
+    pub fn deadline(&self) -> Option<Instant> {
+        self.sink.deadline()
+    }
+    pub async fn flush(&mut self, app: &Shared) -> Result<()> {
+        self.sink.flush(app).await
+    }
+    pub async fn finish(&mut self, app: &Shared) -> Result<()> {
+        self.flush(app).await?;
         self.observer.finish()?;
         Ok(())
     }
@@ -116,6 +180,9 @@ impl Projection {
         }
     }
     pub async fn observe(&mut self, app: &Shared, event: &mut RunEvent<String>) -> Result<()> {
+        if matches!(event, RunEvent::Result(_)) {
+            self.sink.flush(app).await?;
+        }
         let mut batch = self.observer.observe(event)?;
         if self.silent.load(std::sync::atomic::Ordering::Acquire) {
             batch.durable.retain(|frame| {
@@ -155,8 +222,11 @@ impl DisplaySink {
             run: run.as_str().into(),
             fold,
             calls: Calls::new(),
-            position: 0,
+            committed: 0,
             pages: vec![],
+            pending: vec![],
+            pending_bytes: 0,
+            deadline: None,
         }
     }
 
@@ -175,11 +245,22 @@ impl DisplaySink {
         transient: Vec<Event>,
         user_input: Option<&str>,
     ) -> Result<()> {
-        if let Some(text) = user_input {
-            append_user(&mut durable, &self.run, text, self.position);
+        let deltas_only = user_input.is_none()
+            && transient.is_empty()
+            && durable.iter().all(|event| {
+                matches!(
+                    event,
+                    Event::TextMessageContent { .. }
+                        | Event::ReasoningMessageContent { .. }
+                        | Event::ToolCallArgs { .. }
+                )
+            });
+        if !deltas_only {
+            self.flush(app).await?;
         }
-        let from = self.position;
-        let mut updates = vec![];
+        if let Some(text) = user_input {
+            append_user(&mut durable, &self.run, text, self.committed);
+        }
         for mut event in durable {
             // Make AG-UI's implicit assistant role explicit for wire consumers.
             if let Event::TextMessageStart { role, .. } = &mut event {
@@ -211,20 +292,32 @@ impl DisplaySink {
                 }
                 _ => (),
             }
-            self.position += 1;
-            let observed = self.fold.apply(
-                FramePosition::Durable(self.position),
-                event.clone(),
-                &correlation,
-            )?;
-            updates.push((
-                self.position,
-                serde_json::to_value(event)?,
-                serde_json::to_value(observed.patch)?,
-            ));
+            let pos = self.committed + self.pending.len() as u64 + 1;
+            let observed =
+                self.fold
+                    .apply(FramePosition::Durable(pos), event.clone(), &correlation)?;
+            let event = serde_json::to_value(event)?;
+            let patch = serde_json::to_value(observed.patch)?;
+            let wire = frame(&self.run, pos, &event, &patch);
+            let event = serde_json::to_string(&event)?;
+            let patch = serde_json::to_string(&patch)?;
+            self.pending_bytes += event.len() + patch.len();
+            self.deadline
+                .get_or_insert_with(|| Instant::now() + DELTA_MAX_AGE);
+            self.pending.push(EncodedFrame {
+                pos,
+                event,
+                patch,
+                wire,
+            });
+            if deltas_only
+                && (self.pending_bytes >= DELTA_MAX_BYTES || self.pending.len() >= DELTA_MAX_FRAMES)
+            {
+                self.flush(app).await?;
+            }
         }
-        if !updates.is_empty() {
-            self.persist(app, from, updates).await?;
+        if !deltas_only {
+            self.flush(app).await?;
         }
         for event in transient {
             let o = self.fold.apply(
@@ -237,38 +330,42 @@ impl DisplaySink {
                     &self.thread,
                     json!({
                         "op":"focus.frame", "run_id":self.run, "position":"transient",
-                        "event":e, "patch":null, "watermark":self.position
+                        "event":e, "patch":null, "watermark":self.committed
                     }),
                 );
             }
         }
         Ok(())
     }
-    async fn persist(
-        &mut self,
-        app: &Shared,
-        from: u64,
-        updates: Vec<(u64, Value, Value)>,
-    ) -> Result<()> {
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    pub async fn flush(&mut self, app: &Shared) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let updates = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        self.deadline = None;
+        let from = self.committed;
+        let position = from + updates.len() as u64;
         let mut cut = self.fold.export_paged_snapshot();
-        let changed = cut
-            .sealed_pages
-            .iter()
-            .zip(&self.pages)
-            .take_while(|(p, d)| p.digest_sha256 == **d)
-            .count();
-        self.pages = cut
+        let next_pages: Vec<_> = cut
             .sealed_pages
             .iter()
             .map(|p| p.digest_sha256.clone())
             .collect();
+        let (changed, remove_from) = page_diff(&self.pages, &next_pages);
         let pages = cut.sealed_pages.split_off(changed);
         cut.sealed_pages.clear();
-        if !pages.is_empty() {
-            let root = app.root.clone();
+        let leases = if pages.is_empty() {
+            vec![]
+        } else {
+            let cas = app.db.cas.clone();
             let new = pages.clone();
-            tokio::task::spawn_blocking(move || write_pages(&root, &new)).await??;
-        }
+            tokio::task::spawn_blocking(move || write_pages(&cas, &new)).await??
+        };
         let calls = serde_json::to_string(&self.calls)?;
         let tail = serde_json::to_string(&cut.active_tail)?;
         let continuation = serde_json::to_string(&(
@@ -281,11 +378,10 @@ impl DisplaySink {
         let run = self.run.clone();
         let incarnation = app.status.instance_id.clone();
         let hub = app.hub.clone();
-        let position = self.position;
         app.db
-            .publish(
+            .publish_grouped(
                 move |tx| {
-                    let wrote = tx.execute(
+                    let wrote = tx.prepare_cached(
                         "INSERT INTO display_runs(run_id, thread_id, run_ordinal, producer_incarnation,
                          watermark, sealed_page_count, active_tail_json, continuation_json, updated_at,
                          open_calls_json)
@@ -294,18 +390,18 @@ impl DisplaySink {
                          ON CONFLICT(run_id) DO UPDATE SET watermark=?4, sealed_page_count=?5,
                          active_tail_json=?6, continuation_json=?7, updated_at=?8, open_calls_json=?9
                          WHERE watermark=?10 AND producer_incarnation=?3",
-                        params![run, tid, incarnation, position, changed + pages.len(), tail,
+                    )?.execute(params![run, tid, incarnation, position, changed + pages.len(), tail,
                                 continuation, now()?, calls, from],
                     )?;
                     ensure!(wrote == 1, "stale display writer");
-                    tx.execute(
-                        "DELETE FROM display_pages WHERE run_id=? AND page_index>=?",
-                        params![run, changed],
-                    )?;
+                    if let Some(from) = remove_from {
+                        tx.prepare_cached("DELETE FROM display_pages WHERE run_id=? AND page_index>=?")?
+                            .execute(params![run, from])?;
+                    }
                     for p in pages {
-                        tx.execute(
+                        tx.prepare_cached(
                             "INSERT INTO display_pages(run_id,page_index,first_ordinal,last_ordinal,digest_sha256) VALUES(?,?,?,?,?)",
-                            params![
+                        )?.execute(params![
                                 run,
                                 p.page_index,
                                 p.first_ordinal,
@@ -314,30 +410,42 @@ impl DisplaySink {
                             ],
                         )?;
                     }
-                    let mut frames = vec![];
-                    for (pos, event, patch) in updates {
-                        tx.execute(
-                            "INSERT INTO display_journal(run_id,position,event_json,patch_json) VALUES(?,?,?,?)",
-                            params![run, pos, event.to_string(), patch.to_string()],
-                        )?;
-                        frames.push(frame(&run, pos, &event, &patch));
+                    let mut insert = tx.prepare_cached("INSERT INTO display_journal(run_id,position,event_json,patch_json) VALUES(?,?,?,?)")?;
+                    for frame in &updates {
+                        insert.execute(params![run, frame.pos, frame.event, frame.patch])?;
                     }
-                    tx.execute(
-                        "DELETE FROM display_journal WHERE run_id=? AND position<=?",
-                        params![run, position.saturating_sub(1024)],
-                    )?;
-                    Ok((tid, frames))
+                    tx.prepare_cached("DELETE FROM display_journal WHERE run_id=? AND position<=?")?
+                        .execute(params![run, position.saturating_sub(1024)])?;
+                    Ok((tid, updates.into_iter().map(|frame| frame.wire).collect::<Vec<_>>()))
                 },
                 move |(id, frames)| {
+                    drop(leases);
                     for f in frames {
                         hub.focus(id, f.clone());
                     }
                 },
             )
             .await?;
+        #[cfg(test)]
+        crate::tests::load::record("frames_per_flush", position - from);
+        self.committed = position;
+        self.pages = next_pages;
         Ok(())
     }
 }
+fn page_diff<T: Eq>(old: &[T], next: &[T]) -> (usize, Option<usize>) {
+    let common = old.iter().zip(next).take_while(|(a, b)| a == b).count();
+    (common, (old.len() > common).then_some(common))
+}
+
+#[test]
+fn sealed_page_diff_removes_only_a_replaced_or_shortened_suffix() {
+    assert_eq!(page_diff(&["a", "b"], &["a", "b", "c"]), (2, None));
+    assert_eq!(page_diff(&["a", "b"], &["a", "b"]), (2, None));
+    assert_eq!(page_diff(&["a", "b"], &["a", "c", "b"]), (1, Some(1)));
+    assert_eq!(page_diff(&["a", "b"], &["a"]), (1, Some(1)));
+}
+
 // The SDK omits oversized inline fields. Keep consecutive, individually valid
 // AG-UI messages rather than losing the entire prompt above the field limit.
 fn append_user(events: &mut Vec<Event>, run: &str, text: &str, position: u64) {
@@ -375,178 +483,333 @@ fn append_user(events: &mut Vec<Event>, run: &str, text: &str, position: u64) {
 fn frame(run: &str, pos: u64, event: &Value, patch: &Value) -> Value {
     json!({"op":"focus.frame","run_id":run,"position":{"durable":pos},"event":event,"patch":patch,"watermark":pos})
 }
-pub fn replay(db: &Connection, run: &str, after: u64) -> Result<Vec<Value>> {
-    let mut q = db.prepare(
-        "SELECT position, event_json, patch_json FROM display_journal WHERE
-         run_id=? AND position>? ORDER BY position",
-    )?;
-    let mut rows = q.query(params![run, after])?;
-    let mut frames = vec![];
-    while let Some(r) = rows.next()? {
-        frames.push(frame(
-            run,
-            r.get(0)?,
-            &serde_json::from_str(&r.get::<_, String>(1)?)?,
-            &serde_json::from_str(&r.get::<_, String>(2)?)?,
-        ));
-    }
-    Ok(frames)
+pub struct Replay {
+    run: String,
+    rows: Vec<(u64, String, String)>,
 }
-pub fn head(db: &Connection, id: &str, before: Option<u64>) -> Result<Option<Value>> {
-    let h = db
-        .query_row(
-            "SELECT run_id, run_ordinal, watermark, active_tail_json, runs.history_revision
-             FROM display_runs d JOIN runs USING(run_id)
-             WHERE d.thread_id=?1 AND (?2 IS NULL OR run_ordinal<?2)
-             ORDER BY run_ordinal DESC LIMIT 1",
-            params![id, before],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, u64>(1)?,
-                    r.get::<_, u64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, u64>(4)?,
+
+impl Replay {
+    pub fn decode(self) -> Result<Vec<Value>> {
+        self.rows
+            .into_iter()
+            .map(|(pos, event, patch)| {
+                Ok(frame(
+                    &self.run,
+                    pos,
+                    &serde_json::from_str(&event)?,
+                    &serde_json::from_str(&patch)?,
                 ))
-            },
-        )
-        .optional()?;
-    let Some((run, ordinal, watermark, tail, history_revision)) = h else {
-        return Ok(None);
-    };
-    let pages = db
-        .prepare("SELECT digest_sha256 FROM display_pages WHERE run_id=? ORDER BY page_index")?
-        .query_map([&run], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Some(json!({
-        "run_id":run, "run_ordinal":ordinal, "watermark":watermark,
-        "active_tail":serde_json::from_str::<Value>(&tail)?, "sealed_page_digests":pages,
-        "history_revision":history_revision,
-    })))
+            })
+            .collect()
+    }
 }
+
+pub fn replay(db: &Connection, run: &str, after: u64, mark: u64) -> Result<Option<Replay>> {
+    let mut q = db.prepare_cached(
+        "SELECT position, event_json, patch_json FROM display_journal WHERE
+         run_id=? AND position>? AND position<=? ORDER BY position",
+    )?;
+    let rows = q
+        .query_map(params![run, after, mark], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((rows.len() as u64 == mark - after).then(|| Replay {
+        run: run.to_owned(),
+        rows,
+    }))
+}
+struct HeadRow {
+    run: String,
+    ordinal: u64,
+    watermark: u64,
+    tail: String,
+    history_revision: u64,
+    input_excerpt: Option<String>,
+    pages: Vec<String>,
+}
+
+impl HeadRow {
+    fn row(row: &rusqlite::Row<'_>, start: usize, run: String) -> rusqlite::Result<Self> {
+        Ok(Self {
+            run,
+            ordinal: row.get(start)?,
+            watermark: row.get(start + 1)?,
+            tail: row.get(start + 2)?,
+            history_revision: row.get(start + 3)?,
+            input_excerpt: row.get(start + 4)?,
+            pages: vec![],
+        })
+    }
+
+    fn json(&self) -> Result<Value> {
+        Ok(json!({
+            "run_id":self.run, "run_ordinal":self.ordinal, "watermark":self.watermark,
+            "active_tail":serde_json::from_str::<Value>(&self.tail)?,
+            "sealed_page_digests":self.pages, "history_revision":self.history_revision,
+        }))
+    }
+}
+
+pub(crate) fn window_sql(cursor: bool) -> String {
+    let seek = if cursor { "AND d.run_ordinal<?3" } else { "" };
+    format!("SELECT t.history_revision,t.last_primary_input_tokens,t.context_limit,
+        h.run_id,h.run_ordinal,h.watermark,h.active_tail_json,h.history_revision,h.input_excerpt
+        FROM threads t LEFT JOIN (
+            SELECT d.run_id,d.run_ordinal,d.watermark,d.active_tail_json,r.history_revision,r.input_excerpt
+            FROM display_runs d JOIN runs r USING(run_id)
+            WHERE d.thread_id=?1 {seek} ORDER BY d.run_ordinal DESC LIMIT ?2
+        ) h ON true WHERE t.thread_id=?1 AND t.kind IN ('root','async_child')
+        ORDER BY h.run_ordinal DESC")
+}
+
+pub(crate) const WINDOW_PAGES: &str = "SELECT p.run_id,p.digest_sha256
+    FROM json_each(?1) ids JOIN display_pages p ON p.run_id=ids.value
+    ORDER BY p.run_id,p.page_index";
+
+struct WindowRows {
+    heads: Vec<HeadRow>,
+    history: u64,
+    context: Option<u64>,
+}
+
+fn window_rows(db: &Connection, id: &str, limit: usize, before: Option<u64>) -> Result<WindowRows> {
+    let mut q = db.prepare_cached(&window_sql(before.is_some()))?;
+    let mut rows = if let Some(before) = before {
+        q.query(params![id, limit, before])?
+    } else {
+        q.query(params![id, limit])?
+    };
+    let first = rows
+        .next()?
+        .ok_or_else(|| crate::http::fail(Code::NOT_FOUND))?;
+    let history = first.get(0)?;
+    let tokens: Option<u64> = first.get(1)?;
+    let limit: Option<u64> = first.get(2)?;
+    let context = owlagent_protocol::context_percent(tokens, limit);
+    let mut heads = vec![];
+    if let Some(run) = first.get(3)? {
+        heads.push(HeadRow::row(first, 4, run)?);
+        while let Some(row) = rows.next()? {
+            heads.push(HeadRow::row(row, 4, row.get(3)?)?);
+        }
+    }
+    drop(rows);
+    if !heads.is_empty() {
+        let ids = serde_json::to_string(&heads.iter().map(|h| h.run.as_str()).collect::<Vec<_>>())?;
+        let mut pages = db.prepare_cached(WINDOW_PAGES)?;
+        let mut rows = pages.query([ids])?;
+        let mut by_run: HashMap<String, Vec<String>> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            by_run.entry(row.get(0)?).or_default().push(row.get(1)?);
+        }
+        for h in &mut heads {
+            h.pages = by_run.remove(&h.run).unwrap_or_default();
+        }
+    }
+    Ok(WindowRows {
+        heads,
+        history,
+        context,
+    })
+}
+
+pub fn head(db: &Connection, id: &str) -> Result<Option<Value>> {
+    window_rows(db, id, 1, None)?
+        .heads
+        .first()
+        .map(HeadRow::json)
+        .transpose()
+}
+
 #[derive(Deserialize)]
 struct Window {
     before: Option<u64>,
     limit: Option<usize>,
     view: Option<String>,
 }
+
+#[derive(Serialize)]
+struct WindowView {
+    runs: Vec<RunView>,
+    before: Option<u64>,
+    context_percent: Option<u64>,
+    history_revision: u64,
+    turns: Vec<owlagent_protocol::TurnAnchor>,
+}
+
+#[derive(Serialize)]
+struct RunView {
+    run_id: String,
+    run_ordinal: u64,
+    watermark: u64,
+    active_tail: Vec<Item>,
+    sealed_page_digests: Vec<String>,
+    history_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    items: Option<ConversationItems>,
+}
+
+struct ConversationItems {
+    pages: Vec<Arc<SealedDisplayPage>>,
+    tail: Vec<Item>,
+}
+
+impl Serialize for ConversationItems {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        for item in self
+            .pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .chain(&self.tail)
+        {
+            seq.serialize_element(item)?;
+        }
+        seq.end()
+    }
+}
+
 async fn window(
     State(app): State<Shared>,
     Path(id): Path<String>,
     Query(w): Query<Window>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<impl axum::response::IntoResponse> {
     require(
         matches!(w.view.as_deref(), None | Some("raw" | "conversation")),
         Code::BAD_REQUEST,
     )?;
-    let root = app.root.clone();
-    Ok(Json(
-        app.db
-            .read(move |db| {
-                let thread = threads::find(db, &id)?;
-                let mut list = vec![];
-                let mut before = w.before;
-                for _ in 0..w.limit.unwrap_or(10).clamp(1, 50) {
-                    let Some(mut h) = head(db, &id, before)? else {
-                        break;
-                    };
-                    before = h["run_ordinal"].as_u64();
-                    if w.view.as_deref() == Some("conversation") {
-                        let mut items = vec![];
-                        for digest in h["sealed_page_digests"].as_array().context("pages")? {
-                            items.extend(
-                                read_page(&root, digest.as_str().context("digest")?)?.items,
-                            );
-                        }
-                        let mut values = serde_json::to_value(items)?;
-                        values
-                            .as_array_mut()
-                            .context("items")?
-                            .append(h["active_tail"].as_array_mut().context("tail")?);
-                        h["items"] = values;
-                    }
-                    list.push(h);
+    let conversation = w.view.as_deref() == Some("conversation");
+    let cas = app.db.cas.clone();
+    let (snapshot, leases) = app
+        .db
+        .read(move |db| {
+            let mut snapshot = window_rows(db, &id, w.limit.unwrap_or(10).clamp(1, 50), w.before)?;
+            if !conversation || w.before.is_some() {
+                snapshot.context = None;
+            }
+            let mut leases = vec![];
+            if conversation {
+                for head in &snapshot.heads {
+                    leases.push(
+                        head.pages
+                            .iter()
+                            .map(|d| cas.lease(Kind::DisplayPage, d.clone()))
+                            .collect::<Result<Vec<_>>>()?,
+                    );
                 }
-                let context_percent =
-                    if w.view.as_deref() == Some("conversation") && w.before.is_none() {
-                        context_percent(db, &root, &id)?
-                    } else {
-                        None
-                    };
-                let turns = if list.is_empty() {
-                    Vec::new()
-                } else {
-                    db.prepare("SELECT d.run_id,d.run_ordinal,json_extract(r.input_json,'$.excerpt')
-                        FROM display_runs d JOIN runs r USING(run_id) WHERE d.thread_id=?1
-                        AND r.history_revision=?2 AND d.run_ordinal>=?3 AND (?4 IS NULL OR d.run_ordinal<?4)
-                        AND json_extract(r.input_json,'$.excerpt') IS NOT NULL ORDER BY d.run_ordinal DESC")?
-                        .query_map(params![id, thread.history_revision, before, w.before], |r| Ok(owlagent_protocol::TurnAnchor {
-                            run_id:r.get(0)?, ordinal:r.get(1)?, input_excerpt:r.get(2)?,
-                        }))?.collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                Ok(json!({"runs":list,"before":before,"context_percent":context_percent,
-                    "history_revision":thread.history_revision,"turns":turns}))
-            })
-            .await?,
-    ))
+            }
+            Ok((snapshot, leases))
+        })
+        .await?;
+    let cache = app.display_cache.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut runs = vec![];
+        let mut turns = vec![];
+        let before = snapshot.heads.last().map_or(w.before, |h| Some(h.ordinal));
+        let mut leases = leases.into_iter();
+        for head in snapshot.heads {
+            let mut active_tail = serde_json::from_str(&head.tail)?;
+            let items = if let Some(leases) = leases.next() {
+                Some(ConversationItems {
+                    pages: leases
+                        .iter()
+                        .map(|lease| cache.load(lease))
+                        .collect::<Result<_>>()?,
+                    tail: std::mem::take(&mut active_tail),
+                })
+            } else {
+                None
+            };
+            if let Some(input_excerpt) = head.input_excerpt
+                && head.history_revision == snapshot.history
+            {
+                turns.push(owlagent_protocol::TurnAnchor {
+                    run_id: head.run.clone(),
+                    ordinal: head.ordinal,
+                    input_excerpt,
+                });
+            }
+            runs.push(RunView {
+                run_id: head.run,
+                run_ordinal: head.ordinal,
+                watermark: head.watermark,
+                active_tail,
+                sealed_page_digests: head.pages,
+                history_revision: head.history_revision,
+                items,
+            });
+        }
+        Ok(serde_json::to_vec(&WindowView {
+            runs,
+            before,
+            context_percent: snapshot.context,
+            history_revision: snapshot.history,
+            turns,
+        })?)
+    })
+    .await
+    .context("render display window")??;
+    Ok(([(header::CONTENT_TYPE, "application/json")], result))
 }
-// Total run usage double-counts repeated context. Use only the last primary request.
-fn context_percent(db: &Connection, root: &FsPath, id: &str) -> Result<Option<u64>> {
-    let digest: Option<String> = db.query_row(
-        "SELECT selected_checkpoint_digest FROM threads WHERE thread_id=?",
-        [id],
-        |r| r.get(0),
-    )?;
-    let Some(digest) = digest else {
-        return Ok(None);
-    };
-    let cut = crate::checkpoint::load(root, &digest)?;
-    let limit = cut.state().model_profile.capabilities.context_limit;
-    let input = cut
-        .usage_snapshot()
-        .records
+
+fn write_pages(cas: &Cas, pages: &[Arc<SealedDisplayPage>]) -> Result<Vec<CasLease>> {
+    pages
         .iter()
-        .rev()
-        .find(|r| r.source == owlagent::core::ModelUsageSource::Primary)
-        .and_then(|r| r.usage.counts.input_tokens);
-    Ok(input
-        .zip(limit)
-        .and_then(|(tokens, window)| tokens.saturating_mul(100).checked_div(window)))
+        .map(|page| {
+            let lease = cas.lease(Kind::DisplayPage, page.digest_sha256.clone())?;
+            let path = lease.path();
+            if path.try_exists()? {
+                read_page(&lease)?;
+            } else {
+                page.verify()?;
+                files::publish(&path, &serde_json::to_vec(page)?)?;
+            }
+            Ok(lease)
+        })
+        .collect()
 }
-fn write_pages(root: &FsPath, pages: &[std::sync::Arc<SealedDisplayPage>]) -> Result<()> {
-    let base = root.join("cas/display_pages");
-    for p in pages {
-        p.verify()?;
-        files::publish(
-            &base.join(format!("{}.json", p.digest_sha256)),
-            &serde_json::to_vec(p)?,
-        )?;
-    }
-    Ok(())
+
+use owlagent::stream_protocol::display::{ItemKind, ItemValue};
+
+pub(crate) struct SavedRun {
+    tail: String,
+    pages: Vec<CasLease>,
 }
-pub fn saved_side_context(db: &Connection, root: &FsPath, id: &str) -> Result<String> {
-    use owlagent::stream_protocol::display::{Item, ItemKind, ItemValue};
-    let mut q = db.prepare(
+
+pub(crate) fn saved_runs(db: &Connection, cas: &Cas, id: &str) -> Result<Vec<SavedRun>> {
+    let mut q = db.prepare_cached(
         "SELECT d.run_id,d.active_tail_json FROM display_runs d JOIN runs r USING(run_id)
         JOIN threads t ON t.thread_id=d.thread_id WHERE d.thread_id=? AND r.ended_at IS NOT NULL
         AND r.history_revision=t.history_revision ORDER BY d.run_ordinal DESC LIMIT 12",
     )?;
-    let mut rows = q.query([id])?;
+    let mut runs = q.query([id])?;
+    let mut result = vec![];
+    let mut pages = db.prepare_cached(
+        "SELECT digest_sha256 FROM display_pages WHERE run_id=? ORDER BY page_index DESC LIMIT 4",
+    )?;
+    while let Some(row) = runs.next()? {
+        let run: String = row.get(0)?;
+        let pages = pages
+            .query_map([run], |r| r.get::<_, String>(0))?
+            .map(|d| cas.lease(Kind::DisplayPage, d?))
+            .collect::<Result<_>>()?;
+        result.push(SavedRun {
+            tail: row.get(1)?,
+            pages,
+        });
+    }
+    Ok(result)
+}
+
+pub(crate) fn saved_side_context(runs: Vec<SavedRun>, cache: &PageCache) -> Result<String> {
     let mut lines = vec![];
     let mut size = 0;
-    'runs: while let Some(row) = rows.next()? {
-        let run: String = row.get(0)?;
-        let mut items: Vec<Item> = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        let mut pages = db.prepare("SELECT digest_sha256 FROM display_pages WHERE run_id=? ORDER BY page_index DESC LIMIT 4")?;
-        let mut cursor = pages.query([run])?;
+    'runs: for run in runs {
+        let mut items: Vec<Item> = serde_json::from_str(&run.tail)?;
         items.reverse();
-        while let Some(page) = cursor.next()? {
-            items.extend(
-                read_page(root, &page.get::<_, String>(0)?)?
-                    .items
-                    .into_iter()
-                    .rev(),
-            );
+        for page in run.pages {
+            items.extend(cache.load(&page)?.items.iter().rev().cloned());
         }
         for item in items {
             if !item.is_visible() || item.id.kind != ItemKind::TextMessage {
@@ -573,43 +836,97 @@ pub fn saved_side_context(db: &Connection, root: &FsPath, id: &str) -> Result<St
     Ok(lines.concat())
 }
 
-fn read_page(root: &FsPath, digest: &str) -> Result<SealedDisplayPage> {
-    let page: SealedDisplayPage = serde_json::from_slice(&fs::read(
-        root.join(format!("cas/display_pages/{digest}.json")),
-    )?)?;
-    ensure!(page.digest_sha256 == digest, "page mismatch");
+fn read_page(lease: &CasLease) -> Result<(SealedDisplayPage, usize)> {
+    let raw = fs::read(lease.path())?;
+    #[cfg(test)]
+    crate::tests::load::record("cas_verified_bytes", raw.len() as u64);
+    let page: SealedDisplayPage = serde_json::from_slice(&raw)?;
+    ensure!(page.digest_sha256 == lease.digest(), "page mismatch");
     page.verify()?;
-    Ok(page)
+    Ok((page, raw.len()))
 }
+
+const MAX_CACHED_PAGES: usize = 256;
+const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct PageCache(Mutex<PageCacheState>);
+#[derive(Default)]
+struct PageCacheState {
+    entries: VecDeque<(usize, Arc<SealedDisplayPage>)>,
+    bytes: usize,
+}
+
+impl PageCacheState {
+    fn take(&mut self, digest: &str) -> Option<Arc<SealedDisplayPage>> {
+        let index = self
+            .entries
+            .iter()
+            .position(|(_, p)| p.digest_sha256 == digest)?;
+        let entry = self.entries.remove(index)?;
+        let page = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(page)
+    }
+}
+
+impl PageCache {
+    /// A lease from an authorized SQL lookup is required even for a cache hit.
+    fn load(&self, lease: &CasLease) -> Result<Arc<SealedDisplayPage>> {
+        if let Some(page) = self.0.lock().unwrap().take(lease.digest()) {
+            return Ok(page);
+        }
+        let (page, bytes) = read_page(lease)?;
+        let page = Arc::new(page);
+        if bytes <= MAX_CACHE_BYTES {
+            let mut state = self.0.lock().unwrap();
+            if let Some(existing) = state.take(lease.digest()) {
+                return Ok(existing);
+            }
+            while state.bytes + bytes > MAX_CACHE_BYTES || state.entries.len() >= MAX_CACHED_PAGES {
+                let (old, _) = state.entries.pop_front().expect("cache exceeds its budget");
+                state.bytes -= old;
+            }
+            state.bytes += bytes;
+            state.entries.push_back((bytes, page.clone()));
+        }
+        Ok(page)
+    }
+}
+
 async fn page(
     State(app): State<Shared>,
     Path((id, digest)): Path<(String, String)>,
 ) -> ApiResult<impl axum::response::IntoResponse> {
-    let root = app.root.clone();
-    let page = app
+    use axum::response::IntoResponse as _;
+    let cas = app.db.cas.clone();
+    let lease = app
         .db
         .read(move |db| {
             require(
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1
-                     FROM display_pages
-                     JOIN display_runs USING(run_id)
-                     WHERE thread_id=? AND digest_sha256=?)",
-                    [id.as_str(), &digest],
-                    |r| r.get(0),
-                )?,
+                db.prepare_cached(
+                    "SELECT 1 FROM display_pages p JOIN display_runs d USING(run_id)
+                JOIN threads t ON t.thread_id=d.thread_id
+                WHERE d.thread_id=? AND p.digest_sha256=? AND t.kind IN ('root','async_child')",
+                )?
+                .exists(params![id, digest])?,
                 Code::NOT_FOUND,
             )?;
-            read_page(&root, &digest)
+            cas.lease(Kind::DisplayPage, digest)
         })
         .await?;
+    let cache = app.display_cache.clone();
+    let page = tokio::task::spawn_blocking(move || cache.load(&lease))
+        .await
+        .context("read display page")??;
     Ok((
         [(
             header::CACHE_CONTROL,
             "private, max-age=31536000, immutable",
         )],
-        Json(page),
-    ))
+        Json(page.as_ref()),
+    )
+        .into_response())
 }
 
 #[test]
@@ -642,16 +959,17 @@ fn sealed_pages_round_trip_by_sdk_digest_and_reject_corruption() -> Result<()> {
     assert_eq!(cut.active_tail.len(), 1);
     let root = tempfile::tempdir()?;
     fs::create_dir_all(root.path().join("cas/display_pages"))?;
-    write_pages(root.path(), &cut.sealed_pages)?;
+    let cas = Cas::new(root.path());
+    let leases = write_pages(&cas, &cut.sealed_pages)?;
     let digest = &cut.sealed_pages[0].digest_sha256;
-    let mut page = read_page(root.path(), digest)?;
+    let (mut page, _) = read_page(&leases[0])?;
     assert_eq!(page.items.len(), 64);
     page.items.pop();
     fs::write(
         root.path().join(format!("cas/display_pages/{digest}.json")),
         serde_json::to_vec(&page)?,
     )?;
-    assert!(read_page(root.path(), digest).is_err());
+    assert!(read_page(&leases[0]).is_err());
     Ok(())
 }
 

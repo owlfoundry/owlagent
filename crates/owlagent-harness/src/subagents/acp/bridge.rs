@@ -154,6 +154,18 @@ impl DispatchTool {
     pub fn admit(&self) -> bool {
         !self.admissions.is_cancelled()
     }
+
+    /// Wait for this prompt to revoke admissions, including while seeking approval.
+    pub async fn revoked(&self) {
+        self.admissions.cancelled().await;
+    }
+
+    /// An owned revocation watcher for a pending Host decision. Cancelling this
+    /// child token does not revoke the prompt or its other callbacks.
+    #[must_use]
+    pub fn revocation(&self) -> CancellationToken {
+        self.admissions.child_token()
+    }
 }
 
 /// Recheck live authority, decode and validate arguments, and run permission and
@@ -271,6 +283,16 @@ impl Bridge {
         {
             active.admissions.cancel();
         }
+    }
+
+    /// Snapshot the prompt identity for an authenticated Host carrier. Passing it
+    /// back to [`Self::call`] still rechecks that the same prompt owns the bridge.
+    #[must_use]
+    pub fn active_scope(&self) -> Option<CallbackScope> {
+        self.lock()
+            .active
+            .as_ref()
+            .map(|active| active.scope.clone())
     }
 
     #[must_use]

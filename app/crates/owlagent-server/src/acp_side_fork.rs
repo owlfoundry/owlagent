@@ -1,14 +1,9 @@
-//! Adapt only session creation on the dedicated side connection. The SDK owns
-//! ACP initialization, authentication, prompt streaming, and cancellation.
+//! Host fences for ACP fork candidates; the SDK owns the peer request.
 use crate::{config::Config, db::Db, http::Shared};
-use anyhow::{Result, ensure};
+use anyhow::Result;
+use owlagent::harness::subagents::acp::SessionFork;
 use owlagent_protocol::Thread;
 use rusqlite::{OptionalExtension, params};
-use serde_json::Value;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 
 #[derive(Clone, PartialEq, Eq)]
 struct Fence {
@@ -85,6 +80,13 @@ impl Candidate {
         )
     }
 
+    pub fn setup(&self, fallback_to_new: bool) -> SessionFork {
+        SessionFork {
+            source_session_id: self.fence.session.clone(),
+            fallback_to_new,
+        }
+    }
+
     pub async fn valid(&self) -> Result<bool> {
         let current = self.config.borrow().status.generation.clone();
         Ok(current.as_deref() == Some(self.generation.as_str())
@@ -92,84 +94,5 @@ impl Candidate {
                 .await?
                 .as_ref()
                 == Some(&self.fence))
-    }
-}
-
-#[derive(Default)]
-pub struct Attempt {
-    sent: AtomicBool,
-    accepted: AtomicBool,
-    refused: AtomicBool,
-}
-
-impl Attempt {
-    pub fn sent(&self) -> bool {
-        self.sent.load(Ordering::Acquire)
-    }
-    pub fn accepted(&self) -> bool {
-        self.accepted.load(Ordering::Acquire)
-    }
-    pub fn refused(&self) -> bool {
-        self.refused.load(Ordering::Acquire)
-    }
-}
-
-/// Optional transformation of the SDK's first new-session request.
-#[derive(Clone)]
-pub(crate) struct ForkSetup {
-    candidate: Candidate,
-    strict: bool,
-    pending: Option<Value>,
-    pub attempt: Arc<Attempt>,
-}
-
-impl ForkSetup {
-    pub fn new(candidate: Candidate, strict: bool) -> Self {
-        Self {
-            candidate,
-            strict,
-            pending: None,
-            attempt: Arc::default(),
-        }
-    }
-
-    pub async fn outgoing(&mut self, frame: &mut Value, can_fork: bool) -> Result<()> {
-        if frame["method"] != "session/new" || self.pending.is_some() {
-            return Ok(());
-        }
-        let available = can_fork && self.candidate.valid().await?;
-        ensure!(available || !self.strict, "ACP fork is not available");
-        if available {
-            self.attempt.sent.store(true, Ordering::Release);
-            self.pending = Some(frame["id"].clone());
-            frame["method"] = "session/fork".into();
-            frame["params"]["sessionId"] = self.candidate.fence.session.clone().into();
-        }
-        Ok(())
-    }
-
-    pub fn incoming(&mut self, frame: &Value) -> Result<()> {
-        if frame.get("method").is_some()
-            || self.pending.is_none()
-            || frame.get("id") != self.pending.as_ref()
-        {
-            return Ok(());
-        }
-        self.pending = None;
-        if frame
-            .pointer("/error/code")
-            .and_then(Value::as_i64)
-            .is_some()
-        {
-            self.attempt.refused.store(true, Ordering::Release);
-        }
-        if let Some(id) = frame.pointer("/result/sessionId").and_then(Value::as_str) {
-            ensure!(
-                id != self.candidate.fence.session,
-                "ACP fork returned the main session ID"
-            );
-            self.attempt.accepted.store(true, Ordering::Release);
-        }
-        Ok(())
     }
 }

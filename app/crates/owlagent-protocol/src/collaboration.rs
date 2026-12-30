@@ -1,6 +1,23 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadKind {
+    Root,
+    AsyncChild,
+    Bot,
+    Computer,
+}
+
+impl ThreadKind {
+    /// Child detail remains owner-readable; bot and computer runtimes use dedicated surfaces.
+    #[must_use]
+    pub const fn human_visible(self) -> bool {
+        matches!(self, Self::Root | Self::AsyncChild)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadRole {
@@ -8,7 +25,6 @@ pub enum ThreadRole {
     Ordinary,
     Coordinator,
     Worker,
-    AsyncChild,
 }
 
 impl ThreadRole {
@@ -18,7 +34,6 @@ impl ThreadRole {
             Self::Ordinary => "ordinary",
             Self::Coordinator => "coordinator",
             Self::Worker => "worker",
-            Self::AsyncChild => "async_child",
         }
     }
 }

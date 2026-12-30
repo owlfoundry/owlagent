@@ -23,6 +23,9 @@ async fn one(State(app): State<Shared>, Path(scope): Path<String>) -> ApiResult<
     Ok(Json(
         app.db
             .read(move |db| {
+                if let Some(id) = scope.strip_prefix("thread:") {
+                    threads::require_root(db, id)?;
+                }
                 let mut query = db.prepare(
                     "SELECT revision, draft_text, attachment_ids_json, updated_by_client_id
                      FROM composer_drafts WHERE scope_key=?",
@@ -42,8 +45,9 @@ async fn list(State(app): State<Shared>) -> ApiResult<Json<Vec<Draft>>> {
             .read(|db| {
                 let mut q = db.prepare(
                     "SELECT scope_key, revision, draft_text, attachment_ids_json,
-                     updated_by_client_id FROM composer_drafts WHERE draft_text<>'' OR
-                     attachment_ids_json<>'[]' ORDER BY updated_at DESC",
+                     updated_by_client_id FROM composer_drafts d WHERE (draft_text<>'' OR attachment_ids_json<>'[]')
+                     AND (d.thread_id IS NULL OR EXISTS(SELECT 1 FROM threads t WHERE t.thread_id=d.thread_id AND t.kind='root'))
+                     ORDER BY updated_at DESC",
                 )?;
                 let mut rows = q.query([])?;
                 let mut drafts = vec![];
@@ -128,7 +132,7 @@ fn empty(base_revision: u64) -> DraftUpdate {
 fn change(tx: &Transaction, scope: String, d: DraftUpdate) -> Result<Draft> {
     let id = scope.strip_prefix("thread:");
     if let Some(id) = id {
-        threads::find(tx, id)?;
+        threads::require_root(tx, id)?;
     } else {
         require(
             scope.strip_prefix("new:").is_some_and(|s| !s.is_empty())

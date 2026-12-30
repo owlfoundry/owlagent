@@ -137,28 +137,36 @@ pub(crate) fn canonical_workspace_path(path: &Path) -> std::io::Result<PathBuf> 
     path.canonicalize().map(workspace_path)
 }
 
-pub(crate) fn workspace(roots: Vec<String>) -> Result<Vec<String>> {
+pub(crate) fn workspace_paths(roots: Vec<String>) -> Result<Vec<(PathBuf, PathBuf)>> {
     require((1..=65).contains(&roots.len()), Code::UNPROCESSABLE_ENTITY)?;
+    roots
+        .into_iter()
+        .map(|root| {
+            let configured = workspace_path(PathBuf::from(root));
+            require(
+                configured.is_absolute() && configured.is_dir(),
+                Code::UNPROCESSABLE_ENTITY,
+            )?;
+            let canonical = canonical_workspace_path(&configured)
+                .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
+            Ok((configured, canonical))
+        })
+        .collect()
+}
+
+pub(crate) fn workspace(roots: Vec<String>) -> Result<Vec<String>> {
     let mut seen = HashSet::new();
-    let mut paths = Vec::new();
-    for root in roots {
-        let path = Path::new(&root);
-        require(
-            path.is_absolute() && path.is_dir(),
-            Code::UNPROCESSABLE_ENTITY,
-        )?;
-        let canonical =
-            canonical_workspace_path(path).map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
-        if seen.insert(canonical.clone()) {
-            paths.push(
+    workspace_paths(roots)?
+        .into_iter()
+        .filter_map(|(_, canonical)| {
+            seen.insert(canonical.clone()).then(|| {
                 canonical
                     .into_os_string()
                     .into_string()
-                    .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?,
-            );
-        }
-    }
-    Ok(paths)
+                    .map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn environment(external: bool, profile: &str) -> Result<()> {
@@ -168,125 +176,14 @@ pub(crate) fn environment(external: bool, profile: &str) -> Result<()> {
     )
 }
 
-/// ACP setup fields the SDK client does not yet expose. Transform only those
-/// requests; the SDK still owns versioning, callbacks, turn framing and settlement.
+/// Host inputs that must match before reusing an initialized peer.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PeerScope {
     pub workspace: bool,
     pub ancestry: Vec<String>,
     pub directories: Vec<String>,
     pub system: Option<String>,
-}
-
-impl PeerScope {
-    pub fn connect(
-        &self,
-        binding: owlagent::harness::subagents::acp::StdioBinding,
-        fork: Option<crate::acp_side_fork::ForkSetup>,
-    ) -> Result<owlagent::harness::subagents::acp::Client> {
-        use owlagent::harness::subagents::acp::Client;
-        use std::process::Stdio;
-        let mut command = tokio::process::Command::new(binding.executable);
-        command
-            .args(binding.arguments)
-            .env_clear()
-            .envs(binding.environment)
-            .current_dir(binding.working_directory)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child = command.spawn()?;
-        let stdio = tokio::io::join(
-            child.stdout.take().context("peer stdout")?,
-            child.stdin.take().context("peer stdin")?,
-        );
-        let (client, relay) = tokio::io::duplex(64 * 1024);
-        let limits = peer_limits();
-        let max_frame = limits.max_frame_bytes;
-        let scope = self.clone();
-        tokio::spawn(async move {
-            let _ = scope.relay(relay, stdio, max_frame, fork).await;
-            #[cfg(unix)]
-            if let Some(group) = child.id().and_then(|id| i32::try_from(id).ok()) {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(group),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-            }
-            let _ = child.kill().await;
-        });
-        Ok(Client::connected(client, limits))
-    }
-
-    async fn relay<A, B>(
-        self,
-        sdk: A,
-        peer: B,
-        max_frame: usize,
-        mut fork: Option<crate::acp_side_fork::ForkSetup>,
-    ) -> Result<()>
-    where
-        A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-        B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    {
-        use futures_util::{SinkExt, StreamExt};
-        use serde_json::{Value, json};
-        use tokio_util::codec::{Framed, LinesCodec};
-        let mut sdk = Framed::new(sdk, LinesCodec::new_with_max_length(max_frame));
-        let mut peer = Framed::new(peer, LinesCodec::new_with_max_length(max_frame));
-        let mut initialize = None;
-        let mut append = self.system;
-        let mut supports_append = false;
-        let mut supports_roots = false;
-        let mut supports_fork = false;
-        loop {
-            tokio::select! {
-                frame = sdk.next() => {
-                    let Some(frame) = frame else { break };
-                    let line = frame?;
-                    let mut frame: Value = serde_json::from_str(&line)?;
-                    let outgoing = match frame["method"].as_str() {
-                        Some("initialize") => { initialize = frame.get("id").cloned(); line }
-                        Some("session/new" | "session/load" | "session/resume" | "session/fork") => {
-                            if let Some(fork) = &mut fork { fork.outgoing(&mut frame, supports_fork).await?; }
-                            ensure!(supports_roots || self.directories.is_empty(), "ACP peer does not support additional workspace roots");
-                            if supports_roots {
-                                frame["params"]["additionalDirectories"] = json!(self.directories);
-                            }
-                            if let Some(text) = append.take() {
-                                ensure!(supports_append, "ACP peer does not support system prompt append");
-                                frame["params"]["systemPrompt"] = json!({"mode":"append", "content":[{"type":"text", "text":text}]});
-                            }
-                            frame.to_string()
-                        }
-                        _ => line,
-                    };
-                    ensure!(outgoing.len() <= max_frame, "ACP setup exceeds frame limit");
-                    peer.send(outgoing).await?;
-                }
-                frame = peer.next() => {
-                    let Some(frame) = frame else { break };
-                    let line = frame?;
-                    if let Some(id) = &initialize {
-                        let frame: Value = serde_json::from_str(&line)?;
-                        if frame.get("id") == Some(id) && frame.get("method").is_none() {
-                            initialize = None;
-                            let caps = &frame["result"]["agentCapabilities"]["sessionCapabilities"];
-                            supports_fork = caps["fork"].is_object();
-                            supports_roots = caps["additionalDirectories"].is_object();
-                            supports_append = caps["systemPrompt"].is_object();
-                        }
-                    }
-                    if let Some(fork) = &mut fork { fork.incoming(&serde_json::from_str(&line)?)?; }
-                    sdk.send(line).await?;
-                }
-            }
-        }
-        Ok(())
-    }
+    pub file_callbacks: bool,
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! One selected writer per Thread. A writer keeps its captured predecessor and
 //! base revision; the increasing boundary sequence orders its intermediate cuts.
 use crate::{
+    cas::{Cas, CasLease, Kind},
     db::Db,
-    files,
     http::{ApiResult, Shared, fail, require},
     now,
     threads::{self, new_id},
@@ -33,7 +33,6 @@ use owlagent_protocol::Thread;
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::{
-    path::{Path as FsPath, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -42,21 +41,30 @@ use tokio_util::sync::CancellationToken;
 pub fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
-pub fn store(root: &FsPath, kind: &str, bytes: &[u8]) -> Result<String> {
-    let digest = hash(bytes);
-    let path = root.join("cas").join(kind).join(format!("{digest}.json"));
-    if path.try_exists()? {
-        ensure!(std::fs::read(path)? == bytes, "CAS mismatch");
-    } else {
-        files::publish(&path, bytes)?;
-    }
-    Ok(digest)
-}
-pub fn load(root: &FsPath, digest: &str) -> Result<Arc<CheckpointCandidate>> {
-    let bytes = std::fs::read(root.join(format!("cas/checkpoints/{digest}.json")))?;
-    ensure!(hash(&bytes) == digest, "corrupt head");
+pub(crate) fn load(lease: CasLease) -> Result<Arc<CheckpointCandidate>> {
+    let bytes = lease.read()?;
+    drop(lease);
     Ok(Arc::new(serde_json::from_slice(&bytes)?))
 }
+
+/// Hand off the file lease while the selected reference is still in its WAL snapshot.
+pub(crate) fn selected(db: &rusqlite::Connection, cas: &Cas, id: &str) -> Result<Option<CasLease>> {
+    db.prepare_cached("SELECT selected_checkpoint_digest FROM threads WHERE thread_id=?")?
+        .query_row([id], |r| r.get::<_, Option<String>>(0))?
+        .map(|digest| cas.lease(Kind::Checkpoint, digest))
+        .transpose()
+}
+pub(crate) fn context(cut: &CheckpointCandidate) -> (Option<u64>, Option<u64>) {
+    let input = cut
+        .usage_snapshot()
+        .records
+        .iter()
+        .rev()
+        .find(|r| r.source == owlagent::core::ModelUsageSource::Primary)
+        .and_then(|r| r.usage.counts.input_tokens);
+    (input, cut.state().model_profile.capabilities.context_limit)
+}
+
 fn failed() -> SafeFailure {
     SafeFailure::new(
         ErrorKind::StateOrIntegrity,
@@ -85,7 +93,6 @@ pub(crate) fn receipt_insert(
 }
 #[derive(Clone)]
 pub struct Owner {
-    pub root: PathBuf,
     pub db: Db,
     pub selection: PublicationSelection,
     pub composition: String,
@@ -141,16 +148,17 @@ impl Owner {
         claim: Option<DeferredClaim>,
         reconcile: bool,
     ) -> Publication {
-        let root = self.root.clone();
+        let cas = self.db.cas.clone();
         let close_after_commit = self.closing && cut.kind() == BoundaryKind::ReadyForModel;
         let owner = self.clone();
         let copy = cut.clone();
-        let Ok(Ok(digest)) = tokio::task::spawn_blocking(move || -> Result<String> {
+        let Ok(Ok((digest, lease))) = tokio::task::spawn_blocking(move || -> Result<_> {
             let bytes = serde_json::to_vec(&*copy)?;
             if reconcile {
-                Ok(hash(&bytes))
+                Ok((hash(&bytes), None))
             } else {
-                store(&root, "checkpoints", &bytes)
+                let lease = cas.store(Kind::Checkpoint, &bytes)?;
+                Ok((lease.digest().to_owned(), Some(lease)))
             }
         })
         .await
@@ -159,7 +167,7 @@ impl Owner {
         };
         let result = self
             .db
-            .write(move |tx| {
+            .write_guarded(lease, move |tx| {
                 let cid = cut.cut_id().as_str();
                 let saved = tx
                     .query_row(
@@ -275,18 +283,15 @@ impl Owner {
         let run = selection.writer_run.as_str();
         receipt_insert(tx, cut, digest, revision)?;
         crate::executions::retain(tx, cut)?;
+        let (input_tokens, context_limit) = context(cut);
+        let pin = format!("owlagent.checkpoint:{cid}");
+        crate::retention::retire_pin(tx, id, Some(&pin))?;
         tx.execute(
             "UPDATE threads
              SET selected_cut_id=?, selected_checkpoint_digest=?, selected_state_pin_id=?,
-             base_revision=?
+             base_revision=?, last_primary_input_tokens=?, context_limit=?
              WHERE thread_id=?",
-            params![
-                cid,
-                digest,
-                format!("owlagent.checkpoint:{cid}"),
-                revision,
-                id
-            ],
+            params![cid, digest, pin, revision, input_tokens, context_limit, id],
         )?;
         tx.execute(
             "UPDATE runs
@@ -449,16 +454,22 @@ impl RestoreAuthority for Owner {
             let key = id.history.thread_id.as_str().to_owned();
             let epoch = s.writer_epoch;
             let cut = r.cut.clone();
+            let (cid, digest) = tokio::task::spawn_blocking(move || -> Result<_> {
+                Ok((cut.cut_id().clone(), hash(&serde_json::to_vec(&*cut)?)))
+            })
+            .await
+            .map_err(|_| failed())?
+            .map_err(|_| failed())?;
             self.db
                 .read(move |db| {
                     let d: String = db.query_row(
                         "SELECT selected_checkpoint_digest
                          FROM threads
                          WHERE thread_id=? AND writer_epoch=? AND selected_cut_id=?",
-                        params![key, epoch, cut.cut_id().as_str()],
+                        params![key, epoch, cid.as_str()],
                         |row| row.get(0),
                     )?;
-                    ensure!(hash(&serde_json::to_vec(&*cut)?) == d, "cut mismatch");
+                    ensure!(digest == d, "cut mismatch");
                     Ok(())
                 })
                 .await
@@ -592,7 +603,13 @@ pub async fn fork(
     Path(id): Path<String>,
     Json(f): Json<owlagent_protocol::ForkThread>,
 ) -> ApiResult<(Code, Json<Thread>)> {
+    let _admission = app.thread_bus.lock(&id).await;
+    let _blob_use = app.blob_users.read().await;
     let snapshot = app.config.borrow().clone();
+    let key = id.clone();
+    app.db
+        .read(move |db| threads::require_root(db, &key))
+        .await?;
     require(
         f.workspace.is_some() || f.acp_options.is_empty(),
         Code::UNPROCESSABLE_ENTITY,
@@ -601,7 +618,9 @@ pub async fn fork(
         let key = id.clone();
         let source = app.db.read(move |db| threads::find(db, &key)).await?;
         require(
-            source.role == owlagent_protocol::ThreadRole::Ordinary && !source.archived,
+            source.kind == owlagent_protocol::ThreadKind::Root
+                && source.role == owlagent_protocol::ThreadRole::Ordinary
+                && !source.archived,
             Code::NOT_FOUND,
         )?;
         if source.config.agent_runtime == owlagent_protocol::AgentRuntime::Acp {
@@ -628,6 +647,7 @@ pub async fn fork(
                     let source = threads::fenced(tx, &id, &f.head)?;
                     require(
                         !source.archived
+                            && source.kind == owlagent_protocol::ThreadKind::Root
                             && source.role == owlagent_protocol::ThreadRole::Ordinary
                             && source.config.agent_runtime
                                 == owlagent_protocol::AgentRuntime::Native,
@@ -651,18 +671,15 @@ pub async fn fork(
         }
     }
     let key = id.clone();
-    let root = app.root.clone();
-    let cut = app
+    let cas = app.db.cas.clone();
+    let lease = app
         .db
-        .read(move |db| {
-            let digest: Option<String> = db.query_row(
-                "SELECT selected_checkpoint_digest FROM threads WHERE thread_id=?",
-                [key],
-                |r| r.get(0),
-            )?;
-            load(&root, &digest.ok_or_else(|| fail(Code::CONFLICT))?)
-        })
-        .await?;
+        .read(move |db| selected(db, &cas, &key))
+        .await?
+        .ok_or_else(|| fail(Code::CONFLICT))?;
+    let cut = tokio::task::spawn_blocking(move || load(lease))
+        .await
+        .context("fork checkpoint")??;
     let target = ForkTarget {
         scope: HistoryScope {
             thread_id: ThreadId::new(new_id("thread")),
@@ -692,29 +709,32 @@ pub async fn fork(
         )
         .await
         .map_err(|_| fail(Code::CONFLICT))?;
-    let root = app.root.clone();
-    let (digest, next) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let cas = app.db.cas.clone();
+    let (lease, next) = tokio::task::spawn_blocking(move || -> Result<_> {
         Ok((
-            store(&root, "checkpoints", &serde_json::to_vec(&next)?)?,
+            cas.store(Kind::Checkpoint, &serde_json::to_vec(&next)?)?,
             next,
         ))
     })
     .await
     .context("fork")??;
+    let digest = lease.digest().to_owned();
     let t = app
         .db
-        .write(move |tx| {
+        .write_guarded(lease, move |tx| {
             let source = threads::fenced(tx, &id, &f.head)?;
             require(
                 f.head.expected_cut_id.as_deref() == Some(cut.cut_id().as_str()),
                 Code::CONFLICT,
             )?;
             let dest = target.scope.thread_id.as_str();
+            let (input_tokens, context_limit) = context(&next);
             tx.execute(
                 "INSERT INTO threads(thread_id, lineage_id, kind, title, selected_cut_id,
                  selected_checkpoint_digest, selected_state_pin_id, base_revision,
-                 writer_epoch, created_at, updated_at, activity_at, touched_at, history_revision) SELECT ?1, ?2,
-                 'root', title, ?3, ?4, ?5, 1, 1, ?6, ?6, ?6, ?6, history_revision+1
+                 writer_epoch, created_at, updated_at, activity_at, touched_at, history_revision,
+                 last_primary_input_tokens, context_limit) SELECT ?1, ?2,
+                 'root', title, ?3, ?4, ?5, 1, 1, ?6, ?6, ?6, ?6, history_revision+1, ?8, ?9
                  FROM threads
                  WHERE thread_id=?7",
                 params![
@@ -724,7 +744,9 @@ pub async fn fork(
                     digest,
                     target.pin_id().as_str(),
                     now()?,
-                    id
+                    id,
+                    input_tokens,
+                    context_limit,
                 ],
             )?;
             tx.execute(
@@ -739,20 +761,44 @@ pub async fn fork(
                 [dest, &id],
             )?;
             if let Some(workspace) = f.workspace {
-                require(!source.archived && source.role == owlagent_protocol::ThreadRole::Ordinary, Code::CONFLICT)?;
+                require(
+                    !source.archived
+                        && source.kind == owlagent_protocol::ThreadKind::Root
+                        && source.role == owlagent_protocol::ThreadRole::Ordinary,
+                    Code::CONFLICT,
+                )?;
                 let before = threads::find(tx, dest)?;
-                let changes = owlagent_protocol::ConfigPatch { expected_config_version: 1, agent_id: workspace.agent_id,
-                    default_model_id: workspace.model_id, environment_profile_id: workspace.environment_profile_id,
-                    browser_bindings: None, mcp_servers: None, clear_default_model: false, clear_mcp_servers: false };
+                let changes = owlagent_protocol::ConfigPatch {
+                    expected_config_version: 1,
+                    agent_id: workspace.agent_id,
+                    default_model_id: workspace.model_id,
+                    environment_profile_id: workspace.environment_profile_id,
+                    browser_bindings: None,
+                    mcp_servers: None,
+                    clear_default_model: false,
+                    clear_mcp_servers: false,
+                };
                 let config = threads::preview_config(&snapshot.resolved.root, &before, &changes)?;
-                require(config.agent_runtime == owlagent_protocol::AgentRuntime::Native, Code::UNPROCESSABLE_ENTITY)?;
+                require(
+                    config.agent_runtime == owlagent_protocol::AgentRuntime::Native,
+                    Code::UNPROCESSABLE_ENTITY,
+                )?;
                 crate::acp_scope::environment(false, &config.environment_profile_id)?;
-                if changes.agent_id.is_some() || changes.default_model_id.is_some() || changes.environment_profile_id.is_some() {
+                if changes.agent_id.is_some()
+                    || changes.default_model_id.is_some()
+                    || changes.environment_profile_id.is_some()
+                {
                     threads::patch_config(tx, dest, 1, &config)?;
                 }
                 let roots = crate::acp_scope::workspace(workspace.roots)?;
-                tx.execute("UPDATE thread_configs SET mounts_json=? WHERE thread_id=?", params![serde_json::to_string(&roots)?, dest])?;
-                tx.execute("UPDATE threads SET auto_followup=0 WHERE thread_id=?", [dest])?;
+                tx.execute(
+                    "UPDATE thread_configs SET mounts_json=? WHERE thread_id=?",
+                    params![serde_json::to_string(&roots)?, dest],
+                )?;
+                tx.execute(
+                    "UPDATE threads SET auto_followup=0 WHERE thread_id=?",
+                    [dest],
+                )?;
             }
             receipt_insert(tx, &next, &digest, 1)?;
             threads::find(tx, dest)

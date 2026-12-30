@@ -4,7 +4,7 @@ use crate::{
     http::{ApiResult, Shared, fail},
     threads::{self, new_id},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -182,12 +182,12 @@ fn question_answer(arguments: &Value, result: &ExternalResult) -> Result<Value, 
     })
 }
 
-async fn caller(app: &Shared, id: String) -> Result<RunIdentity> {
+pub(crate) async fn caller(app: &Shared, id: String) -> Result<RunIdentity> {
     app.db
         .read(move |c| {
             let lineage: String = c
                 .query_row(
-                    "SELECT lineage_id FROM threads WHERE thread_id=?",
+                    "SELECT lineage_id FROM threads WHERE thread_id=? AND kind IN ('root','async_child')",
                     [&id],
                     |r| r.get(0),
                 )
@@ -253,7 +253,7 @@ async fn children(
     Ok(Json(
         app.db
             .read(move |c| {
-                threads::find(c, &id)?;
+                threads::find_visible(c, &id)?;
                 let mut q = c.prepare(
                     "SELECT thread_id FROM threads WHERE parent_thread_id=? AND
                      kind='async_child' ORDER BY created_at",
@@ -265,18 +265,18 @@ async fn children(
     ))
 }
 async fn work(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let root = app.root.clone();
-    let payload = app
+    let _blob_use = app.blob_users.read().await;
+    let cas = app.db.cas.clone();
+    let lease = app
         .db
-        .read(move |c| {
-            threads::find(c, &id)?;
-            let digest: Option<String> = c.query_row(
-                "SELECT selected_checkpoint_digest FROM threads WHERE thread_id=?",
-                [id],
-                |r| r.get(0),
-            )?;
-            let Some(d) = digest else { return Ok(None) };
-            let cut = checkpoint::load(&root, &d)?;
+        .read(move |db| {
+            threads::find_visible(db, &id)?;
+            checkpoint::selected(db, &cas, &id)
+        })
+        .await?;
+    let payload = if let Some(lease) = lease {
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let cut = checkpoint::load(lease)?;
             Ok(cut
                 .state()
                 .capabilities
@@ -284,7 +284,11 @@ async fn work(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Js
                 .find(|ns| ns.id.as_str() == "owlagent.working_state")
                 .map(|ns| ns.payload.clone()))
         })
-        .await?;
+        .await
+        .context("read working state")??
+    } else {
+        None
+    };
     let bytes = match payload {
         None => return Ok(Json(json!({"tasks":{},"notes":{}}))),
         Some(BytesValue::Inline(b)) => b,
@@ -298,14 +302,15 @@ async fn work(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Js
         serde_json::from_slice(&bytes).map_err(anyhow::Error::from)?,
     ))
 }
+pub(crate) const USAGE_SQL: &str =
+    "SELECT thread_id, run_id, started_at, usage_summary_json FROM runs
+    WHERE usage_summary_json IS NOT NULL ORDER BY started_at DESC,run_id DESC LIMIT 500";
+
 async fn usage(State(app): State<Shared>) -> ApiResult<Json<Vec<Value>>> {
     Ok(Json(
         app.db
             .read(|c| {
-                let mut q = c.prepare(
-                    "SELECT thread_id, run_id, started_at, usage_summary_json FROM runs WHERE
-                     usage_summary_json IS NOT NULL ORDER BY started_at DESC LIMIT 500",
-                )?;
+                let mut q = c.prepare_cached(USAGE_SQL)?;
                 let mut rows = q.query([])?;
                 let mut out = vec![];
                 while let Some(r) = rows.next()? {

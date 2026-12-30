@@ -248,6 +248,7 @@ pub(super) async fn replay(client: &Client, wire: &Wire, id: &str) -> Rpc<()> {
     if current.history_revision != initial.history_revision
         || current.writer_epoch != initial.writer_epoch
         || current.archived
+        || current.kind != owlagent_protocol::ThreadKind::Root
         || current.role != owlagent_protocol::ThreadRole::Ordinary
     {
         return Err(Error::output_lost());

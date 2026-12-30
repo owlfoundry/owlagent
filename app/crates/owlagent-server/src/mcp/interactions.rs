@@ -356,6 +356,7 @@ pub async fn respond(
     let key = thread.clone();
     let interaction = id.clone();
     let root: Option<String> = app.db.read(move |db| {
+        crate::threads::find_visible(db, &key)?;
         Ok(db.query_row("SELECT json_extract(r.goal_json,'$.prompt_run_id') FROM pending_interactions p
             JOIN runs r ON r.run_id=p.run_id WHERE p.thread_id=? AND p.interaction_id=? AND r.ended_at IS NULL
             AND json_extract(r.goal_json,'$.status') IN ('running','waiting')",

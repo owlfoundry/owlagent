@@ -2,9 +2,11 @@
 mod acp;
 mod acp_approval;
 mod acp_bridge;
+mod acp_environment;
 pub mod acp_scope;
 mod acp_side_fork;
 mod browser;
+mod cas;
 mod checkpoint;
 pub mod codeact;
 mod config;
@@ -29,6 +31,7 @@ mod native_review;
 mod native_usage;
 mod native_web;
 mod realtime;
+mod retention;
 mod runs;
 pub mod service;
 mod side;
@@ -384,9 +387,11 @@ async fn listen(
         root,
         sources,
         hub,
+        display_cache: Arc::default(),
         credentials,
         prices,
         blobs,
+        blob_users: Arc::default(),
         objects: native_objects::ObjectCatalogs::default(),
         workers: workers.clone(),
         executions: executions.clone(),
@@ -440,6 +445,7 @@ async fn listen(
         thread_bus::ThreadBus::recover(&app, planned_restart).await?;
         files::publish(&path, &serde_json::to_vec(&runtime)?)?;
         app.tasks.spawn(acp::AcpSessionPool::maintain(app.clone()));
+        app.tasks.spawn(retention::run(app.clone()));
         if let Some(tx) = ready {
             let _ = tx.send(addr);
         }

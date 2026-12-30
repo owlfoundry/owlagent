@@ -1,0 +1,180 @@
+//! Reconcile interrupted Run slots and steering on startup.
+use super::admission::Offer;
+use super::admission::spawn;
+use crate::cas::{Cas, Kind};
+use crate::checkpoint;
+use crate::drafts;
+use crate::http::Shared;
+use crate::now;
+use crate::thread_bus;
+use anyhow::Result;
+use owlagent::harness::checkpoint::Frontier;
+use owlagent::harness::run::RunDisposition;
+use rusqlite::OptionalExtension;
+use rusqlite::params;
+use serde_json::json;
+
+fn recover_steering(tx: &rusqlite::Transaction<'_>, cas: &Cas) -> Result<()> {
+    let mut q = tx.prepare(
+        "SELECT s.run_id,s.submission_id,s.draft_revision,r.thread_id,r.latest_checkpoint_digest
+         FROM steering_submissions s JOIN runs r USING(run_id)
+         WHERE s.receipt_json IS NULL AND r.latest_checkpoint_digest IS NOT NULL",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(3)?;
+        let submission: String = row.get(1)?;
+        let cut = checkpoint::load(cas.lease(Kind::Checkpoint, row.get(4)?)?)?;
+        if let Some(record) = cut
+            .state()
+            .admissions
+            .iter()
+            .flatten()
+            .find(|a| a.receipt.submission_id.as_str() == submission)
+        {
+            tx.execute(
+                "UPDATE steering_submissions
+                 SET receipt_json=?
+                 WHERE run_id=? AND submission_id=?",
+                params![
+                    serde_json::to_string(&record.receipt)?,
+                    row.get::<_, String>(0)?,
+                    submission
+                ],
+            )?;
+            if let Some(message) = submission.strip_prefix("mailbox:") {
+                thread_bus::delivered(tx, &id, &row.get::<_, String>(0)?, message, &now()?)?;
+            }
+            if let Some(rev) = row.get::<_, Option<u64>>(2)? {
+                let current = tx
+                    .query_row(
+                        "SELECT revision FROM composer_drafts WHERE scope_key=?",
+                        [format!("thread:{id}")],
+                        |r| r.get::<_, u64>(0),
+                    )
+                    .optional()?;
+                if current == Some(rev) {
+                    drafts::consume(tx, &id, Some(rev))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recover only the selected, armed writer. A crash between reservation and
+/// claim restores the original approval; no competing feedback is synthesized.
+pub async fn recover(app: &Shared) -> Result<()> {
+    let cas = app.db.cas.clone();
+    let batches = app.db.write(move |tx| {
+        recover_steering(tx, &cas)?;
+        tx.execute("UPDATE generation_admissions SET state='uncertain' WHERE state IN ('admitted','held')", [])?;
+        tx.execute("DELETE FROM pending_interactions", [])?;
+        tx.execute("UPDATE envd_sessions SET status='detached' WHERE status='active'", [])?;
+        let failed_at = now()?;
+        tx.execute(
+            "UPDATE runs SET status='failed', ended_at=?, pending_approvals_json=NULL,
+             safe_failure_json=json_object('code','daemon_restarted'),
+             goal_json=CASE WHEN goal_json IS NOT NULL THEN json_set(goal_json,'$.status','waiting','$.needs_restore_audit',json('true')) END
+             WHERE ended_at IS NULL AND (status IN ('running', 'preparing') OR
+                (status='waiting_approval' AND latest_cut_id IS NULL))",
+            [&failed_at],
+        )?;
+        tx.execute(
+            "UPDATE runs SET ended_at=NULL WHERE status='waiting_approval'
+             AND latest_cut_id=(SELECT selected_cut_id FROM threads WHERE thread_id=runs.thread_id)",
+            [],
+        )?;
+        // A prompt-owned Goal cannot restart autonomously after losing its socket.
+        tx.execute("UPDATE restart_handoffs SET state='consumed' WHERE state<>'consumed'
+            AND batch_id IN (SELECT run_id FROM runs WHERE json_extract(goal_json,'$.prompt_run_id') IS NOT NULL)", [])?;
+        tx.execute("UPDATE runs SET goal_json=json_remove(
+            json_set(goal_json,'$.status','unverified_stop','$.needs_restore_audit',json('false')), '$.prompt_run_id')
+            WHERE json_extract(goal_json,'$.prompt_run_id') IS NOT NULL AND json_extract(goal_json,'$.status') IN ('running','waiting')", [])?;
+        recover_waiting(tx, &cas)?;
+        tx.execute("UPDATE subagent_executions AS e SET child_run_id=r.run_id FROM runs AS r
+            WHERE r.parent_execution_id=e.execution_id AND r.thread_id=e.child_thread_id
+            AND r.status='waiting_approval' AND r.ended_at IS NULL", [])?;
+        thread_bus::release_before_dispatch(tx, None)?;
+        tx.execute("UPDATE restart_handoffs SET state='ready' WHERE state='watching'", [])?;
+        let interrupted = tx.prepare("SELECT r.thread_id,r.run_id FROM runs r JOIN threads t USING(thread_id)
+            WHERE t.role='worker' AND r.status='failed' AND r.ended_at=? AND r.safe_failure_json=json_object('code','daemon_restarted')
+            AND NOT EXISTS (SELECT 1 FROM restart_handoffs h JOIN runs source ON source.run_id=h.batch_id
+                WHERE h.state='ready' AND source.thread_id=r.thread_id AND source.status='failed'
+                AND source.latest_cut_id=t.selected_cut_id)")?
+            .query_map([&failed_at], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, run) in interrupted {
+            thread_bus::worker_settled(tx, &id, &run, "failed", &failed_at)?;
+        }
+        let mut q = tx.prepare(
+            "SELECT r.thread_id, r.run_id FROM restart_handoffs h
+             JOIN runs r ON r.run_id=h.batch_id JOIN threads t USING(thread_id)
+             WHERE h.state='ready' AND r.latest_cut_id=t.selected_cut_id AND r.status='failed'",
+        )?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }).await?;
+    for (id, batch) in batches {
+        // An absent Device or incompatible configuration leaves the batch ready.
+        if spawn(
+            app.clone(),
+            id.clone(),
+            Offer {
+                recovery: Some(batch.clone()),
+                ..Offer::default()
+            },
+        )
+        .await
+        .is_err()
+        {
+            let worker = id.clone();
+            app.db
+                .write(move |tx| {
+                    thread_bus::worker_settled(tx, &worker, &batch, "failed", &now()?)?;
+                    Ok(())
+                })
+                .await?;
+            app.hub.invalidate("recovery_blocked", &id);
+        }
+    }
+    Ok(())
+}
+
+// A pending-batch publication or suspended terminal cut can precede its detached RunResult. Persist only public
+// identifiers here, never the private proposed tool operands.
+fn recover_waiting(tx: &rusqlite::Transaction<'_>, cas: &Cas) -> Result<()> {
+    let mut waiting = tx.prepare(
+        "SELECT r.run_id, r.latest_checkpoint_digest FROM runs r JOIN threads t USING(thread_id)
+         WHERE r.latest_cut_id=t.selected_cut_id AND r.status='failed'
+         AND r.latest_boundary_kind IN ('Waiting','Terminal')",
+    )?;
+    let rows = waiting.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (run, digest) = row?;
+        let cut = checkpoint::load(cas.lease(Kind::Checkpoint, digest)?)?;
+        let state = cut.state();
+        if matches!(
+            state.frontier,
+            Frontier::Waiting
+                | Frontier::Terminal {
+                    disposition: RunDisposition::Suspended,
+                    ..
+                }
+        ) && let Some(d) = &state.deferred
+            && d.accepted.is_none()
+        {
+            let public = d
+                .targets
+                .iter()
+                .map(|t| json!({"request_id": t.request.request_id, "target": t.request.target}))
+                .collect::<Vec<_>>();
+            tx.execute(
+                "UPDATE runs SET ended_at=NULL, status='waiting_approval', approval_revision=1,
+                 pending_approvals_json=?, safe_failure_json=NULL WHERE run_id=?",
+                params![serde_json::to_string(&public)?, run],
+            )?;
+        }
+    }
+    Ok(())
+}

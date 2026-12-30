@@ -497,3 +497,370 @@ done
     drop(focus);
     server.stop().await;
 }
+
+// Real callback requests. A second prompt reuses the process but has a new callback scope.
+const FILE_PEER: &str = r#"
+while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      case "$line" in *'"readTextFile":true'*) ;; *) exit 20 ;; esac
+      case "$line" in *'"writeTextFile":true'*) ;; *) exit 20 ;; esac
+      case "$line" in *'"terminal":true'*) exit 21 ;; esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"additionalDirectories":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"files"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      prompt=$id
+      read_done=
+      write_done=
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"files","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before host approval"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"files","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" buffered second chunk"}}}}'
+      printf '{"jsonrpc":"2.0","id":"r","method":"fs/read_text_file","params":{"sessionId":"files","path":"%s/input.txt"}}\n' "$1"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"files","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" later observation"}}}}'
+      printf '{"jsonrpc":"2.0","id":"w","method":"fs/write_text_file","params":{"sessionId":"files","path":"%s/output.txt","content":"workspace output"}}\n' "$3"
+      ;;
+    *'"id":"r"'*'"content":"workspace input"'*) read_done=yes ;;
+    *'"id":"w"'*'"result":{}'*) write_done=yes ;;
+    *'"id":"outside"'*'"error":'*|*'"error":'*'"id":"outside"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt"
+      ;;
+    *) printf '%s\n' "$line" >&2; exit 22 ;;
+  esac
+  if [ "$read_done$write_done" = yesyes ]; then
+    read_done=
+    printf '{"jsonrpc":"2.0","id":"outside","method":"fs/read_text_file","params":{"sessionId":"files","path":"%s"}}\n' "$2"
+  fi
+done
+"#;
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise two real peer prompts, alias routing, approval and effect settlement"
+)]
+async fn standalone_acp_workspace_callbacks_flush_approve_and_settle_each_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let alias = dir.path().join("workspace-link");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    let other = dir.path().join("other-workspace");
+    fs::create_dir_all(other.join("child")).unwrap();
+    let nested_link = root.join("nested-link");
+    std::os::unix::fs::symlink(other.join("child"), &nested_link).unwrap();
+    let other_alias = nested_link.join("..");
+    fs::write(root.join("input.txt"), "workspace input").unwrap();
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, "not in the workspace").unwrap();
+    let script = dir.path().join("files.sh");
+    fs::write(&script, FILE_PEER).unwrap();
+    let config = json!({
+        "pricing":{"auto_refresh":false},"defaults":{"agent":"files"},
+        "agents":{"files":{"runtime":"acp","preset":"custom","command":"/bin/sh","args":[script,alias,outside,root]}},
+        "projects":{"fixture":{"roots":[alias,other_alias],"environment_profile":"local"}},
+    });
+    fs::write(
+        dir.path().join("owlagent.yaml"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let thread = data(server.post("threads", &json!({"project_id":"fixture"}))).await;
+    let path = format!("threads/{}/runs", thread["thread_id"].as_str().unwrap());
+    let mut effects = Vec::new();
+    for _ in 0..2 {
+        let mut focus = server.focus(thread["thread_id"].as_str().unwrap()).await;
+        let run = data(server.post(&path, &json!({"parts":["Use workspace files"]}))).await;
+        let rid = run["run_id"].as_str().unwrap();
+        let approval = format!("{path}/{rid}/approvals");
+        let (frames, mut waiting) = segment(&mut focus, "waiting_approval").await;
+        for chunk in ["before host approval", " buffered second chunk"] {
+            assert!(
+                frames.iter().any(|frame| frame["event"]["delta"] == chunk),
+                "{chunk}: {frames:?}"
+            );
+        }
+        let mut approved = std::collections::BTreeSet::new();
+        for revision in 1..=2 {
+            assert_eq!(waiting["approval_revision"], revision);
+            let pending = &waiting["pending_approvals"][0];
+            assert_eq!(pending["target"], "ACP workspace file");
+            let title = pending["title"].as_str().unwrap().to_owned();
+            assert!(title.ends_with("input.txt") || title.ends_with("output.txt"));
+            if title.ends_with("output.txt") {
+                assert!(!root.join("output.txt").exists());
+            }
+            assert!(approved.insert(title));
+            effects.push(pending["request_id"].as_str().unwrap().to_owned());
+            data(server.post(
+                &approval,
+                &json!({"expected_approval_revision":revision,"decision":"approve"}),
+            ))
+            .await;
+            waiting = loop {
+                let event = recv(&mut focus).await;
+                assert_ne!(event["op"], "focus.reset", "{event}");
+                if event["op"] == "focus.approval_state" && event["status"] != "running" {
+                    break event;
+                }
+            };
+        }
+        assert_eq!(waiting["status"], "completed", "{waiting}");
+        let output = root.join("output.txt");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "workspace output");
+        assert!(!other.join("output.txt").exists());
+        fs::remove_file(output).unwrap();
+    }
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT operation, evidence_json FROM effects ORDER BY operation")
+        .unwrap();
+    let recorded = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    effects.sort_unstable();
+    assert_eq!(effects.len(), 4);
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|(operation, _)| operation)
+            .collect::<Vec<_>>(),
+        effects.iter().collect::<Vec<_>>()
+    );
+    assert!(
+        recorded.iter().all(|(_, evidence)| matches!(
+            serde_json::from_str::<(owlagent::core::EffectDisposition, serde_json::Value)>(
+                evidence
+            )
+            .unwrap()
+            .0,
+            owlagent::core::EffectDisposition::Terminal { .. }
+        )),
+        "{recorded:?}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn probe_reports_auth_methods_when_session_open_requires_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("login.sh");
+    fs::write(&script, r#"
+while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"login","name":"Sign in","description":"Sign in to this peer"}]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
+      ;;
+    *) exit 9 ;;
+  esac
+done
+"#).unwrap();
+    let config = json!({"pricing":{"auto_refresh":false},
+        "agents":{"login":{"runtime":"acp","preset":"custom","command":"/bin/sh","args":[script]}}});
+    fs::write(
+        dir.path().join("owlagent.yaml"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let client = owlagent_client::Client::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    let probe = client.probe_agent("login").await.unwrap();
+    assert!(!probe.available);
+    assert_eq!(probe.auth_methods.len(), 1);
+    assert_eq!(probe.auth_methods[0].id, "login");
+    assert_eq!(probe.auth_methods[0].name.as_deref(), Some("Sign in"));
+    assert_eq!(
+        probe.auth_methods[0].description.as_deref(),
+        Some("Sign in to this peer")
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise callback revocation and retirement across ACP transports"
+)]
+async fn acp_eof_revokes_an_unanswered_file_approval_or_owner_question() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("input.txt"), "never read without permission").unwrap();
+    let fifo = dir.path().join("exit-peer");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let script = dir.path().join("eof.sh");
+    let mcp_entry = dir.path().join("loopback.json");
+    let ready = dir.path().join("loopback-started");
+    fs::write(&script, r#"
+while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}},"_meta":{"owlagent":{"toolsOverAcp":true}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "$line" > "$3"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"waiting"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      loopback=
+      case "$line" in
+        *'loopback question'*) loopback=yes; printf '%s\n' ready > "$4" ;;
+        *'owner question'*)
+          printf '%s\n' '{"jsonrpc":"2.0","id":"q","method":"_mcp/tools/call","params":{"sessionId":"waiting","name":"ask_user_question","arguments":{"question":"Continue?"}}}'
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":"r","method":"fs/read_text_file","params":{"sessionId":"waiting","path":"%s/input.txt"}}\n' "$1"
+          ;;
+      esac
+      IFS= read -r drain < "$2"
+      if [ "$loopback" = yes ]; then
+        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"waiting","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"persist after EOF"}}}}'
+      fi
+      exit 0
+      ;;
+    *) exit 9 ;;
+  esac
+done
+"#).unwrap();
+    let config = json!({
+        "pricing":{"auto_refresh":false},"defaults":{"agent":"fixture"},
+        "capabilities":{"user_interaction":true},
+        "agents":{"fixture":{"runtime":"acp","preset":"custom","command":"/bin/sh","args":[script,root,fifo,mcp_entry,ready]}},
+    });
+    fs::write(
+        dir.path().join("owlagent.yaml"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    for (input, target) in [
+        ("workspace read", "ACP workspace file"),
+        ("owner question", "ACP owner question"),
+        ("loopback question", "ACP owner question"),
+    ] {
+        let thread = data(server.post(
+            "threads",
+            &json!({"workspace":{"roots":[root],"environment_profile_id":"local"}}),
+        ))
+        .await;
+        let id = thread["thread_id"].as_str().unwrap();
+        let mut focus = server.focus(id).await;
+        let run = data(server.post(&format!("threads/{id}/runs"), &json!({"parts":[input]}))).await;
+        let loopback = if input == "loopback question" {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while !ready.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("peer should enter its loopback prompt");
+            let entry: serde_json::Value =
+                serde_json::from_slice(&fs::read(&mcp_entry).unwrap()).unwrap();
+            let carrier = &entry["params"]["mcpServers"][0];
+            let http = server
+                .client
+                .post(carrier["url"].as_str().unwrap())
+                .header(
+                    "Authorization",
+                    carrier["headers"][0]["value"].as_str().unwrap(),
+                )
+                .json(
+                    &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                        "name":"ask_user_question","arguments":{"question":"Continue?"}
+                    }}),
+                );
+            Some(tokio::spawn(async move {
+                http.send()
+                    .await
+                    .unwrap()
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap()
+            }))
+        } else {
+            None
+        };
+        let (_, waiting) = segment(&mut focus, "waiting_approval").await;
+        assert_eq!(waiting["pending_approvals"][0]["target"], target);
+        let mut db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+        // For loopback, keep the last observation from committing. The HTTP scope
+        // must already revoke on EOF, not wait for the display writer or terminal state.
+        let writer = loopback.as_ref().map(|_| {
+            db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap()
+        });
+        let gate = fifo.clone();
+        tokio::task::spawn_blocking(move || fs::write(gate, "exit\n"))
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(loopback) = loopback {
+            let answer = tokio::time::timeout(Duration::from_secs(2), loopback)
+                .await
+                .expect("EOF must revoke loopback before display finishes")
+                .unwrap();
+            assert_eq!(answer["error"]["code"], -32001, "{answer}");
+        }
+        drop(writer);
+        let failed = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let event = super::until(&mut focus, "focus.approval_state").await;
+                if event["status"] != "running" {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("revocation must settle before the SDK cleanup timeout");
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["run_id"], run["run_id"]);
+        assert_eq!(failed["pending_approvals"], json!([]));
+        let current = data(server.get(&format!("threads/{id}"))).await;
+        let response = server
+            .client
+            .delete(server.url(&format!(
+                "threads/{id}?expected_metadata_version={}",
+                current["metadata_version"]
+            )))
+            .bearer_auth(&server.file.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+        let tombstones: u32 = db
+            .query_row(
+                "SELECT count(*) FROM thread_cleanup WHERE thread_id=?",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            tombstones, 0,
+            "owner cleanup must not keep the peer in retirement"
+        );
+    }
+    server.stop().await;
+}

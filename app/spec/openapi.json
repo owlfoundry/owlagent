@@ -3409,6 +3409,35 @@
           }
         }
       },
+      "AcpAuthMethod": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "AcpOptionValue": {
         "oneOf": [
           {
@@ -3510,9 +3539,16 @@
         "type": "object",
         "required": [
           "available",
-          "config_options"
+          "config_options",
+          "auth_methods"
         ],
         "properties": {
+          "auth_methods": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcpAuthMethod"
+            }
+          },
           "available": {
             "type": "boolean"
           },
@@ -5270,6 +5306,12 @@
             "format": "int64",
             "minimum": 0
           },
+          "pinned": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "starred": {
             "type": [
               "boolean",
@@ -6003,7 +6045,8 @@
           "thread_id",
           "metadata_version",
           "config_version",
-          "created_at"
+          "created_at",
+          "kind"
         ],
         "properties": {
           "archived": {
@@ -6018,6 +6061,14 @@
           "config_version": {
             "type": "integer",
             "format": "int64"
+          },
+          "context_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
           },
           "coordinator_thread_id": {
             "type": [
@@ -6043,6 +6094,17 @@
             "format": "int64",
             "minimum": 0
           },
+          "kind": {
+            "$ref": "#/components/schemas/ThreadKind"
+          },
+          "last_primary_input_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
           "latest_input_excerpt": {
             "type": [
               "string",
@@ -6063,6 +6125,9 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "pinned": {
+            "type": "boolean"
           },
           "project_id": {
             "type": [
@@ -6162,6 +6227,15 @@
           }
         }
       },
+      "ThreadKind": {
+        "type": "string",
+        "enum": [
+          "root",
+          "async_child",
+          "bot",
+          "computer"
+        ]
+      },
       "ThreadLink": {
         "allOf": [
           {
@@ -6193,8 +6267,7 @@
         "enum": [
           "ordinary",
           "coordinator",
-          "worker",
-          "async_child"
+          "worker"
         ]
       },
       "TurnAnchor": {

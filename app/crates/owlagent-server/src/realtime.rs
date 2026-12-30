@@ -124,10 +124,15 @@ impl LiveThreadHub {
         out.push(json!({"op":"summary.open","resumed":after.is_some(),"cursor":format!("{}:{}",self.instance,s.sequence)}));
         (out, Some(rx))
     }
-    fn snapshot(&self, db: &Connection, id: &str, after: Option<&str>) -> Result<Subscription> {
+    fn snapshot(
+        &self,
+        db: &Connection,
+        id: &str,
+        after: Option<&str>,
+    ) -> Result<(Option<display::Replay>, Subscription)> {
         let rx = self.attach(id);
-        let t = threads::find(db, id)?;
-        let h = display::head(db, id, None)?.unwrap_or(Value::Null);
+        let t = threads::find_visible(db, id)?;
+        let h = display::head(db, id)?.unwrap_or(Value::Null);
         let run = h["run_id"].as_str().unwrap_or("-");
         let mark = h["watermark"].as_u64().unwrap_or(0);
         let prefix = format!("{}:{id}:{run}:", self.instance);
@@ -151,19 +156,20 @@ impl LiveThreadHub {
         let (active, raw) = active.unwrap_or_default();
         let pending: Value = serde_json::from_str(raw.as_deref().unwrap_or("[]"))?;
         let interactions = crate::mcp::interactions::pending(db, id)?;
+        let mut replay = None;
         let mut frames = if let Some(after) = after {
             let Some(n) = after
                 .strip_prefix(&prefix)
                 .and_then(|n| n.parse::<u64>().ok())
                 .filter(|n| *n <= mark)
             else {
-                return Ok(reset("focus"));
+                return Ok((None, reset("focus")));
             };
-            let frames = display::replay(db, run, n)?;
-            if frames.len() as u64 != mark - n {
-                return Ok(reset("focus"));
+            replay = display::replay(db, run, n, mark)?;
+            if replay.is_none() {
+                return Ok((None, reset("focus")));
             }
-            frames
+            vec![]
         } else {
             vec![json!({
                 "op":"focus.snapshot", "thread":t, "active_run":active,
@@ -188,7 +194,7 @@ impl LiveThreadHub {
             }));
         }
         frames.push(json!({"op":"focus.ready","resume_cursor":cursor}));
-        Ok((frames, Some(rx)))
+        Ok((replay, (frames, Some(rx))))
     }
 }
 type Subscription = (Vec<Value>, Option<broadcast::Receiver<Arc<Value>>>);
@@ -272,6 +278,10 @@ async fn deliver(
     }
     send(socket, v).await
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep socket protocol and subscription ordering together"
+)]
 async fn session(app: &Shared, socket: &mut WebSocket) -> Result<()> {
     let mut channels = Channels::new();
     let mut focus = HashMap::new();
@@ -320,10 +330,21 @@ async fn session(app: &Shared, socket: &mut WebSocket) -> Result<()> {
                         let id = thread_id.context("thread")?;
                         focus.insert(channel.clone(), id.clone());
                         let hub = app.hub.clone();
-                        app.db
-                            .write(move |db| hub.snapshot(db, &id, after.as_deref()))
-                            .await
-                            .unwrap_or_else(|_| reset("focus"))
+                        let snapshot = app
+                            .db
+                            .barrier(move |db| hub.snapshot(db, &id, after.as_deref()))
+                            .await;
+                        match snapshot {
+                            Ok((Some(replay), (frames, rx))) => match replay.decode() {
+                                Ok(mut suffix) => {
+                                    suffix.extend(frames);
+                                    (suffix, rx)
+                                }
+                                Err(_) => reset("focus"),
+                            },
+                            Ok((None, ready)) => ready,
+                            Err(_) => reset("focus"),
+                        }
                     }
                     _ => break,
                 };

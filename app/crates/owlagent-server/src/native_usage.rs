@@ -137,7 +137,8 @@ impl UsageDeltaReporter for UsageReporter {
             let ack = offer.clone();
             let payload = serde_json::to_string(&changed).map_err(|_| failure())?;
             let digest = checkpoint::hash(payload.as_bytes());
-            self.0.write(move |t| {
+            // One idempotent SQL job: exact replays return the same acknowledgement.
+            self.0.publish_grouped(move |t| {
                 let usage = ack.scope.usage_id.as_str();
                 let end = ack.scope.sequence;
                 let start = ack.after_sequence;
@@ -153,7 +154,7 @@ impl UsageDeltaReporter for UsageReporter {
                     t.execute("UPDATE generation_admissions SET state='settled' WHERE call_id=?1 AND state='admitted'", [record.call_id.as_str()])?;
                 }
                 Ok(())
-            }).await.map_err(|_| failure())?;
+            }, |()| {}).await.map_err(|_| failure())?;
             Ok(offer)
         })
     }

@@ -12,7 +12,7 @@ use axum::{
     routing::post,
 };
 use owlagent_protocol::{
-    CreateThread, GoalStatus, MailboxDelivery, MailboxMode, Thread, ThreadRole,
+    CreateThread, GoalStatus, MailboxDelivery, MailboxMode, Thread, ThreadKind, ThreadRole,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -25,6 +25,23 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 #[derive(Default)]
 pub struct ThreadBus {
     gates: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    activities: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+pub(crate) struct Activity {
+    id: String,
+    activities: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        let mut state = self.activities.lock().unwrap();
+        let count = state.get_mut(&self.id).expect("registered activity");
+        *count -= 1;
+        if *count == 0 {
+            state.remove(&self.id);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -51,6 +68,9 @@ impl Source {
 }
 
 fn visible(source: &Thread, target: &Thread) -> bool {
+    if source.kind != ThreadKind::Root || target.kind != ThreadKind::Root {
+        return false;
+    }
     match source.role {
         ThreadRole::Worker => {
             target.thread_id == source.thread_id
@@ -64,24 +84,45 @@ fn visible(source: &Thread, target: &Thread) -> bool {
         ThreadRole::Ordinary => {
             matches!(target.role, ThreadRole::Ordinary | ThreadRole::Coordinator)
         }
-        ThreadRole::AsyncChild => false,
     }
 }
 
 impl ThreadBus {
+    fn gate(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        let mut gates = self.gates.lock().unwrap();
+        if let Some(gate) = gates.get(id).and_then(Weak::upgrade) {
+            gate
+        } else {
+            gates.retain(|_, gate| gate.strong_count() != 0);
+            let gate = Arc::new(AsyncMutex::new(()));
+            gates.insert(id.to_owned(), Arc::downgrade(&gate));
+            gate
+        }
+    }
+
     pub async fn lock(&self, id: &str) -> OwnedMutexGuard<()> {
-        let gate = {
-            let mut gates = self.gates.lock().unwrap();
-            if let Some(gate) = gates.get(id).and_then(Weak::upgrade) {
-                gate
-            } else {
-                gates.retain(|_, gate| gate.strong_count() != 0);
-                let gate = Arc::new(AsyncMutex::new(()));
-                gates.insert(id.to_owned(), Arc::downgrade(&gate));
-                gate
-            }
-        };
-        gate.lock_owned().await
+        self.gate(id).lock_owned().await
+    }
+
+    pub(crate) fn try_lock(&self, id: &str) -> Option<OwnedMutexGuard<()>> {
+        self.gate(id).try_lock_owned().ok()
+    }
+
+    pub(crate) fn activity(&self, id: &str) -> Activity {
+        *self
+            .activities
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_default() += 1;
+        Activity {
+            id: id.to_owned(),
+            activities: self.activities.clone(),
+        }
+    }
+
+    pub(crate) fn busy(&self, id: &str) -> bool {
+        self.activities.lock().unwrap().contains_key(id)
     }
 
     pub async fn list(app: &Shared, source: Source) -> Result<Vec<Thread>> {
@@ -243,10 +284,16 @@ impl ThreadBus {
             };
             let _gate = app.thread_bus.lock(id).await;
             let key = id.to_owned();
-            let (thread, active, messages, mut next_goal) = app
+            let Some((thread, active, messages, mut next_goal)) = app
                 .db
                 .read(move |db| {
+                    if explicit {
+                        threads::require_root(db, &key)?;
+                    }
                     let thread = threads::find(db, &key)?;
+                    if thread.kind != ThreadKind::Root {
+                        return Ok(None);
+                    }
                     let active = db
                         .query_row(
                             "SELECT run_id,status FROM runs WHERE thread_id=? AND ended_at IS NULL",
@@ -263,9 +310,12 @@ impl ThreadBus {
                     } else {
                         crate::goal::next(db, &thread)?
                     };
-                    Ok((thread, active, pending(db, &key)?, goal))
+                    Ok(Some((thread, active, pending(db, &key)?, goal)))
                 })
-                .await?;
+                .await?
+            else {
+                return Ok(queued);
+            };
             if let Some(root) = thread
                 .goal
                 .as_ref()
@@ -578,10 +628,10 @@ mod tests {
             ("other", "root", "coordinator", None),
             ("one", "root", "worker", Some("coord")),
             ("two", "root", "worker", Some("coord")),
-            ("child", "async_child", "async_child", None),
+            ("child", "async_child", "ordinary", None),
         ] {
-            db.execute("INSERT INTO threads(thread_id,lineage_id,kind,role,coordinator_thread_id,parent_thread_id,created_at,updated_at,activity_at,touched_at)
-                VALUES(?1,?1,?2,?3,?4,?5,'now','now','now','now')", params![id,kind,role,owner,(kind == "async_child").then_some("root")]).unwrap();
+            db.execute("INSERT INTO threads(thread_id,lineage_id,kind,role,coordinator_thread_id,parent_thread_id,created_at,updated_at,activity_at,touched_at,auto_followup)
+                VALUES(?1,?1,?2,?3,?4,?5,'now','now','now','now',?2='root')", params![id,kind,role,owner,(kind == "async_child").then_some("root")]).unwrap();
             db.execute("INSERT INTO thread_configs(thread_id,agent_id,environment_profile_id) VALUES(?,'default','local')", [id]).unwrap();
         }
         (dir, db)

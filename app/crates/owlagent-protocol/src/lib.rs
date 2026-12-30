@@ -16,7 +16,7 @@ pub use responses::*;
 mod update;
 pub mod worker;
 pub use update::*;
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Reserve an exact Run ID before sending a state-changing request.
 pub const RUN_RESERVATION_HEADER: &str = "x-owlagent-run-id";
 
@@ -105,6 +105,10 @@ pub struct SessionWorkspace {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent persisted flags on the wire"
+)]
 pub struct Thread {
     pub thread_id: String,
     pub title: Option<String>,
@@ -116,7 +120,11 @@ pub struct Thread {
     pub archived: bool,
     #[serde(default)]
     pub starred: bool,
+    #[serde(default)]
+    pub pinned: bool,
     pub selected_cut_id: Option<String>,
+    pub last_primary_input_tokens: Option<u64>,
+    pub context_limit: Option<u64>,
     #[serde(default)]
     pub writer_epoch: u64,
     #[serde(default)]
@@ -125,6 +133,7 @@ pub struct Thread {
     pub touched_at: String,
     pub latest_input_excerpt: Option<String>,
     pub latest_reply_excerpt: Option<String>,
+    pub kind: ThreadKind,
     #[serde(default)]
     pub role: ThreadRole,
     pub coordinator_thread_id: Option<String>,
@@ -136,6 +145,21 @@ pub struct Thread {
     pub pending_mailbox_count: u64,
     pub retryable_run_id: Option<String>,
     pub goal: Option<GoalView>,
+}
+
+impl Thread {
+    /// Total Run usage counts repeated context. Only the last Primary cut measures this window.
+    #[must_use]
+    pub fn context_percent(&self) -> Option<u64> {
+        context_percent(self.last_primary_input_tokens, self.context_limit)
+    }
+}
+
+#[must_use]
+pub fn context_percent(tokens: Option<u64>, limit: Option<u64>) -> Option<u64> {
+    tokens
+        .zip(limit)
+        .and_then(|(tokens, window)| tokens.saturating_mul(100).checked_div(window))
 }
 
 fn auto_followup_default() -> bool {

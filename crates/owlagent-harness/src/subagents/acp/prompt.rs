@@ -68,6 +68,18 @@ impl Callback {
     pub fn admit(&self) -> bool {
         !self.admissions.is_cancelled()
     }
+
+    /// Wait for this prompt to revoke admissions, including while seeking approval.
+    pub async fn revoked(&self) {
+        self.admissions.cancelled().await;
+    }
+
+    /// An owned revocation watcher for a pending Host decision. Cancelling this
+    /// child token does not revoke the prompt or its other callbacks.
+    #[must_use]
+    pub fn revocation(&self) -> CancellationToken {
+        self.admissions.child_token()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

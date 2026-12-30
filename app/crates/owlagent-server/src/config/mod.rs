@@ -548,11 +548,15 @@ fn validate_preset(id: &str, preset: &ModelPreset, provider: &ProviderConfig) ->
         preset.temperature.is_none(),
         "model {id}: temperature is unsupported for unary runs"
     );
-    // Run settings cannot pass a tier override into the SDK. Codex's `auto` is its default.
+    // The SDK Codex adapter uses this identifier in both the body and the routing hint.
     if let Some(tier) = preset.service_tier.as_deref() {
         ensure!(
-            matches!(provider, ProviderConfig::Codex(_)) && tier == "auto",
-            "model {id}: only service_tier auto on Codex is supported"
+            matches!(provider, ProviderConfig::Codex(_))
+                && !tier.is_empty()
+                && tier
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "model {id}: service_tier requires a Codex route and a valid tier identifier"
         );
     }
     if let Some(retained) = preset
@@ -905,10 +909,7 @@ fn validation_rejects_unprojectable_model_presets_without_provider_access() {
             json!({"route":"codex/gpt-5","service_tier":"invalid tier"}),
             Some("service_tier"),
         ),
-        (
-            json!({"route":"codex/gpt-5","service_tier":"fast"}),
-            Some("service_tier"),
-        ),
+        (json!({"route":"codex/gpt-5","service_tier":"fast"}), None),
         (
             json!({"route":"openrouter/auto","prompt_cache":{"retained":"24h"}}),
             Some("prompt_cache.retained"),

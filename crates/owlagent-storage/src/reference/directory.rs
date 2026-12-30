@@ -93,6 +93,21 @@ impl Directory {
             .join(digest(key.as_bytes())))
     }
 
+    pub(super) fn remove_unowned(namespace: &Path) -> Result<(), StoreError> {
+        if checked_metadata(namespace, Metadata::is_dir)?.is_none() {
+            return Ok(());
+        }
+        // Verify the directory chain and reject a live owner before removing the namespace.
+        // The caller excludes new opens until removal completes.
+        check_directories(namespace, false)?;
+        drop(Self::lock(namespace.to_owned(), true, false)?);
+        match fs::remove_dir_all(namespace) {
+            Ok(()) => sync_dir(namespace.parent().ok_or(StoreError::InvalidRef)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_failure(error)),
+        }
+    }
+
     pub(super) fn lock(namespace: PathBuf, create: bool, wait: bool) -> Result<Self, StoreError> {
         check_directories(&namespace, create)?;
         let owner_path = namespace.join(OWNER);

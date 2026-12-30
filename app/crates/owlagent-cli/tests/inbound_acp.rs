@@ -1161,7 +1161,8 @@ async fn native_async_child_retains_workspace_and_refuses_ancestor_peer() {
         .find(|run| run.thread_id != parent.thread_id)
         .expect("AsyncChild Run admitted");
     let child = a.client.thread(&child_run.thread_id).await.unwrap();
-    assert_eq!(child.role, owlagent_protocol::ThreadRole::AsyncChild);
+    assert_eq!(child.kind, owlagent_protocol::ThreadKind::AsyncChild);
+    assert_eq!(child.role, owlagent_protocol::ThreadRole::Ordinary);
     assert_eq!(child.config.workspace_roots, parent.config.workspace_roots);
     assert_eq!(child.config.workspace_roots.len(), 2);
     let mut focus = a.client.realtime().await.unwrap();

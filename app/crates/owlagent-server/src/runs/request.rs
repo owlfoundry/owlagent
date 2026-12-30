@@ -1,0 +1,443 @@
+//! HTTP requests and internal input offers.
+use super::Live;
+use super::LiveControl;
+use super::admission::Offer;
+use super::admission::input_text;
+use super::admission::spawn;
+use super::control::require_prompt_owner;
+use crate::goal;
+use crate::http::ApiResult;
+use crate::http::Shared;
+use crate::http::fail;
+use crate::http::require;
+use crate::subagents;
+use crate::thread_bus;
+use crate::threads;
+use crate::threads::new_id;
+use anyhow::Context;
+use anyhow::Result;
+use axum::Json;
+use axum::extract::Path;
+use axum::extract::Query;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::http::StatusCode as Code;
+use owlagent::Content;
+use owlagent::RunInput;
+use owlagent::core::BytesValue;
+use owlagent::core::MediaSource;
+use owlagent_protocol::Approval;
+use owlagent_protocol::Run;
+use owlagent_protocol::RunMode;
+use owlagent_protocol::StartRun;
+use serde_json::Value;
+
+#[derive(serde::Deserialize)]
+pub(super) struct RunFilter {
+    #[serde(default)]
+    active: bool,
+    run_id: Option<String>,
+}
+pub(super) async fn list(
+    State(app): State<Shared>,
+    Query(filter): Query<RunFilter>,
+) -> ApiResult<Json<Vec<Run>>> {
+    if let Some(id) = &filter.run_id {
+        let pending = app.runs.admissions.lock().unwrap().get(id).cloned();
+        if let Some(pending) = pending {
+            pending.cancelled().await;
+        }
+    }
+    Ok(Json(
+        app.db
+            .read(move |db| {
+                let filter_sql = match (filter.run_id.is_some(), filter.active) {
+                    (true, true) => "AND run_id=? AND r.ended_at IS NULL",
+                    (true, false) => "AND run_id=?",
+                    (false, true) => "AND r.ended_at IS NULL ORDER BY r.started_at DESC, r.run_id DESC",
+                    (false, false) => "ORDER BY r.started_at DESC, r.run_id DESC LIMIT 200",
+                };
+                let mut q = db.prepare_cached(&format!(
+                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id, goal_json
+                     FROM runs r JOIN threads t USING(thread_id) WHERE t.kind IN ('root','async_child') {filter_sql}"
+                ))?;
+                Ok(q.query_map(rusqlite::params_from_iter(filter.run_id), |r| {
+                    Ok(Run {
+                        run_id: r.get(0)?,
+                        thread_id: r.get(1)?,
+                        status: r.get(2)?,
+                        approval_revision: r.get(3)?,
+                        latest_cut_id: r.get(4)?,
+                        goal: threads::json_field(r, 5, "null")?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+            })
+            .await?,
+    ))
+}
+pub(super) async fn input(
+    app: &Shared,
+    id: String,
+    input_id: String,
+    parts: Vec<Value>,
+) -> Result<(RunInput, Option<String>)> {
+    require(
+        !parts.is_empty() && parts.len() <= 64 && !input_id.is_empty(),
+        Code::BAD_REQUEST,
+    )?;
+    let thread = id.clone();
+    let prepared = app
+        .db
+        .read(move |db| {
+            parts
+                .into_iter()
+                .map(|part| {
+                    if let Some(text) = part.as_str().or_else(|| part["text"].as_str()) {
+                        require(!text.is_empty(), Code::BAD_REQUEST)?;
+                        Ok(InputPart::Text(text.into()))
+                    } else if let Some(att) = part["attachment_id"].as_str() {
+                        let meta = threads::attachment(db, &thread, att)?;
+                        Ok(InputPart::Attachment {
+                            id: att.to_owned(),
+                            media_type: meta
+                                .media_type
+                                .or_else(|| part["media_type"].as_str().map(str::to_owned))
+                                .unwrap_or_else(|| "application/octet-stream".into()),
+                            filename: meta
+                                .filename
+                                .or_else(|| part["name"].as_str().map(str::to_owned)),
+                        })
+                    } else {
+                        Err(fail(Code::BAD_REQUEST))
+                    }
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .await?;
+    let dir = app.root.join("threads").join(id).join("attachments");
+    tokio::task::spawn_blocking(move || {
+        let mut content = Vec::new();
+        let mut attachments = Vec::new();
+        let mut size = 0;
+        for part in prepared {
+            match part {
+                InputPart::Text(text) => content.push(Content::Text(text)),
+                InputPart::Attachment {
+                    id,
+                    media_type,
+                    filename,
+                } => {
+                    let bytes = std::fs::read(dir.join(id))?;
+                    size += bytes.len();
+                    require(size <= 20 * 1024 * 1024, Code::PAYLOAD_TOO_LARGE)?;
+                    attachments.push(filename.clone().unwrap_or_else(|| media_type.clone()));
+                    let source = MediaSource::Bytes(BytesValue::Inline(bytes.into()));
+                    content.push(if media_type.starts_with("image/") {
+                        Content::Image {
+                            media_type,
+                            source,
+                            detail: None,
+                        }
+                    } else {
+                        Content::Document {
+                            media_type,
+                            source,
+                            display_name: filename,
+                        }
+                    });
+                }
+            }
+        }
+        let excerpt = (!attachments.is_empty()).then(|| attachments.join(", "));
+        Ok((RunInput::keyed("owner", input_id, content), excerpt))
+    })
+    .await?
+}
+
+enum InputPart {
+    Text(String),
+    Attachment {
+        id: String,
+        media_type: String,
+        filename: Option<String>,
+    },
+}
+
+pub(crate) fn reserved_run(headers: &HeaderMap) -> Result<Option<String>> {
+    let Some(header) = headers.get(owlagent_protocol::RUN_RESERVATION_HEADER) else {
+        return Ok(None);
+    };
+    let value = header.to_str().map_err(|_| fail(Code::BAD_REQUEST))?;
+    let suffix = value
+        .strip_prefix("run_")
+        .ok_or_else(|| fail(Code::BAD_REQUEST))?;
+    require(
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        Code::BAD_REQUEST,
+    )?;
+    Ok(Some(value.to_owned()))
+}
+
+pub(super) async fn start(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(start): Json<StartRun>,
+) -> ApiResult<(Code, Json<Run>)> {
+    let _gate = app.thread_bus.lock(&id).await;
+    let reserved = reserved_run(&headers)?;
+    let key = id.clone();
+    app.db
+        .read(move |db| threads::require_root(db, &key))
+        .await?;
+    if let Some(predecessor) = start.goal_predecessor {
+        require(
+            start.parts.is_empty() && start.mode.is_none() && reserved.is_some(),
+            Code::BAD_REQUEST,
+        )?;
+        return Ok((
+            Code::ACCEPTED,
+            Json(advance_goal(app.clone(), id, predecessor, reserved).await?),
+        ));
+    }
+    require(
+        start.max_iterations.is_none() || start.mode == Some(RunMode::Goal),
+        Code::BAD_REQUEST,
+    )?;
+    let workspace_roots = start
+        .workspace_roots_override
+        .map(crate::acp_scope::workspace)
+        .transpose()?;
+    require(
+        start
+            .system_prompt_append
+            .as_ref()
+            .is_none_or(|s| !s.trim().is_empty() && s.len() <= 64 * 1024),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
+    let (prompt, excerpt) = input(&app, id.clone(), new_id("input"), start.parts.clone()).await?;
+    let goal = if start.mode == Some(RunMode::Goal) {
+        let mut goal = goal::start(input_text(&prompt), start.max_iterations)?;
+        if start.acp_ancestry.is_some()
+            && workspace_roots.is_some()
+            && let Some(root) = &reserved
+        {
+            require(app.hub.owns_goal(&id, root), Code::CONFLICT)?;
+            goal.prompt_run_id = Some(root.clone());
+        }
+        Some(goal)
+    } else {
+        None
+    };
+    let key = id.clone();
+    let mailbox = app.db.read(move |db| thread_bus::pending(db, &key)).await?;
+    let connection_bound = workspace_roots.is_some()
+        || start.system_prompt_append.is_some()
+        || start.acp_ancestry.is_some()
+        || goal
+            .as_ref()
+            .is_some_and(|goal| goal.prompt_run_id.is_some());
+    let plan = Offer {
+        run_id: reserved,
+        prompt: Some(prompt),
+        patch: start.config_patch,
+        workspace_roots,
+        system_prompt_append: start.system_prompt_append,
+        acp_ancestry: start.acp_ancestry,
+        model: start.run_model_id.clone(),
+        draft: start.consume_draft_revision,
+        authored: Some(AuthoredInput {
+            parts: start.parts,
+            model: start.run_model_id,
+            mode: start.mode,
+            max_iterations: start.max_iterations,
+            excerpt,
+            connection_bound,
+        }),
+        mailbox,
+        goal,
+        ..Offer::default()
+    };
+    Ok((Code::ACCEPTED, Json(spawn(app, id, plan).await?)))
+}
+
+pub(super) async fn retry(
+    State(app): State<Shared>,
+    Path((id, run)): Path<(String, String)>,
+) -> ApiResult<(Code, Json<Run>)> {
+    let _gate = app.thread_bus.lock(&id).await;
+    let key = id.clone();
+    let old = run.clone();
+    let raw = app
+        .db
+        .read(move |db| {
+            threads::require_root(db, &key)?;
+            let thread = threads::find(db, &key)?;
+            require(
+                thread.retryable_run_id.as_deref() == Some(&old),
+                Code::CONFLICT,
+            )?;
+            let raw: String =
+                db.query_row("SELECT input_json FROM runs WHERE run_id=?", [old], |r| {
+                    r.get(0)
+                })?;
+            Ok(raw)
+        })
+        .await?;
+    let mut authored =
+        tokio::task::spawn_blocking(move || serde_json::from_str::<AuthoredInput>(&raw))
+            .await
+            .context("read input")?
+            .context("decode saved input")?;
+    let (prompt, excerpt) =
+        input(&app, id.clone(), new_id("input"), authored.parts.clone()).await?;
+    authored.excerpt = excerpt;
+    let goal = if authored.mode == Some(RunMode::Goal) {
+        Some(goal::start(input_text(&prompt), authored.max_iterations)?)
+    } else {
+        None
+    };
+    let key = id.clone();
+    let mailbox = app.db.read(move |db| thread_bus::pending(db, &key)).await?;
+    let plan = Offer {
+        model: authored.model.clone(),
+        authored: Some(authored),
+        retry: Some(run),
+        goal,
+        mailbox,
+        prompt: Some(prompt),
+        ..Offer::default()
+    };
+    Ok((Code::ACCEPTED, Json(spawn(app, id, plan).await?)))
+}
+
+pub fn start_mailbox(
+    app: Shared,
+    id: String,
+    mailbox: Vec<thread_bus::Pending>,
+    goal: Option<owlagent_protocol::GoalView>,
+    carry_goal: bool,
+) -> owlagent::BoxFuture<'static, Result<Run>> {
+    Box::pin(spawn(app, id, mailbox_offer(mailbox, goal, carry_goal)))
+}
+
+fn mailbox_offer(
+    mailbox: Vec<thread_bus::Pending>,
+    goal: Option<owlagent_protocol::GoalView>,
+    carry_goal: bool,
+) -> Offer {
+    let prompt = if mailbox.is_empty() {
+        "Verify progress toward the active goal.".to_owned()
+    } else {
+        thread_bus::message_block(&mailbox)
+    };
+    Offer {
+        prompt: Some(RunInput::keyed_text("thread_bus", new_id("input"), prompt)),
+        mailbox,
+        automatic: true,
+        carry_goal,
+        goal,
+        ..Offer::default()
+    }
+}
+
+async fn advance_goal(
+    app: Shared,
+    id: String,
+    predecessor: String,
+    reserved: Option<String>,
+) -> Result<Run> {
+    let key = id.clone();
+    let prior = predecessor.clone();
+    let (goal, mailbox) = app
+        .db
+        .read(move |db| {
+            let thread = threads::find(db, &key)?;
+            require(
+                !thread.archived && goal::prompt_head(db, &thread, &prior)?,
+                Code::CONFLICT,
+            )?;
+            let next = goal::next(db, &thread)?.ok_or_else(|| fail(Code::CONFLICT))?;
+            Ok((next, thread_bus::pending(db, &key)?))
+        })
+        .await?;
+    require(
+        goal.prompt_run_id
+            .as_ref()
+            .is_some_and(|root| app.hub.owns_goal(&id, root)),
+        Code::CONFLICT,
+    )?;
+    let mut offer = mailbox_offer(mailbox, Some(goal), false);
+    offer.run_id = reserved;
+    offer.goal_predecessor = Some(predecessor);
+    spawn(app, id, offer).await
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct AuthoredInput {
+    pub(super) parts: Vec<Value>,
+    pub(super) model: Option<String>,
+    pub(super) mode: Option<RunMode>,
+    pub(super) max_iterations: Option<u32>,
+    pub(super) excerpt: Option<String>,
+    #[serde(default)]
+    pub(super) connection_bound: bool,
+}
+
+pub(super) async fn approve(
+    State(app): State<Shared>,
+    Path((id, run)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(a): Json<Approval>,
+) -> ApiResult<Json<Run>> {
+    let _gate = app.thread_bus.lock(&id).await;
+    let reserved = reserved_run(&headers)?;
+    require_prompt_owner(&app, &id, &run, reserved.is_some()).await?;
+    if let Some(Live {
+        control: LiveControl::Acp { approval, .. },
+        ..
+    }) = app.runs.active(&id, &run)
+    {
+        return Ok(Json(
+            app.tasks
+                .spawn(async move { approval.respond(a).await })
+                .await
+                .context("ACP approval")??,
+        ));
+    }
+    let plan = Offer {
+        run_id: reserved,
+        recovery: None,
+        prompt: None,
+        patch: None,
+        approval: Some((run, a)),
+        model: None,
+        draft: None,
+        ..Offer::default()
+    };
+    Ok(Json(spawn(app, id, plan).await?))
+}
+
+pub fn start_child(
+    app: Shared,
+    child: subagents::Admission,
+    snapshot: crate::config::Config,
+    prompt: RunInput,
+    acp_ancestry: Option<Vec<String>>,
+) -> owlagent::BoxFuture<'static, Result<Run>> {
+    Box::pin(spawn(
+        app,
+        child.thread.thread_id.clone(),
+        Offer {
+            acp_ancestry,
+            child: Some(child),
+            snapshot: Some(snapshot),
+            prompt: Some(prompt),
+            ..Offer::default()
+        },
+    ))
+}

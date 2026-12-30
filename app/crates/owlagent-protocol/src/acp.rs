@@ -40,9 +40,21 @@ pub struct AcpPresetStatus {
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
+pub struct AcpAuthMethod {
+    pub id: String,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize, ToSchema)]
 pub struct AcpProbe {
     pub available: bool,
     pub config_options: Vec<Value>,
+    pub auth_methods: Vec<AcpAuthMethod>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]

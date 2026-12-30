@@ -111,7 +111,7 @@ fn append(prompt: Option<PromptAppend>) -> Rpc<Option<String>> {
 }
 
 fn ordinary(thread: &Thread) -> Rpc<()> {
-    if thread.role != ThreadRole::Ordinary {
+    if thread.kind != owlagent_protocol::ThreadKind::Root || thread.role != ThreadRole::Ordinary {
         return Err(Error::missing());
     }
     Ok(())
@@ -791,6 +791,7 @@ impl Service {
                     title,
                     archived: archive,
                     starred: None,
+                    pinned: None,
                 },
             )
             .await?;

@@ -22,11 +22,13 @@ pub struct AcpApprovalBroker {
     // One visible question at a time, even if a peer asks concurrently.
     queue: Mutex<()>,
     pending: Mutex<Option<Pending>>,
+    display: std::sync::Mutex<Option<crate::display::FlushHandle>>,
 }
 
 struct Pending {
     options: Vec<OptionChoice>,
     answer: oneshot::Sender<Option<String>>,
+    revocation: CancellationToken,
 }
 
 #[derive(Clone, Serialize)]
@@ -52,7 +54,12 @@ impl AcpApprovalBroker {
             cancel,
             queue: Mutex::new(()),
             pending: Mutex::new(None),
+            display: std::sync::Mutex::default(),
         }
+    }
+
+    pub fn attach_display(&self, handle: crate::display::FlushHandle) {
+        *self.display.lock().unwrap() = Some(handle);
     }
 
     async fn ask(&self, callback: Callback) -> Result<Option<String>> {
@@ -97,15 +104,48 @@ impl AcpApprovalBroker {
             "ACP peer permission",
             title,
             choices,
-            || callback.admit(),
+            callback.revocation(),
         )
         .await
+    }
+
+    pub(crate) async fn allow_file(
+        &self,
+        operation: &str,
+        callback: &Callback,
+        action: &str,
+    ) -> Result<bool> {
+        let choices = [
+            ("allow", "Allow once", "allow_once"),
+            ("reject", "Reject", "reject_once"),
+        ]
+        .into_iter()
+        .map(|(id, name, kind)| OptionChoice {
+            id: id.into(),
+            name: name.into(),
+            kind: kind.into(),
+        })
+        .collect();
+        let path = callback.params["path"].as_str().unwrap_or_default();
+        let title = format!("{action} {}", path.chars().take(240).collect::<String>());
+        Ok(self
+            .offer(
+                json!(operation),
+                None,
+                "ACP workspace file",
+                title,
+                choices,
+                callback.revocation(),
+            )
+            .await?
+            .as_deref()
+            == Some("allow"))
     }
 
     pub async fn question(
         &self,
         title: &str,
-        admitted: impl FnOnce() -> bool + Send,
+        revocation: CancellationToken,
     ) -> Result<Option<String>> {
         let choices = [("yes", "Yes", "allow_once"), ("no", "No", "reject_once")]
             .into_iter()
@@ -121,7 +161,7 @@ impl AcpApprovalBroker {
             "ACP owner question",
             title.into(),
             choices,
-            admitted,
+            revocation,
         )
         .await
     }
@@ -133,14 +173,28 @@ impl AcpApprovalBroker {
         target: &str,
         title: String,
         choices: Vec<OptionChoice>,
-        admitted: impl FnOnce() -> bool + Send,
+        revocation: CancellationToken,
     ) -> Result<Option<String>> {
         if choices.is_empty() {
             return Ok(None);
         }
-        let _queue = self.queue.lock().await;
-        if !admitted() || self.cancel.is_cancelled() {
-            return Ok(None);
+        let stopped = async {
+            tokio::select! {
+                () = revocation.cancelled() => (),
+                () = self.cancel.cancelled() => (),
+            }
+        };
+        tokio::pin!(stopped);
+        let _queue = tokio::select! {
+            biased;
+            () = &mut stopped => return Ok(None),
+            queue = self.queue.lock() => queue,
+        };
+        let display = self.display.lock().unwrap().clone();
+        tokio::select! {
+            biased;
+            () = &mut stopped => return Ok(None),
+            () = async { if let Some(display) = display { display.flush().await; } } => (),
         }
         let app = self.app.upgrade().ok_or_else(|| fail(Code::CONFLICT))?;
         let public = json!([{"request_id":request_id,"tool_call_id":tool_call_id,"target":target,"kind":"acp_permission","options":choices,"title":title}]);
@@ -150,8 +204,11 @@ impl AcpApprovalBroker {
         let run = self.run.clone();
         let epoch = self.epoch;
         let raw = public.to_string();
+        let current = revocation.clone();
+        let cancel = self.cancel.clone();
         let hub = app.hub.clone();
         app.db.publish(move |tx| {
+            require(!current.is_cancelled() && !cancel.is_cancelled(), Code::CONFLICT)?;
             let revision = tx.query_row(
                 "UPDATE runs SET status='waiting_approval',approval_revision=approval_revision+1,pending_approvals_json=?
                  WHERE run_id=? AND thread_id=? AND writer_epoch=? AND status='running' AND ended_at IS NULL
@@ -168,12 +225,16 @@ impl AcpApprovalBroker {
         *pending = Some(Pending {
             options: choices,
             answer,
+            revocation: revocation.clone(),
         });
         drop(pending);
-        tokio::select! {
-            result = read => Ok(result.unwrap_or(None)),
-            () = self.cancel.cancelled() => Ok(None),
-        }
+        let answer = tokio::select! {
+            biased;
+            () = &mut stopped => None,
+            result = read => result.unwrap_or(None),
+        };
+        self.pending.lock().await.take();
+        Ok(answer)
     }
 
     pub async fn respond(&self, a: Approval) -> Result<Run> {
@@ -185,7 +246,7 @@ impl AcpApprovalBroker {
         let mut pending = self.pending.lock().await;
         let current = pending
             .as_ref()
-            .filter(|p| !p.answer.is_closed())
+            .filter(|p| !p.answer.is_closed() && !p.revocation.is_cancelled())
             .ok_or_else(|| fail(Code::CONFLICT))?;
         let selected = match a.decision {
             Decision::Approve => Some(
@@ -225,7 +286,10 @@ impl AcpApprovalBroker {
         let revision = a.expected_approval_revision;
         let epoch = self.epoch;
         let hub = app.hub.clone();
+        let revocation = current.revocation.clone();
+        let cancel = self.cancel.clone();
         let output = app.db.publish(move |tx| {
+            require(!revocation.is_cancelled() && !cancel.is_cancelled(), Code::CONFLICT)?;
             require(tx.execute(
                 "UPDATE runs SET status='running',pending_approvals_json=NULL
                  WHERE run_id=? AND thread_id=? AND writer_epoch=? AND status='waiting_approval'
