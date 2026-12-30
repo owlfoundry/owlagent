@@ -37,6 +37,7 @@ fn sample() -> AppState {
         .runs
         .insert("three".into(), run("three", "running"));
     app.switch(Some(app.index.threads[0].clone()), &mut vec![]);
+    app.draft_ready = true;
     app
 }
 fn item(index: u64, kind: &str, text: &str) -> Value {
@@ -122,6 +123,12 @@ fn screen(app: &mut AppState, w: u16, h: u16) -> String {
     assert!(grid.lines().all(|line| line.width() == usize::from(w)));
     grid
 }
+fn local_command(app: &mut AppState, text: &str) -> Vec<Effect> {
+    for c in text.chars() {
+        app.reduce(key(c)).unwrap();
+    }
+    app.reduce(Action::Key(Key::Enter.into())).unwrap()
+}
 fn key(c: char) -> Action {
     Action::Key(Key::Char(c).into())
 }
@@ -170,9 +177,7 @@ fn rendered_viewports() {
                 && expanded.contains("four tests")
         );
         app.index.unread_inbox = 3;
-        app.reduce(Action::Paste("/btw what changed?".into()))
-            .unwrap();
-        let effects = app.reduce(Action::Key(Key::Enter.into())).unwrap();
+        let effects = local_command(&mut app, "/btw what changed?");
         let [Effect::Side(_, request, _)] = effects.as_slice() else {
             panic!("expected side prompt")
         };
@@ -231,7 +236,7 @@ fn approval_decisions_use_the_observed_revision_and_clear_on_successor() {
         .unwrap();
     let send = app.reduce(Action::Key(Key::Enter.into())).unwrap();
     assert!(
-        matches!(&send[..],[Effect::Send(_,Some(run),text)] if run.run_id=="next" && text.lines().count()==5)
+        matches!(&send[..],[Effect::Send(_,Some(run))] if run.run_id=="next" && app.view.composer.text().lines().count()==5)
     );
 }
 #[test]
@@ -322,8 +327,7 @@ fn picker_and_keybindings_keep_regular_text_and_pending_input_separate() {
     app.reduce(key('b')).unwrap();
     assert_eq!(app.view.composer.text(), "a\nb");
     app.reduce(ctrl('c')).unwrap();
-    assert_eq!(app.view.composer.text(), "");
-    assert!(app.reduce(ctrl('c')).unwrap().is_empty());
+    assert_eq!(app.view.composer.text(), "a\nb");
     assert!(matches!(
         &app.reduce(ctrl('c')).unwrap()[..],
         [Effect::Quit]
@@ -590,7 +594,14 @@ fn inline_completion_releases_global_shortcuts() {
             [Effect::Copy(..)]
         ));
         assert!(app.picker.is_none());
-        assert_eq!(app.view.composer.take(), prefix.to_string());
+        assert_eq!(
+            app.view.composer.take(),
+            if prefix == '/' {
+                String::new()
+            } else {
+                prefix.to_string()
+            }
+        );
     }
     app.reduce(key('/')).unwrap();
     app.reduce(ctrl('t')).unwrap();
@@ -649,9 +660,14 @@ fn question_and_acp_permission_docks_render_and_submit_distinct_decisions() {
         "question":"Choose a color", "options":["Blue","Green"], "min_selections":1, "max_selections":1
     }}},"request_id":"question","target":"ask_user_question"}), 7)).unwrap();
     let grid = screen(&mut app, 95, 25);
-    assert!(grid.contains("Choose a color") && grid.contains("2 Green"));
+    assert!(grid.contains("Choose a color") && grid.contains("[ ] Green"));
     assert!(!grid.contains("Approve"));
-    assert!(app.reduce(key('2')).unwrap().is_empty());
+    assert!(
+        app.reduce(Action::Key(Key::Down.into()))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(app.reduce(key(' ')).unwrap().is_empty());
     let decisions = app.reduce(Action::Key(Key::Enter.into())).unwrap();
     assert!(
         matches!(&decisions[..], [Effect::Decide(run, Decision::Answer(value))] if run.approval_revision == 7 && *value == json!({"choices":["Green"]}))
@@ -672,11 +688,7 @@ fn side_question_routes_separately_and_inbox_count_renders() {
     let mut app = sample();
     app.index.unread_inbox = 3;
     assert!(screen(&mut app, 110, 28).contains("Inbox 3"));
-    app.reduce(Action::Paste("/btw what changed?".into()))
-        .unwrap();
-    let effects = app
-        .reduce(Action::Key(KeyEvent::new(Key::Enter, Mod::NONE)))
-        .unwrap();
+    let effects = local_command(&mut app, "/btw what changed?");
     let [Effect::Side(thread, request, question)] = effects.as_slice() else {
         panic!("expected one side request")
     };
@@ -703,11 +715,7 @@ fn side_question_routes_separately_and_inbox_count_renders() {
 #[test]
 fn side_dismissal_cancels_only_the_active_pane_and_respects_picker_priority() {
     let mut app = sample();
-    let ask = |app: &mut AppState, question: &str| {
-        app.reduce(Action::Paste(format!("/btw {question}")))
-            .unwrap();
-        app.reduce(Action::Key(Key::Enter.into())).unwrap()
-    };
+    let ask = |app: &mut AppState, question: &str| local_command(app, &format!("/btw {question}"));
     assert!(matches!(
         ask(&mut app, "first").as_slice(),
         [Effect::Side(_, _, _)]
@@ -781,26 +789,222 @@ fn project_mcp_trust_requires_confirmation_of_the_displayed_digest() {
 }
 
 #[test]
-fn rejected_steering_restores_submitted_text_without_losing_a_new_edit() {
+fn rejected_steering_keeps_the_shared_draft_and_new_edits() {
     let mut app = sample();
     app.view.run = Some(run("one", "running"));
     app.reduce(Action::Paste("Keep this text".into())).unwrap();
     let effects = app.reduce(Action::Key(Key::Enter.into())).unwrap();
-    let [Effect::Send(id, Some(_), text)] = effects.as_slice() else {
+    let [Effect::Send(id, Some(_))] = effects.as_slice() else {
         panic!("expected live steering")
     };
-    assert_eq!(text, "Keep this text");
-    app.reduce(Action::Paste("new edit".into())).unwrap();
+    assert_eq!(app.view.pending.as_deref(), Some("Keep this text"));
+    app.reduce(Action::Paste("\nnew edit".into())).unwrap();
     let receipt = SteeringReceipt::Acp {
         submission_id: "offer".into(),
         acp_acknowledgement: json!({"accepted":false}),
     };
     let error = accept_steering(&receipt).unwrap_err();
-    app.reduce(Action::Rejected(
-        id.clone(),
-        text.clone(),
-        error.to_string(),
-    ))
-    .unwrap();
+    app.reduce(Action::Rejected(id.clone(), error.to_string()))
+        .unwrap();
     assert_eq!(app.view.composer.text(), "Keep this text\nnew edit");
+}
+
+#[test]
+fn shared_restored_pasted_and_predicted_commands_are_not_local_commands() {
+    let enter = || Action::Key(Key::Enter.into());
+    for text in [
+        "!echo never",
+        "/attach /tmp/private",
+        "/btw never",
+        "/mouse off",
+    ] {
+        let mut app = sample();
+        app.view
+            .composer
+            .project(text.to_owned(), text.len(), vec![]);
+        assert!(matches!(
+            app.reduce(enter()).unwrap().as_slice(),
+            [Effect::Send(_, None)]
+        ));
+        assert!(app.local.is_none());
+        let mut app = sample();
+        app.reduce(Action::Paste(text.into())).unwrap();
+        assert!(matches!(
+            app.reduce(enter()).unwrap().as_slice(),
+            [Effect::Send(_, None)]
+        ));
+    }
+    let mut app = sample();
+    assert!(
+        matches!(local_command(&mut app, "!echo local").as_slice(), [Effect::Shell(command)] if command == "echo local")
+    );
+    assert_eq!(app.view.composer.text(), "");
+    app.reduce(key('!')).unwrap();
+    app.reduce(Action::Paste("echo never".into())).unwrap();
+    assert!(app.reduce(enter()).unwrap().is_empty());
+    assert!(
+        matches!(local_command(&mut app, "/attach local.txt").as_slice(), [Effect::Attach(path)] if path == "local.txt")
+    );
+    assert!(matches!(
+        local_command(&mut app, "/mouse off").as_slice(),
+        [Effect::Mouse(false)]
+    ));
+    app.prediction = Some(owlagent_protocol::Prediction {
+        continuation_id: "run-old".into(),
+        text: "!echo ghost".into(),
+    });
+    assert!(app.reduce(enter()).unwrap().is_empty());
+    assert_eq!(app.view.composer.text(), "");
+    app.reduce(Action::Key(Key::Esc.into())).unwrap();
+    assert!(app.ghost().is_none());
+    app.prediction.as_mut().unwrap().continuation_id = "run-new".into();
+    assert!(app.reduce(Action::Key(Key::Tab.into())).unwrap().is_empty());
+    assert_eq!(app.view.composer.text(), "!echo ghost");
+    assert!(matches!(
+        app.reduce(enter()).unwrap().as_slice(),
+        [Effect::Send(_, None)]
+    ));
+}
+
+#[test]
+fn selecting_new_again_keeps_the_same_prethread_composer() {
+    let mut app = AppState::default();
+    app.view.composer.insert("already synced");
+    app.switch(None, &mut vec![]);
+    assert_eq!(app.view.composer.text(), "already synced");
+}
+
+#[test]
+fn unified_diff_and_exploring_groups_are_rendered_with_real_styles() {
+    let mut log = super::transcript::Transcript::default();
+    let tool = |ordinal, name, args| {
+        let mut row = item(ordinal, "tool_call", "");
+        row["shape"]["name"] = json!(name);
+        row["data"]["args"] =
+            json!({"kind":"inline","value":serde_json::to_string(&args).unwrap()});
+        row
+    };
+    log.install(
+        DisplayWindow {
+            history_revision: 0,
+            turns: vec![],
+            context_percent: None,
+            before: None,
+            runs: vec![DisplayHead {
+                history_revision: 0,
+                run_id: "run".into(),
+                run_ordinal: 1,
+                watermark: 5,
+                active_tail: vec![],
+                sealed_page_digests: vec![],
+                items: vec![
+                    tool(1, "file_read", json!({"path":"a"})),
+                    tool(2, "file_stat", json!({"path":"a"})),
+                    tool(3, "file_list", json!({"path":"b"})),
+                    tool(
+                        4,
+                        "file_patch",
+                        json!({"path":"a","old":"a\nb\nc\n","new":"a\nd\nc\n"}),
+                    ),
+                    tool(5, "file_search", json!({"query":"a"})),
+                ],
+            }],
+        },
+        false,
+    )
+    .unwrap();
+    let rows = log.rows(80);
+    assert_eq!(
+        rows[0].line.to_string(),
+        "▸ Exploring · 3 calls · 2 known paths"
+    );
+    assert!(
+        rows.last()
+            .unwrap()
+            .line
+            .to_string()
+            .contains("1 calls · 0 known paths")
+    );
+    let color = |prefix: &str| {
+        rows.iter()
+            .flat_map(|row| &row.line.spans)
+            .find(|span| span.content.starts_with(prefix))
+            .unwrap()
+            .style
+            .fg
+    };
+    assert_eq!(color("-b"), Some(Color::Red));
+    assert_eq!(color("+d"), Some(Color::Green));
+    assert_eq!(color("@@"), Some(Color::Cyan));
+    log.toggle(rows[0].fold.clone().unwrap());
+    assert!(
+        log.rows(80)
+            .iter()
+            .any(|row| row.line.to_string().contains("file_stat"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn editor_failure_restores_raw_mouse_paste_and_keyboard_modes_under_pty() {
+    use std::{
+        fs::File,
+        io::Read,
+        process::{Command, Stdio},
+    };
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let slave = File::from(pty.slave);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tui::tests::editor_pty_child", "--nocapture"])
+        .env("OWLAGENT_EDITOR_PTY_TEST", "1")
+        .env("VISUAL", "sh -c 'exit 7'")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(Stdio::from(slave))
+        .spawn()
+        .unwrap();
+    let mut bytes = Vec::new();
+    let _ = File::from(pty.master).read_to_end(&mut bytes);
+    let output = String::from_utf8_lossy(&bytes);
+    assert!(child.wait().unwrap().success(), "{output}");
+    assert!(output.contains("editor-child-restored"));
+    for sequence in [
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b[?2004h",
+        "\x1b[?2004l",
+        "\x1b[?1000h",
+        "\x1b[?1000l",
+        "\x1b[>1u",
+        "\x1b[<1u",
+    ] {
+        assert_eq!(
+            output.matches(sequence).count(),
+            2,
+            "terminal sequence {sequence:?} in {output:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn editor_pty_child() {
+    use nix::sys::termios::{LocalFlags, tcgetattr};
+    if std::env::var_os("OWLAGENT_EDITOR_PTY_TEST").is_none() {
+        return;
+    }
+    let flags = || tcgetattr(std::io::stdin()).unwrap().local_flags;
+    let original = flags();
+    assert!(original.contains(LocalFlags::ICANON));
+    let screen = Screen::with_keyboard(true).unwrap();
+    assert!(!flags().contains(LocalFlags::ICANON));
+    let result = screen.suspend(|| {
+        assert_eq!(flags(), original);
+        local::editor("frozen")
+    });
+    assert!(result.unwrap_err().to_string().contains('7'));
+    assert!(!flags().contains(LocalFlags::ICANON));
+    drop(screen);
+    assert_eq!(flags(), original);
+    println!("editor-child-restored");
 }

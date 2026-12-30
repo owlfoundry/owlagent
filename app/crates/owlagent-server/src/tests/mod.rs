@@ -1,5 +1,5 @@
 //! Exercise the real daemon with loopback transports and controlled provider turns.
-use super::{Options, RuntimeFile, WorkerCommand, credentials::CredentialRegistry, serve_with};
+use super::{Options, RuntimeFile, WorkerCommand, credentials::CredentialRegistry};
 use futures_util::{SinkExt, StreamExt};
 use owlagent::model::{
     FinishReason, PartKind, PartValue, ProviderEvent,
@@ -7,7 +7,9 @@ use owlagent::model::{
 };
 use owlagent::stream_protocol::display::{ItemList, ItemPatch};
 use owlagent_client::{Client as AppClient, RealtimeSession};
-use owlagent_protocol::{DraftUpdate, Frame, Position};
+use owlagent_protocol::{Frame, Position};
+mod drafts;
+mod sharing;
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use std::{cell::Cell, fs, path::Path, sync::Arc, time::Duration};
@@ -19,7 +21,7 @@ use tokio_tungstenite::{
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const LIMIT: Duration = Duration::from_secs(30);
-struct Server {
+pub(super) struct Server {
     file: RuntimeFile,
     client: Client,
     task: JoinHandle<anyhow::Result<()>>,
@@ -29,9 +31,21 @@ impl Server {
         dir: &Path,
         open: impl FnOnce(&Path) -> anyhow::Result<CredentialRegistry> + Send + 'static,
     ) -> Self {
+        Self::launch(dir, open, None).await
+    }
+    pub(super) async fn inspected(dir: &Path) -> (Self, crate::http::Shared) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = Self::launch(dir, CredentialRegistry::open, Some(tx)).await;
+        (server, rx.await.unwrap())
+    }
+    async fn launch(
+        dir: &Path,
+        open: impl FnOnce(&Path) -> anyhow::Result<CredentialRegistry> + Send + 'static,
+        inspect: Option<tokio::sync::oneshot::Sender<crate::http::Shared>>,
+    ) -> Self {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let root = dir.join("data");
-        let task = tokio::spawn(serve_with(
+        let task = tokio::spawn(crate::serve_inner(
             Options {
                 config: dir.join("owlagent.yaml"),
                 root: root.clone(),
@@ -45,7 +59,9 @@ impl Server {
                 },
                 ready: Some(tx),
             },
+            None,
             open,
+            inspect,
         ));
         timeout(LIMIT, rx).await.unwrap().unwrap();
         Self {
@@ -57,13 +73,13 @@ impl Server {
     fn url(&self, path: &str) -> String {
         format!("{}/api/v1/{path}", self.file.url)
     }
-    fn post(&self, path: &str, body: &Value) -> RequestBuilder {
+    pub(super) fn post(&self, path: &str, body: &Value) -> RequestBuilder {
         self.client
             .post(self.url(path))
             .bearer_auth(&self.file.api_key)
             .json(body)
     }
-    fn get(&self, path: &str) -> RequestBuilder {
+    pub(super) fn get(&self, path: &str) -> RequestBuilder {
         self.client
             .get(self.url(path))
             .bearer_auth(&self.file.api_key)
@@ -80,7 +96,7 @@ impl Server {
         );
         connect_async(request).await.unwrap().0
     }
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.post(
             "daemon/shutdown",
             &json!({"expected_instance_id":self.file.instance_id}),
@@ -117,7 +133,7 @@ impl Server {
 async fn response(req: RequestBuilder) -> Response {
     req.send().await.unwrap().error_for_status().unwrap()
 }
-async fn data(req: RequestBuilder) -> Value {
+pub(super) async fn data(req: RequestBuilder) -> Value {
     response(req).await.json().await.unwrap()
 }
 async fn send(ws: &mut Socket, v: Value) {
@@ -134,10 +150,7 @@ async fn until(ws: &mut Socket, op: &str) -> Value {
             return v;
         }
         assert!(
-            !matches!(
-                v["op"].as_str(),
-                Some("focus.reset" | "summary.reset" | "draft.error")
-            ),
+            !matches!(v["op"].as_str(), Some("focus.reset" | "summary.reset")),
             "{v}"
         );
     }
@@ -158,7 +171,7 @@ async fn segment(ws: &mut Socket, status: &str) -> (Vec<Value>, Value) {
                 );
                 return (frames, v);
             }
-            Some("summary.invalidation" | "draft.changed") => (),
+            Some("summary.invalidation") => (),
             _ => panic!("{v}"),
         }
     }
@@ -217,7 +230,7 @@ async fn live_segment(
     let mut replica = ItemList::default();
     let mut cleared = false;
     loop {
-        let frame = timeout(LIMIT, ws.recv_terminal())
+        let frame = timeout(LIMIT, ws.recv())
             .await
             .unwrap_or_else(|_| {
                 panic!(
@@ -260,8 +273,8 @@ async fn live_segment(
                 assert_ne!(replica.items(), []);
                 return (frames, json!(frame), json!(replica.items()));
             }
-            Frame::Invalidation { kind, .. } => assert_ne!(kind, "draft"),
-            Frame::Event {
+            Frame::Invalidation { .. }
+            | Frame::Event {
                 position: Position::Transient,
                 ..
             } => (),
@@ -293,12 +306,13 @@ async fn steerable_server(dir: &Path) -> (Server, Arc<ScriptedModel>, StepBarrie
         PartValue::Arguments(json!({"key":"color","value":"clay"}).to_string()),
         FinishReason::ToolRequest,
     );
-    let model = Arc::new(ScriptedModel::from_steps([
-        vec![Step::Pause(wait)],
-        tool,
-        done(),
-        done(),
-    ]));
+    let mut profile = owlagent::model::testing::fixture_profile();
+    profile.capabilities.media_bytes = owlagent::model::Support::Yes;
+    profile.capabilities.document_mime = Some(["text/plain".to_owned()].into());
+    let model = Arc::new(
+        ScriptedModel::from_steps([vec![Step::Pause(wait)], tool, done(), done()])
+            .with_profile(profile),
+    );
     let provider = model.clone();
     let server = Server::start(dir, move |root| {
         let registry = CredentialRegistry::open(root)?;
@@ -307,26 +321,6 @@ async fn steerable_server(dir: &Path) -> (Server, Arc<ScriptedModel>, StepBarrie
     })
     .await;
     (server, model, barrier)
-}
-fn draft(base_revision: u64) -> DraftUpdate {
-    DraftUpdate {
-        base_revision,
-        draft_text: "first".into(),
-        attachment_ids: vec![],
-        client_id: "web".into(),
-    }
-}
-async fn conflict(b: &mut RealtimeSession, id: &str) {
-    b.update_draft(format!("thread:{id}"), draft(0)).unwrap();
-    assert!(matches!(
-        next_non_invalidation(b).await,
-        Frame::DraftChanged { revision: 1, .. }
-    ));
-    b.update_draft(format!("thread:{id}"), draft(0)).unwrap();
-    assert!(matches!(
-        next_non_invalidation(b).await,
-        Frame::DraftError { status: 409, .. }
-    ));
 }
 #[expect(
     clippy::too_many_lines,
@@ -343,26 +337,24 @@ async fn coattached(stage: &Cell<&str>) {
         .unwrap();
     stage.set("attach both clients");
     let (mut a, mut b) = tokio::join!(attach(&client, id), attach(&client, id));
-    // Queue an unrelated summary invalidation ahead of the first draft acknowledgement.
-    data(server.post("threads", &json!({}))).await;
-    stage.set("draft acknowledgement");
-    conflict(&mut b, id).await;
     stage.set("initial Run admission");
     let prompt = "durable text ".repeat(40);
+    let scope = format!("thread:{id}");
+    let mut editor = drafts::Editor::open(&server, &scope).await;
+    let capture = editor.append(&prompt).await;
     let run = data(server.post(
         &format!("{path}/runs"),
-        &json!({"parts":[prompt],"consume_draft_revision":1}),
+        &json!({"parts":[prompt],"draft":capture}),
     ))
     .await;
     assert_eq!(data(server.get("drafts")).await, json!([]));
-    assert_eq!(
-        data(server.get(&format!("drafts/thread:{id}"))).await["revision"],
-        2
-    );
     let run_path = format!("{path}/runs/{}", run["run_id"].as_str().unwrap());
     stage.set("provider barrier and preemption");
     timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
-    let steer = json!({"mode":"best_effort_preempt","submission_id":"s1","input_id":"i1","parts":["change direction"],"consume_draft_revision":2});
+    let mut editor = drafts::Editor::open(&server, &scope).await;
+    assert_eq!(editor.text(), "");
+    let capture = editor.append("change direction").await;
+    let steer = json!({"mode":"best_effort_preempt","submission_id":"s1","input_id":"i1","parts":["change direction"],"draft":capture});
     let receipt = json!(
         client
             .steer(
@@ -384,19 +376,17 @@ async fn coattached(stage: &Cell<&str>) {
         data(server.post(&format!("{run_path}/steer"), &steer)).await
     );
     assert_eq!(
-        data(server.get(&format!("drafts/thread:{id}"))).await["revision"],
-        3
+        receipt,
+        data(server.get(&format!("{run_path}/steering/s1"))).await
     );
+    assert_eq!(data(server.get("drafts")).await, json!([]));
     let (frames, slot, items) = first;
     assert_eq!(
         client.display(id, None).await.unwrap().runs[0].items,
         *items.as_array().unwrap()
     );
-    b.update_draft(format!("thread:{id}"), draft(3)).unwrap();
-    assert!(matches!(
-        next_non_invalidation(&mut b).await,
-        Frame::DraftChanged { revision: 4, .. }
-    ));
+    let mut editor = drafts::Editor::open(&server, &scope).await;
+    editor.append("first").await;
     assert_eq!(slot["pending_approvals"].as_array().unwrap().len(), 1);
     stage.set("competing approval requests");
     let decision = json!({"expected_cut_id":slot["latest_cut_id"],"expected_approval_revision":slot["approval_revision"],"decision":"approve"});
@@ -416,10 +406,7 @@ async fn coattached(stage: &Cell<&str>) {
     assert_eq!(model.received().len(), 3);
     let work = data(server.get(&format!("{path}/work"))).await;
     assert!(work.to_string().contains("clay"), "{work}");
-    assert_eq!(
-        data(server.get(&format!("drafts/thread:{id}"))).await["draft_text"],
-        "first"
-    );
+    assert_eq!(drafts::Editor::open(&server, &scope).await.text(), "first");
     assert!(client.active_runs().await.unwrap().is_empty());
     stage.set("durable replay");
     replay(&server, id, &frames, &second.0).await;
@@ -724,7 +711,7 @@ async fn local_restart_rediscovers_the_endpoint_for_ws_and_http_clones() {
     let next = Server::start(dir.path(), CredentialRegistry::open).await;
     timeout(LIMIT, async {
         loop {
-            if let Frame::Ready { .. } = ws.recv_terminal().await.unwrap() {
+            if let Frame::Ready { .. } = ws.recv().await.unwrap() {
                 break;
             }
         }
@@ -852,54 +839,6 @@ async fn async_question_can_only_be_answered_by_its_thread_after_restart() {
 }
 
 mod coordination;
-
-#[tokio::test]
-async fn new_draft_transfer_is_atomic_and_thread_drafts_keep_attachment_metadata() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), CredentialRegistry::open).await;
-    let new_scope = "drafts/new:fixture";
-    let put = |scope, body: Value| {
-        server
-            .client
-            .put(server.url(scope))
-            .bearer_auth(&server.file.api_key)
-            .json(&body)
-    };
-    let old = data(put(
-        new_scope,
-        json!({"base_revision":0,"draft_text":"first","client_id":"web"}),
-    ))
-    .await;
-    let create = |revision| {
-        server.post("threads", &json!({"consume_draft_scope":{"scope_key":"new:fixture","expected_revision":revision}}))
-    };
-    assert_eq!(create(2).send().await.unwrap().status(), 409);
-    assert_eq!(data(server.get("threads")).await, json!([]));
-    assert_eq!(data(server.get(new_scope)).await, old);
-    let thread = data(create(1)).await;
-    let id = thread["thread_id"].as_str().unwrap();
-    let scope = format!("drafts/thread:{id}");
-    let previous = data(server.get(new_scope)).await;
-    assert_eq!(previous["revision"], 2);
-    assert_eq!(previous["draft_text"], "");
-    assert_eq!(data(server.get(&scope)).await["draft_text"], "first");
-
-    let attachment = data(
-        server
-            .client
-            .post(server.url(&format!("threads/{id}/attachments")))
-            .bearer_auth(&server.file.api_key)
-            .query(&[("filename", "notes.txt"), ("media_type", "text/plain")])
-            .body("draft attachment"),
-    )
-    .await;
-    assert_eq!(attachment["filename"], "notes.txt");
-    assert_eq!(attachment["media_type"], "text/plain");
-    let saved = data(put(&scope, json!({"base_revision":1,"draft_text":"first","attachment_ids":[attachment["attachment_id"]]}))).await;
-    assert_eq!(saved["attachments"], json!([attachment]));
-    assert_eq!(data(server.get(&scope)).await, saved);
-    server.stop().await;
-}
 
 #[tokio::test]
 async fn restart_recovers_a_waiting_cut_without_its_lost_prompt_owner() {

@@ -7,8 +7,8 @@ use anyhow::Result;
 use crossterm::event::{KeyCode as Key, KeyEvent, KeyModifiers as Mod};
 use owlagent_protocol::{
     AcpOptionValue, AgentRuntime, Decision, DisplayWindow, Frame, InteractionAction,
-    InteractionResponse, McpPreview, McpServer, McpTrust, Position, Run, Selectors, SideEvent,
-    Thread,
+    InteractionResponse, McpPreview, McpServer, McpTrust, Position, Prediction, Run, Selectors,
+    SideEvent, Thread, ThreadKind,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -27,6 +27,9 @@ pub struct View {
     pub approvals: Vec<Value>,
     pub interactions: Vec<Value>,
     pub interaction_response: Composer,
+    pub question_cursor: usize,
+    pub question_choices: std::collections::BTreeSet<usize>,
+    pub question_text: bool,
     pub details: bool,
     pub pending: Option<String>,
     pub run: Option<Run>,
@@ -56,13 +59,27 @@ impl View {
             .question()
             .map(|_| &self.approvals[0]["request_id"])
             .cloned();
+        let changed_fence = self
+            .run
+            .as_ref()
+            .map(|r| (&r.run_id, r.approval_revision, &r.latest_cut_id))
+            != run
+                .as_ref()
+                .map(|r| (&r.run_id, r.approval_revision, &r.latest_cut_id));
         self.run = run;
         self.approvals = approvals;
-        if previous_question.as_ref() != self.question().map(|_| &self.approvals[0]["request_id"])
+        if changed_fence
+            || previous_question.as_ref()
+                != self.question().map(|_| &self.approvals[0]["request_id"])
             || self.interactions.first().map(|i| &i["interaction_id"])
                 != interactions.first().map(|i| &i["interaction_id"])
         {
             self.interaction_response.take();
+            self.question_cursor = 0;
+            self.question_choices.clear();
+            self.question_text = self
+                .question()
+                .is_some_and(|q| q["options"].as_array().is_none_or(Vec::is_empty));
         }
         self.interactions = interactions;
         self.details = false;
@@ -71,6 +88,10 @@ impl View {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent terminal overlays, connection and draft indicators"
+)]
 pub struct AppState {
     pub index: Index,
     pub project: Option<String>,
@@ -90,6 +111,17 @@ pub struct AppState {
     pub tick: usize,
     pub quit_armed: bool,
     pub viewport: Viewport,
+    pub inspection: Option<Inspection>,
+    pub local: Option<Composer>,
+    pub draft_ready: bool,
+    pub draft_dirty: bool,
+    pub prediction: Option<Prediction>,
+    dismissed_prediction: Option<String>,
+}
+pub struct Inspection {
+    pub title: String,
+    pub text: String,
+    pub scroll: u16,
 }
 pub struct McpReview {
     project: String,
@@ -144,6 +176,8 @@ pub enum Action {
     Frame(Frame),
     Loaded(u64, DisplayWindow, bool),
     Created(u64, Thread),
+    Promoted(u64, Thread, Option<Run>, Option<String>),
+    PromotionLookupFailed(u64, String, String),
     NewFailed(u64, String),
     LoadFailed(u64, String),
     Entries(u64, Kind, Vec<Entry>),
@@ -151,8 +185,15 @@ pub enum Action {
     Sent(String, Option<Run>),
     Updated(Thread, bool),
     Context(u64, u64, Option<u64>),
-    Rejected(String, String, String),
+    Rejected(String, String),
     Toast(String),
+    Inspected(u64, String, String),
+    Attachment(super::draft::RoomKey, Vec<u8>),
+    AttachmentUploaded(
+        super::draft::RoomKey,
+        String,
+        std::result::Result<String, String>,
+    ),
     Side(u64, SideEvent),
 }
 pub enum Effect {
@@ -169,12 +210,22 @@ pub enum Effect {
     McpSelect(Option<String>, McpServer),
     Webui,
     Copy(String, &'static str),
-    New(Option<String>),
     NewConfigured(Option<String>, Kind, String),
     Fork(Thread),
     Clear(Thread),
     Configure(Thread, Kind, String),
-    Send(String, Option<Run>, String),
+    Send(String, Option<Run>),
+    Promote,
+    Editor,
+    Shell(String),
+    Mouse(bool),
+    Attach(String),
+    Clipboard,
+    StageAttachment(Vec<u8>),
+    ResolveAttachment(String, std::result::Result<String, String>),
+    Undo,
+    Rejoin,
+    Inspect(&'static str, Option<String>),
     Cancel(Run),
     Decide(Run, Decision),
     Respond(String, String, InteractionResponse),
@@ -249,23 +300,39 @@ impl AppState {
         match action {
             Action::Key(key) => self.key(key, &mut effects),
             Action::Click(hit) => self.click(hit, &mut effects),
-            Action::Paste(_) if self.mcp_review.is_some() => (),
+            Action::Paste(_)
+                if self.mcp_review.is_some()
+                    || self.local.is_some()
+                    || self.inspection.is_some() => {}
             Action::Paste(text) => {
                 if let Some(p) = self.picker.as_mut().filter(|p| !p.inline) {
                     p.search(format!("{}{}", p.query, text.trim()));
                 } else if self.view.question().is_some() {
-                    self.view.interaction_response.paste(&text);
+                    if self.view.question_text
+                        && self
+                            .view
+                            .question()
+                            .is_some_and(|q| q["allow_free_form"] == true)
+                    {
+                        self.view.interaction_response.paste(&text);
+                    }
                 } else if self.view.approvals.is_empty() && !self.view.interactions.is_empty() {
                     if self.view.interactions[0]["prompt"]["kind"] == "form" {
                         self.view.interaction_response.paste(&text);
                     }
                 } else {
                     self.picker = None;
-                    self.view.composer.paste(&text);
+                    if self.editable() {
+                        self.view.composer.paste(&text);
+                    }
                 }
             }
             Action::Scroll(delta) => {
-                if let Some(review) = &mut self.mcp_review {
+                if let Some(panel) = &mut self.inspection {
+                    panel.scroll = panel
+                        .scroll
+                        .saturating_add_signed(i16::try_from(delta).unwrap_or(0));
+                } else if let Some(review) = &mut self.mcp_review {
                     review.scroll = review.scroll.saturating_add_signed(
                         i16::try_from(delta).unwrap_or(if delta > 0 { i16::MAX } else { i16::MIN }),
                     );
@@ -287,6 +354,17 @@ impl AppState {
                 self.quit_armed = false;
             }
             Action::Toast(text) => self.toast = Some(text),
+            Action::Inspected(g, title, text) if g == self.generation => {
+                self.inspection = Some(Inspection {
+                    title,
+                    text,
+                    scroll: 0,
+                });
+            }
+            Action::Attachment(_, bytes) => effects.push(Effect::StageAttachment(bytes)),
+            Action::AttachmentUploaded(_, key, result) => {
+                effects.push(Effect::ResolveAttachment(key, result));
+            }
             Action::Side(request, event) => {
                 if let Some(pane) = self.side.as_mut().filter(|pane| pane.request == request) {
                     match event {
@@ -309,11 +387,7 @@ impl AppState {
                 self.toast = Some(message);
             }
             Action::NewFailed(g, message) if g == self.generation => {
-                if let Some(text) = self.view.pending.take()
-                    && self.view.composer.text().is_empty()
-                {
-                    self.view.composer.insert(&text);
-                }
+                self.view.pending = None;
                 self.toast = Some(message);
             }
             Action::Loaded(generation, window, older) if self.generation == generation => {
@@ -329,8 +403,19 @@ impl AppState {
             {
                 self.view.log.context = context;
             }
-            Action::Created(generation, t) if generation == self.generation => {
-                self.created(t, &mut effects);
+            Action::Created(generation, thread) if generation == self.generation => {
+                self.switch(Some(thread), &mut effects);
+                effects.push(Effect::Refresh);
+            }
+            Action::Promoted(generation, thread, run, notice) if generation == self.generation => {
+                self.view.pending = None;
+                self.draft_dirty = false;
+                self.switch(Some(thread), &mut effects);
+                if run.is_some() {
+                    self.view.run = run;
+                }
+                self.toast = notice;
+                effects.push(Effect::Refresh);
             }
             Action::McpRows(generation, project, rows)
                 if generation == self.generation && project == self.project =>
@@ -380,7 +465,9 @@ impl AppState {
             }
             Action::Sent(id, run) => {
                 let view = self.view_for(&id);
-                view.pending = None;
+                if let Some(text) = view.pending.take() {
+                    view.composer.remember(text);
+                }
                 // A fast model can finish before the admission HTTP response arrives.
                 if let Some(run) = run
                     && view.run.is_none()
@@ -394,34 +481,14 @@ impl AppState {
                 self.updated(thread, cleared);
                 effects.push(Effect::Refresh);
             }
-            Action::Rejected(id, text, message) => {
-                let view = self.view_for(&id);
-                view.pending = None;
-                view.composer.restore(&text);
+            Action::Rejected(id, message) => {
+                self.view_for(&id).pending = None;
                 self.toast = Some(message);
                 effects.push(Effect::Refresh);
             }
             _ => (),
         }
         Ok(effects)
-    }
-    fn created(&mut self, thread: Thread, effects: &mut Vec<Effect>) {
-        let draft = self.current.is_none().then(|| {
-            (
-                std::mem::take(&mut self.view.composer),
-                self.view.pending.take(),
-            )
-        });
-        self.switch(Some(thread), effects);
-        // Discard any index fetch started before creation.
-        effects.push(Effect::Refresh);
-        if let Some((composer, pending)) = draft {
-            self.view.composer = composer;
-            if let Some(text) = pending {
-                self.view.pending = Some(text.clone());
-                effects.push(Effect::Send(self.id().unwrap().into(), None, text));
-            }
-        }
     }
     fn updated(&mut self, thread: Thread, cleared: bool) {
         if cleared {
@@ -579,6 +646,21 @@ impl AppState {
         Ok(())
     }
     pub fn switch(&mut self, target: Option<Thread>, out: &mut Vec<Effect>) {
+        if self.draft_dirty || self.view.pending.is_some() {
+            self.toast =
+                Some("Wait for the current draft and submission to settle before switching".into());
+            return;
+        }
+        if target.as_ref().map(|t| t.thread_id.as_str()) == self.id() {
+            self.picker = None;
+            self.local = None;
+            return;
+        }
+        self.draft_ready = false;
+        self.prediction = None;
+        self.dismissed_prediction = None;
+        self.local = None;
+        self.inspection = None;
         self.dismiss_side(out);
         if let Some(old) = self.current.take() {
             self.cache
@@ -601,6 +683,11 @@ impl AppState {
         out.push(Effect::Focus(self.id().map(str::to_owned)));
     }
     fn select_project(&mut self, id: String, out: &mut Vec<Effect>) {
+        if self.draft_dirty || self.view.pending.is_some() {
+            self.toast =
+                Some("Wait for the current draft and submission to settle before switching".into());
+            return;
+        }
         self.project = (!id.is_empty()).then_some(id);
         let thread = self
             .index
@@ -706,36 +793,6 @@ impl AppState {
                 return true;
             }
         }
-        if key.code == Key::Enter
-            && key.modifiers.is_empty()
-            && self.picker.as_ref().is_none_or(|p| p.inline)
-            && let Some((command, question)) = self
-                .view
-                .composer
-                .text()
-                .trim()
-                .split_once(char::is_whitespace)
-            && command == "/btw"
-            && !question.trim().is_empty()
-        {
-            let Some(id) = self.id().map(str::to_owned) else {
-                self.toast = Some("Open a Thread before asking a side question".into());
-                return true;
-            };
-            let question = question.trim().to_owned();
-            self.view.composer.take();
-            self.picker = None;
-            self.dismiss_side(out);
-            self.next_side += 1;
-            self.side = Some(SidePane {
-                request: self.next_side,
-                question: question.clone(),
-                answer: String::new(),
-                status: None,
-            });
-            out.push(Effect::Side(id, self.next_side, question));
-            return true;
-        }
         false
     }
 
@@ -759,11 +816,29 @@ impl AppState {
         false
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "explicit precedence of local and shared key bindings"
+    )]
     fn key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) {
+        if let Some(panel) = &mut self.inspection {
+            match key.code {
+                Key::Esc => self.inspection = None,
+                Key::Up => panel.scroll = panel.scroll.saturating_sub(1),
+                Key::Down => panel.scroll = panel.scroll.saturating_add(1),
+                Key::PageUp => panel.scroll = panel.scroll.saturating_sub(12),
+                Key::PageDown => panel.scroll = panel.scroll.saturating_add(12),
+                _ => (),
+            }
+            return;
+        }
         if self.mcp_review_key(key, out) || self.side_key(key, out) {
             return;
         }
         let ctrl = key.modifiers.contains(Mod::CONTROL);
+        if self.local.is_some() && self.local_key(key, out) {
+            return;
+        }
         if self.picker.as_ref().is_some_and(|p| !p.inline) {
             if ctrl && key.code == Key::Char('c') {
                 self.picker = None;
@@ -784,10 +859,7 @@ impl AppState {
                 self.view.interaction_response.take();
                 return;
             }
-            if !self.view.composer.text().is_empty() {
-                self.view.composer.take();
-                self.quit_armed = false;
-            } else if self.quit_armed {
+            if self.quit_armed {
                 out.push(Effect::Quit);
             } else {
                 self.toast = Some("Ctrl+C again to exit".into());
@@ -834,17 +906,35 @@ impl AppState {
                     out.push(Effect::Copy(text, "Copied reply"));
                 }
             }
+            Key::Char('/' | '!') if empty && !key.modifiers.intersects(Mod::CONTROL | Mod::ALT) => {
+                let Key::Char(prefix) = key.code else {
+                    unreachable!()
+                };
+                self.begin_local(prefix);
+                if prefix == '/' {
+                    self.open(Kind::Commands, true, out);
+                }
+            }
+            Key::F(2) => out.push(Effect::Inspect("notes", self.id().map(str::to_owned))),
+            Key::Char('g') if ctrl => out.push(Effect::Editor),
+            Key::Char('z') if ctrl => out.push(Effect::Undo),
+            Key::Char('v') if ctrl => out.push(Effect::Clipboard),
+            Key::Tab if self.ghost().is_some() => {
+                let text = self.ghost().unwrap().text.clone();
+                self.view.composer.insert(&text);
+            }
+            Key::Esc if self.ghost().is_some() => {
+                self.dismissed_prediction = self.ghost().map(|p| p.continuation_id.clone());
+            }
             Key::Esc => {
                 if let Some(run) = &self.view.run {
                     out.push(Effect::Cancel(run.clone()));
                 }
             }
             Key::Enter if key.modifiers.is_empty() => self.submit(out),
-            _ => {
+            _ if self.editable() => {
                 self.view.composer.edit(key);
-                if self.view.composer.text() == "/" {
-                    self.open(Kind::Commands, true, out);
-                } else if key.code == Key::Char('@')
+                if key.code == Key::Char('@')
                     && self
                         .view
                         .composer
@@ -857,63 +947,73 @@ impl AppState {
                     self.open(Kind::Files, true, out);
                 }
             }
+            _ => (),
         }
     }
     fn question_key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) -> bool {
+        let question = self.view.question().expect("pending question");
+        let options = question["options"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let count = options.len().min(32);
+        let min = question["min_selections"].as_u64().unwrap_or(0);
+        let max = question["max_selections"].as_u64().unwrap_or(1).min(32);
+        let free_form = question["allow_free_form"] == true;
         match (key.code, key.modifiers) {
-            (Key::Enter, Mod::NONE) => {
-                let question = self.view.question().expect("pending question");
-                let text = self.view.interaction_response.text().trim();
-                let options = question["options"]
-                    .as_array()
-                    .map_or(&[][..], Vec::as_slice);
-                let min = question["min_selections"].as_u64().unwrap_or(0);
-                let max = question["max_selections"].as_u64().unwrap_or(1);
-                let indexes = (!options.is_empty())
-                    .then(|| {
-                        text.split(',')
-                            .map(|number| number.trim().parse::<usize>())
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .and_then(Result::ok);
-                let value = if let Some(indexes) = indexes {
-                    let choices = indexes
-                        .iter()
-                        .map(|i| i.checked_sub(1).and_then(|i| options.get(i)))
-                        .collect::<Option<Vec<_>>>();
-                    let unique = indexes
-                        .iter()
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .len()
-                        == indexes.len();
-                    let count = u64::try_from(indexes.len()).unwrap_or(u64::MAX);
-                    if let Some(choices) =
-                        choices.filter(|_| unique && (min..=max).contains(&count))
-                    {
-                        serde_json::json!({"choices":choices})
+            (Key::Tab | Key::BackTab, _) if free_form && count > 0 => {
+                self.view.question_text = !self.view.question_text;
+            }
+            (Key::Up, _) if !self.view.question_text => {
+                self.view.question_cursor = self.view.question_cursor.saturating_sub(1);
+            }
+            (Key::Down, _) if !self.view.question_text => {
+                self.view.question_cursor =
+                    (self.view.question_cursor + 1).min(count.saturating_sub(1));
+            }
+            (Key::Char(' '), Mod::NONE) if !self.view.question_text && count > 0 => {
+                let index = self.view.question_cursor;
+                if !self.view.question_choices.remove(&index) {
+                    if (self.view.question_choices.len() as u64) < max {
+                        self.view.question_choices.insert(index);
                     } else {
-                        self.toast = Some(format!("Select {min}–{max} distinct option numbers"));
-                        return true;
+                        self.toast = Some(format!("Choose at most {max} options"));
                     }
-                } else if min == 0
-                    && question["allow_free_form"] == true
-                    && !text.is_empty()
-                    && text.chars().count() <= 4096
-                {
-                    serde_json::json!({"text":text})
-                } else {
-                    self.toast = Some("Enter a valid answer or press Esc to cancel".into());
+                }
+            }
+            (Key::Enter, Mod::NONE) => {
+                let Some(choices) = self
+                    .view
+                    .question_choices
+                    .iter()
+                    .map(|i| options.get(*i).and_then(Value::as_str))
+                    .collect::<Option<Vec<_>>>()
+                else {
                     return true;
                 };
+                let text = self.view.interaction_response.text().trim();
+                if !(min..=max).contains(&(choices.len() as u64))
+                    || !((free_form && !text.is_empty()) || !choices.is_empty())
+                    || text.chars().count() > 4096
+                {
+                    self.toast = Some(format!(
+                        "Choose {min}–{max} options; free-form answers are limited to 4096 characters"
+                    ));
+                    return true;
+                }
+                let answer = if free_form && !text.is_empty() {
+                    serde_json::json!({"choices":choices,"text":text})
+                } else {
+                    serde_json::json!({"choices":choices})
+                };
                 if let Some(run) = &self.view.run {
-                    out.push(Effect::Decide(run.clone(), Decision::Answer(value)));
+                    out.push(Effect::Decide(run.clone(), Decision::Answer(answer)));
                 }
             }
             (Key::Esc | Key::PageUp | Key::PageDown, _) | (Key::Char('t' | 'p'), Mod::CONTROL) => {
                 return false;
             }
-            (Key::Char('d'), Mod::CONTROL) => self.approval('d', out),
-            _ => self.view.interaction_response.edit(key),
+            _ if self.view.question_text && free_form => self.view.interaction_response.edit(key),
+            _ => (),
         }
         true
     }
@@ -963,6 +1063,32 @@ impl AppState {
         true
     }
 
+    pub fn draft_scope(&self) -> String {
+        self.id().map_or_else(
+            || format!("new:{}", self.project.as_deref().unwrap_or_default()),
+            |id| format!("thread:{id}"),
+        )
+    }
+    pub fn editable(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_none_or(|t| t.kind == ThreadKind::Root && !t.archived)
+    }
+    pub fn ghost(&self) -> Option<&Prediction> {
+        self.prediction.as_ref().filter(|p| {
+            self.draft_ready
+                && self.editable()
+                && self.id().is_some()
+                && self.view.run.is_none()
+                && self.view.pending.is_none()
+                && self.view.approvals.is_empty()
+                && self.view.interactions.is_empty()
+                && self.view.composer.text().is_empty()
+                && self.local.is_none()
+                && self.picker.is_none()
+                && self.dismissed_prediction.as_ref() != Some(&p.continuation_id)
+        })
+    }
     fn submit(&mut self, out: &mut Vec<Effect>) {
         if self.view.waiting()
             || self.view.composer.text().trim().is_empty()
@@ -970,14 +1096,101 @@ impl AppState {
         {
             return;
         }
-        let text = self.view.composer.submit();
+        if !self.draft_ready {
+            self.toast = Some("Wait for the draft to sync before sending".into());
+            return;
+        }
+        let text = self.view.composer.text().to_owned();
         self.view.pending = Some(text.clone());
         self.view.log.scroll = None;
         self.view.result = None;
         if let Some(id) = self.id() {
-            out.push(Effect::Send(id.into(), self.view.run.clone(), text));
+            out.push(Effect::Send(id.into(), self.view.run.clone()));
         } else {
-            out.push(Effect::New(self.project.clone()));
+            out.push(Effect::Promote);
+        }
+    }
+    fn begin_local(&mut self, prefix: char) {
+        let mut line = Composer::default();
+        line.insert(&prefix.to_string());
+        self.local = Some(line);
+    }
+    fn local_key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) -> bool {
+        let ctrl = key.modifiers.contains(Mod::CONTROL);
+        let line = self.local.as_mut().unwrap();
+        match key.code {
+            Key::Esc | Key::Char('c') if key.code == Key::Esc || ctrl => {
+                self.local = None;
+                self.picker = None;
+            }
+            Key::Up | Key::Down | Key::Tab if self.picker.is_some() => {
+                self.picker_key(key, out);
+            }
+            Key::Enter if key.modifiers.is_empty() => {
+                let command = self.local.take().unwrap().take();
+                if let Some(p) = self.picker.take() {
+                    self.picker = Some(p);
+                    self.picker_key(key, out);
+                } else {
+                    self.execute_local(&command, out);
+                }
+            }
+            Key::Char('t' | 'p' | 'b' | 'k' | 'y') if ctrl => {
+                self.local = None;
+                self.picker = None;
+                return false;
+            }
+            _ => {
+                line.edit(key);
+                let query = line
+                    .text()
+                    .strip_prefix('/')
+                    .filter(|q| !q.contains(char::is_whitespace))
+                    .map(str::to_owned);
+                if let Some(query) = query {
+                    if self.picker.is_none() {
+                        self.open(Kind::Commands, true, out);
+                    }
+                    if let Some(picker) = &mut self.picker {
+                        picker.search(query);
+                    }
+                } else {
+                    self.picker = None;
+                }
+            }
+        }
+        true
+    }
+    fn execute_local(&mut self, text: &str, out: &mut Vec<Effect>) {
+        if let Some(command) = text
+            .strip_prefix('!')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(Effect::Shell(command.to_owned()));
+            return;
+        }
+        let (command, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let argument = argument.trim();
+        match (command, argument) {
+            ("/mouse", "on" | "off") => out.push(Effect::Mouse(argument == "on")),
+            ("/attach", path) if !path.is_empty() => out.push(Effect::Attach(path.to_owned())),
+            ("/btw", question) if !question.is_empty() => {
+                let Some(id) = self.id().map(str::to_owned) else {
+                    self.toast = Some("Open a Thread before asking a side question".into());
+                    return;
+                };
+                self.dismiss_side(out);
+                self.next_side += 1;
+                self.side = Some(SidePane {
+                    request: self.next_side,
+                    question: question.into(),
+                    answer: String::new(),
+                    status: None,
+                });
+                out.push(Effect::Side(id, self.next_side, question.into()));
+            }
+            _ => self.toast = Some("Unknown local command or missing argument".into()),
         }
     }
     #[expect(
@@ -1173,13 +1386,11 @@ impl AppState {
         let id = entry.id.clone();
         match p.kind {
             Kind::Commands => {
-                if p.inline {
-                    self.view.composer.take();
-                }
+                self.local = None;
                 match id.as_str() {
                     "quit" => out.push(Effect::Quit),
                     "webui" => out.push(Effect::Webui),
-                    "new" => out.push(Effect::New(self.project.clone())),
+                    "new" => self.switch(None, out),
                     "threads" => self.open(Kind::Threads, false, out),
                     "projects" => self.open(Kind::Projects, false, out),
                     "model" => {
@@ -1191,11 +1402,18 @@ impl AppState {
                     }
                     "agent" => self.open(Kind::Agents, false, out),
                     "mcp" => self.open(Kind::Mcp, false, out),
-                    "btw" => {
-                        self.picker = None;
-                        self.view.composer.take();
-                        self.view.composer.insert("/btw ");
+                    "btw" | "attach" | "mouse" => {
+                        self.begin_local('/');
+                        self.local.as_mut().unwrap().insert(&format!("{id} "));
                     }
+                    "rejoin" => out.push(Effect::Rejoin),
+                    "notes" => out.push(Effect::Inspect("notes", self.id().map(str::to_owned))),
+                    "status" => out.push(Effect::Inspect("status", self.id().map(str::to_owned))),
+                    "executions" => {
+                        out.push(Effect::Inspect("executions", self.id().map(str::to_owned)));
+                    }
+                    "usage" => out.push(Effect::Inspect("usage", None)),
+                    "ps" => out.push(Effect::Inspect("ps", self.id().map(str::to_owned))),
                     "retry" => {
                         if let Some(thread) = &self.current
                             && let Some(run) = &thread.retryable_run_id

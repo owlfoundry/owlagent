@@ -11,6 +11,7 @@ use owlagent_protocol::{
 };
 use reqwest::{Method, RequestBuilder, Url};
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
     Ok(request.send().await?.error_for_status()?.json().await?)
@@ -339,6 +340,18 @@ impl Client {
     pub async fn display_page(&self, id: &str, digest: &str) -> Result<DisplayPage> {
         read(self.endpoint(Method::GET, &["threads", id, "display", "pages", digest])?).await
     }
+    pub async fn current_status(&self) -> Result<owlagent_protocol::Status> {
+        read(self.endpoint(Method::GET, &["status"])?).await
+    }
+    pub async fn work(&self, id: &str) -> Result<Value> {
+        read(self.endpoint(Method::GET, &["threads", id, "work"])?).await
+    }
+    pub async fn pending_executions(&self, id: &str) -> Result<Vec<Value>> {
+        read(self.endpoint(Method::GET, &["threads", id, "executions"])?).await
+    }
+    pub async fn recent_usage(&self) -> Result<Vec<Value>> {
+        read(self.endpoint(Method::GET, &["usage"])?).await
+    }
     pub async fn runs(&self) -> Result<Vec<Run>> {
         read(self.endpoint(Method::GET, &["runs"])?).await
     }
@@ -364,6 +377,20 @@ impl Client {
     }
     pub async fn steer(&self, run: &Run, input: &Steer) -> Result<SteeringReceipt> {
         read(self.operation(run, "steer")?.json(input)).await
+    }
+    pub async fn steering_receipt(&self, run: &Run, submission: &str) -> Result<SteeringReceipt> {
+        read(self.endpoint(
+            Method::GET,
+            &[
+                "threads",
+                &run.thread_id,
+                "runs",
+                &run.run_id,
+                "steering",
+                submission,
+            ],
+        )?)
+        .await
     }
     pub async fn cancel(&self, run: &Run) -> Result<()> {
         submit(self.operation(run, "cancel")?).await

@@ -443,15 +443,9 @@ done
             break;
         }
     }
-    let scope = format!("drafts/thread:{id}");
-    let draft = data(
-        server
-            .client
-            .put(server.url(&scope))
-            .bearer_auth(&server.file.api_key)
-            .json(&json!({"base_revision":0,"draft_text":"Keep this text","client_id":"fixture"})),
-    )
-    .await;
+    let scope = format!("thread:{id}");
+    let mut editor = super::drafts::Editor::open(&server, &scope).await;
+    let capture = editor.append("Keep this text").await;
     let rejected = [
         ("reject", "Keep this text", json!({"accepted":false})),
         (
@@ -467,7 +461,7 @@ done
                 input_id: key.into(),
                 mode: SteerMode::BestEffortPreempt,
                 parts: vec![json!(text)],
-                consume_draft_revision: draft["revision"].as_u64(),
+                draft: (text == "Keep this text").then(|| capture.clone()),
             },
             ack,
         )
@@ -478,7 +472,7 @@ done
         submission_id: "reject".into(),
         input_id: "reject".into(),
         parts: vec![json!("Keep this text")],
-        consume_draft_revision: draft["revision"].as_u64(),
+        draft: Some(capture),
     };
     assert!(client.steer(&run, &queued).await.is_err());
     assert!(
@@ -490,7 +484,10 @@ done
     for (offer, ack) in &rejected {
         let receipt = client.steer(&run, offer).await.unwrap();
         assert_eq!(receipt.outcome(), SteeringOutcome::Rejected);
-        assert_eq!(data(server.get(&scope)).await, draft);
+        assert_eq!(
+            super::drafts::Editor::open(&server, &scope).await.text(),
+            "Keep this text"
+        );
         let (state, raw): (String, String) = db.query_row(
             "SELECT state, receipt_json FROM steering_submissions WHERE run_id=? AND submission_id=?",
             rusqlite::params![run.run_id, offer.submission_id], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -506,14 +503,17 @@ done
         input_id: "uncertain-input".into(),
         parts: vec![json!("No known outcome")],
         mode: SteerMode::BestEffortPreempt,
-        consume_draft_revision: draft["revision"].as_u64(),
+        draft: None,
     };
     let route = format!("threads/{id}/runs/{}/steer", run.run_id);
     for _ in 0..2 {
         let response = server.post(&route, &json!(uncertain)).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
     }
-    assert_eq!(data(server.get(&scope)).await, draft);
+    assert_eq!(
+        super::drafts::Editor::open(&server, &scope).await.text(),
+        "Keep this text"
+    );
     let state: (String, Option<String>) = db.query_row(
         "SELECT state, receipt_json FROM steering_submissions WHERE run_id=? AND submission_id='unconfirmed'",
         [&run.run_id], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -525,7 +525,7 @@ done
         input_id: "mid-turn-input".into(),
         parts: vec![json!("Narrow the topic")],
         mode: SteerMode::BestEffortPreempt,
-        consume_draft_revision: None,
+        draft: None,
     };
     assert!(matches!(
         client.steer(&run, &mid_turn).await.unwrap(),
@@ -542,7 +542,7 @@ done
         input_id: "steer-input".into(),
         parts: vec![json!("Change the angle")],
         mode: SteerMode::BestEffortPreempt,
-        consume_draft_revision: None,
+        draft: None,
     };
     for replay in [false, true] {
         if replay {

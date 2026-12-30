@@ -31,3 +31,20 @@ CREATE TABLE display_journal (
     patch_json TEXT NOT NULL,
     PRIMARY KEY (run_id, position)
 );
+
+CREATE TABLE share_grants (
+    share_id TEXT PRIMARY KEY NOT NULL,
+    scope TEXT NOT NULL CHECK(scope IN ('thread', 'project')),
+    target_id TEXT NOT NULL CHECK(length(target_id) > 0),
+    permission TEXT NOT NULL CHECK(permission IN ('view', 'prompt')),
+    key_digest BLOB NOT NULL UNIQUE CHECK(length(key_digest) = 32),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    revoked_at INTEGER,
+    thread_target TEXT GENERATED ALWAYS AS (CASE WHEN scope = 'thread' THEN target_id END) VIRTUAL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    CHECK(expires_at IS NULL OR expires_at - created_at IN (3600, 86400, 604800)),
+    CHECK(revoked_at IS NULL OR revoked_at >= created_at)
+) STRICT;
+
+CREATE INDEX idx_share_thread ON share_grants(thread_target);
+CREATE INDEX idx_share_active ON share_grants(scope, target_id, created_at DESC, share_id) WHERE revoked_at IS NULL;

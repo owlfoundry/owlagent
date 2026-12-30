@@ -646,7 +646,7 @@ impl SubagentOperator for Operator {
                     input_id: format!("child_{key}"),
                     parts: vec![request.text.into()],
                     mode,
-                    consume_draft_revision: None,
+                    draft: None,
                 },
             )
             .await

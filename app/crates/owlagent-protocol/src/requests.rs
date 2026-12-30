@@ -97,7 +97,7 @@ pub struct Steer {
     pub input_id: String,
     pub parts: Vec<Value>,
     pub mode: SteerMode,
-    pub consume_draft_revision: Option<u64>,
+    pub draft: Option<DraftCapture>,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -120,31 +120,44 @@ pub enum Decision {
     Answer(Value),
     Batch(BTreeMap<String, bool>),
 }
-#[derive(Serialize, Deserialize, ToSchema)]
-pub struct DraftUpdate {
-    pub base_revision: u64,
-    pub draft_text: String,
-    #[serde(default)]
-    pub attachment_ids: Vec<String>,
-    #[serde(default)]
-    pub client_id: String,
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DraftCapture {
+    pub draft_id: String,
+    pub update_base64: String,
+    pub options_update_base64: Option<String>,
 }
+
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DraftTransfer {
     pub scope_key: String,
-    pub expected_revision: u64,
+    pub draft_id: String,
 }
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
-pub struct Draft {
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct DraftSummary {
     pub scope_key: String,
-    pub revision: u64,
-    pub draft_text: String,
-    pub attachment_ids: Vec<String>,
-    #[serde(default)]
-    pub attachments: Vec<Attachment>,
-    pub updated_by_client_id: String,
+    pub thread_id: Option<String>,
+    pub draft_id: String,
+    pub unsent_since: String,
 }
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct NewDraftMetadata {
+    pub draft_id: String,
+    pub preview_text: String,
+    pub attachment_count: u8,
+    pub unsent_since: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Prediction {
+    pub continuation_id: String,
+    pub text: String,
+}
+
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct Attachment {
     pub attachment_id: String,

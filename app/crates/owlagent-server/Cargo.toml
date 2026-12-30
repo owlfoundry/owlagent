@@ -12,6 +12,7 @@ workspace = true
 upgrade-test-fixtures = []
 
 [dependencies]
+yrs.workspace = true
 anyhow.workspace = true
 owlagent-protocol.workspace = true
 serde.workspace = true
@@ -22,7 +23,7 @@ tokio-util = { workspace = true, features = ["codec"] }
 url = { workspace = true, features = ["serde"] }
 monty-types.workspace = true
 owlagent = { workspace = true, features = ["codeact", "stream-protocol", "oauth", "envd-client", "browser", "prices-refresh", "acp", "mcp", "mem0", "realtime"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "ws"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "ws", "original-uri"] }
 base64 = "0.23"
 hex = "0.4"
 getrandom = "0.4"

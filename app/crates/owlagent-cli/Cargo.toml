@@ -9,6 +9,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+yrs.workspace = true
+tempfile.workspace = true
+similar = { version = "2.7", features = ["unicode"] }
+arboard = "3.6"
+image = { version = "0.25", default-features = false, features = ["png"] }
 owlagent = { workspace = true, features = ["stream-protocol"] }
 anyhow.workspace = true
 owlagent-protocol.workspace = true
@@ -39,10 +44,10 @@ ring = "0.17"
 sha2 = "0.11"
 hex = "0.4"
 owlagent = { workspace = true, features = ["testing", "codeact"] }
-tempfile.workspace = true
 monty-types.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["term"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 tar = { version = "0.4", default-features = false }
 

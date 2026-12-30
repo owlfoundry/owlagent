@@ -10,6 +10,7 @@ struct Buffer {
     text: String,
     cursor: usize,
     pastes: Vec<Range<usize>>,
+    splice: Option<(Range<usize>, String)>,
 }
 impl Buffer {
     fn previous(&self) -> usize {
@@ -61,6 +62,7 @@ impl Buffer {
                 p.end <= range.start
             }
         });
+        self.splice = Some((range.clone(), text.to_owned()));
         self.text.replace_range(range, text);
         self.cursor = cursor;
     }
@@ -107,21 +109,33 @@ impl Composer {
     pub fn text(&self) -> &str {
         &self.buffer.text
     }
+    pub fn positions(&self) -> (usize, &[Range<usize>]) {
+        (self.buffer.cursor, &self.buffer.pastes)
+    }
+    pub fn take_splice(&mut self) -> Option<(Range<usize>, String)> {
+        self.buffer.splice.take()
+    }
+    pub fn project(&mut self, text: String, cursor: usize, pastes: Vec<Range<usize>>) {
+        self.browsing = None;
+        self.buffer = Buffer {
+            text,
+            cursor,
+            pastes,
+            splice: None,
+        };
+    }
+    pub fn add_fold(&mut self, range: Range<usize>) {
+        self.buffer.cursor = range.end;
+        if !self.buffer.pastes.contains(&range) {
+            self.buffer.pastes.push(range);
+        }
+    }
     pub fn before_cursor(&self) -> &str {
         &self.text()[..self.buffer.cursor]
     }
     pub fn insert(&mut self, text: &str) {
         let i = self.buffer.cursor;
         self.buffer.replace(i..i, text);
-    }
-    pub fn restore(&mut self, text: &str) {
-        if self.text().is_empty() {
-            self.insert(text);
-        } else {
-            let cursor = self.buffer.cursor;
-            self.buffer.replace(0..0, &format!("{text}\n"));
-            self.buffer.cursor += cursor;
-        }
     }
     pub fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -141,14 +155,18 @@ impl Composer {
         self.browsing = None;
         std::mem::take(&mut self.buffer).text
     }
-    pub fn submit(&mut self) -> String {
-        let text = self.take();
+    pub fn remember(&mut self, text: String) {
         if self.history.last() != Some(&text) {
             if self.history.len() == 100 {
                 self.history.remove(0);
             }
-            self.history.push(text.clone());
+            self.history.push(text);
         }
+    }
+    #[cfg(test)]
+    fn submit(&mut self) -> String {
+        let text = self.take();
+        self.remember(text.clone());
         text
     }
     fn history(&mut self, up: bool) {
@@ -168,6 +186,7 @@ impl Composer {
                 cursor: text.len(),
                 text,
                 pastes: vec![],
+                splice: None,
             };
             self.browsing = Some((next, saved));
         }
@@ -216,7 +235,9 @@ impl Composer {
         folds.sort_unstable_by_key(|p| p.start);
         for p in folds.into_iter().rev() {
             let paste = &text[p.clone()];
-            let label = if paste.contains('\n') {
+            let label = if paste.starts_with(owlagent_protocol::draft::TOKEN_MARKER) {
+                "[Attachment]".into()
+            } else if paste.contains('\n') {
                 format!("[Pasted {} lines]", paste.lines().count())
             } else {
                 format!("[Pasted {} chars]", paste.chars().count())
@@ -244,6 +265,9 @@ impl Composer {
             if g == "\n" {
                 rows.push(String::new());
                 x = 0;
+            } else if g.chars().any(char::is_control) {
+                rows.last_mut().unwrap().push('�');
+                x += 1;
             } else {
                 rows.last_mut().unwrap().push_str(g);
                 x += g.width();

@@ -3,7 +3,7 @@
 use super::Client;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
-use owlagent_protocol::{Control, DraftUpdate, Frame, Position};
+use owlagent_protocol::{Control, Frame, Position};
 use std::time::Duration;
 use tokio::{
     net::TcpStream,
@@ -31,15 +31,24 @@ pub struct RealtimeSession {
 
 enum Command {
     Focus(String, Option<String>),
-    Draft(String, DraftUpdate),
 }
 
 async fn connect(client: &Client, goal: Option<(&str, &str)>) -> Result<Socket> {
+    connect_path(client, &["realtime", "ws"], goal).await
+}
+
+async fn connect_path(
+    client: &Client,
+    path: &[&str],
+    goal: Option<(&str, &str)>,
+) -> Result<Socket> {
     let target = client.target.borrow().clone();
-    let mut url = reqwest::Url::parse(&format!(
-        "{}/api/v1/realtime/ws",
-        target.url.replacen("http", "ws", 1)
-    ))?;
+    let mut url = reqwest::Url::parse(&target.url.replacen("http", "ws", 1))?;
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("invalid daemon origin"))?
+        .pop_if_empty()
+        .extend(["api", "v1"])
+        .extend(path.iter().copied());
     if let Some((thread, _)) = goal {
         url.query_pairs_mut().append_pair("goal_thread", thread);
     }
@@ -61,7 +70,53 @@ async fn connect(client: &Client, goal: Option<(&str, &str)>) -> Result<Socket> 
         .0)
 }
 
+/// Dedicated authenticated draft transport. CRDT semantics belong to the caller.
+pub struct DraftSocket(Socket);
+
+pub enum DraftMessage {
+    Binary(Vec<u8>),
+    Control(owlagent_protocol::draft::DraftFrame),
+}
+
+impl DraftSocket {
+    /// # Errors
+    /// Returns an I/O error or an invalid server control frame.
+    pub async fn recv(&mut self) -> Result<DraftMessage> {
+        loop {
+            match self.0.next().await.transpose()? {
+                Some(Message::Binary(bytes)) => return Ok(DraftMessage::Binary(bytes.into())),
+                Some(Message::Text(text)) => {
+                    return Ok(DraftMessage::Control(serde_json::from_str(&text)?));
+                }
+                Some(Message::Close(_)) | None => bail!("draft disconnected"),
+                Some(Message::Ping(_)) => self.0.flush().await?,
+                _ => (),
+            }
+        }
+    }
+
+    /// # Errors
+    /// Returns an I/O error or a write timeout.
+    pub async fn send(&mut self, bytes: Vec<u8>) -> Result<()> {
+        timeout(
+            Duration::from_secs(1),
+            self.0.send(Message::Binary(bytes.into())),
+        )
+        .await??;
+        Ok(())
+    }
+}
+
 impl Client {
+    /// Opens a draft through the same verified target as the realtime connection.
+    /// # Errors
+    /// Returns a handshake or authentication failure.
+    pub async fn draft_socket(&self, scope: &str) -> Result<DraftSocket> {
+        Ok(DraftSocket(
+            connect_path(self, &["ws", "drafts", scope], None).await?,
+        ))
+    }
+
     /// Opens summary first. Fetch project, thread and run lists on `SummaryOpen`.
     /// # Errors
     /// Returns the WebSocket handshake or authentication failure.
@@ -122,14 +177,6 @@ impl RealtimeSession {
             ))
             .map_err(|_| anyhow::anyhow!("realtime closed"))
     }
-    /// Browser/desktop only. A changed or error frame acknowledges the write.
-    /// # Errors
-    /// Returns an error if the connection owner has stopped.
-    pub fn update_draft(&self, scope_key: String, draft: DraftUpdate) -> Result<()> {
-        self.commands
-            .send(Command::Draft(scope_key, draft))
-            .map_err(|_| anyhow::anyhow!("realtime closed"))
-    }
     /// # Errors
     /// Reports protocol errors and exhausted reconnects.
     pub async fn recv(&mut self) -> Result<Frame> {
@@ -143,18 +190,6 @@ impl RealtimeSession {
                 | Frame::Reset { channel, .. }
                     if channel != &self.channel => {}
                 _ => return Ok(frame),
-            }
-        }
-    }
-    /// Terminal clients own local composers and never consume shared draft text.
-    /// # Errors
-    /// Propagates errors from `recv`.
-    pub async fn recv_terminal(&mut self) -> Result<Frame> {
-        loop {
-            match self.recv().await? {
-                Frame::DraftChanged { .. } | Frame::DraftError { .. } => (),
-                Frame::Invalidation { kind, .. } if kind == "draft" => (),
-                frame => return Ok(frame),
             }
         }
     }
@@ -203,19 +238,6 @@ impl Subscriptions {
                     send(socket, Control::Unsubscribe { channel }).await?;
                 }
                 self.subscribe(socket, false).await
-            }
-            Command::Draft(scope_key, d) => {
-                send(
-                    socket,
-                    Control::DraftUpdate {
-                        scope_key,
-                        base_revision: d.base_revision,
-                        draft_text: d.draft_text,
-                        attachment_ids: d.attachment_ids,
-                        client_id: d.client_id,
-                    },
-                )
-                .await
             }
         }
     }
@@ -293,7 +315,6 @@ async fn drive(
                 Some(command @ Command::Focus(..))=> {
                     if streams.command(socket,command).await.is_ok() {continue;}
                 },
-                Some(command)=>{streams.command(socket,command).await?; continue;},
                 None=>return Ok(()),
             },
             message=socket.next()=> match message {

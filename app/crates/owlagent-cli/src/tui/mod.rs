@@ -1,5 +1,7 @@
 //! Terminal effects and socket ownership stay outside the reducer and renderer.
 mod composer;
+mod draft;
+mod local;
 mod picker;
 mod render;
 mod state;
@@ -8,7 +10,7 @@ mod tests;
 mod transcript;
 
 use super::turn;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossterm::{
     cursor::Show,
@@ -19,12 +21,13 @@ use futures_util::StreamExt;
 use owlagent_client::{Client, RealtimeSession};
 use owlagent_protocol::{
     AcpOptionValue, AcpOptionsUpdate, Approval, ConfigPatch, CreateThread, Frame, McpTrust,
-    McpTrustRequest, SideEvent, SteeringOutcome, SteeringReceipt,
+    McpTrustRequest, SideEvent, StartRun, SteeringOutcome, SteeringReceipt,
 };
 use picker::{Entry, Kind};
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Position};
 use state::{Action, AppState, Effect, Index};
 use std::{
+    collections::HashMap,
     io::{self, Write},
     panic,
     sync::{
@@ -42,6 +45,7 @@ type Backend = CrosstermBackend<io::Stdout>;
 struct Screen {
     active: Arc<AtomicBool>,
     keyboard: bool,
+    mouse: bool,
 }
 fn restore(active: &AtomicBool, keyboard: bool) {
     if !active.swap(false, Ordering::SeqCst) {
@@ -61,25 +65,33 @@ fn restore(active: &AtomicBool, keyboard: bool) {
 }
 impl Screen {
     fn enter() -> Result<Self> {
-        let keyboard = terminal::supports_keyboard_enhancement().unwrap_or(false);
-        let active = Arc::new(AtomicBool::new(true));
+        Self::with_keyboard(terminal::supports_keyboard_enhancement().unwrap_or(false))
+    }
+    fn with_keyboard(keyboard: bool) -> Result<Self> {
+        let active = Arc::new(AtomicBool::new(false));
         let screen = Self {
             active: active.clone(),
             keyboard,
+            mouse: true,
         };
         let hook = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
             restore(&active, keyboard);
             hook(info);
         }));
+        screen.activate()?;
+        Ok(screen)
+    }
+    fn activate(&self) -> Result<()> {
+        self.active.store(true, Ordering::SeqCst);
         terminal::enable_raw_mode()?;
         execute!(
             io::stdout(),
             terminal::EnterAlternateScreen,
-            event::EnableMouseCapture,
             event::EnableBracketedPaste
         )?;
-        if keyboard {
+        Self::set_mouse(self.mouse)?;
+        if self.keyboard {
             execute!(
                 io::stdout(),
                 event::PushKeyboardEnhancementFlags(
@@ -87,7 +99,21 @@ impl Screen {
                 )
             )?;
         }
-        Ok(screen)
+        Ok(())
+    }
+    fn set_mouse(on: bool) -> Result<()> {
+        if on {
+            execute!(io::stdout(), event::EnableMouseCapture)?;
+        } else {
+            execute!(io::stdout(), event::DisableMouseCapture)?;
+        }
+        Ok(())
+    }
+    fn suspend<T>(&self, task: impl FnOnce() -> Result<T>) -> Result<T> {
+        restore(&self.active, self.keyboard);
+        let result = task();
+        self.activate()?;
+        result
     }
 }
 impl Drop for Screen {
@@ -104,7 +130,7 @@ pub async fn launch(
 ) -> Result<()> {
     let mut ws = client.realtime().await?;
     ensure!(
-        matches!(ws.recv_terminal().await?, Frame::SummaryOpen { .. }),
+        matches!(ws.recv().await?, Frame::SummaryOpen { .. }),
         "summary unavailable"
     );
     let index = index(&client).await?;
@@ -130,9 +156,9 @@ pub async fn launch(
         ws.focus(Some(&id))?;
     }
     let result = {
-        let _screen = Screen::enter()?;
+        let mut screen = Screen::enter()?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-        run(&mut app, &client, &mut ws, &mut terminal).await
+        run(&mut app, &client, &mut ws, &mut terminal, &mut screen).await
     };
     ws.shutdown().await;
     result
@@ -200,7 +226,41 @@ async fn run(
     client: &Client,
     ws: &mut RealtimeSession,
     terminal: &mut Terminal<Backend>,
+    screen: &mut Screen,
 ) -> Result<()> {
+    let mut draft = draft::DraftSession::new(app.draft_scope());
+    let mut staged = HashMap::new();
+    let result = event_loop(app, client, ws, terminal, screen, &mut draft, &mut staged).await;
+    if !draft.dirty() && staged.is_empty() {
+        return result;
+    }
+    let error = result
+        .err()
+        .unwrap_or_else(|| anyhow::anyhow!("Terminal input closed"));
+    match save_recovery(app.view.composer.text(), &staged) {
+        Ok(path) => Err(error.context(format!("Private draft recovery: {}", path.display()))),
+        Err(recovery) => {
+            Err(error.context(format!("Could not save private draft recovery: {recovery}")))
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "terminal, focus, and draft all share the same event loop"
+)]
+async fn event_loop(
+    app: &mut AppState,
+    client: &Client,
+    ws: &mut RealtimeSession,
+    terminal: &mut Terminal<Backend>,
+    screen: &mut Screen,
+    draft: &mut draft::DraftSession,
+    staged: &mut HashMap<String, Vec<u8>>,
+) -> Result<()> {
+    let mut draft_connect = None;
+    let mut retry_at = Instant::now();
+    let mut moving_to: Option<String> = None;
     let mut input_stream = EventStream::new();
     let mut reconnecting = ws.reconnecting();
     let mut jobs = JoinSet::<Result<Action>>::new();
@@ -211,6 +271,46 @@ async fn run(
     let mut expires = Instant::now();
     let mut spinner = Instant::now();
     loop {
+        let scope = app.draft_scope();
+        if draft.scope != scope {
+            draft_connect = None;
+            if moving_to.take().is_some_and(|id| app.id() == Some(&id)) {
+                draft.scope = scope;
+                draft.disconnect();
+                draft.blocked = false;
+                draft.restore_projection(&mut app.view.composer);
+                if let (Some(id), Some(room)) = (app.id(), draft.room_key()) {
+                    for (key, bytes) in staged.iter() {
+                        jobs.spawn(upload(
+                            client.clone(),
+                            room.clone(),
+                            id.to_owned(),
+                            key.clone(),
+                            bytes.clone(),
+                        ));
+                    }
+                }
+            } else {
+                *draft = draft::DraftSession::new(scope);
+                app.view.composer.project(String::new(), 0, vec![]);
+            }
+            retry_at = Instant::now();
+        }
+        app.draft_ready = draft.ready();
+        app.draft_dirty = draft.dirty() || !staged.is_empty() || moving_to.is_some();
+        app.prediction = draft.prediction();
+        if app.editable()
+            && draft.socket.is_none()
+            && !draft.blocked
+            && draft_connect.is_none()
+            && moving_to.is_none()
+        {
+            let (client, scope) = (client.clone(), draft.scope.clone());
+            draft_connect = Some(Box::pin(async move {
+                sleep_until(retry_at).await;
+                client.draft_socket(&scope).await
+            }));
+        }
         terminal.draw(|f| app.viewport = render::render(f, app))?;
         let action = tokio::select! {
             event=input_stream.next()=>{
@@ -219,7 +319,37 @@ async fn run(
                 if matches!(event,Event::Resize(..)){continue;}
                 let Some(action)=input(event,app)else{continue;};action
             }
-            frame=ws.recv_terminal()=>Action::Frame(frame?),
+            frame=ws.recv()=>Action::Frame(frame?),
+            connected = async { draft_connect.as_mut().unwrap().await }, if draft_connect.is_some() => {
+                draft_connect = None;
+                if let Ok(socket) = connected { draft.socket = Some(socket); }
+                retry_at = Instant::now() + Duration::from_millis(500);
+                continue;
+            }
+            received = async { draft.socket.as_mut().unwrap().recv().await }, if draft.socket.is_some() => {
+                let notice = match received {
+                    Ok(message) => draft.receive(message, &mut app.view.composer).await,
+                    Err(error) => Err(error),
+                };
+                match notice {
+                    Ok(draft::Notice::None) => continue,
+                    Ok(draft::Notice::Promoted(id)) => {
+                        moving_to = Some(id.clone());
+                        // The coordinating request owns its submit result; other
+                        // editors follow the room without replaying anyone's Send.
+                        if app.view.pending.is_some() { continue; }
+                        jobs.spawn(follow_promotion(client.clone(), app.generation, id));
+                        continue;
+                    }
+                    Ok(draft::Notice::Replaced) => Action::Toast("Draft room replaced. Use /rejoin to keep a private recovery copy".into()),
+                    Ok(draft::Notice::Rejected(code)) => Action::Toast(format!("Draft rejected ({code}). Use /rejoin to save a private recovery copy")),
+                    Err(_) => {
+                        draft.disconnect();
+                        retry_at = Instant::now() + Duration::from_millis(500);
+                        continue;
+                    }
+                }
+            }
             Some((request,event))=side_receive.recv()=>Action::Side(request,event),
             Ok(())=reconnecting.changed()=>{
                 app.reconnecting = *reconnecting.borrow_and_update();
@@ -238,10 +368,254 @@ async fn run(
             ()=sleep_until(expires),if app.toast.is_some()=>Action::Expire,
         };
         let prior = app.toast.clone();
+        match &action {
+            Action::Promoted(generation, thread, _, _) => {
+                if *generation != app.generation
+                    || (app.view.pending.is_none()
+                        && moving_to.as_deref() != Some(&thread.thread_id))
+                {
+                    continue;
+                }
+                moving_to = Some(thread.thread_id.clone());
+            }
+            Action::PromotionLookupFailed(generation, id, message) => {
+                if *generation == app.generation && moving_to.as_ref() == Some(id) {
+                    moving_to = None;
+                    draft.blocked = true;
+                    app.toast = Some(format!(
+                        "The draft moved to {id}: {message}. Open that Thread or use /rejoin to save a recovery copy"
+                    ));
+                }
+                continue;
+            }
+            _ => (),
+        }
+        let generation = app.generation;
+        let promotion_pending = app.id().is_none() && app.view.pending.is_some();
+        if promotion_pending && matches!(action, Action::Key(_) | Action::Paste(_)) {
+            continue;
+        }
+        if let Action::Attachment(room, _) | Action::AttachmentUploaded(room, _, _) = &action
+            && draft.room_key().as_ref() != Some(room)
+        {
+            continue;
+        }
+        let recover_promotion = matches!(&action, Action::NewFailed(g, _) if *g == app.generation);
+        let edited_locally = matches!(
+            action,
+            Action::Key(_) | Action::Paste(_) | Action::Click(state::Hit::Pick(_))
+        );
         let effects = app.reduce(action)?;
+        if recover_promotion && let Some(id) = moving_to.clone() {
+            jobs.spawn(follow_promotion(client.clone(), app.generation, id));
+        }
+        if edited_locally
+            && app.generation == generation
+            && app.editable()
+            && !promotion_pending
+            && let Err(error) = draft.edit(&mut app.view.composer).await
+        {
+            draft.disconnect();
+            app.toast = Some(error.to_string());
+        }
         for effect in effects {
             match effect {
-                Effect::Quit => return Ok(()),
+                Effect::Quit => {
+                    let flushed = tokio::time::timeout(Duration::from_secs(1), async {
+                        while draft.dirty() && draft.socket.is_some() && !draft.blocked {
+                            let message = draft.socket.as_mut().unwrap().recv().await?;
+                            if !matches!(
+                                draft.receive(message, &mut app.view.composer).await?,
+                                draft::Notice::None
+                            ) {
+                                break;
+                            }
+                        }
+                        anyhow::Ok(!draft.dirty())
+                    })
+                    .await;
+                    if matches!(flushed, Ok(Ok(true)))
+                        && app.view.pending.is_none()
+                        && staged.is_empty()
+                    {
+                        return Ok(());
+                    }
+                    app.toast = Some("Draft or attachments are not yet saved; reconnect or use /rejoin to recover".into());
+                }
+                Effect::Undo => {
+                    if let Err(error) = draft.undo(&mut app.view.composer).await {
+                        draft.disconnect();
+                        app.toast = Some(error.to_string());
+                    }
+                }
+                Effect::Rejoin => {
+                    if app.view.pending.is_some() {
+                        app.toast = Some("Wait for submission to settle".into());
+                        continue;
+                    }
+                    let result = save_recovery(app.view.composer.text(), staged);
+                    match result {
+                        Ok(path) => {
+                            *draft = draft::DraftSession::new(app.draft_scope());
+                            draft_connect = None;
+                            moving_to = None;
+                            app.view.composer.project(String::new(), 0, vec![]);
+                            staged.clear();
+                            app.toast = Some(format!("Private recovery: {}", path.display()));
+                        }
+                        Err(error) => app.toast = Some(error.to_string()),
+                    }
+                }
+                Effect::Mouse(on) => {
+                    Screen::set_mouse(on)?;
+                    screen.mouse = on;
+                }
+                Effect::Editor | Effect::Shell(_) => {
+                    drop(input_stream);
+                    let editor = matches!(&effect, Effect::Editor);
+                    let result = screen.suspend(|| match effect {
+                        Effect::Editor => local::editor(app.view.composer.text()),
+                        Effect::Shell(command) => local::shell(&command),
+                        _ => unreachable!(),
+                    });
+                    input_stream = EventStream::new();
+                    terminal.clear()?;
+                    match result {
+                        Ok(text) if editor && app.editable() => {
+                            if let Err(error) =
+                                draft.editor_edit(&mut app.view.composer, &text).await
+                            {
+                                draft.disconnect();
+                                app.toast = Some(error.to_string());
+                            }
+                        }
+                        Ok(message) => app.toast = Some(message),
+                        Err(error) => app.toast = Some(error.to_string()),
+                    }
+                }
+                Effect::Attach(path) => {
+                    let Some(room) = draft.room_key() else {
+                        app.toast = Some("Open a writable draft first".into());
+                        continue;
+                    };
+                    jobs.spawn(async move {
+                        Ok(Action::Attachment(
+                            room,
+                            tokio::task::spawn_blocking(move || {
+                                local::read_attachment(std::path::Path::new(&path))
+                            })
+                            .await??,
+                        ))
+                    });
+                }
+                Effect::Clipboard => {
+                    let Some(room) = draft.room_key() else {
+                        app.toast = Some("Open a writable draft first".into());
+                        continue;
+                    };
+                    jobs.spawn(async move {
+                        Ok(Action::Attachment(
+                            room,
+                            tokio::task::spawn_blocking(local::clipboard_image).await??,
+                        ))
+                    });
+                }
+                Effect::StageAttachment(bytes) => {
+                    let Some(room) = draft
+                        .room_key()
+                        .filter(|_| app.editable() && app.view.pending.is_none() && !draft.blocked)
+                    else {
+                        app.toast = Some("Attach after opening a writable draft".into());
+                        continue;
+                    };
+                    if staged.len() >= 8 {
+                        app.toast = Some("At most eight staged attachments".into());
+                        continue;
+                    }
+                    let key = format!("inline-{}", uuid::Uuid::new_v4());
+                    if let Err(error) = draft
+                        .insert_attachment(&mut app.view.composer, &key, "pending")
+                        .await
+                    {
+                        app.toast = Some(error.to_string());
+                        continue;
+                    }
+                    if let Some(id) = app.id() {
+                        jobs.spawn(upload(
+                            client.clone(),
+                            room,
+                            id.to_owned(),
+                            key.clone(),
+                            bytes.clone(),
+                        ));
+                    }
+                    staged.insert(key, bytes);
+                }
+                Effect::ResolveAttachment(key, result) => {
+                    let (id, error) = match result {
+                        Ok(id) => (id, None),
+                        Err(error) => ("failed".into(), Some(error)),
+                    };
+                    if let Err(error) = draft.attachment_uploaded(&key, &id).await {
+                        draft.disconnect();
+                        app.toast = Some(error.to_string());
+                    } else if let Some(error) = error {
+                        app.toast = Some(error);
+                    } else {
+                        staged.remove(&key);
+                    }
+                }
+                Effect::Send(id, run) => match draft.capture(run.is_some()) {
+                    Ok((capture, parts, mode)) => {
+                        jobs.spawn(send_capture(
+                            client.clone(),
+                            id,
+                            run,
+                            StartRun {
+                                parts,
+                                mode,
+                                draft: Some(capture),
+                                ..StartRun::default()
+                            },
+                        ));
+                    }
+                    Err(error) => {
+                        app.view.pending = None;
+                        app.toast = Some(error.to_string());
+                    }
+                },
+                Effect::Promote => {
+                    let generation = app.generation;
+                    let (scope, id) = (
+                        draft.scope.clone(),
+                        draft.id.clone().context("draft has not joined")?,
+                    );
+                    let input = if staged.is_empty() {
+                        match draft.capture(false) {
+                            Ok((capture, parts, mode)) => Some(StartRun {
+                                parts,
+                                mode,
+                                draft: Some(capture),
+                                ..StartRun::default()
+                            }),
+                            Err(error) => {
+                                app.view.pending = None;
+                                app.toast = Some(error.to_string());
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    jobs.spawn(promote(
+                        client.clone(),
+                        generation,
+                        app.project.clone(),
+                        scope,
+                        id,
+                        input,
+                    ));
+                }
                 Effect::Focus(id) => ws.focus(id.as_deref())?,
                 Effect::Refresh => {
                     if refresh.is_some() {
@@ -297,6 +671,114 @@ async fn run(
         }
     }
 }
+fn save_recovery(text: &str, staged: &HashMap<String, Vec<u8>>) -> Result<std::path::PathBuf> {
+    let directory = tempfile::Builder::new()
+        .prefix("owlagent-draft-recovery-")
+        .tempdir()?;
+    std::fs::write(directory.path().join("draft.txt"), text)?;
+    for (key, bytes) in staged {
+        std::fs::write(directory.path().join(key), bytes)?;
+    }
+    Ok(directory.keep())
+}
+
+async fn upload(
+    client: Client,
+    room: draft::RoomKey,
+    id: String,
+    key: String,
+    bytes: Vec<u8>,
+) -> Result<Action> {
+    let result = client
+        .upload_attachment(&id, bytes)
+        .await
+        .map(|value| value.attachment_id)
+        .map_err(|error| error.to_string());
+    Ok(Action::AttachmentUploaded(room, key, result))
+}
+
+async fn send_capture(
+    client: Client,
+    id: String,
+    run: Option<owlagent_protocol::Run>,
+    mut input: StartRun,
+) -> Result<Action> {
+    let result = if let Some(run) = run {
+        let mut steer = turn::steer(String::new());
+        steer.parts = std::mem::take(&mut input.parts);
+        steer.draft = input.draft;
+        let receipt = match client.steer(&run, &steer).await {
+            Ok(receipt) => Ok(receipt),
+            Err(error) => client
+                .steering_receipt(&run, &steer.submission_id)
+                .await
+                .or(Err(error)),
+        };
+        receipt
+            .and_then(|receipt| accept_steering(&receipt))
+            .map(|()| None)
+    } else {
+        client.admit(&id, &input).await.map(Some)
+    };
+    Ok(match result {
+        Ok(run) => Action::Sent(id, run),
+        Err(error) => Action::Rejected(id, error.to_string()),
+    })
+}
+
+async fn follow_promotion(client: Client, generation: u64, id: String) -> Result<Action> {
+    Ok(match client.thread(&id).await {
+        Ok(thread) => Action::Promoted(generation, thread, None, None),
+        Err(error) => Action::PromotionLookupFailed(generation, id, error.to_string()),
+    })
+}
+
+async fn promote(
+    client: Client,
+    generation: u64,
+    project_id: Option<String>,
+    scope_key: String,
+    draft_id: String,
+    input: Option<StartRun>,
+) -> Result<Action> {
+    let thread_id = format!("thread_{}", uuid::Uuid::new_v4().simple());
+    let request = CreateThread {
+        thread_id: Some(thread_id.clone()),
+        consume_draft_scope: Some(owlagent_protocol::DraftTransfer {
+            scope_key,
+            draft_id,
+        }),
+        workspace: None,
+        project_id,
+        title: None,
+    };
+    match client.create(&request).await {
+        Ok(thread) => {
+            let (run, notice) = if let Some(input) = input {
+                match client.admit(&thread_id, &input).await {
+                    Ok(run) => (Some(run), None),
+                    Err(error) => (None, Some(error.to_string())),
+                }
+            } else {
+                (
+                    None,
+                    Some("Uploading staged attachments. Send after they are ready".into()),
+                )
+            };
+            Ok(Action::Promoted(generation, thread, run, notice))
+        }
+        Err(error) => match client.thread(&thread_id).await {
+            Ok(thread) => Ok(Action::Promoted(
+                generation,
+                thread,
+                None,
+                Some("Promotion recovered; no Run was retried".into()),
+            )),
+            Err(_) => Ok(Action::NewFailed(generation, error.to_string())),
+        },
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "exhaustively map TUI effects to one result or error"
@@ -409,21 +891,10 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
             }
             Action::Entries(generation, Kind::Accounts, entries)
         }
-        Effect::New(project_id) => match client
-            .create(&CreateThread {
-                consume_draft_scope: None,
-                workspace: None,
-                project_id,
-                title: None,
-            })
-            .await
-        {
-            Ok(t) => Action::Created(generation, t),
-            Err(e) => Action::NewFailed(generation, e.to_string()),
-        },
         Effect::NewConfigured(project_id, kind, id) => {
             let t = client
                 .create(&CreateThread {
+                    thread_id: None,
                     consume_draft_scope: None,
                     workspace: None,
                     project_id,
@@ -436,24 +907,6 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
         Effect::Clear(t) => Action::Updated(client.clear_context(&t).await?, true),
         Effect::Configure(t, kind, id) => {
             Action::Updated(configure(&client, &t, kind, id).await?, false)
-        }
-        Effect::Send(id, run, text) => {
-            let result = if let Some(run) = run {
-                client
-                    .steer(&run, &turn::steer(text.clone()))
-                    .await
-                    .and_then(|receipt| accept_steering(&receipt))
-                    .map(|()| None)
-            } else {
-                client
-                    .admit(&id, &turn::prompt(text.clone()))
-                    .await
-                    .map(Some)
-            };
-            match result {
-                Ok(run) => Action::Sent(id, run),
-                Err(e) => Action::Rejected(id, text, e.to_string()),
-            }
         }
         Effect::Cancel(run) => {
             client.cancel(&run).await?;
@@ -479,7 +932,21 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
             Action::Sent(id, Some(run))
         }
         Effect::Webui => open_webui(&client).await?,
+        Effect::Inspect(kind, thread_id) => {
+            inspect(&client, generation, kind, thread_id.as_deref()).await?
+        }
         Effect::Quit
+        | Effect::Undo
+        | Effect::Promote
+        | Effect::Rejoin
+        | Effect::Editor
+        | Effect::Send(..)
+        | Effect::Shell(_)
+        | Effect::Mouse(_)
+        | Effect::Attach(_)
+        | Effect::Clipboard
+        | Effect::StageAttachment(_)
+        | Effect::ResolveAttachment(..)
         | Effect::Copy(..)
         | Effect::Refresh
         | Effect::Focus(_)
@@ -488,6 +955,50 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
             unreachable!()
         }
     })
+}
+
+async fn inspect(client: &Client, generation: u64, kind: &str, id: Option<&str>) -> Result<Action> {
+    let thread = || id.context("Open a Thread first");
+    let (title, value) = match kind {
+        "notes" => ("Thread work notes", client.work(thread()?).await?),
+        "executions" => (
+            "Pending executions for this Thread (up to 50)",
+            serde_json::json!(client.pending_executions(thread()?).await?),
+        ),
+        "status" => {
+            let selected = if let Some(id) = id {
+                Some(client.thread(id).await?)
+            } else {
+                None
+            };
+            (
+                "Daemon and Thread status",
+                serde_json::json!({"daemon":client.current_status().await?, "thread":selected}),
+            )
+        }
+        "usage" => (
+            "Recent usage — up to 500 Run summaries, not lifetime totals",
+            serde_json::json!(client.recent_usage().await?),
+        ),
+        "ps" => {
+            let active = client.active_runs().await?;
+            let pending = if let Some(id) = id {
+                client.pending_executions(id).await?
+            } else {
+                vec![]
+            };
+            (
+                "Active Runs / pending executions for this Thread",
+                serde_json::json!({"active_runs":active,"pending_executions":pending}),
+            )
+        }
+        _ => unreachable!(),
+    };
+    Ok(Action::Inspected(
+        generation,
+        title.into(),
+        serde_json::to_string_pretty(&value)?,
+    ))
 }
 
 async fn side_turn(

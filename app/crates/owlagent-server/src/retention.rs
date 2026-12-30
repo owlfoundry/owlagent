@@ -43,7 +43,7 @@ const PROTECTED: &str = "SELECT EXISTS(
       ORDER BY head.writer_epoch DESC LIMIT 1) AND json_extract(r.goal_json,'$.status') IN ('running','waiting')
     UNION ALL SELECT 1 FROM thread_mailbox WHERE to_thread_id=?1 AND delivered_at IS NULL
     UNION ALL SELECT 1 FROM composer_drafts WHERE thread_id=?1
-      AND (draft_text!='' OR json_array_length(attachment_ids_json)>0)
+      AND unsent_since IS NOT NULL
     UNION ALL SELECT 1 FROM inbox_items WHERE thread_id=?1 AND read_at IS NULL)";
 
 // Explicit deletion may discard historical unresolved evidence. Still refuse
@@ -204,6 +204,21 @@ async fn cleanup(app: &Shared, id: String) -> Result<()> {
     );
     // An explicit delete and the periodic sweep may see the same tombstone.
     let _cleanup = app.thread_bus.lock(&id).await;
+    let key = id.clone();
+    let pending = app
+        .db
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM thread_cleanup WHERE thread_id=?1)
+                    AND NOT EXISTS(SELECT 1 FROM threads WHERE thread_id=?1)",
+                [key],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+        .await?;
+    if !pending {
+        return Ok(());
+    }
     app.side.cleanup(app, &id).await;
     ensure!(
         app.acp.cleanup_thread(&id).await,

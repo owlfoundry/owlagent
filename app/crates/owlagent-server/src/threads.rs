@@ -44,6 +44,16 @@ pub fn routes() -> Router<Shared> {
 pub fn new_id(kind: &str) -> String {
     format!("{kind}_{}", Uuid::new_v4().simple())
 }
+pub(crate) fn valid_id(kind: &str, value: &str) -> bool {
+    value
+        .strip_prefix(kind)
+        .and_then(|s| s.strip_prefix('_'))
+        .is_some_and(|s| {
+            s.len() == 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
 pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_version, config_version,
     created_at, archived, starred, selected_cut_id, writer_epoch, agent_id,
     default_model_id, environment_profile_id, browser_bindings_json,
@@ -377,16 +387,26 @@ pub(crate) struct Spawn {
     pub task: Option<String>,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "commit configuration and root metadata in one transaction"
-)]
 pub(crate) async fn create_root(
     app: &Shared,
     input: CreateThread,
     spawn: Option<Spawn>,
 ) -> Result<(Thread, Option<String>)> {
+    create_root_authorized(app, input, spawn, None).await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one root creation and authorization commit"
+)]
+pub(crate) async fn create_root_authorized(
+    app: &Shared,
+    input: CreateThread,
+    spawn: Option<Spawn>,
+    guest: Option<crate::sharing::GuestSession>,
+) -> Result<(Thread, Option<String>)> {
     let snapshot = app.config.borrow().resolved.clone();
+    let authorize = app.clone();
     let _draft = if let Some(transfer) = &input.consume_draft_scope {
         Some(app.runs.lock_draft(&transfer.scope_key).await)
     } else {
@@ -407,13 +427,23 @@ pub(crate) async fn create_root(
                         Some(owner.project_id.ok_or_else(|| fail(Code::CONFLICT))?)
                     } else {
                         input.project_id.or_else(|| {
-                            input
-                                .workspace
-                                .is_none()
-                                .then(|| cfg.defaults.project.clone())
-                                .flatten()
+                            (input.workspace.is_none()
+                                && input
+                                    .consume_draft_scope
+                                    .as_ref()
+                                    .is_none_or(|draft| draft.scope_key != "new:"))
+                            .then(|| cfg.defaults.project.clone())
+                            .flatten()
                         })
                     };
+                    if let Some(guest) = guest {
+                        let grant = guest.grant(tx, &authorize, true)?;
+                        require(
+                            grant.scope == owlagent_protocol::sharing::ShareScope::Project
+                                && project_id.as_deref() == Some(grant.target_id.as_str()),
+                            Code::FORBIDDEN,
+                        )?;
+                    }
                     let project = project_id
                         .as_ref()
                         .map(|id| {
@@ -457,7 +487,17 @@ pub(crate) async fn create_root(
                     } else {
                         Vec::new()
                     };
-                    let id = new_id("thread");
+                    let id = input.thread_id.unwrap_or_else(|| new_id("thread"));
+                    require(valid_id("thread", &id), Code::BAD_REQUEST)?;
+                    require(
+                        !tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=?1
+                        UNION ALL SELECT 1 FROM thread_cleanup WHERE thread_id=?1)",
+                            [&id],
+                            |r| r.get::<_, bool>(0),
+                        )?,
+                        Code::CONFLICT,
+                    )?;
                     let owner = spawn.as_ref().filter(|s| s.worker).map(|s| &s.source);
                     tx.execute(
                         "INSERT INTO threads(thread_id, lineage_id, kind, title, created_at,
@@ -498,14 +538,15 @@ pub(crate) async fn create_root(
                         .transpose()?;
                     let drafts = input
                         .consume_draft_scope
-                        .map(|transfer| crate::drafts::transfer(tx, transfer, &id))
+                        .map(|transfer| {
+                            crate::drafts::transfer(tx, transfer, &id, project_id.as_deref())
+                        })
                         .transpose()?;
                     Ok((find(tx, &id)?, message, drafts))
                 },
                 move |(_, _, drafts)| {
-                    if let Some((old, new)) = drafts {
-                        hub.changed(old);
-                        hub.changed(new);
+                    if let Some(promoted) = drafts {
+                        promoted.publish(&hub);
                     }
                 },
             )
@@ -846,7 +887,7 @@ async fn clear(
     Ok(Json(t))
 }
 #[derive(Deserialize)]
-struct AttachmentQuery {
+pub(crate) struct AttachmentQuery {
     filename: Option<String>,
     media_type: Option<String>,
 }
@@ -856,6 +897,16 @@ async fn upload(
     Path(id): Path<String>,
     Query(meta): Query<AttachmentQuery>,
     bytes: Bytes,
+) -> ApiResult<(Code, Json<Attachment>)> {
+    upload_authorized(app, id, meta, bytes, None).await
+}
+
+pub(crate) async fn upload_authorized(
+    app: Shared,
+    id: String,
+    meta: AttachmentQuery,
+    bytes: Bytes,
+    guest: Option<crate::sharing::GuestSession>,
 ) -> ApiResult<(Code, Json<Attachment>)> {
     require(
         meta.filename.as_ref().is_none_or(|value| {
@@ -874,7 +925,7 @@ async fn upload(
     )?;
     let state = app.clone();
     app.tasks
-        .spawn(async move { upload_owned(&state, id, meta, bytes).await })
+        .spawn(async move { upload_owned(&state, id, meta, bytes, guest).await })
         .await
         .context("attachment task")?
 }
@@ -884,6 +935,7 @@ async fn upload_owned(
     id: String,
     meta: AttachmentQuery,
     bytes: Bytes,
+    guest: Option<crate::sharing::GuestSession>,
 ) -> ApiResult<(Code, Json<Attachment>)> {
     let _admission = app.thread_bus.lock(&id).await;
     let tid = id.clone();
@@ -897,9 +949,10 @@ async fn upload_owned(
     let att = new_id("att");
     let dest = dir.join(&att);
     let size = bytes.len();
-    tokio::task::spawn_blocking(move || {
+    let dest = tokio::task::spawn_blocking(move || {
         files::private_dir(&dir)?;
-        files::publish(&dest, &bytes)
+        files::publish(&dest, &bytes)?;
+        Ok::<_, anyhow::Error>(dest)
     })
     .await
     .context("attachment")?
@@ -911,15 +964,21 @@ async fn upload_owned(
         media_type: meta.media_type,
     };
     let stored = attachment.clone();
-    app.db
-        .write(move |tx| {
-            tx.execute(
-                "INSERT INTO attachments(attachment_id,thread_id,size,filename,media_type) VALUES(?,?,?,?,?)",
-                params![stored.attachment_id, id, stored.size, stored.filename, stored.media_type],
-            )?;
-            Ok(())
-        })
-        .await?;
+    let authority = app.clone();
+    let result = app.db.write(move |tx| {
+        if let Some(guest) = guest { guest.thread(tx, &authority, &id, true, true)?; }
+        require_root(tx, &id)?;
+        require(!find(tx, &id)?.archived, Code::CONFLICT)?;
+        tx.execute(
+            "INSERT INTO attachments(attachment_id,thread_id,size,filename,media_type) VALUES(?,?,?,?,?)",
+            params![stored.attachment_id, id, stored.size, stored.filename, stored.media_type],
+        )?;
+        Ok(())
+    }).await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    result?;
     Ok((Code::CREATED, Json(attachment)))
 }
 pub fn attachment(c: &Connection, id: &str, att: &str) -> Result<Attachment> {

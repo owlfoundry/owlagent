@@ -10,13 +10,12 @@ use crate::thread_bus;
 use anyhow::Result;
 use owlagent::harness::checkpoint::Frontier;
 use owlagent::harness::run::RunDisposition;
-use rusqlite::OptionalExtension;
 use rusqlite::params;
 use serde_json::json;
 
 fn recover_steering(tx: &rusqlite::Transaction<'_>, cas: &Cas) -> Result<()> {
     let mut q = tx.prepare(
-        "SELECT s.run_id,s.submission_id,s.draft_revision,r.thread_id,r.latest_checkpoint_digest
+        "SELECT s.run_id,s.submission_id,s.draft_id,r.thread_id,r.latest_checkpoint_digest,s.clear_v1
          FROM steering_submissions s JOIN runs r USING(run_id)
          WHERE s.state='pending' AND r.latest_checkpoint_digest IS NOT NULL",
     )?;
@@ -34,7 +33,7 @@ fn recover_steering(tx: &rusqlite::Transaction<'_>, cas: &Cas) -> Result<()> {
         {
             tx.execute(
                 "UPDATE steering_submissions
-                 SET state='accepted', receipt_json=?
+                 SET state='accepted', receipt_json=?,draft_id=NULL,clear_v1=NULL
                  WHERE run_id=? AND submission_id=?",
                 params![
                     serde_json::to_string(&record.receipt)?,
@@ -45,17 +44,10 @@ fn recover_steering(tx: &rusqlite::Transaction<'_>, cas: &Cas) -> Result<()> {
             if let Some(message) = submission.strip_prefix("mailbox:") {
                 thread_bus::delivered(tx, &id, &row.get::<_, String>(0)?, message, &now()?)?;
             }
-            if let Some(rev) = row.get::<_, Option<u64>>(2)? {
-                let current = tx
-                    .query_row(
-                        "SELECT revision FROM composer_drafts WHERE scope_key=?",
-                        [format!("thread:{id}")],
-                        |r| r.get::<_, u64>(0),
-                    )
-                    .optional()?;
-                if current == Some(rev) {
-                    drafts::consume(tx, &id, Some(rev))?;
-                }
+            let draft_id: Option<String> = row.get(2)?;
+            let clear: Option<Vec<u8>> = row.get(5)?;
+            if let Some((draft_id, clear)) = draft_id.zip(clear) {
+                drafts::consume_steering(tx, &id, &draft_id, &clear)?;
             }
         }
     }
@@ -68,7 +60,7 @@ pub async fn recover(app: &Shared) -> Result<()> {
     let cas = app.db.cas.clone();
     let batches = app.db.write(move |tx| {
         recover_steering(tx, &cas)?;
-        tx.execute("UPDATE steering_submissions SET state='unconfirmed' WHERE state='pending'", [])?;
+        tx.execute("UPDATE steering_submissions SET state='unconfirmed', draft_id=NULL, clear_v1=NULL WHERE state='pending'", [])?;
         tx.execute("UPDATE generation_admissions SET state='uncertain' WHERE state IN ('admitted','held')", [])?;
         tx.execute("DELETE FROM pending_interactions", [])?;
         tx.execute("UPDATE envd_sessions SET status='detached' WHERE status='active'", [])?;

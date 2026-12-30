@@ -52,7 +52,7 @@ fn family_protections_and_family_only_delete() -> Result<()> {
         "UPDATE threads SET starred=1 WHERE thread_id='child'",
         "UPDATE threads SET pinned_at='2026-12-01T00:00:00Z' WHERE thread_id='worker'",
         "UPDATE threads SET restored_at='2026-12-30T00:00:00Z' WHERE thread_id='grandchild'",
-        "INSERT INTO composer_drafts(scope_key,thread_id,draft_text,updated_at) VALUES('d','worker','draft','now')",
+        "INSERT INTO composer_drafts(scope_key,thread_id,draft_id,content_v1,options_v1,unsent_since,updated_at) VALUES('thread:worker','worker','draft',X'0000',X'0000','now','now')",
         "INSERT INTO inbox_items(item_id,thread_id,kind,title,message,created_at) VALUES('i','child','result','t','m','now')",
         "INSERT INTO thread_mailbox(message_id,to_thread_id,kind,body,created_at) VALUES('m','grandchild','task','prompt','now')",
         "INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at) VALUES('r','child','i',1,'d','running','now')",
@@ -223,4 +223,49 @@ fn detail_expiration_preserves_rows_and_admission_key() -> Result<()> {
         "actual"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn delayed_duplicate_cleanup_preserves_recreated_thread_attachment() {
+    use crate::tests::{Server, data};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = Server::inspected(dir.path()).await;
+    let id = "thread_11111111111111111111111111111111";
+    data(server.post("threads", &json!({"thread_id": id}))).await;
+    let delayed = app
+        .db
+        .write(move |tx| {
+            delete_rows(tx, &[id.to_owned()])?;
+            Ok(tx.query_row(
+                "SELECT thread_id FROM thread_cleanup WHERE thread_id=?",
+                [id],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    // The sweep already observed the tombstone, but explicit cleanup wins the race.
+    cleanup(&app, id.to_owned()).await.unwrap();
+    data(server.post("threads", &json!({"thread_id": id}))).await;
+    let route = format!("threads/{id}/attachments");
+    let uploaded = data(server.post(&route, &json!(null)).body("new incarnation")).await;
+    cleanup(&app, delayed).await.unwrap();
+    let bytes = server
+        .get(&format!(
+            "{route}/{}",
+            uploaded["attachment_id"].as_str().unwrap()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(bytes, "new incarnation");
+    drop(app);
+    server.stop().await;
 }

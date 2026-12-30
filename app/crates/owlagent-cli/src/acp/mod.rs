@@ -310,7 +310,7 @@ pub async fn serve(client: Client, agent: Option<String>, unattended: bool) -> a
             () = wire.disconnected.cancelled() => break,
             _ = tokio::signal::ctrl_c() => break,
             line = input.recv() => { let Some(line) = line else { break }; line },
-            frame = async { service.notices.as_mut().unwrap().recv_terminal().await }, if service.notices.is_some() => {
+            frame = async { service.notices.as_mut().unwrap().recv().await }, if service.notices.is_some() => {
                 if let Ok(frame) = frame { service.background(frame).await; }
                 else if let Some(ws) = service.notices.take() { ws.shutdown().await; }
                 continue;

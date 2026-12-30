@@ -227,7 +227,7 @@ pub(super) async fn steer(service: &Service, params: &Value) -> Rpc {
         input_id: uuid::Uuid::new_v4().to_string(),
         parts,
         mode: SteerMode::BestEffortPreempt,
-        consume_draft_revision: None,
+        draft: None,
     };
     match service.client.steer(&run, &request).await {
         Ok(receipt) => match receipt.outcome() {
@@ -382,7 +382,7 @@ impl Turn {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return Ok(cancelled()),
-                frame = ws.recv_terminal() => match frame? {
+                frame = ws.recv() => match frame? {
                     Frame::Ready { .. } => break,
                     Frame::Snapshot { active_run:Some(_), .. } => return Err(Error::busy()),
                     Frame::Reset { .. } => return Err(Error::output_lost()),
@@ -466,7 +466,7 @@ impl Turn {
                     return Err(Error(-32603, "Daemon cancellation settlement was not observed"));
                 }
                 _ = reconnect.changed() => return Err(Error::output_lost()),
-                frame = ws.recv_terminal() => frame?,
+                frame = ws.recv() => frame?,
             };
             match frame {
                 // A same-connection Ready can finish replay after lag; only a gap

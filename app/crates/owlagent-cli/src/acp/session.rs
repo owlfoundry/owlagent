@@ -549,6 +549,7 @@ impl Service {
         let thread = self
             .client
             .create(&CreateThread {
+                thread_id: None,
                 consume_draft_scope: None,
                 title: None,
                 project_id,

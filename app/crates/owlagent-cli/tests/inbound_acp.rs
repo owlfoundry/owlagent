@@ -830,7 +830,7 @@ async fn lost_goal_owner_cancels_a_pending_approval() {
     // A hard kill does not run the CLI's normal EOF/cancellation handlers.
     acp.child.kill().await.unwrap();
     timeout(WAIT, async {
-        while !matches!(observer.recv_terminal().await.unwrap(), Frame::ApprovalState { status, .. } if status == "cancelled") {}
+        while !matches!(observer.recv().await.unwrap(), Frame::ApprovalState { status, .. } if status == "cancelled") {}
     }).await.unwrap();
     let goal = daemon.client.thread(&id).await.unwrap().goal.unwrap();
     assert_eq!(goal.status, GoalStatus::UnverifiedStop);
@@ -863,14 +863,14 @@ async fn lost_goal_focus_stops_the_exact_completed_head() {
         ..StartRun::default()
     };
     timeout(WAIT, async {
-        while !matches!(owner.recv_terminal().await.unwrap(), Frame::Ready { .. }) {}
+        while !matches!(owner.recv().await.unwrap(), Frame::Ready { .. }) {}
         assert_eq!(daemon.client.admit_owned(&id, &input, root).await.unwrap().run_id, root);
         text(model.next().await.1, "first iteration");
-        while !matches!(owner.recv_terminal().await.unwrap(), Frame::ApprovalState { status, .. } if status == "completed") {}
+        while !matches!(owner.recv().await.unwrap(), Frame::ApprovalState { status, .. } if status == "completed") {}
         assert_eq!(daemon.client.thread(&id).await.unwrap().goal.unwrap().status, GoalStatus::Waiting);
         owner.shutdown().await;
         loop {
-            let _ = observer.recv_terminal().await.unwrap();
+            let _ = observer.recv().await.unwrap();
             if daemon.client.thread(&id).await.unwrap().goal.unwrap().status == GoalStatus::UnverifiedStop {
                 break;
             }
@@ -1180,7 +1180,7 @@ async fn native_async_child_retains_workspace_and_refuses_ancestor_peer() {
             {
                 break;
             }
-            let _ = focus.recv_terminal().await.unwrap();
+            let _ = focus.recv().await.unwrap();
         }
     })
     .await

@@ -5,9 +5,12 @@ use utoipa::{OpenApi, ToSchema};
 
 mod acp;
 mod collaboration;
+pub mod draft;
 mod mcp;
 mod requests;
 mod responses;
+mod share_openapi;
+pub mod sharing;
 pub use acp::*;
 pub use collaboration::*;
 pub use mcp::*;
@@ -16,7 +19,7 @@ pub use responses::*;
 mod update;
 pub mod worker;
 pub use update::*;
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// Reserve an exact Run ID before sending a state-changing request.
 pub const RUN_RESERVATION_HEADER: &str = "x-owlagent-run-id";
 
@@ -87,7 +90,9 @@ pub struct Project {
 #[derive(Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateThread {
-    /// Move an existing `new:{key}` draft into the Thread at this revision.
+    /// Reserve a create-only Thread identity.
+    pub thread_id: Option<String>,
+    /// Move the matching pre-Thread draft incarnation into the new Thread.
     pub consume_draft_scope: Option<DraftTransfer>,
     pub title: Option<String>,
     pub project_id: Option<String>,
@@ -199,7 +204,7 @@ pub struct StartRun {
     pub run_model_id: Option<String>,
     pub mode: Option<RunMode>,
     pub max_iterations: Option<u32>,
-    pub consume_draft_revision: Option<u64>,
+    pub draft: Option<DraftCapture>,
     pub workspace_roots_override: Option<Vec<String>>,
     pub system_prompt_append: Option<String>,
     pub acp_ancestry: Option<Vec<String>>,
@@ -222,14 +227,6 @@ pub enum Control {
     },
     Pong {
         ts: u64,
-    },
-    #[serde(rename = "draft.update")]
-    DraftUpdate {
-        scope_key: String,
-        base_revision: u64,
-        draft_text: String,
-        attachment_ids: Vec<String>,
-        client_id: String,
     },
 }
 
@@ -297,18 +294,6 @@ pub enum Frame {
     },
     #[serde(rename = "focus.reset")]
     Reset { channel: String, reason: String },
-    #[serde(rename = "draft.error")]
-    DraftError { scope_key: String, status: u16 },
-    #[serde(rename = "draft.changed")]
-    DraftChanged {
-        scope_key: String,
-        revision: u64,
-        draft_text: String,
-        attachment_ids: Vec<String>,
-        #[serde(default)]
-        attachments: Vec<Attachment>,
-        updated_by_client_id: String,
-    },
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -359,7 +344,7 @@ fn projects() {}
 #[utoipa::path(get, path = "/api/v1/threads", params(("archived" = Option<bool>, Query), ("include_archived" = Option<bool>, Query), ("project_id" = Option<String>, Query), ("q" = Option<String>, Query), ("sort" = Option<String>, Query), ("before" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = [Thread])))]
 fn threads() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(post, path = "/api/v1/threads", request_body = CreateThread, responses((status = 201, body = Thread), (status = 400), (status = 409, description = "Stale or consumed draft revision"), (status = 422)))]
+#[utoipa::path(post, path = "/api/v1/threads", request_body = CreateThread, responses((status = 201, body = Thread), (status = 400), (status = 409, description = "Existing Thread ID or stale draft incarnation"), (status = 422)))]
 fn create() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/threads/{id}", params(("id" = String, Path)), responses((status = 200, body = Thread), (status = 404)))]
@@ -585,34 +570,28 @@ fn usage() {}
 #[utoipa::path(
     get,
     path = "/api/v1/drafts",
-    responses((status = 200, body = [Draft]))
+    responses((status = 200, body = [DraftSummary]))
 )]
 fn drafts() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(
-    get,
-    path = "/api/v1/drafts/{scope_key}",
+#[utoipa::path(get, path = "/api/v1/drafts/new/{scope_key}",
     params(("scope_key" = String, Path)),
-    responses((status = 200, body = Draft), (status = 404))
-)]
-fn draft() {}
+    responses((status = 200, body = NewDraftMetadata), (status = 404)))]
+fn new_draft_metadata() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(
-    put,
-    path = "/api/v1/drafts/{scope_key}",
-    params(("scope_key" = String, Path)),
-    request_body = DraftUpdate,
-    responses((status = 200, body = Draft), (status = 409))
-)]
-fn put_draft() {}
+#[utoipa::path(delete, path = "/api/v1/drafts/{scope_key}",
+    params(("scope_key" = String, Path), ("draft_id" = String, Query)),
+    responses((status = 204), (status = 409)))]
+fn discard_draft() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(
-    delete,
-    path = "/api/v1/drafts/{scope_key}",
-    params(("scope_key" = String, Path), ("base_revision" = u64, Query)),
-    responses((status = 200, body = Draft), (status = 409))
-)]
-fn delete_draft() {}
+#[utoipa::path(get, path = "/api/v1/ws/drafts/{scope_key}",
+    params(("scope_key" = String, Path)), responses((status = 101)))]
+fn draft_socket() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/threads/{id}/runs/{run}/steering/{submission}",
+    params(("id" = String, Path), ("run" = String, Path), ("submission" = String, Path)),
+    responses((status = 200, body = Value), (status = 404), (status = 409)))]
+fn steering_receipt() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     get,
@@ -1017,9 +996,33 @@ fn side_delete() {}
         work,
         usage,
         drafts,
-        draft,
-        put_draft,
-        delete_draft,
+        new_draft_metadata,
+        discard_draft,
+        draft_socket,
+        steering_receipt,
+        share_openapi::list_shares,
+        share_openapi::create_share,
+        share_openapi::edit_share,
+        share_openapi::revoke_share,
+        share_openapi::owner_presence,
+        share_openapi::guest_exchange,
+        share_openapi::guest_logout,
+        share_openapi::guest_access,
+        share_openapi::guest_threads,
+        share_openapi::guest_create,
+        share_openapi::guest_thread,
+        share_openapi::guest_subagents,
+        share_openapi::guest_display,
+        share_openapi::guest_work,
+        share_openapi::guest_attachment,
+        share_openapi::guest_upload,
+        share_openapi::guest_start,
+        share_openapi::guest_run,
+        share_openapi::guest_steer,
+        share_openapi::guest_receipt,
+        share_openapi::guest_draft,
+        share_openapi::guest_presence,
+        share_openapi::guest_stream,
         envd,
         start_envd,
         stop_envd,
@@ -1070,7 +1073,16 @@ fn side_delete() {}
         side_cancel,
         side_delete
     ),
-    components(schemas(Control, Frame, Position, BrowserAction, BrowserAttach, BindMode))
+    components(schemas(
+        Control,
+        Frame,
+        Position,
+        BrowserAction,
+        BrowserAttach,
+        BindMode,
+        draft::DraftFrame,
+        draft::EditorPresence
+    ))
 )]
 struct Api;
 #[must_use]
