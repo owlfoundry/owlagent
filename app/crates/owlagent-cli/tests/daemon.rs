@@ -16,7 +16,8 @@ use tokio::{process::Command, runtime::Builder, task::JoinSet, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 const BIN: &str = env!("CARGO_BIN_EXE_owlagent");
-const CLI_TIMEOUT: Duration = Duration::from_secs(15);
+// Let the client's 15-second lifecycle deadline report a startup failure first.
+const CLI_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn cli_test<F: Future<Output = ()> + Send + 'static>(case: impl FnOnce(PathBuf) -> F) {
     let tmp = tempfile::tempdir().unwrap();

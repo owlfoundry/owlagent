@@ -27,7 +27,7 @@ A foreground daemon (including tmux), a system-managed service, a container, a p
 
 ## Transaction and recovery
 
-`owlagent update --check` authenticates release metadata without replacing an executable or stopping a daemon. `owlagent update` starts an isolated copy of the old executable as the updater. The helper owns the account-scoped installation mutex and the data-root transaction lock; it is the sole journal writer. A normal daemon obtains a shared image lock before its singleton lock. Binary replacement and SQLite restoration need exclusive ownership. The account has one active transaction record, scoped to the selected executable and data root. Either match blocks unrelated startup and names the only admitted trial. It also prevents an interrupted update from silently becoming a normal boot.
+`owlagent update --check` authenticates release metadata without replacing an executable or stopping a daemon. `owlagent update` starts an isolated copy of the old executable as the updater. The helper owns the account-scoped installation mutex and the data-root transaction lock; it is the sole journal writer. Normal startup holds shared installation and data-root upgrade locks until it acquires its data-root singleton lock. Daemons at different data roots can start concurrently from the same executable. A normal daemon obtains a shared image lock before its singleton lock. Binary replacement and SQLite restoration need exclusive ownership. The account has one active transaction record, scoped to the selected executable and data root. Either match blocks unrelated startup and names the only admitted trial. It also prevents an interrupted update from silently becoming a normal boot.
 
 ```mermaid
 stateDiagram-v2
