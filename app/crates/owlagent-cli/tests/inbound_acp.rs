@@ -1106,7 +1106,7 @@ async fn mcp_form_and_eof_settlement() {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "exercise the peer cycle and mailbox in one live prompt"
+    reason = "exercise workspace inheritance, ancestor rejection, and terminal delivery in one fixture"
 )]
 async fn native_async_child_retains_workspace_and_refuses_ancestor_peer() {
     let directory = tempfile::tempdir().unwrap();
@@ -1200,15 +1200,33 @@ async fn native_async_child_retains_workspace_and_refuses_ancestor_peer() {
             .len(),
         1
     );
-    if followup_body.to_string().contains("subagent_terminal") {
-        text(followup, "parent done");
+    let reports_child_terminal = |request: &Value| {
+        let messages = request["messages"].to_string();
+        messages.contains("subagent_terminal") && messages.contains(&child_run.run_id)
+    };
+    let terminal_prompt = if reports_child_terminal(&followup_body) {
+        text(followup, "parent acknowledges child");
+        3
     } else {
-        text(followup, "waiting for child report");
-        let (terminal, reply) = model.next().await;
-        assert!(terminal.to_string().contains("subagent_terminal"));
-        text(reply, "parent done");
-    }
-    assert_eq!(acp.result(3).await["stopReason"], "end_turn");
+        text(followup, "initial delegation complete");
+        let (prompt, (terminal, reply)) = tokio::select! {
+            live = model.next() => (3, live),
+            settled = acp.result(3) => {
+                assert_eq!(settled["stopReason"], "end_turn");
+                // An idle workspace parent does not start a follow-up on its own.
+                assert_eq!(a.client.thread(&parent.thread_id).await.unwrap().pending_mailbox_count, 1);
+                acp.prompt(4, &id, "Read the completed child report").await;
+                (4, model.next().await)
+            }
+        };
+        assert!(
+            reports_child_terminal(&terminal),
+            "prompt {prompt} did not receive the failed child Run's terminal message"
+        );
+        text(reply, "parent acknowledges child");
+        prompt
+    };
+    assert_eq!(acp.result(terminal_prompt).await["stopReason"], "end_turn");
     acp.finish().await;
     b.stop().await;
     a.stop().await;
