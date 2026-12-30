@@ -11,7 +11,7 @@ mcp_entry=$2
 prompt_id=
 model=first
 read_memory() {
-  printf '%s\n' '{"jsonrpc":"2.0","id":"mem1","method":"_mcp/tools/call","params":{"sessionId":"durable-peer","name":"memory_file_read","arguments":{"mount":"global","path":"MEMENTO.md"}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","id":"mem1","method":"_mcp/tools/call","params":{"sessionId":"durable-peer","name":"memory_file_read","arguments":{"mount":"global","path":"MEMORY.md"}}}'
 }
 usage() {
   printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"durable-peer","update":{"sessionUpdate":"usage_update","tokens":{"inputTokens":%s},"cost":{"amount":"%s","currency":"USD"}}}}\n' "$1" "$2"
@@ -43,6 +43,8 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$(options)"
       ;;
     *'"method":"session/prompt"'*'"text":"/compact"'*)
+      printf '%s\n' compact >> "$log"
+      while [ ! -f "$mcp_entry.compact-go" ]; do sleep 0.02; done
       usage 15 0.3
       usage 15 0.3
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
@@ -51,8 +53,9 @@ while IFS= read -r line; do
       [ -z "$prompt_id" ] || exit 8
       printf '%s\n' prompt >> "$log"
       prompt_id=$id
+      printf '%s\n' "$line" > "$mcp_entry.prompt"
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"durable-peer","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact context"}]}}}'
-      usage 10 0.1
+      if [ "$model" = first ]; then usage 10 0.1; else usage 12 0.2; fi
       if [ "$(grep -c '^prompt$' "$log")" -eq 1 ]; then
         printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"durable-peer","update":{"sessionUpdate":"tool_call","toolCallId":"memory-anchor","title":"Save memory"}}}'
         printf '%s\n' '{"jsonrpc":"2.0","id":"memwrite","method":"_mcp/tools/call","params":{"sessionId":"durable-peer","name":"memory_file_create","arguments":{"mount":"global","path":"bridge.md","text":"Bridge revision"},"_meta":{"owlagent":{"toolCallId":"memory-anchor"}}}}'
@@ -64,6 +67,8 @@ while IFS= read -r line; do
     *'"id":"memwrite"'*) printf '%s\n' "$line" >> "$log"; exit 9 ;;
     *'"id":"mem1"'*'bridge-fixture-note'*)
       printf '%s\n' host_tool >> "$log"
+      turn=$(grep -c '^prompt$' "$log")
+      while [ ! -f "$mcp_entry.go.$turn" ]; do sleep 0.02; done
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"durable-peer","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Peer answer"}}}}'
       printf '%s\n' '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"durable-peer","toolCall":{"toolCallId":"peer-action","title":"Fixture permission"},"options":[{"optionId":"permit","name":"Allow always","kind":"allow_always"},{"optionId":"reject","name":"Reject once","kind":"reject_once"}]}}'
       ;;
@@ -77,6 +82,53 @@ while IFS= read -r line; do
   esac
 done
 "#;
+
+async fn http_memory(server: &Server, offered: &std::path::Path, original_prompt: bool) {
+    let offered: serde_json::Value = serde_json::from_slice(&fs::read(offered).unwrap()).unwrap();
+    let carrier = &offered["params"]["mcpServers"][0];
+    let call = async |body: serde_json::Value| -> serde_json::Value {
+        server
+            .client
+            .post(carrier["url"].as_str().unwrap())
+            .header(
+                "Authorization",
+                carrier["headers"][0]["value"].as_str().unwrap(),
+            )
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    };
+    let tools = call(json!({"jsonrpc":"2.0","id":"list","method":"tools/list"})).await;
+    let names = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    for suffix in ["view", "grep", "create", "edit", "append", "move", "delete"] {
+        assert!(
+            names.contains(&format!("memory_file_{suffix}").as_str()),
+            "{suffix}"
+        );
+    }
+    let input = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+        "name":"memory_file_create","arguments":{"mount":"global","path":"http.md","text":"HTTP memory"}
+    }});
+    let initial = call(input.clone()).await;
+    if !original_prompt {
+        assert_eq!(initial["error"]["code"], -32001, "{initial}");
+        return;
+    }
+    assert!(
+        initial["result"].is_object() && initial["result"]["isError"] != true,
+        "{initial}"
+    );
+    assert_eq!(call(input).await, initial);
+}
 
 #[tokio::test]
 #[expect(
@@ -111,7 +163,7 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
             },
             &std::collections::BTreeMap::new(),
             FileMutation::Write {
-                path: "MEMENTO.md".into(),
+                path: "MEMORY.md".into(),
                 expected: ExpectedFile::Absent,
                 text: "bridge-fixture-note".into(),
             },
@@ -140,8 +192,15 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
         expected_config_version: expected,
         options: [("model".to_owned(), AcpOptionValue::Select("second".into()))].into(),
     };
-    for run_number in 1..=3 {
+    for run_number in 1_usize..=4 {
         if run_number == 3 {
+            // A saved cursor with different (for example truncated) projection
+            // evidence must not acknowledge a newly sampled full block.
+            let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+            let edited = db.execute("UPDATE acp_sessions SET memory_state_json=json_set(memory_state_json,'$.global.projection','different-projection') WHERE thread_id=?", [id]).unwrap();
+            assert_eq!(edited, 1);
+        }
+        if run_number >= 3 {
             server.stop().await;
             server = Server::start(dir.path(), CredentialRegistry::open).await;
         }
@@ -160,12 +219,47 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
         ))
         .await;
         let rid = run["run_id"].as_str().unwrap();
+        super::timeout(super::LIMIT, async {
+            while fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter(|line| *line == "host_tool")
+                .count()
+                < run_number
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if run_number <= 2 {
+            http_memory(&server, &mcp_entry, run_number == 1).await;
+        }
+        fs::write(
+            mcp_entry.with_extension(format!("json.go.{run_number}")),
+            "continue",
+        )
+        .unwrap();
         let (frames, waiting) = segment(&mut focus, "waiting_approval").await;
         assert!(
             frames
                 .iter()
                 .any(|v| v.to_string().contains("Fixture question"))
         );
+        let prompt = fs::read_to_string(mcp_entry.with_extension("json.prompt")).unwrap();
+        if run_number == 1 {
+            assert!(prompt.contains("<memory-context") && prompt.contains("bridge-fixture-note"));
+        } else if run_number == 3 {
+            assert!(
+                prompt.contains("<memory-context"),
+                "different evidence cannot prove full-projection delivery"
+            );
+        } else if run_number == 4 {
+            assert!(
+                !prompt.contains("<memory-context"),
+                "unchanged, previously delivered memory was sent again"
+            );
+        }
         assert_eq!(waiting["run_id"], rid);
         assert!(waiting["latest_cut_id"].is_null());
         assert_eq!(waiting["approval_revision"], 1);
@@ -183,7 +277,7 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
         let carrier = &offered["params"]["mcpServers"][0];
         let address = carrier["url"].as_str().unwrap();
         let bearer = carrier["headers"][0]["value"].as_str().unwrap();
-        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_file_read","arguments":{"mount":"global","path":"MEMENTO.md"}}});
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_file_read","arguments":{"mount":"global","path":"MEMORY.md"}}});
         let http = || {
             server
                 .client
@@ -250,7 +344,7 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
         );
         assert_eq!(
             count.lines().filter(|line| *line == "initialize").count(),
-            if run_number == 3 { 2 } else { 1 }
+            (run_number - 1).max(1)
         );
         assert_eq!(
             count.lines().filter(|line| *line == "host_tool").count(),
@@ -258,7 +352,7 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
         );
         assert_eq!(
             count.lines().filter(|line| *line == "resume").count(),
-            usize::from(run_number == 3)
+            run_number.saturating_sub(2)
         );
     }
     let client = owlagent_client::Client::remote(&server.file.url, server.file.api_key.clone())
@@ -275,6 +369,27 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
     );
     let mut focus = server.focus(id).await;
     let compact = data(server.post(&format!("threads/{id}/compact"), &json!({}))).await;
+    super::timeout(super::LIMIT, async {
+        while !fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .any(|line| line == "compact")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    let context: String = db
+        .query_row(
+            "SELECT memory_state_json FROM acp_sessions WHERE thread_id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(context, "{}");
+    fs::write(mcp_entry.with_extension("json.compact-go"), "continue").unwrap();
     loop {
         let state = until(&mut focus, "focus.approval_state").await;
         if state["run_id"] == compact["run_id"] && state["status"] != "running" {
@@ -283,9 +398,26 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
         }
     }
     let ledger = client.usage_ledger(7, None).await.unwrap();
-    assert_eq!(ledger.by_kind["chat"].input_tokens, Some(10));
-    assert_eq!(ledger.by_kind["compaction"].input_tokens, Some(5));
-    assert_eq!(ledger.by_kind["compaction"].currency_totals["USD"], "0.2");
+    assert_eq!(ledger.by_kind["chat"].input_tokens, Some(12));
+    assert_eq!(ledger.by_kind["compaction"].input_tokens, Some(3));
+    assert_eq!(ledger.by_kind["compaction"].currency_totals["USD"], "0.1");
+    assert_eq!(
+        ledger
+            .by_model
+            .iter()
+            .map(|usage| (usage.model.as_str(), usage.totals.input_tokens))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        [("first", Some(10)), ("second", Some(5))].into()
+    );
+    let http_revisions = client
+        .memory_revisions("global", "http.md", None, None)
+        .await
+        .unwrap();
+    assert_eq!(http_revisions.items.len(), 1);
+    assert_eq!(
+        http_revisions.items[0].content.as_deref(),
+        Some("HTTP memory")
+    );
 
     let patch = |version, field: serde_json::Value| {
         let mut body = json!({"expected_config_version":version});

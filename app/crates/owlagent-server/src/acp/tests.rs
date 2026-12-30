@@ -184,6 +184,7 @@ async fn barrier_flushes_only_the_frozen_observation_prefix() {
             THREAD.into(),
             RUN.into(),
             SESSION.into(),
+            None,
             true,
             None,
             false,

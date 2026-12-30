@@ -151,7 +151,7 @@ async fn model_auth_status(
     let config = app.config.borrow();
     let root = &config.resolved.root;
     Json(match root.route(&query.model) {
-        Ok((id, _, _)) if app.credentials.provider_ready(id, &root.providers[id]) => {
+        Ok((id, model, preset)) if app.credentials.model_ready(root, id, model, preset) => {
             ModelAuthStatus::Authenticated
         }
         Ok(_) => ModelAuthStatus::Unauthenticated,

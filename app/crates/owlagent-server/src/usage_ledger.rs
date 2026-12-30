@@ -168,7 +168,14 @@ impl AcpUsage {
         })
     }
 
-    pub fn record(self, db: &Connection, thread: &str, session: &str, run: &str) -> Result<()> {
+    pub fn record(
+        self,
+        db: &Connection,
+        thread: &str,
+        session: &str,
+        run: &str,
+        effective_model: Option<&str>,
+    ) -> Result<()> {
         use owlagent::core::NonNegativeDecimal;
         let (state, agent, model): (String, String, Option<String>) = db.query_row(
             "SELECT a.usage_high_water_json, a.agent_id, c.default_model_id FROM acp_sessions a
@@ -221,7 +228,7 @@ impl AcpUsage {
         Fact {
             writer: run,
             provider: "acp",
-            model: model.as_deref().unwrap_or(&agent),
+            model: effective_model.or(model.as_deref()).unwrap_or(&agent),
             revision: 1,
             counts: Usage {
                 input_tokens,

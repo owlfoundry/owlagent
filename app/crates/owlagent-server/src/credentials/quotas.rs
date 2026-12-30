@@ -81,7 +81,16 @@ impl Target {
         }
     }
 
+    fn reauth_required(&self, app: &Shared) -> bool {
+        matches!(self, Self::Account { meta, .. }
+            if app.credentials.scheduler.health(meta, OffsetDateTime::now_utc()).0
+                == owlagent_protocol::AccountHealth::ReauthRequired)
+    }
+
     fn current(&self, app: &Shared) -> bool {
+        if self.reauth_required(app) {
+            return false;
+        }
         match self {
             Self::Account {
                 meta,
@@ -117,12 +126,6 @@ impl Target {
                         .accounts
                         .get(&meta.account_id)
                         .is_some_and(|(account, _)| account.status() == "current")
-                    && app
-                        .credentials
-                        .scheduler
-                        .health(meta, OffsetDateTime::now_utc())
-                        .0
-                        != owlagent_protocol::AccountHealth::ReauthRequired
             }
             Self::Peer { generation, .. } => {
                 app.config.borrow().status.generation.as_ref() == Some(generation)
@@ -373,6 +376,14 @@ fn parse_peer_usage(value: &Value) -> Result<QuotaSnapshot> {
     })
 }
 
+fn revoke_cache(db: &rusqlite::Connection, key: &str, login: u64, generation: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM quota_cache WHERE source_key=? AND login_revision=? AND generation=?",
+        params![key, login, generation],
+    )?;
+    Ok(())
+}
+
 async fn refresh_one(app: &Shared, target: Target, manual: bool) -> Result<()> {
     let (key, login, generation) = target.identity();
     let refresh = &app.credentials.quota_refresh;
@@ -382,6 +393,13 @@ async fn refresh_one(app: &Shared, target: Target, manual: bool) -> Result<()> {
     let flight_key = key.clone();
     let _flight = Flight(refresh, &flight_key);
     let _capacity = refresh.capacity.acquire().await?;
+    if target.reauth_required(app) {
+        let generation = generation.to_owned();
+        return app
+            .db
+            .write(move |db| revoke_cache(db, &key, login, &generation))
+            .await;
+    }
     let identity = (key.clone(), login, generation.to_owned());
     let checked: Option<i64> = app.db.read(move |db| Ok(db.query_row(
         "SELECT checked_at FROM quota_cache WHERE source_key=? AND login_revision=? AND generation=?", params![identity.0, identity.1, identity.2], |row| row.get(0),
@@ -399,6 +417,9 @@ async fn refresh_one(app: &Shared, target: Target, manual: bool) -> Result<()> {
     let state = app.clone();
     let generation = generation.to_owned();
     app.db.write(move |db| {
+        if target.reauth_required(&state) {
+            return revoke_cache(db, &key, login, &generation);
+        }
         if !target.current(&state) { return Ok(()); }
         match result {
             Ok((snapshot, cooldown_until)) => {

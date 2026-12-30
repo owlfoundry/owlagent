@@ -72,12 +72,7 @@ struct Plan {
     writes: Vec<(PathBuf, String)>,
 }
 
-fn plan(config: &Config, location: &Path, input: &ImportSubagents) -> Result<Plan> {
-    let project = match (input.scope, input.project_id.as_deref()) {
-        (ImportScope::User, None) => None,
-        (ImportScope::Project, Some(id)) => Some(id),
-        _ => return Err(fail(Code::BAD_REQUEST)),
-    };
+fn source_root(config: &Config, project: Option<&str>) -> Result<PathBuf> {
     let source = if let Some(id) = project {
         config
             .projects
@@ -90,18 +85,38 @@ fn plan(config: &Config, location: &Path, input: &ImportSubagents) -> Result<Pla
     }
     .ok_or_else(|| fail(Code::NOT_FOUND))?;
     require(
-        source.is_absolute() && source.canonicalize()? == source,
+        source.is_absolute() && !source.is_symlink() && source.is_dir(),
         Code::BAD_REQUEST,
     )?;
+    Ok(crate::acp_scope::canonical_workspace_path(&source)?)
+}
+
+fn enrolled_children(root: &crate::config::RootConfig, parent: &str) -> Result<BTreeSet<String>> {
+    require(
+        root.agents.get(parent).is_some_and(|a| {
+            a.runtime() == owlagent_protocol::AgentRuntime::Native && a.imported_from.is_none()
+        }),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
+    Ok(crate::config::enrolled_child_ids(root, parent)
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
+}
+
+fn plan(config: &Config, location: &Path, input: &ImportSubagents) -> Result<Plan> {
+    let project = match (input.scope, input.project_id.as_deref()) {
+        (ImportScope::User, None) => None,
+        (ImportScope::Project, Some(id)) => Some(id),
+        _ => return Err(fail(Code::BAD_REQUEST)),
+    };
+    let source = source_root(config, project)?;
     let root = &config.resolved.root;
-    if let Some(parent) = &input.enroll_in {
-        require(
-            root.agents.get(parent).is_some_and(|a| {
-                a.runtime() == owlagent_protocol::AgentRuntime::Native && a.imported_from.is_none()
-            }),
-            Code::UNPROCESSABLE_ENTITY,
-        )?;
-    }
+    let mut enrolled = input
+        .enroll_in
+        .as_deref()
+        .map(|parent| enrolled_children(root, parent))
+        .transpose()?;
     let definitions = load(&source, input.product)?;
     let mut items = Vec::new();
     let mut writes = Vec::new();
@@ -114,6 +129,14 @@ fn plan(config: &Config, location: &Path, input: &ImportSubagents) -> Result<Pla
             Code::CONFLICT,
         )?;
         require(input.enroll_in.as_deref() != Some(&id), Code::CONFLICT)?;
+        if let Some(enrolled) = &mut enrolled {
+            require(
+                crate::config::valid_child_id(&id),
+                Code::UNPROCESSABLE_ENTITY,
+            )?;
+            enrolled.insert(id.clone());
+            require(enrolled.len() <= 64, Code::UNPROCESSABLE_ENTITY)?;
+        }
         let target = format!("agents/{id}.yaml");
         let dest = crate::sources::path(location, &target)?;
         let prior = read_optional(&dest)?;
@@ -325,6 +348,47 @@ fn parse_markdown(text: &str) -> Result<AgentConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn project_import_accepts_native_workspace_paths_but_rejects_invalid_enrolled_ids()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join(".agents/agents");
+        fs::create_dir_all(&folder)?;
+        let path = dir.path().join("owlagent.yaml");
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "projects":{"sample":{"roots":[dir.path()]}}
+            }))?,
+        )?;
+        let (server, app) = crate::tests::Server::inspected(dir.path()).await;
+        let input = ImportSubagents {
+            product: ImportProduct::Markdown,
+            scope: ImportScope::Project,
+            project_id: Some("sample".into()),
+            inherit_runtime: false,
+            enroll_in: Some("default".into()),
+        };
+        let agent = "---\nname: Fixture\n---\nReview the change.\n";
+        let accepted = folder.join("valid.md");
+        fs::write(&accepted, agent)?;
+        assert_eq!(plan(&app.config.borrow(), &path, &input)?.writes.len(), 1);
+        fs::remove_file(accepted)?;
+        for id in ["bad.id".to_owned(), "x".repeat(65)] {
+            let invalid = folder.join(format!("{id}.md"));
+            fs::write(&invalid, agent)?;
+            assert!(plan(&app.config.borrow(), &path, &input).is_err());
+            fs::remove_file(invalid)?;
+        }
+        for n in 0..65 {
+            fs::write(folder.join(format!("child-{n}.md")), agent)?;
+        }
+        assert!(plan(&app.config.borrow(), &path, &input).is_err());
+        drop(app);
+        server.stop().await;
+        Ok(())
+    }
+
     #[test]
     fn import_copies_instructions_without_external_tool_authority() {
         let agent = parse_markdown("---\nname: Triage\nmodel: inherit\ncommand: secret-command\ntools: Bash\n---\nReview regressions.\n").unwrap();

@@ -203,8 +203,10 @@ pub(crate) async fn fork_workspace(
             display.commit(tx, dest)?;
             tx.execute("UPDATE thread_configs SET acp_options_json=? WHERE thread_id=?", params![overrides, dest])?;
             tx.execute(
-                "INSERT INTO acp_sessions(thread_id,agent_id,config_digest,peer_session_id,options_json,updated_at,control_baseline_json)
-                 VALUES(?1,?2,?3,?4,?5,?6,coalesce((SELECT control_baseline_json FROM acp_sessions WHERE thread_id=?7),'{}'))",
+                "INSERT INTO acp_sessions(thread_id,agent_id,config_digest,peer_session_id,options_json,updated_at,control_baseline_json,memory_state_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,
+                    coalesce((SELECT control_baseline_json FROM acp_sessions WHERE thread_id=?7),'{}'),
+                    coalesce((SELECT memory_state_json FROM acp_sessions WHERE thread_id=?7),'{}'))",
                 params![dest, association.key.peer, association.key.configuration, association.session_id, options, now()?, source.thread_id],
             )?;
             threads::find(tx, dest)

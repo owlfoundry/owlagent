@@ -23,7 +23,7 @@ use owlagent::{
         memory::{
             MemoryEgress,
             file::{
-                FileChanges, FileDependencies, FileEntry, FileMemoryStore, FileMutation,
+                ChangeSet, FileChanges, FileDependencies, FileEntry, FileMemoryStore, FileMutation,
                 FileMutationOutcome, FileView, MutationOrigin,
             },
         },
@@ -32,14 +32,13 @@ use owlagent::{
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Session {
     inner: tokio::sync::Mutex<FileMemorySession>,
-    declarations: Vec<ToolSpec>,
     slot: Arc<Mutex<Option<Fence>>>,
     names: Vec<(String, Arc<Store>)>,
 }
@@ -123,16 +122,51 @@ impl FileMemoryStore for FencedStore {
     }
 }
 
+pub(crate) fn specs() -> Vec<ToolSpec> {
+    // The SDK owns these declarations. The discovery-only mount never dispatches.
+    FileMemorySession::new(
+        &HistoryScope {
+            thread_id: ThreadId::new("acp-discovery"),
+            lineage_id: LineageId::new("acp-discovery"),
+        },
+        FileMemoryMounts(vec![FileMemoryMount {
+            name: "global".into(),
+            cursor_key: "global".into(),
+            access: MemoryAccess::ReadWrite,
+            always_load: Vec::new(),
+            store: Arc::new(owlagent::storage::reference::InMemoryFileStore::default()),
+        }]),
+        None,
+    )
+    .expect("static ACP File Memory declaration mount")
+    .declarations()
+    .into_iter()
+    .map(|tool| ToolSpec {
+        identity: format!("acp/host/{}", tool.name),
+        description: tool.description.unwrap_or_default(),
+        name: tool.name,
+        input_schema: tool.schema,
+    })
+    .collect()
+}
+
 impl Session {
-    pub async fn open(app: &Shared, thread: &str, project: Option<&str>) -> Result<Arc<Self>> {
-        let id = thread.to_owned();
-        let lineage = app
+    pub async fn open(
+        app: &Shared,
+        thread: &str,
+        project: Option<&str>,
+        peer: &str,
+    ) -> Result<Arc<Self>> {
+        let (id, peer) = (thread.to_owned(), peer.to_owned());
+        let (lineage, saved) = app
             .db
             .read(move |db| {
                 Ok(db.query_row(
-                    "SELECT lineage_id FROM threads WHERE thread_id=?",
-                    [id],
-                    |r| r.get::<_, String>(0),
+                    "SELECT t.lineage_id, a.memory_state_json FROM threads t
+                     LEFT JOIN acp_sessions a ON a.thread_id=t.thread_id AND a.peer_session_id=?2
+                     WHERE t.thread_id=?1",
+                    params![id, peer],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
                 )?)
             })
             .await?;
@@ -143,7 +177,7 @@ impl Session {
             .chain(project.map(|id| ("project", Scope::Project(id.into()))));
         for (name, scope) in scopes {
             let store = Store::open(app, &scope).await?;
-            names.push((name.into(), store.clone()));
+            names.push((name.to_owned(), store.clone()));
             mounts.push(FileMemoryMount {
                 name: name.into(),
                 cursor_key: scope.store_key(),
@@ -155,7 +189,7 @@ impl Session {
                 }),
             });
         }
-        let session = FileMemorySession::new(
+        let mut session = FileMemorySession::new(
             &HistoryScope {
                 thread_id: ThreadId::new(thread),
                 lineage_id: LineageId::new(lineage),
@@ -163,26 +197,36 @@ impl Session {
             FileMemoryMounts(mounts),
             None,
         )?;
-        let declarations = session
-            .declarations()
-            .into_iter()
-            .map(|tool| ToolSpec {
-                identity: format!("acp/host/{}", tool.name),
-                description: tool.description.unwrap_or_default(),
-                name: tool.name,
-                input_schema: tool.schema,
-            })
-            .collect();
+        if let Some(saved) = saved {
+            let saved: Value = serde_json::from_str(&saved)?;
+            if saved.as_object().is_some_and(|cursors| !cursors.is_empty()) {
+                let projection = session.project_context().await;
+                let mut delivered = BTreeSet::new();
+                for (id, name, text) in projection.blocks() {
+                    let proof = &saved[name];
+                    // Cursor equality alone cannot recover version guards. The
+                    // rendered projection must match what the peer actually saw,
+                    // including the paths and versions that fit its previous budget.
+                    if let (Some(cursor), Some(digest)) =
+                        (proof["cursor"].as_str(), proof["projection"].as_str())
+                        && digest == crate::checkpoint::hash(text.as_bytes())
+                        && let Some((_, store)) = names.iter().find(|(mount, _)| mount == name)
+                        && store
+                            .changes(Some(cursor))
+                            .await
+                            .is_ok_and(|sample| matches!(sample.changes, ChangeSet::Unchanged))
+                    {
+                        delivered.insert(id);
+                    }
+                }
+                let _ = projection.confirm_delivery(&delivered);
+            }
+        }
         Ok(Arc::new(Self {
             inner: tokio::sync::Mutex::new(session),
-            declarations,
             slot,
             names,
         }))
-    }
-
-    pub fn declarations(&self) -> impl Iterator<Item = ToolSpec> + '_ {
-        self.declarations.iter().cloned()
     }
 
     pub async fn reset(&self) {
@@ -269,19 +313,26 @@ impl Session {
     pub async fn context(&self) -> Result<(Vec<Value>, String)> {
         let mut session = self.inner.lock().await;
         let projection = session.project_context().await;
-        let (ids, content): (BTreeSet<_>, Vec<_>) = projection
-            .blocks()
-            .map(|(index, _, text)| (index, json!({"type":"text","text": text})))
-            .unzip();
+        let mut ids = BTreeSet::new();
+        let mut content = Vec::new();
+        let mut digests = BTreeMap::new();
+        for (id, name, text) in projection.blocks() {
+            ids.insert(id);
+            content.push(json!({"type":"text","text": text}));
+            digests.insert(name.to_owned(), crate::checkpoint::hash(text.as_bytes()));
+        }
         // Install the guards before callbacks can arrive. A prompt failure retires
         // this live session; only a successful prompt persists the sampled cursors.
         let cursors: serde_json::Map<String, Value> = projection
             .confirm_delivery(&ids)
             .into_iter()
             .filter_map(|delivery| {
-                delivery
-                    .cursor
-                    .map(|cursor| (delivery.mount, json!(cursor)))
+                let cursor = delivery.cursor?;
+                let digest = digests.remove(&delivery.mount)?;
+                Some((
+                    delivery.mount,
+                    json!({"cursor": cursor, "projection": digest}),
+                ))
             })
             .collect();
         Ok((content, serde_json::to_string(&cursors)?))

@@ -43,6 +43,29 @@ pub(crate) fn guest_routes(state: Shared) -> Router<Shared> {
             "/memory/{*rest}",
             axum::routing::any(|| async { Code::FORBIDDEN }),
         )
+        .route("/usage", axum::routing::any(forbid_owner_resource))
+        .route("/usage/{*rest}", axum::routing::any(forbid_owner_resource))
+        .route("/auth/quotas", axum::routing::any(forbid_owner_resource))
+        .route(
+            "/auth/quotas/{*rest}",
+            axum::routing::any(forbid_owner_resource),
+        )
+        .route(
+            "/auth/accounts/copilot/{*rest}",
+            axum::routing::any(forbid_owner_resource),
+        )
+        .route(
+            "/subagents/import/{*rest}",
+            axum::routing::any(forbid_owner_resource),
+        )
+        .route(
+            "/content-plugins",
+            axum::routing::any(forbid_owner_resource),
+        )
+        .route(
+            "/content-plugins/{*rest}",
+            axum::routing::any(forbid_owner_resource),
+        )
         .route("/threads", get(list_threads).post(create_thread))
         .route("/threads/{id}", get(thread))
         .route("/threads/{id}/subagents", get(children))
@@ -71,6 +94,20 @@ pub(crate) fn guest_routes(state: Shared) -> Router<Shared> {
         .route_layer(middleware::from_fn_with_state(state, browser_auth))
 }
 
+async fn forbid_owner_resource() -> Code {
+    Code::FORBIDDEN
+}
+
+pub(crate) fn guest_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .filter_map(|s| s.trim().split_once('='))
+        .find_map(|(key, val)| (key == COOKIE).then_some(val))
+}
+
 async fn browser_auth(State(app): State<Shared>, req: Request, next: Next) -> Response {
     if !app.auth.sharing_enabled() {
         return Code::NOT_FOUND.into_response();
@@ -93,15 +130,7 @@ async fn cookie_auth(State(app): State<Shared>, mut req: Request, next: Next) ->
         .strip_prefix("/api/v1/guest/")
         .and_then(|p| p.split('/').next())
         .filter(|id| threads::valid_id("share", id));
-    let cookie = req
-        .headers()
-        .get(header::COOKIE)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| {
-            h.split(';')
-                .filter_map(|s| s.trim().split_once('='))
-                .find_map(|(key, val)| (key == COOKIE).then_some(val))
-        });
+    let cookie = guest_cookie(req.headers());
     let Some((share, cookie)) = share.zip(cookie) else {
         return Code::UNAUTHORIZED.into_response();
     };

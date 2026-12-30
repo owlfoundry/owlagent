@@ -14,8 +14,8 @@ use owlagent_protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    fs::{self, File},
-    io::Read as _,
+    fs::{self, File, OpenOptions},
+    io::{self, Read as _},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -127,6 +127,14 @@ impl Binding {
                     .as_ref()
                     .map(|record| (selected.account_id.clone(), record.revision))
             }
+            BindingMode::Selected(selected) => registry
+                .files
+                .lock()
+                .unwrap()
+                .index
+                .accounts
+                .get(&selected.account_id)
+                .map(|meta| (meta.account_id.clone(), meta.login_revision)),
             _ => None,
         };
         let record = SelectionRecord {
@@ -164,12 +172,20 @@ impl Binding {
 }
 
 fn bind_external(client: &OAuthClient, record: &SelectionRecord) -> Result<External> {
+    let config = config_path().context("Copilot CLI home is unavailable")?;
+    bind_external_at(client, record, config)
+}
+
+fn bind_external_at(
+    client: &OAuthClient,
+    record: &SelectionRecord,
+    config: PathBuf,
+) -> Result<External> {
     let selection = record
         .selection
         .as_ref()
         .filter(|s| s.source == CopilotSource::CopilotCliFile)
         .context("Copilot CLI is not selected")?;
-    let config = config_path().context("Copilot CLI home is unavailable")?;
     let file = load_file(&config)?;
     require(file.account_id == selection.account_id, Code::CONFLICT)?;
     let token_digest = crate::checkpoint::hash(file.token.as_bytes());
@@ -217,7 +233,14 @@ struct CliFile {
     login: String,
     account_id: String,
     token: String,
-    revision: String,
+    fingerprint: Fingerprint,
+}
+
+#[derive(PartialEq, Eq)]
+struct Fingerprint {
+    len: u64,
+    modified: std::time::SystemTime,
+    digest: String,
 }
 
 impl CliFile {
@@ -236,27 +259,48 @@ impl CliFile {
     }
 }
 
-fn bounded_file(path: &Path) -> Result<Vec<u8>> {
-    anyhow::ensure!(
-        fs::symlink_metadata(path)?.is_file(),
-        "expected a regular Copilot CLI file"
-    );
+fn bounded_read(path: &Path) -> io::Result<(Vec<u8>, Fingerprint)> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let file = File::open(path)?;
+    let before = file.metadata()?;
+    let modified = before.modified()?;
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(u64::try_from(MAX_FILE)? + 1)
-        .read_to_end(&mut bytes)?;
-    anyhow::ensure!(bytes.len() <= MAX_FILE, "Copilot CLI file exceeds limit");
-    Ok(bytes)
+    (&file).take(MAX_FILE as u64 + 1).read_to_end(&mut bytes)?;
+    let current = fs::symlink_metadata(path)?;
+    if bytes.len() > MAX_FILE
+        || !current.is_file()
+        || current.len() != before.len()
+        || current.len() != bytes.len() as u64
+        || current.modified()? != modified
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let fingerprint = Fingerprint {
+        len: current.len(),
+        modified,
+        digest: crate::checkpoint::hash(&bytes),
+    };
+    Ok((bytes, fingerprint))
+}
+
+fn still_current(path: &Path, expected: &Fingerprint) -> io::Result<()> {
+    if bounded_read(path).is_ok_and(|(_, current)| current == *expected) {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
 }
 
 fn load_file(config: &Path) -> Result<CliFile> {
     let read = || -> Result<_> {
-        let settings = parse_jsonc(&bounded_file(&config.with_file_name("settings.json"))?)?;
+        let settings = parse_jsonc(&bounded_read(&config.with_file_name("settings.json"))?.0)?;
         anyhow::ensure!(
             settings["storeTokenPlaintext"] == true,
             "plaintext Copilot CLI storage is not explicitly enabled"
         );
-        let bytes = bounded_file(config)?;
+        let (bytes, fingerprint) = bounded_read(config)?;
         let data = parse_jsonc(&bytes)?;
         let user = data
             .get("lastLoggedInUser")
@@ -293,14 +337,13 @@ fn load_file(config: &Path) -> Result<CliFile> {
             .context("missing Copilot CLI access grant")?;
         let account_id =
             crate::checkpoint::hash(format!("copilot_cli_file\0{ISSUER}\0{login}").as_bytes());
-        let revision = crate::checkpoint::hash(&bytes);
         Ok(CliFile {
             key,
             login: login.to_owned(),
             token: token.to_owned(),
             account_id,
             data,
-            revision,
+            fingerprint,
         })
     };
     read().map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))
@@ -381,7 +424,7 @@ fn sources(registry: &CredentialRegistry) -> CopilotSources {
             account_id: file.account_id,
             login: file.login,
             available: true,
-            file_revision: Some(file.revision),
+            file_revision: Some(file.fingerprint.digest),
         });
     }
     let binding = registry.copilot_binding.lock().unwrap();
@@ -466,10 +509,18 @@ pub(super) async fn sign_out(
             Code::CONFLICT,
         )?;
         let path = config_path().ok_or_else(|| fail(Code::NOT_FOUND))?;
+        // A sidecar lock serializes simultaneous sign-outs without keeping the
+        // target open for replacement on Windows. External writers may ignore it.
+        let lock = OpenOptions::new().write(true).create(true).truncate(false)
+            .open(path.with_file_name(".owlagent-signout.lock"))?;
+        lock.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => fail(Code::CONFLICT),
+            fs::TryLockError::Error(error) => error.into(),
+        })?;
         let mut file = load_file(&path)?;
         require(
             file.account_id == request.account_id
-                && file.revision == request.expected_file_revision,
+                && file.fingerprint.digest == request.expected_file_revision,
             Code::CONFLICT,
         )?;
         if let Some(tokens) = file.data["copilotTokens"].as_object_mut() {
@@ -483,11 +534,8 @@ pub(super) async fn sign_out(
             entry.remove("token");
         }
         let bytes = serde_json::to_vec_pretty(&file.data)?;
-        require(
-            crate::checkpoint::hash(&bounded_file(&path)?) == file.revision,
-            Code::CONFLICT,
-        )?;
-        crate::files::publish(&path, &bytes)?;
+        crate::files::publish_checked(&path, &bytes, || still_current(&path, &file.fingerprint))
+            .map_err(|error| if error.kind() == io::ErrorKind::WouldBlock { fail(Code::CONFLICT) } else { error.into() })?;
         binding.save(registry, None)
     })
     .await
@@ -503,5 +551,119 @@ fn jsonc_preserves_comments_inside_strings() -> Result<()> {
     assert_eq!(value["url"], ISSUER);
     assert_eq!(value["list"][0], 1);
     assert!(value["escape"].as_str().unwrap().ends_with("/*keep*/"));
+    Ok(())
+}
+
+#[test]
+fn sign_out_compare_after_staging_preserves_an_external_edit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.json");
+    fs::write(&path, b"{\"fixture\":1}")?;
+    let (_, sampled) = bounded_read(&path)?;
+    let (staged, ready) = std::sync::mpsc::channel();
+    let (changed, edited) = std::sync::mpsc::channel();
+    let external = b"{\"fixture\":2}";
+    let writer = path.clone();
+    let edit = std::thread::spawn(move || -> Result<()> {
+        ready.recv()?;
+        fs::write(writer, external)?;
+        changed.send(())?;
+        Ok(())
+    });
+    let error = crate::files::publish_checked(&path, b"{}", || {
+        staged.send(()).unwrap();
+        edited
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        still_current(&path, &sampled)
+    })
+    .unwrap_err();
+    edit.join().unwrap()?;
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fs::read(path)?, external);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_reauth_hides_cache_and_rejects_an_inflight_quota_writeback() -> Result<()> {
+    use axum::{Router, routing::get};
+    use serde_json::json;
+    use tokio::{net::TcpListener, sync::Notify, time::timeout};
+    let dir = tempfile::tempdir()?;
+    let (server, app) = crate::tests::Server::inspected(dir.path()).await;
+    let path = dir.path().join("config.json");
+    fs::write(
+        path.with_file_name("settings.json"),
+        br#"{"storeTokenPlaintext":true}"#,
+    )?;
+    fs::write(&path, br#"{"lastLoggedInUser":{"login":"fixture","host":"github.com"},"copilotTokens":{"github.com:fixture":"test-access"}}"#)?;
+    let id = load_file(&path)?.account_id;
+    let record = SelectionRecord {
+        selection: Some(CopilotSelection {
+            source: CopilotSource::CopilotCliFile,
+            account_id: id.clone(),
+        }),
+        revision: 1,
+        timestamp: crate::now()?,
+    };
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let listen = TcpListener::bind("127.0.0.1:0").await?;
+    let client = OAuthClient::loopback(listen.local_addr()?)?;
+    let provider = Router::new().route(
+        "/copilot_internal/user",
+        get({
+            let (started, release) = (started.clone(), release.clone());
+            async move || {
+                started.notify_one();
+                release.notified().await;
+                Json(json!({"copilot_plan":"new-plan"}))
+            }
+        }),
+    );
+    let peer = tokio::spawn(async move { axum::serve(listen, provider).await.unwrap() });
+    let external = bind_external_at(&client, &record, path)?;
+    let meta = external.meta.clone();
+    app.credentials.scheduler.reset(&meta);
+    *app.credentials.copilot_binding.lock().unwrap() = Binding {
+        record: Some(record),
+        external: Some(external),
+    };
+    let key = format!("account:{id}");
+    let cached = key.clone();
+    let generation = meta.registered_at.clone();
+    app.db.write(move |db| {
+        db.execute("INSERT INTO quota_cache(source_key,login_revision,generation,checked_at,observed_at,snapshot_json,status)
+            VALUES(?1,1,?3,?2,?2,'{\"plan\":\"old-plan\",\"buckets\":[]}','available')",
+            rusqlite::params![cached, time::OffsetDateTime::now_utc().unix_timestamp()-60, generation])?;
+        Ok(())
+    }).await?;
+    let refresh = tokio::spawn(super::quotas::force(State(app.clone())));
+    let deadline = std::time::Duration::from_secs(10);
+    timeout(deadline, started.notified()).await?;
+    // The generation tracker has now seen a definitive authentication rejection.
+    app.credentials.scheduler.reauthenticate(&meta);
+    let Json(hidden) = super::quotas::list(State(app.clone())).await.unwrap();
+    assert_eq!(
+        hidden.items[0].status,
+        owlagent_protocol::QuotaStatus::Unavailable
+    );
+    assert!(hidden.items[0].snapshot.is_none());
+    release.notify_one();
+    let Json(refreshed) = timeout(deadline, refresh).await??.unwrap();
+    assert!(refreshed.items[0].snapshot.is_none());
+    assert!(
+        !app.db
+            .read(move |db| Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM quota_cache WHERE source_key=?)",
+                [key],
+                |r| r.get::<_, bool>(0),
+            )?))
+            .await?
+    );
+    drop(app);
+    server.stop().await;
+    peer.abort();
     Ok(())
 }

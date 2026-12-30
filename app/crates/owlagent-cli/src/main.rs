@@ -320,15 +320,15 @@ async fn run(args: Cli) -> Result<()> {
         )
         .join(".owlagent/owlagent.yaml"),
     };
-    if matches!(args.command, Some(Command::Config(Config::Validate))) {
-        owlagent_server::validate_configuration(&config)?;
-        println!("Configuration is valid");
-        return Ok(());
-    }
     let root = std::path::absolute(
         args.data_root
             .unwrap_or_else(|| config.with_file_name("data")),
     )?;
+    if matches!(args.command, Some(Command::Config(Config::Validate))) {
+        owlagent_server::validate_configuration_at(&config, &root)?;
+        println!("Configuration is valid");
+        return Ok(());
+    }
     let key = if let Some(file) = &args.api_key_file {
         Some(std::fs::read_to_string(file)?.trim().to_owned())
     } else {

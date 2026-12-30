@@ -198,7 +198,7 @@ async fn install_at(root: PathBuf, input: InstallContentPlugin) -> Result<Conten
     let tree = staging.path().join("checkout");
     fs::create_dir(&home)?;
     fs::create_dir(&tree)?;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    let commit = tokio::time::timeout(Duration::from_secs(60), async {
         git(&tree, &home, &["init", "--template="], false).await?;
         git(
             &tree,
@@ -244,8 +244,8 @@ async fn install_at(root: PathBuf, input: InstallContentPlugin) -> Result<Conten
             Code::BAD_GATEWAY,
         )?;
         Ok(commit.to_owned())
-    })
-    .and_then(|commit| {
+    })?;
+    tokio::task::spawn_blocking(move || {
         // Staging is private and Git has settled before reading any payload.
         let (plugin, manifest) = select(&tree, input.plugin_id.as_deref())?;
         let payload = staging.path().join("payload");
@@ -274,6 +274,8 @@ async fn install_at(root: PathBuf, input: InstallContentPlugin) -> Result<Conten
             enabled: false,
         })
     })
+    .await
+    .context("publish content plugin")?
 }
 
 async fn git(tree: &Path, home: &Path, args: &[&str], capture: bool) -> Result<String> {

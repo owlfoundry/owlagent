@@ -1269,6 +1269,10 @@ async fn empty_roster_spawns_a_task_only_child_and_delivers_parent_messages() {
     let child_body = child_body.to_string();
     assert!(child_body.contains("isolated-child-task"));
     assert!(!child_body.contains("private-parent-"));
+    // An inbound ACP session has a workspace and does not auto-follow up while
+    // idle. Settle the first parent prompt before making the child send any mail.
+    text(parent.1, "first parent prompt complete");
+    assert_eq!(acp.result(3).await["stopReason"], "end_turn");
     child
         .send(tool_delta(
             "send_parent_message",
@@ -1278,20 +1282,27 @@ async fn empty_roster_spawns_a_task_only_child_and_delivers_parent_messages() {
     let (child_body, child) = model.next().await;
     assert!(tool_names(&child_body).contains("send_parent_message"));
     text(child, "child terminal fixture");
-    let (mut parent_body, mut reply) = parent;
-    let (mut progress, mut terminal) = (false, false);
-    for _ in 0..3 {
-        let body = parent_body.to_string();
-        progress |= body.contains("subagent_progress") && body.contains("child progress fixture");
-        terminal |= body.contains("subagent_terminal") && body.contains("child terminal fixture");
-        text(reply, "parent acknowledges child");
-        if progress && terminal {
-            break;
+    timeout(WAIT, async {
+        while daemon
+            .client
+            .thread(&id)
+            .await
+            .unwrap()
+            .pending_mailbox_count
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        (parent_body, reply) = model.next().await;
-    }
-    assert!(progress && terminal);
-    assert_eq!(acp.result(3).await["stopReason"], "end_turn");
+    })
+    .await
+    .expect("child progress and terminal mail did not settle");
+    acp.prompt(4, &id, "read the completed child report").await;
+    let (report, reply) = model.next().await;
+    let report = report.to_string();
+    assert!(report.contains("subagent_progress") && report.contains("child progress fixture"));
+    assert!(report.contains("subagent_terminal") && report.contains("child terminal fixture"));
+    text(reply, "parent acknowledges child");
+    assert_eq!(acp.result(4).await["stopReason"], "end_turn");
     let children = daemon.client.subagents(&id, None, 10).await.unwrap();
     assert_eq!(children.items.len(), 1);
     assert_eq!(

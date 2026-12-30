@@ -22,6 +22,15 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+pub(crate) fn discard_stale_mail(tx: &Connection, thread: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM thread_mailbox WHERE to_thread_id=?1 AND delivered_at IS NULL
+         AND recipient_lineage_id<>(SELECT lineage_id FROM threads WHERE thread_id=?1)",
+        [thread],
+    )?;
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct ThreadBus {
     gates: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,

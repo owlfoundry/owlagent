@@ -5,8 +5,9 @@ use owlagent::{
     core::{ErrorKind, PrivateNetworkAccess},
     model::{
         CancellationToken, DispatchDisposition, DispatchError, EgressPolicy, EstablishError,
-        GenerationAdmission, ModelAdapter, ModelFuture, ModelStream, ModelStreamRequest,
-        PreparedModelRequest, PrimaryFailureKind, Rejection, Transport, establish,
+        GenerationAdmission, GenerationPath, ModelAdapter, ModelFuture, ModelStream,
+        ModelStreamRequest, NewGenerationReason, PreparedModelRequest, PrimaryFailureKind,
+        Rejection, Transport, establish,
     },
 };
 use owlagent_protocol::AccountHealth;
@@ -243,28 +244,74 @@ impl PoolScheduler {
         accounts
     }
 
-    pub fn bind(
+    pub fn candidate(
         self: &Arc<Self>,
         binding: &ModelBinding<'static>,
         scope: PoolScope,
         account: AccountMeta,
         preset: Option<&ModelPreset>,
-    ) -> anyhow::Result<ModelBinding<'static>> {
+    ) -> anyhow::Result<ModelCandidate> {
         let ModelAdapter::Unary(model) = binding.adapter().clone() else {
             anyhow::bail!("subscription pool requires a unary model");
         };
         let family = &model.profile().route.origin.api_family;
         let profile = metadata::enrich(model.profile().clone(), family, preset);
-        Ok(ModelBinding::new(
-            Arc::new(Tracked {
-                pool: self.clone(),
-                scope,
-                account,
-                profile,
-                model,
-            }),
-            binding.egress().clone(),
-        ))
+        let tracked = Arc::new(Tracked {
+            pool: self.clone(),
+            scope,
+            account,
+            profile,
+            model,
+            remaining: None,
+        });
+        Ok(ModelCandidate {
+            binding: ModelBinding::new(tracked.clone(), binding.egress().clone()),
+            tracked: Some(tracked),
+        })
+    }
+}
+
+pub(crate) struct ModelCandidate {
+    pub binding: ModelBinding<'static>,
+    tracked: Option<Arc<Tracked>>,
+}
+
+impl From<ModelBinding<'static>> for ModelCandidate {
+    fn from(binding: ModelBinding<'static>) -> Self {
+        Self {
+            binding,
+            tracked: None,
+        }
+    }
+}
+
+impl ModelCandidate {
+    // Freeze the authorized suffix only after checkpoint promotion and compatibility filtering.
+    pub(crate) fn with_fallback_order(candidates: Vec<Self>) -> Vec<ModelBinding<'static>> {
+        let accounts: Arc<[Option<AccountMeta>]> = candidates
+            .iter()
+            .map(|candidate| {
+                candidate
+                    .tracked
+                    .as_ref()
+                    .map(|tracked| tracked.account.clone())
+            })
+            .collect();
+        candidates
+            .into_iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                if let Some(tracked) = candidate.tracked
+                    && tracked.scope.group_credits == Some(true)
+                {
+                    let mut tracked = (*tracked).clone();
+                    tracked.remaining = Some((accounts.clone(), index + 1));
+                    ModelBinding::new(Arc::new(tracked), candidate.binding.egress().clone())
+                } else {
+                    candidate.binding
+                }
+            })
+            .collect()
     }
 }
 
@@ -316,12 +363,28 @@ pub(super) struct PoolScope {
     pub group_credits: Option<bool>,
 }
 
+#[derive(Clone)]
 struct Tracked {
     pool: Arc<PoolScheduler>,
     scope: PoolScope,
     account: AccountMeta,
     profile: ModelProfile,
     model: Arc<dyn Model>,
+    remaining: Option<(Arc<[Option<AccountMeta>]>, usize)>,
+}
+
+fn can_use_quota(
+    state: &State,
+    now: OffsetDateTime,
+    account: &AccountMeta,
+    credits: Option<bool>,
+    remaining: &[Option<AccountMeta>],
+) -> bool {
+    !state.exhausted(account, now)
+        || (credits != Some(false)
+            && !remaining.iter().flatten().any(|other| {
+                state.health(other, now).0 == AccountHealth::Healthy && !state.exhausted(other, now)
+            }))
 }
 
 impl Model for Tracked {
@@ -358,8 +421,32 @@ impl Model for Tracked {
                             BindingMode::Unbound => false,
                             BindingMode::Selected(id) => id == &self.account.account_id,
                         })
-                    && (self.scope.group_credits != Some(false)
-                        || !state.exhausted(&self.account, now))
+                    && {
+                        let remaining = if matches!(
+                            request.path,
+                            GenerationPath::NewGeneration(
+                                NewGenerationReason::Primary
+                                    | NewGenerationReason::Recovery
+                                    | NewGenerationReason::Fallback
+                                    | NewGenerationReason::ExactRepair
+                                    | NewGenerationReason::Trim
+                                    | NewGenerationReason::OutputRetry
+                            )
+                        ) {
+                            self.remaining
+                                .as_ref()
+                                .map_or(&[][..], |(accounts, start)| &accounts[*start..])
+                        } else {
+                            &[]
+                        };
+                        can_use_quota(
+                            &state,
+                            now,
+                            &self.account,
+                            self.scope.group_credits,
+                            remaining,
+                        )
+                    }
             };
             if !eligible {
                 return UnavailableModel(self.profile.clone())
@@ -410,4 +497,46 @@ impl Model for Tracked {
             result
         })
     }
+}
+
+#[test]
+fn an_exhausted_account_yields_only_to_eligible_routes_remaining_in_this_run() {
+    let account = |id: &str| AccountMeta {
+        account_id: id.into(),
+        provider: owlagent_protocol::SubscriptionKind::Codex,
+        subject: id.into(),
+        label: id.into(),
+        enabled: true,
+        source: owlagent_protocol::AccountOrigin::Native,
+        login_revision: 1,
+        updated_at: String::new(),
+        registered_at: String::new(),
+    };
+    let (a, b, c) = (account("a"), account("b"), account("c"));
+    let pool = PoolScheduler::default();
+    for known in [&a, &b, &c] {
+        pool.reset(known);
+    }
+    let now = OffsetDateTime::now_utc();
+    let until = (now + Duration::minutes(5)).unix_timestamp();
+    let remaining = [Some(b.clone()), Some(c.clone())];
+    let can_use = |account, credits, remaining| {
+        can_use_quota(
+            &pool.state.lock().unwrap(),
+            now,
+            account,
+            credits,
+            remaining,
+        )
+    };
+    assert!(can_use(&a, Some(true), &remaining[..]));
+    pool.quota(&a, Some(until));
+    assert!(!can_use(&a, Some(true), &remaining[..]));
+    pool.quota(&b, Some(until));
+    assert!(!can_use(&b, Some(true), &remaining[1..]));
+    let mut replacement = c.clone();
+    replacement.login_revision += 1;
+    pool.reset(&replacement);
+    assert!(can_use(&b, Some(true), &remaining[1..]));
+    assert!(!can_use(&b, Some(false), &[]));
 }

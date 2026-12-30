@@ -14,7 +14,9 @@ pub mod codeact;
 mod config;
 mod content_plugins;
 mod presence;
-pub use config::validate_file as validate_configuration;
+pub use config::{
+    validate_file as validate_configuration, validate_file_at as validate_configuration_at,
+};
 mod collaboration;
 mod credentials;
 mod db;

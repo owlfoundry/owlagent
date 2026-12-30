@@ -414,7 +414,7 @@ fn select_models(app: &Shared, p: &Prepared, model: &str) -> Result<Vec<ModelBin
             state.model_profile.clone(),
         )]);
     }
-    let mut models = app.credentials.model(
+    let mut models = app.credentials.model_candidates(
         &p.snapshot.resolved.root,
         model,
         &p.selection.scope.thread_id,
@@ -423,7 +423,7 @@ fn select_models(app: &Shared, p: &Prepared, model: &str) -> Result<Vec<ModelBin
         let profile = &state.model_profile;
         if let Some(index) = models
             .iter()
-            .position(|binding| binding.adapter().profile() == profile)
+            .position(|candidate| candidate.binding.adapter().profile() == profile)
         {
             models[..=index].rotate_right(1);
         } else {
@@ -434,8 +434,8 @@ fn select_models(app: &Shared, p: &Prepared, model: &str) -> Result<Vec<ModelBin
                 state.unresolved_primary.is_none() && profile.route.origin.account.is_some(),
                 Code::CONFLICT,
             )?;
-            models.retain(|binding| {
-                let mut candidate = binding.adapter().profile().clone();
+            models.retain(|candidate| {
+                let mut candidate = candidate.binding.adapter().profile().clone();
                 candidate.route.origin.account.is_some() && {
                     candidate
                         .route
@@ -446,10 +446,15 @@ fn select_models(app: &Shared, p: &Prepared, model: &str) -> Result<Vec<ModelBin
                 }
             });
             require(!models.is_empty(), Code::CONFLICT)?;
-            models.insert(0, crate::credentials::unavailable_model(profile.clone()));
+            models.insert(
+                0,
+                crate::credentials::unavailable_model(profile.clone()).into(),
+            );
         }
     }
-    Ok(models)
+    Ok(crate::credentials::ModelCandidate::with_fallback_order(
+        models,
+    ))
 }
 
 #[expect(
@@ -940,8 +945,9 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
     )?;
     subagents.acp_ancestry.clone_from(&p.acp_ancestry);
     subagents.workspace_roots.clone_from(&p.workspace_roots);
-    let dynamic_spawn =
-        p.thread.kind == owlagent_protocol::ThreadKind::Root && root.subagents.dynamic.enabled;
+    let dynamic_spawn = p.thread.kind == owlagent_protocol::ThreadKind::Root
+        && root.subagents.dynamic.enabled
+        && !root.subagents.dynamic.allowed_models.is_empty();
     let operator = Arc::new(subagents);
     if dynamic_spawn {
         use owlagent::harness::tools::{Tool, ToolDeclaration};

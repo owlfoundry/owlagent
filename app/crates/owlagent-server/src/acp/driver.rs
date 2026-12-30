@@ -218,6 +218,7 @@ impl Turn {
                                         app,
                                         &thread,
                                         self.plan.project_id.as_deref(),
+                                        &session,
                                     )
                                     .await?,
                                 );
@@ -303,6 +304,7 @@ impl Turn {
                         bridge: prompt_bridge,
                         observations,
                     };
+                    let model = effective_model(peer.client.config_options());
                     let observe = observe(
                         app,
                         &mut sink,
@@ -312,6 +314,7 @@ impl Turn {
                         thread,
                         run,
                         session,
+                        model,
                         projecting,
                         host_server,
                         self.allow_silent,
@@ -547,6 +550,7 @@ async fn observe(
     thread: String,
     run: String,
     session: String,
+    mut model: Option<String>,
     mut projecting: bool,
     host_server: Option<String>,
     allow_silent: bool,
@@ -697,8 +701,16 @@ async fn observe(
         };
         for item in ready {
             if is_root(&item, &session) {
-                let advertisement =
-                    record_session_update(app, &thread, &run, &session, &item.update).await;
+                update_model(&mut model, &item.update);
+                let advertisement = record_session_update(
+                    app,
+                    &thread,
+                    &run,
+                    &session,
+                    model.as_deref(),
+                    &item.update,
+                )
+                .await;
                 if advertisement.is_some() {
                     supports_compact = advertisement;
                 }
@@ -754,17 +766,37 @@ async fn observe(
     )
 }
 
+fn effective_model(options: &[Value]) -> Option<String> {
+    options.iter().find_map(|option| {
+        (option["category"] == "model")
+            .then(|| option["currentValue"].as_str())
+            .flatten()
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn update_model(model: &mut Option<String>, update: &Value) {
+    if update["sessionUpdate"] == "config_option_update"
+        && let Some(options) = update["configOptions"].as_array()
+    {
+        *model = effective_model(options);
+    }
+}
+
 async fn record_session_update(
     app: &Shared,
     thread: &str,
     run: &str,
     session: &str,
+    model: Option<&str>,
     update: &Value,
 ) -> Option<bool> {
     let (advertisement, measured) = session_update(update, run);
     let usage = crate::usage_ledger::AcpUsage::from_update(update);
     if advertisement.is_some() || measured.is_some() || usage.is_some() {
         let (thread, run, session) = (thread.to_owned(), run.to_owned(), session.to_owned());
+        let model = model.map(str::to_owned);
         let _ = app
             .db
             .write(move |db| {
@@ -787,7 +819,7 @@ async fn record_session_update(
                 if matched == 1
                     && let Some(usage) = usage
                 {
-                    usage.record(db, &thread, &session, &run)?;
+                    usage.record(db, &thread, &session, &run, model.as_deref())?;
                 }
                 Ok(())
             })
@@ -860,6 +892,8 @@ impl CompactionSession {
         cancel: CancellationToken,
     ) -> Result<StopReason> {
         let writer = run.to_owned();
+        let association = self.peer.association.as_ref();
+        let scope = association.map(|a| (a.key.thread.as_str().to_owned(), a.session_id.clone()));
         if let Err(error) = app
             .db
             .write(move |db| {
@@ -870,7 +904,14 @@ impl CompactionSession {
                         [&writer],
                     )? == 1,
                     Code::CONFLICT,
-                )
+                )?;
+                // The peer may compact successfully even if we lose its reply. Do
+                // not restore old delivery cursors after this dispatch boundary.
+                if let Some((thread, peer)) = scope {
+                    db.execute("UPDATE acp_sessions SET memory_state_json='{}' WHERE thread_id=? AND peer_session_id=?",
+                        params![thread, peer])?;
+                }
+                Ok(())
             })
             .await
         {
@@ -887,17 +928,19 @@ impl CompactionSession {
             bridge: None,
             observations,
         };
-        let association = self.peer.association.as_ref();
+        let mut model = effective_model(self.peer.client.config_options());
         let drain = async {
             while let Some(item) = receiver.recv().await {
                 if let Some(association) = association
                     && is_root(&item, &association.session_id)
                 {
+                    update_model(&mut model, &item.update);
                     record_session_update(
                         app,
                         association.key.thread.as_str(),
                         run,
                         &association.session_id,
+                        model.as_deref(),
                         &item.update,
                     )
                     .await;

@@ -62,7 +62,8 @@ pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_v
     default_model_id, environment_profile_id, browser_bindings_json,
     touched_at, latest_input_excerpt, latest_reply_excerpt, agent_runtime, mcp_servers_json,
     acp_options_json, role, coordinator_thread_id, auto_followup, history_revision,
-    (SELECT count(*) FROM thread_mailbox WHERE to_thread_id=threads.thread_id AND delivered_at IS NULL),
+    (SELECT count(*) FROM thread_mailbox WHERE to_thread_id=threads.thread_id AND delivered_at IS NULL
+        AND (recipient_lineage_id IS NULL OR recipient_lineage_id=threads.lineage_id)),
     (SELECT CASE WHEN r.status IN ('failed','cancelled') AND r.dispatched=0 AND r.input_json IS NOT NULL
            AND r.ended_at IS NOT NULL AND r.purpose='chat' AND r.segment_index=0
            AND threads.kind='root' AND threads.archived=0 AND r.history_revision=threads.history_revision
@@ -1033,6 +1034,7 @@ async fn clear(
                  WHERE thread_id=?",
                 params![new_id("lineage"), now()?, id],
             )?;
+            crate::thread_bus::discard_stale_mail(tx, &id)?;
             let prediction = crate::drafts::clear_prediction(tx, format!("thread:{id}"))?;
             let generation = tx.query_row("SELECT prediction_generation FROM threads WHERE thread_id=?",[&id],|r|r.get(0))?;
             Ok((find(tx, &id)?,generation,prediction))

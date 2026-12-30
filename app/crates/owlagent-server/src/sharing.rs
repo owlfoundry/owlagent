@@ -54,6 +54,19 @@ pub(crate) struct GuestSession {
 pub(crate) struct GuestSessions(Mutex<VecDeque<(GuestSession, Instant)>>);
 
 impl GuestSessions {
+    // Used only to distinguish forbidden guest credentials from anonymous callers.
+    pub(crate) fn authenticates(&self, headers: &axum::http::HeaderMap) -> bool {
+        let Some(cookie) = routes::guest_cookie(headers) else {
+            return false;
+        };
+        let digest: DigestBytes = Sha256::digest(cookie).into();
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(session, created)| session.digest == digest && created.elapsed() < SESSION_TTL)
+    }
+
     fn insert(&self, session: GuestSession) {
         let mut sessions = self.0.lock().unwrap();
         if sessions.len() >= 128 {

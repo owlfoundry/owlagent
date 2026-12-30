@@ -407,6 +407,21 @@ pub(crate) fn valid_id(id: &str) -> bool {
         && !matches!(id, "." | "..")
 }
 
+pub(crate) fn valid_child_id(id: &str) -> bool {
+    valid_id(id) && id.len() <= 64 && !id.contains('.')
+}
+
+pub(crate) fn enrolled_child_ids<'a>(root: &'a RootConfig, parent: &str) -> BTreeSet<&'a str> {
+    root.agents
+        .get(parent)
+        .into_iter()
+        .flat_map(|agent| agent.subagents.iter().map(String::as_str))
+        .chain(root.agents.iter().filter_map(|(id, child)| {
+            (child.import_parent.as_deref() == Some(parent)).then_some(id.as_str())
+        }))
+        .collect()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "validate one typed configuration with all cross-resource references visible"
@@ -461,13 +476,14 @@ fn validate(root: &RootConfig) -> Result<()> {
     );
     let allowed = &root.subagents.dynamic.allowed_models;
     ensure!(
-        allowed.len() <= 64
+        (!root.subagents.dynamic.enabled || !allowed.is_empty())
+            && allowed.len() <= 64
             && allowed
                 .iter()
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
                 == allowed.len(),
-        "subagents.dynamic.allowed_models must contain at most 64 unique models"
+        "subagents.dynamic.allowed_models must contain at most 64 unique models and cannot be empty when enabled"
     );
     for id in allowed {
         model(Some(id))?;
@@ -573,6 +589,16 @@ fn validate(root: &RootConfig) -> Result<()> {
                 .is_some_and(|p| p.imported_from.is_none() && p.runtime() == AgentRuntime::Native)),
             "agent {id}: invalid import parent"
         );
+        if agent.import_parent.is_some() {
+            ensure!(
+                valid_child_id(id),
+                "agent {id}: invalid enrolled subagent name"
+            );
+        }
+        ensure!(
+            enrolled_child_ids(root, id).len() <= 64,
+            "agent {id}: at most 64 enrolled subagents are allowed"
+        );
         crate::model_controls::validate_layer(&agent.model_controls)
             .with_context(|| format!("agent {id}: model_controls"))?;
         match agent.runtime() {
@@ -620,7 +646,7 @@ fn validate(root: &RootConfig) -> Result<()> {
         let mut names = BTreeSet::new();
         for child in &agent.subagents {
             ensure!(
-                child.len() <= 64 && !child.contains('.') && names.insert(child),
+                valid_child_id(child) && names.insert(child),
                 "agent {id}: invalid or duplicate subagent name {child}"
             );
             ensure!(
@@ -731,7 +757,16 @@ fn finish(mut resolved: ResolvedConfig) -> Result<Config> {
 /// # Errors
 /// Returns an error if a source cannot be read or does not satisfy the configuration contract.
 pub fn validate_file(path: &Path) -> Result<()> {
-    finish(read(path)?).map(|_| ())
+    validate_file_at(path, &path.with_file_name("data"))
+}
+
+/// Validate editable configuration against the specified daemon data root.
+///
+/// # Errors
+/// Returns an error if a configuration or account registry is unreadable or invalid.
+pub fn validate_file_at(path: &Path, data: &Path) -> Result<()> {
+    let config = finish(read(path)?)?;
+    crate::credentials::validate_groups(data, &config.resolved.root)
 }
 
 pub(crate) fn generation(root: &Path, digest: &str) -> Result<Config> {
@@ -751,6 +786,11 @@ pub(crate) fn generation(root: &Path, digest: &str) -> Result<Config> {
 
 fn candidate(path: &Path, dir: &Path) -> Result<Config> {
     let mut config = finish(read(path)?)?;
+    let data = dir
+        .parent()
+        .and_then(Path::parent)
+        .context("missing data root")?;
+    crate::credentials::validate_groups(data, &config.resolved.root)?;
     let bytes = serde_json::to_vec(config.resolved.as_ref())?;
     ensure!(
         serde_json::to_vec(&read(path)?)? == bytes,
@@ -1044,4 +1084,36 @@ fn validation_rejects_unprojectable_model_presets_without_provider_access() {
             result.unwrap();
         }
     }
+}
+
+#[test]
+fn validates_dynamic_allowlist_and_enrolled_child_constraints() -> Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("owlagent.yaml");
+    let check = |config: Value| -> Result<()> {
+        fs::write(&path, serde_json::to_vec(&config)?)?;
+        validate_file(&path)
+    };
+    let invalid = |config| check(config).unwrap_err().to_string();
+    assert!(invalid(json!({"subagents":{"dynamic":{"enabled":true}}})).contains("allowed_models"));
+    check(json!({"subagents":{"dynamic":{"enabled":true,"allowed_models":["codex/gpt-5"]}}}))?;
+    for id in ["bad.id".to_owned(), "x".repeat(65)] {
+        assert!(
+            invalid(
+                json!({"agents":{(id):{"imported_from":"claude-code","import_parent":"default"}}})
+            )
+            .contains("enroll")
+        );
+    }
+    let agents: serde_json::Map<String, Value> = (0..65)
+        .map(|n| {
+            (
+                format!("child-{n}"),
+                json!({"imported_from":"claude-code","import_parent":"default"}),
+            )
+        })
+        .collect();
+    assert!(invalid(json!({"agents":agents})).contains("64"));
+    Ok(())
 }

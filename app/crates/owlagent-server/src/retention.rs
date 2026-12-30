@@ -41,7 +41,9 @@ const PROTECTED: &str = "SELECT EXISTS(
     UNION ALL SELECT 1 FROM runs r WHERE r.run_id=(SELECT head.run_id FROM runs head
       JOIN threads t USING(thread_id) WHERE head.thread_id=?1 AND head.history_revision=t.history_revision
       AND head.purpose!='manual_compact' ORDER BY head.writer_epoch DESC LIMIT 1) AND json_extract(r.goal_json,'$.status') IN ('running','waiting')
-    UNION ALL SELECT 1 FROM thread_mailbox WHERE to_thread_id=?1 AND delivered_at IS NULL
+    UNION ALL SELECT 1 FROM thread_mailbox JOIN threads ON threads.thread_id=to_thread_id
+      WHERE to_thread_id=?1 AND delivered_at IS NULL
+      AND (recipient_lineage_id IS NULL OR recipient_lineage_id=threads.lineage_id)
     UNION ALL SELECT 1 FROM composer_drafts WHERE thread_id=?1
       AND unsent_since IS NOT NULL
     UNION ALL SELECT 1 FROM inbox_items WHERE thread_id=?1 AND done_at IS NULL)";
@@ -690,4 +692,47 @@ pub(crate) async fn run(app: Shared) {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn stale_pending_mail_does_not_protect_a_thread_and_clear_discards_it() -> Result<()> {
+    use crate::tests::{Server, data};
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let (server, app) = Server::inspected(dir.path()).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap().to_owned();
+    let target = id.clone();
+    app.db.write(move |db| {
+        db.execute("INSERT INTO thread_mailbox(message_id,to_thread_id,kind,body,created_at,recipient_lineage_id)
+            VALUES('stale',?1,'subagent_progress','fixture',?2,'old-lineage')",
+            params![target, crate::now()?])?;
+        assert_eq!(crate::threads::find(db, &target)?.pending_mailbox_count, 0);
+        assert!(!protected(db, &target)?);
+        db.execute("INSERT INTO thread_mailbox(message_id,to_thread_id,kind,body,created_at,recipient_lineage_id)
+            SELECT 'pending',thread_id,'subagent_terminal','fixture',?2,lineage_id FROM threads WHERE thread_id=?1",
+            params![target, crate::now()?])?;
+        assert_eq!(crate::threads::find(db, &target)?.pending_mailbox_count, 1);
+        assert!(protected(db, &target)?);
+        Ok(())
+    }).await?;
+    let cleared = data(server.post(
+        &format!("threads/{id}/clear-context"),
+        &json!({"expected_cut_id":null,"writer_epoch":thread["writer_epoch"]}),
+    ))
+    .await;
+    assert_eq!(cleared["pending_mailbox_count"], 0);
+    assert_eq!(
+        app.db
+            .read(move |db| Ok(db.query_row(
+                "SELECT count(*) FROM thread_mailbox WHERE to_thread_id=?",
+                [id],
+                |row| row.get::<_, u64>(0)
+            )?))
+            .await?,
+        0
+    );
+    drop(app);
+    server.stop().await;
+    Ok(())
 }

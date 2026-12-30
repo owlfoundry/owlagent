@@ -294,6 +294,21 @@ pub(crate) fn browser_origin(app: &App, req: &Request) -> Result<(), Code> {
     Ok(())
 }
 
+fn guest_forbidden_resource(path: &str) -> bool {
+    [
+        "/api/v1/usage",
+        "/api/v1/auth/quotas",
+        "/api/v1/auth/accounts/copilot",
+        "/api/v1/subagents/import",
+        "/api/v1/content-plugins",
+    ]
+    .iter()
+    .any(|base| {
+        path.strip_prefix(base)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 async fn owner_guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
     let path = req
         .extensions()
@@ -304,7 +319,11 @@ async fn owner_guard(State(app): State<Shared>, req: Request, next: Next) -> Res
     }
     let exchange = path == "/api/v1/auth/session";
     if !exchange && !app.auth.owner_socket(req.headers()) {
-        return if path.starts_with("/api/v1/memory/") {
+        return if path.starts_with("/api/v1/memory/")
+            || (guest_forbidden_resource(path)
+                && app.auth.sharing_enabled()
+                && app.auth.guests.authenticates(req.headers()))
+        {
             Code::FORBIDDEN
         } else {
             Code::UNAUTHORIZED
