@@ -73,8 +73,8 @@ impl Admission {
         tx.execute("INSERT INTO threads(thread_id,lineage_id,parent_thread_id,kind,title,created_at,updated_at,activity_at,touched_at,role)
             VALUES(?1,?2,?3,'async_child',?4,?5,?5,?5,?5,'async_child')", params![id,writer.scope.lineage_id.as_str(),parent,self.thread.title,now])?;
         let cfg = &self.thread.config;
-        tx.execute("INSERT INTO thread_configs(thread_id,project_id,agent_runtime,agent_id,environment_profile_id,default_model_id)
-            VALUES(?,?,?,?,?,?)", params![id,self.thread.project_id,if cfg.agent_runtime == AgentRuntime::Native { "native" } else { "acp" },cfg.agent_id,cfg.environment_profile_id,cfg.default_model_id])?;
+        tx.execute("INSERT INTO thread_configs(thread_id,project_id,agent_runtime,agent_id,environment_profile_id,default_model_id,mounts_json)
+            VALUES(?,?,?,?,?,?,?)", params![id,self.thread.project_id,if cfg.agent_runtime == AgentRuntime::Native { "native" } else { "acp" },cfg.agent_id,cfg.environment_profile_id,cfg.default_model_id,serde_json::to_string(&cfg.workspace_roots)?])?;
         Ok(())
     }
 
@@ -308,6 +308,8 @@ pub struct Operator {
     pub app: Shared,
     pub snapshot: Config,
     parent_model: String,
+    pub acp_ancestry: Option<Vec<String>>,
+    pub workspace_roots: Option<Vec<String>>,
     pub roster: BTreeMap<String, ChildEdge>,
 }
 
@@ -415,6 +417,10 @@ impl Operator {
                     default_model_id: (runtime == AgentRuntime::Native)
                         .then(|| child_model(agent, &self.parent_model).to_owned()),
                     environment_profile_id: base.config.environment_profile_id,
+                    workspace_roots: self
+                        .workspace_roots
+                        .clone()
+                        .unwrap_or(base.config.workspace_roots),
                     ..ThreadConfig::default()
                 },
                 touched_at: timestamp,
@@ -447,6 +453,7 @@ impl Operator {
             },
             self.snapshot.clone(),
             prompt,
+            self.acp_ancestry.clone(),
         )
         .await;
         match spawned {
@@ -776,6 +783,8 @@ pub fn roster(
             app: app.clone(),
             snapshot: snapshot.clone(),
             parent_model: parent_model.to_owned(),
+            acp_ancestry: None,
+            workspace_roots: None,
             roster: edges,
         },
         Inline {

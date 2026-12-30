@@ -32,6 +32,9 @@ pub struct CoordinationPatch {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GoalView {
+    /// First Run of a Goal whose verification rounds are owned by an ACP prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_run_id: Option<String>,
     pub objective: String,
     pub iteration: u32,
     pub max_iterations: u32,

@@ -211,7 +211,7 @@ async fn input(app: &Shared, id: String, input_id: String, parts: Vec<Value>) ->
         })
         .await
 }
-fn reserved_run(headers: &HeaderMap) -> Result<Option<String>> {
+pub(crate) fn reserved_run(headers: &HeaderMap) -> Result<Option<String>> {
     let Some(header) = headers.get(owlagent_protocol::RUN_RESERVATION_HEADER) else {
         return Ok(None);
     };
@@ -240,6 +240,17 @@ async fn start(
         Code::BAD_REQUEST,
     )?;
     let _gate = app.thread_bus.lock(&id).await;
+    let reserved = reserved_run(&headers)?;
+    if let Some(predecessor) = start.goal_predecessor {
+        require(
+            start.parts.is_empty() && start.mode.is_none() && reserved.is_some(),
+            Code::BAD_REQUEST,
+        )?;
+        return Ok((
+            Code::ACCEPTED,
+            Json(advance_goal(app.clone(), id, predecessor, reserved).await?),
+        ));
+    }
     require(
         start.max_iterations.is_none() || start.mode.as_deref() == Some("goal"),
         Code::BAD_REQUEST,
@@ -257,14 +268,22 @@ async fn start(
     )?;
     let prompt = input(&app, id.clone(), new_id("input"), start.parts.clone()).await?;
     let goal = if start.mode.as_deref() == Some("goal") {
-        Some(goal::start(input_text(&prompt), start.max_iterations)?)
+        let mut goal = goal::start(input_text(&prompt), start.max_iterations)?;
+        if start.acp_ancestry.is_some()
+            && workspace_roots.is_some()
+            && let Some(root) = &reserved
+        {
+            require(app.hub.owns_goal(&id, root), Code::CONFLICT)?;
+            goal.prompt_run_id = Some(root.clone());
+        }
+        Some(goal)
     } else {
         None
     };
     let key = id.clone();
     let mailbox = app.db.read(move |db| thread_bus::pending(db, &key)).await?;
     let plan = Offer {
-        run_id: reserved_run(&headers)?,
+        run_id: reserved,
         prompt: Some(prompt),
         patch: start.config_patch,
         workspace_roots,
@@ -335,23 +354,59 @@ pub fn start_mailbox(
     goal: Option<owlagent_protocol::GoalView>,
     carry_goal: bool,
 ) -> owlagent::BoxFuture<'static, Result<Run>> {
+    Box::pin(spawn(app, id, mailbox_offer(mailbox, goal, carry_goal)))
+}
+
+fn mailbox_offer(
+    mailbox: Vec<thread_bus::Pending>,
+    goal: Option<owlagent_protocol::GoalView>,
+    carry_goal: bool,
+) -> Offer {
     let prompt = if mailbox.is_empty() {
         "Verify progress toward the active goal.".to_owned()
     } else {
         thread_bus::message_block(&mailbox)
     };
-    Box::pin(spawn(
-        app,
-        id,
-        Offer {
-            prompt: Some(RunInput::keyed_text("thread_bus", new_id("input"), prompt)),
-            mailbox,
-            automatic: true,
-            carry_goal,
-            goal,
-            ..Offer::default()
-        },
-    ))
+    Offer {
+        prompt: Some(RunInput::keyed_text("thread_bus", new_id("input"), prompt)),
+        mailbox,
+        automatic: true,
+        carry_goal,
+        goal,
+        ..Offer::default()
+    }
+}
+
+async fn advance_goal(
+    app: Shared,
+    id: String,
+    predecessor: String,
+    reserved: Option<String>,
+) -> Result<Run> {
+    let key = id.clone();
+    let prior = predecessor.clone();
+    let (goal, mailbox) = app
+        .db
+        .read(move |db| {
+            let thread = threads::find(db, &key)?;
+            require(
+                !thread.archived && goal::prompt_head(db, &thread, &prior)?,
+                Code::CONFLICT,
+            )?;
+            let next = goal::next(db, &thread)?.ok_or_else(|| fail(Code::CONFLICT))?;
+            Ok((next, thread_bus::pending(db, &key)?))
+        })
+        .await?;
+    require(
+        goal.prompt_run_id
+            .as_ref()
+            .is_some_and(|root| app.hub.owns_goal(&id, root)),
+        Code::CONFLICT,
+    )?;
+    let mut offer = mailbox_offer(mailbox, Some(goal), false);
+    offer.run_id = reserved;
+    offer.goal_predecessor = Some(predecessor);
+    spawn(app, id, offer).await
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -369,6 +424,9 @@ async fn approve(
     headers: HeaderMap,
     Json(a): Json<Approval>,
 ) -> ApiResult<Json<Run>> {
+    let _gate = app.thread_bus.lock(&id).await;
+    let reserved = reserved_run(&headers)?;
+    require_prompt_owner(&app, &id, &run, reserved.is_some()).await?;
     if let Some(Live {
         control: LiveControl::Acp { approval, .. },
         ..
@@ -382,7 +440,7 @@ async fn approve(
         ));
     }
     let plan = Offer {
-        run_id: reserved_run(&headers)?,
+        run_id: reserved,
         recovery: None,
         prompt: None,
         patch: None,
@@ -399,11 +457,13 @@ pub fn start_child(
     child: subagents::Admission,
     snapshot: crate::config::Config,
     prompt: RunInput,
+    acp_ancestry: Option<Vec<String>>,
 ) -> owlagent::BoxFuture<'static, Result<Run>> {
     Box::pin(spawn(
         app,
         child.thread.thread_id.clone(),
         Offer {
+            acp_ancestry,
             child: Some(child),
             snapshot: Some(snapshot),
             prompt: Some(prompt),
@@ -431,6 +491,7 @@ struct Offer {
     mailbox: Vec<thread_bus::Pending>,
     automatic: bool,
     carry_goal: bool,
+    goal_predecessor: Option<String>,
     silent: Arc<std::sync::atomic::AtomicBool>,
     goal: Option<owlagent_protocol::GoalView>,
 }
@@ -470,6 +531,14 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
     if let Some(admission) = offer.child.as_ref()
         && admission.predecessor.is_none()
     {
+        let config = &admission.thread.config;
+        let roots = &config.workspace_roots;
+        if !roots.is_empty() {
+            crate::acp_scope::environment(
+                config.agent_runtime == AgentRuntime::Acp,
+                &config.environment_profile_id,
+            )?;
+        }
         return Ok(Prepared {
             snapshot,
             thread: admission.thread.clone(),
@@ -487,8 +556,8 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
             model: None,
             approval: None,
             expected_composition: None,
-            acp_ancestry: None,
-            workspace_roots: None,
+            acp_ancestry: offer.acp_ancestry.clone(),
+            workspace_roots: (!roots.is_empty()).then(|| roots.clone()),
             system_prompt_append: None,
             closing: false,
             limits: Some(admission.limits.clone()),
@@ -628,6 +697,9 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
             Code::UNPROCESSABLE_ENTITY,
         )?;
         p.workspace_roots = Some(roots.clone());
+    }
+    if offer.child.is_some() && !p.thread.config.workspace_roots.is_empty() {
+        p.workspace_roots = Some(p.thread.config.workspace_roots.clone());
     }
     p.acp_ancestry = p.acp_ancestry.or_else(|| offer.acp_ancestry.clone());
     p.system_prompt_append = p
@@ -965,6 +1037,9 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
     }
     if let Some(append) = &p.system_prompt_append {
         composition["system_prompt_append"] = json!(append);
+    }
+    if let Some(ancestry) = &p.acp_ancestry {
+        composition["acp_ancestry"] = json!(ancestry);
     }
     let raw = serde_json::to_vec(&composition)?;
     let data_root = app.root.clone();
@@ -1326,7 +1401,7 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
     if let Some(tools) = &agent.tools {
         builder = builder.tool_layer(crate::native::ToolAllowlist(tools.clone()));
     }
-    let (subagents, inline) = subagents::roster(
+    let (mut subagents, inline) = subagents::roster(
         app,
         &snapshot,
         &conf.agent_id,
@@ -1334,6 +1409,8 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
         &s.scope.thread_id,
         borrowed_mount,
     )?;
+    subagents.acp_ancestry.clone_from(&p.acp_ancestry);
+    subagents.workspace_roots.clone_from(&p.workspace_roots);
     if !subagents.roster.is_empty() {
         for edge in subagents.roster.values() {
             builder = builder.subagent_edge(edge.clone());
@@ -1429,7 +1506,7 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
         offer.goal = goal::carry(&prepared.thread);
     }
     if prepared.thread.config.agent_runtime == AgentRuntime::Acp {
-        return admit_acp(app, id, prepared, offer, initial, excerpt).await;
+        return Box::pin(admit_acp(app, id, prepared, offer, initial, excerpt)).await;
     }
     let Bound {
         stream,
@@ -1752,7 +1829,8 @@ async fn reserve(
                 if let Some(child) = &offer.child {
                     child.reserve_thread(tx, &s, &now)?;
                 }
-                let continuation = approval.is_some() || offer.recovery.is_some();
+                let approval_continuation = approval.is_some();
+                let continuation = approval_continuation || offer.recovery.is_some();
                 let segment = reserve_segment(tx, id, approval, offer.recovery, &now)?;
                 let current = threads::find(tx, id)?;
                 require(
@@ -1766,6 +1844,12 @@ async fn reserve(
                 }
                 if let Some(old) = offer.retry.as_deref() {
                     require(current.retryable_run_id.as_deref() == Some(old), Code::CONFLICT)?;
+                }
+                if current.goal.as_ref().is_some_and(|goal| goal.prompt_run_id.is_some() && goal::active(goal)) {
+                    require(approval_continuation || offer.goal_predecessor.is_some(), Code::CONFLICT)?;
+                }
+                if let Some(prior) = &offer.goal_predecessor {
+                    require(goal::prompt_head(tx, &current, prior)?, Code::CONFLICT)?;
                 }
                 if offer.automatic {
                     require(!current.archived, Code::CONFLICT)?;
@@ -2059,7 +2143,7 @@ async fn settle(
             },
         )
         .await?;
-    if !waiting && !deferred {
+    if !deferred {
         ThreadBus::schedule(app, settled_thread);
     }
     if let Some(coordinator) = coordinator {
@@ -2072,13 +2156,58 @@ pub(crate) async fn cancel(
     Path((id, run)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult<(Code, Json<owlagent_protocol::CancelRun>)> {
+    let _gate = app.thread_bus.lock(&id).await;
     let reserved = reserved_run(&headers)?;
+    require_prompt_owner(&app, &id, &run, reserved.is_some()).await?;
+    let successor = cancel_exact(app, id, run, reserved, false).await?;
+    Ok((
+        Code::ACCEPTED,
+        Json(owlagent_protocol::CancelRun { successor }),
+    ))
+}
+
+async fn require_prompt_owner(app: &Shared, id: &str, run: &str, reserved: bool) -> Result<()> {
+    let key = id.to_owned();
+    let run = run.to_owned();
+    let root: Option<String> = app.db.read(move |db| {
+        Ok(db.query_row("SELECT json_extract(goal_json,'$.prompt_run_id') FROM runs WHERE thread_id=? AND run_id=?",
+            [&key, &run], |r| r.get(0)).optional()?.flatten())
+    }).await?;
+    require(
+        root.is_none_or(|root| reserved && app.hub.owns_goal(id, &root)),
+        Code::CONFLICT,
+    )
+}
+
+// Caller holds the Thread gate and has verified the prompt owner, or has
+// established that its exact Focus lease ended.
+async fn cancel_exact(
+    app: Shared,
+    id: String,
+    run: String,
+    reserved: Option<String>,
+    orphaned: bool,
+) -> Result<Option<Run>> {
     if let Some(live) = app.runs.active(&id, &run) {
         live.cancel.cancel();
-        return Ok((
-            Code::ACCEPTED,
-            Json(owlagent_protocol::CancelRun { successor: None }),
-        ));
+        return Ok(None);
+    }
+    if orphaned || reserved.is_some() {
+        let key = id.clone();
+        let prior = run.clone();
+        let stopped = app.db.write(move |tx| {
+            let thread = threads::find(tx, &key)?;
+            if !goal::prompt_head(tx, &thread, &prior)? {
+                return Ok(false);
+            }
+            tx.execute("UPDATE runs SET goal_json=json_set(goal_json,'$.status','unverified_stop') WHERE run_id=?", [&prior])?;
+            Ok(true)
+        }).await?;
+        if stopped {
+            app.hub.invalidate("run", &id);
+            app.hub.invalidate("thread", &id);
+            return Ok(None);
+        }
     }
     let key = id.clone();
     let prior = run.clone();
@@ -2113,13 +2242,29 @@ pub(crate) async fn cancel(
         },
     )
     .await?;
-    Ok((
-        Code::ACCEPTED,
-        Json(owlagent_protocol::CancelRun {
-            successor: Some(successor),
-        }),
-    ))
+    Ok(Some(successor))
 }
+
+/// The Thread gate fences the head against concurrent approval or admission.
+pub async fn stop_orphaned_goal(
+    app: &Shared,
+    thread: &owlagent_protocol::Thread,
+    active: Option<&str>,
+) -> Result<()> {
+    let run = if let Some(run) = active {
+        run.to_owned()
+    } else {
+        let id = thread.thread_id.clone();
+        let revision = thread.history_revision;
+        app.db.read(move |db| Ok(db.query_row(
+            "SELECT run_id FROM runs WHERE thread_id=? AND history_revision=? ORDER BY rowid DESC LIMIT 1",
+            params![id, revision], |r| r.get(0),
+        )?)).await?
+    };
+    cancel_exact(app.clone(), thread.thread_id.clone(), run, None, true).await?;
+    Ok(())
+}
+
 pub fn native_steering(app: &Shared, id: &str, run: &str) -> bool {
     app.runs
         .active(id, run)
@@ -2387,6 +2532,8 @@ pub async fn recover(app: &Shared) -> Result<()> {
              AND latest_cut_id=(SELECT selected_cut_id FROM threads WHERE thread_id=runs.thread_id)",
             [],
         )?;
+        tx.execute("UPDATE runs SET goal_json=json_set(goal_json,'$.status','unverified_stop','$.needs_restore_audit',json('false'))
+            WHERE json_extract(goal_json,'$.prompt_run_id') IS NOT NULL AND json_extract(goal_json,'$.status') IN ('running','waiting')", [])?;
         tx.execute("UPDATE subagent_executions AS e SET child_run_id=r.run_id FROM runs AS r
             WHERE r.parent_execution_id=e.execution_id AND r.thread_id=e.child_thread_id
             AND r.status='waiting_approval' AND r.ended_at IS NULL", [])?;

@@ -1383,8 +1383,32 @@
       "get": {
         "tags": [],
         "operationId": "realtime",
+        "parameters": [
+          {
+            "name": "goal_thread",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-owlagent-run-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
         "responses": {
           "101": {
+            "description": ""
+          },
+          "400": {
             "description": ""
           },
           "401": {
@@ -2407,6 +2431,17 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "x-owlagent-run-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         ],
@@ -4152,6 +4187,15 @@
                   "type": "string"
                 }
               },
+              "acp_options": {
+                "type": "object",
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/AcpOptionValue"
+                },
+                "propertyNames": {
+                  "type": "string"
+                }
+              },
               "system_prompt_append": {
                 "type": [
                   "string",
@@ -4532,6 +4576,13 @@
           },
           "objective": {
             "type": "string"
+          },
+          "prompt_run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "First Run of a Goal whose verification rounds are owned by an ACP prompt."
           },
           "status": {
             "$ref": "#/components/schemas/GoalStatus"
@@ -5444,9 +5495,6 @@
       },
       "StartRun": {
         "type": "object",
-        "required": [
-          "parts"
-        ],
         "properties": {
           "acp_ancestry": {
             "type": [
@@ -5474,6 +5522,13 @@
             ],
             "format": "int64",
             "minimum": 0
+          },
+          "goal_predecessor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Exact completed predecessor for advancing a connection-owned Goal."
           },
           "max_iterations": {
             "type": [

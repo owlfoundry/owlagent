@@ -592,6 +592,10 @@ pub async fn fork(
     Json(f): Json<owlagent_protocol::ForkThread>,
 ) -> ApiResult<(Code, Json<Thread>)> {
     let snapshot = app.config.borrow().clone();
+    require(
+        f.workspace.is_some() || f.acp_options.is_empty(),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
     if let Some(workspace) = &f.workspace {
         let key = id.clone();
         let source = app.db.read(move |db| threads::find(db, &key)).await?;
@@ -604,6 +608,7 @@ pub async fn fork(
             let thread = crate::acp::fork_workspace(&app, source, f, workspace).await?;
             return Ok((Code::CREATED, Json(thread)));
         }
+        require(f.acp_options.is_empty(), Code::UNPROCESSABLE_ENTITY)?;
         if source.selected_cut_id.is_none() {
             let roots = crate::acp_scope::workspace(workspace.roots.clone())?;
             let changes = owlagent_protocol::ConfigPatch {

@@ -1,18 +1,26 @@
 //! Focus attachment is a job on the same FIFO as display publication. No
 //! snapshot/read race, and no socket I/O holds up the SQLite writer.
-use crate::{display, drafts, http::Shared, threads};
+use crate::{
+    display, drafts,
+    http::{ApiResult, Shared, require},
+    runs,
+    thread_bus::ThreadBus,
+    threads,
+};
 use anyhow::{Context, Result};
 use axum::{
     Router,
     extract::{
-        State,
+        Query, State,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
+    http::{HeaderMap, StatusCode},
     response::Response,
     routing::get,
 };
 use owlagent_protocol::{Control, Draft, DraftUpdate};
 use rusqlite::{Connection, OptionalExtension};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -37,6 +45,7 @@ pub struct LiveThreadHub {
     summary: Mutex<Summary>,
     global: Feed,
     focus: Mutex<HashMap<String, Feed>>,
+    goal_owners: Mutex<HashMap<String, String>>,
 }
 impl LiveThreadHub {
     pub fn new(instance: String) -> Self {
@@ -45,8 +54,17 @@ impl LiveThreadHub {
             summary: Mutex::default(),
             global: broadcast::channel(256).0,
             focus: Mutex::default(),
+            goal_owners: Mutex::default(),
         }
     }
+    pub fn owns_goal(&self, thread: &str, root: &str) -> bool {
+        self.goal_owners
+            .lock()
+            .unwrap()
+            .get(root)
+            .is_some_and(|id| id == thread)
+    }
+
     pub fn notifications(&self) -> broadcast::Receiver<Arc<Value>> {
         self.global.subscribe()
     }
@@ -176,9 +194,32 @@ fn reset(stream: &str) -> Subscription {
         None,
     )
 }
-async fn upgrade(State(app): State<Shared>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(2 * 1024 * 1024).on_upgrade(move |mut socket| async move {
+#[derive(Deserialize)]
+struct RealtimeQuery {
+    goal_thread: Option<String>,
+}
+
+async fn upgrade(
+    State(app): State<Shared>,
+    Query(query): Query<RealtimeQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> ApiResult<Response> {
+    let root = runs::reserved_run(&headers)?;
+    require(
+        query.goal_thread.is_some() == root.is_some(),
+        StatusCode::BAD_REQUEST,
+    )?;
+    let owner = query.goal_thread.zip(root);
+    Ok(ws.max_message_size(2 * 1024 * 1024).on_upgrade(move |mut socket| async move {
         let _token = app.tasks.token();
+        if let Some((thread, root)) = &owner {
+            let mut owners = app.hub.goal_owners.lock().unwrap();
+            if owners.contains_key(root) {
+                return;
+            }
+            owners.insert(root.clone(), thread.clone());
+        }
         tokio::select! {
             biased;
             () = app.stop.cancelled() => {
@@ -187,7 +228,11 @@ async fn upgrade(State(app): State<Shared>, ws: WebSocketUpgrade) -> Response {
             }
             _ = session(&app, &mut socket) => (),
         }
-    })
+        if let Some((thread, root)) = owner {
+            app.hub.goal_owners.lock().unwrap().remove(&root);
+            ThreadBus::schedule(&app, thread);
+        }
+    }))
 }
 async fn send(socket: &mut WebSocket, v: Value) -> Result<()> {
     tokio::time::timeout(

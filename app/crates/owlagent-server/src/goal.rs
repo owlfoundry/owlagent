@@ -15,6 +15,7 @@ pub fn start(objective: Option<String>, limit: Option<u32>) -> Result<GoalView> 
     let max_iterations = limit.unwrap_or(5);
     require((2..=20).contains(&max_iterations), Code::BAD_REQUEST)?;
     Ok(GoalView {
+        prompt_run_id: None,
         objective,
         iteration: 1,
         max_iterations,
@@ -48,6 +49,23 @@ pub fn next(db: &Connection, thread: &Thread) -> Result<Option<GoalView>> {
     }
     goal.status = GoalStatus::Running;
     Ok(Some(goal))
+}
+
+/// The prompt can only advance the exact completed head of its own Goal.
+pub fn prompt_head(db: &Connection, thread: &Thread, predecessor: &str) -> Result<bool> {
+    if !thread
+        .goal
+        .as_ref()
+        .is_some_and(|goal| goal.prompt_run_id.is_some() && goal.status == GoalStatus::Waiting)
+    {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id = ?1 AND status='completed' AND ended_at IS NOT NULL
+         AND run_id=(SELECT run_id FROM runs WHERE thread_id=?2 AND history_revision=?3 ORDER BY rowid DESC LIMIT 1))",
+        params![predecessor, thread.thread_id, thread.history_revision],
+        |row| row.get(0),
+    )?)
 }
 
 /// At the iteration limit a Coordinator still waits for its Workers. Once

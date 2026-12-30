@@ -208,6 +208,23 @@ impl Client {
         )
         .await
     }
+    pub async fn respond_to_owned_interaction(
+        &self,
+        thread: &str,
+        id: &str,
+        response: &InteractionResponse,
+        goal_root: &str,
+    ) -> Result<()> {
+        submit(
+            self.endpoint(
+                Method::POST,
+                &["threads", thread, "interactions", id, "respond"],
+            )?
+            .header(owlagent_protocol::RUN_RESERVATION_HEADER, goal_root)
+            .json(response),
+        )
+        .await
+    }
     pub async fn config_status(&self) -> Result<ConfigStatus> {
         read(self.endpoint(Method::GET, &["config", "status"])?).await
     }
@@ -244,7 +261,8 @@ impl Client {
         .await
     }
     pub async fn fork(&self, thread: &Thread) -> Result<Thread> {
-        self.fork_request(thread, None, None, None).await
+        self.fork_request(thread, None, None, None, std::collections::BTreeMap::new())
+            .await
     }
     pub async fn fork_session(
         &self,
@@ -252,9 +270,16 @@ impl Client {
         workspace: owlagent_protocol::SessionWorkspace,
         system_prompt_append: Option<String>,
         acp_ancestry: Option<Vec<String>>,
+        acp_options: std::collections::BTreeMap<String, owlagent_protocol::AcpOptionValue>,
     ) -> Result<Thread> {
-        self.fork_request(thread, Some(workspace), system_prompt_append, acp_ancestry)
-            .await
+        self.fork_request(
+            thread,
+            Some(workspace),
+            system_prompt_append,
+            acp_ancestry,
+            acp_options,
+        )
+        .await
     }
     async fn fork_request(
         &self,
@@ -262,6 +287,7 @@ impl Client {
         workspace: Option<owlagent_protocol::SessionWorkspace>,
         system_prompt_append: Option<String>,
         acp_ancestry: Option<Vec<String>>,
+        acp_options: std::collections::BTreeMap<String, owlagent_protocol::AcpOptionValue>,
     ) -> Result<Thread> {
         read(
             self.endpoint(Method::POST, &["threads", &thread.thread_id, "fork"])?
@@ -273,6 +299,7 @@ impl Client {
                     workspace,
                     system_prompt_append,
                     acp_ancestry,
+                    acp_options,
                 }),
         )
         .await

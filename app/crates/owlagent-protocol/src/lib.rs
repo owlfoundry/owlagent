@@ -157,7 +157,10 @@ pub struct CancelRun {
 
 #[derive(Default, Serialize, Deserialize, ToSchema)]
 pub struct StartRun {
+    #[serde(default)]
     pub parts: Vec<Value>,
+    /// Exact completed predecessor for advancing a connection-owned Goal.
+    pub goal_predecessor: Option<String>,
     pub config_patch: Option<ConfigPatch>,
     pub run_model_id: Option<String>,
     pub mode: Option<String>,
@@ -606,7 +609,8 @@ fn devices() {}
 #[utoipa::path(
     get,
     path = "/api/v1/realtime/ws",
-    responses((status = 101), (status = 401), (status = 403))
+    params(("goal_thread" = Option<String>, Query), ("x-owlagent-run-id" = Option<String>, Header)),
+    responses((status = 101), (status = 400), (status = 401), (status = 403))
 )]
 fn realtime() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -796,7 +800,7 @@ fn trust_mcp() {}
     responses((status = 204), (status = 404)))]
 fn revoke_mcp_trust() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(post, path = "/api/v1/threads/{id}/interactions/{interaction_id}/respond", params(("id" = String, Path), ("interaction_id" = String, Path)),
+#[utoipa::path(post, path = "/api/v1/threads/{id}/interactions/{interaction_id}/respond", params(("id" = String, Path), ("interaction_id" = String, Path), ("x-owlagent-run-id" = Option<String>, Header)),
     request_body = InteractionResponse, responses((status = 204), (status = 409), (status = 422)))]
 fn respond_to_interaction() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

@@ -62,6 +62,8 @@ pub struct ForkThread {
     pub head: HeadFence,
     pub workspace: Option<crate::SessionWorkspace>,
     pub system_prompt_append: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub acp_options: std::collections::BTreeMap<String, crate::AcpOptionValue>,
     pub acp_ancestry: Option<Vec<String>>,
 }
 #[derive(Serialize, Deserialize, ToSchema)]

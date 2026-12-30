@@ -226,6 +226,10 @@ impl ThreadBus {
         }).await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one Thread gate orders cleanup, steering, and mailbox admission"
+    )]
     pub fn drain<'a>(
         app: &'a Shared,
         id: &'a str,
@@ -249,10 +253,33 @@ impl ThreadBus {
                             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                         )
                         .optional()?;
-                    let goal = crate::goal::next(db, &thread)?;
+                    let goal = if thread
+                        .goal
+                        .as_ref()
+                        .is_some_and(|g| g.prompt_run_id.is_some())
+                    {
+                        None
+                    } else {
+                        crate::goal::next(db, &thread)?
+                    };
                     Ok((thread, active, pending(db, &key)?, goal))
                 })
                 .await?;
+            if let Some(root) = thread
+                .goal
+                .as_ref()
+                .filter(|g| crate::goal::active(g))
+                .and_then(|g| g.prompt_run_id.as_deref())
+                && !app.hub.owns_goal(id, root)
+            {
+                runs::stop_orphaned_goal(
+                    app,
+                    &thread,
+                    active.as_ref().map(|(run, _)| run.as_str()),
+                )
+                .await?;
+                return Ok(queued);
+            }
             if thread.archived
                 || (messages.is_empty()
                     && next_goal.is_none()

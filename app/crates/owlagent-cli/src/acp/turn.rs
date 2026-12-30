@@ -2,14 +2,14 @@ use super::{CANCELED, Capabilities, Error, Rpc, Service, Wire, input, observe, s
 use futures_util::{StreamExt, future::join_all};
 use owlagent_client::{Client, RealtimeSession};
 use owlagent_protocol::{
-    Approval, Decision, Frame, InteractionAction, InteractionResponse, Run, SideEvent, SidePrompt,
-    StartRun, Steer, SteerMode, SteeringReceipt, ThreadRole,
+    Approval, Decision, Frame, GoalStatus, InteractionAction, InteractionResponse, Run, SideEvent,
+    SidePrompt, StartRun, Steer, SteerMode, SteeringReceipt, ThreadRole,
 };
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -65,6 +65,7 @@ struct Turn {
     unattended: bool,
     caps: Capabilities,
     active: watch::Sender<Option<Run>>,
+    abandoned: Mutex<Vec<String>>,
 }
 
 enum Prompt {
@@ -78,7 +79,11 @@ enum Prompt {
     Clear,
 }
 
-pub(super) fn start(service: &mut Service, request: &Value, params: &Value) -> Rpc<()> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "admit a prompt and establish its cancellation owner together"
+)]
+pub(super) async fn start(service: &mut Service, request: &Value, params: &Value) -> Rpc<()> {
     let thread = session::id(params)?;
     service.idle(thread)?;
     let scope = service
@@ -96,12 +101,16 @@ pub(super) fn start(service: &mut Service, request: &Value, params: &Value) -> R
         "/clear" => Prompt::Clear,
         "/goal" => {
             service.sessions.get_mut(thread).unwrap().goal = true;
-            service.wire.update(
-                thread,
-                json!({"sessionUpdate":"current_mode_update","currentModeId":"goal"}),
-            )?;
-            return service.wire.reply(request, Ok(end()));
+            service
+                .wire
+                .update(
+                    thread,
+                    json!({"sessionUpdate":"current_mode_update","currentModeId":"goal"}),
+                )
+                .await?;
+            return service.wire.reply(request, Ok(end())).await;
         }
+        "/btw" => return Err(Error::invalid("/btw requires a question")),
         text if text.starts_with("/btw ") => Prompt::Side(text[5..].trim().to_owned()),
         text if text.starts_with("/goal ") => {
             parts = vec![input::Part::Text(text[6..].trim().to_owned())];
@@ -152,6 +161,7 @@ pub(super) fn start(service: &mut Service, request: &Value, params: &Value) -> R
         unattended: service.unattended,
         caps: service.caps,
         active,
+        abandoned: Mutex::default(),
     };
     let task = tokio::spawn(async move {
         let result = turn.run(prompt, scope).await;
@@ -162,7 +172,16 @@ pub(super) fn start(service: &mut Service, request: &Value, params: &Value) -> R
             result
         };
         settled_flag.store(true, Ordering::Release);
-        let _ = turn.wire.turn_reply(&turn.request, result).await;
+        let abandoned = std::mem::take(&mut *turn.abandoned.lock().unwrap());
+        for id in abandoned {
+            let _ = turn
+                .wire
+                .send_wait(
+                    json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id}}),
+                )
+                .await;
+        }
+        let _ = turn.wire.reply(&turn.request, result).await;
     });
     service.turns.insert(
         thread.to_owned(),
@@ -178,6 +197,13 @@ pub(super) fn start(service: &mut Service, request: &Value, params: &Value) -> R
 
 pub(super) async fn steer(service: &Service, params: &Value) -> Rpc {
     let thread = session::id(params)?;
+    let ((Some(blocks), None) | (None, Some(blocks))) =
+        (params.get("prompt"), params.get("content"))
+    else {
+        return Err(Error::invalid(
+            "Steering requires exactly one of prompt or content",
+        ));
+    };
     if !service.sessions.contains_key(thread) {
         return Err(Error::missing());
     }
@@ -191,7 +217,7 @@ pub(super) async fn steer(service: &Service, params: &Value) -> Rpc {
     let Some(run) = turn.run.borrow().clone() else {
         return Ok(prompt_required());
     };
-    let parts = input::decode(&params["prompt"])?;
+    let parts = input::decode(blocks)?;
     let parts = input::upload(&service.client, thread, parts, &turn.cancellation.cancel).await?;
     if turn.cancellation.cancel.is_cancelled() {
         return Ok(prompt_required());
@@ -204,13 +230,13 @@ pub(super) async fn steer(service: &Service, params: &Value) -> Rpc {
         consume_draft_revision: None,
     };
     match service.client.steer(&run, &request).await {
-        Ok(SteeringReceipt::Native { .. }) => Ok(json!({"status":"injected"})),
+        Ok(SteeringReceipt::Native { .. }) => Ok(steer_outcome("injected")),
         Ok(SteeringReceipt::Acp {
             acp_acknowledgement,
             ..
-        }) => match acp_acknowledgement["status"].as_str() {
-            Some("injected") => Ok(json!({"status":"injected"})),
-            None if acp_acknowledgement["accepted"] == true => Ok(json!({"status":"injected"})),
+        }) => match owlagent_server::acp_scope::steering_outcome(&acp_acknowledgement) {
+            Some("injected") => Ok(steer_outcome("injected")),
+            None if acp_acknowledgement["accepted"] == true => Ok(steer_outcome("injected")),
             None if acp_acknowledgement["accepted"] == false => Ok(prompt_required()),
             Some("promptRequired") => Ok(prompt_required()),
             _ => Err(Error(-32603, "Peer did not confirm steering delivery")),
@@ -223,7 +249,10 @@ pub(super) async fn steer(service: &Service, params: &Value) -> Rpc {
 }
 
 fn prompt_required() -> Value {
-    json!({"status":"promptRequired"})
+    steer_outcome("promptRequired")
+}
+fn steer_outcome(outcome: &str) -> Value {
+    json!({"outcome":outcome,"status":outcome})
 }
 fn reserved_run() -> String {
     format!("run_{}", uuid::Uuid::new_v4().simple())
@@ -242,7 +271,15 @@ fn question_schema(arguments: &Value) -> Value {
     if arguments["allow_free_form"] == true {
         properties["text"] = json!({"type":"string","maxLength":4096});
     }
-    json!({"type":"object","properties":properties,"additionalProperties":false})
+    let mut schema = json!({"type":"object","properties":properties});
+    if schema["properties"].get("choices").is_some() {
+        if arguments["min_selections"].as_u64().unwrap_or(0) > 0 {
+            schema["required"] = json!(["choices"]);
+        }
+    } else if schema["properties"].get("text").is_some() {
+        schema["required"] = json!(["text"]);
+    }
+    schema
 }
 
 fn cancelled() -> Value {
@@ -274,14 +311,19 @@ impl Turn {
                 reset_mode,
             } => {
                 if reset_mode {
-                    self.wire.update(
-                        &self.thread,
-                        json!({"sessionUpdate":"current_mode_update","currentModeId":"normal"}),
-                    )?;
+                    self.wire
+                        .update(
+                            &self.thread,
+                            json!({"sessionUpdate":"current_mode_update","currentModeId":"normal"}),
+                        )
+                        .await?;
                 }
-                let parts = input::upload(&self.client, &self.thread, parts, &self.cancel).await?;
+                let parts = input::upload(&self.client, &self.thread, parts, &self.cancel).await;
+                if self.cancel.is_cancelled() {
+                    return Ok(cancelled());
+                }
                 self.run_prompt(StartRun {
-                    parts,
+                    parts: parts?,
                     mode: goal.then(|| "goal".to_owned()),
                     workspace_roots_override: Some(scope.roots),
                     system_prompt_append: scope.append,
@@ -292,17 +334,19 @@ impl Turn {
             }
             Prompt::Side(question) => self.side(question).await,
             Prompt::Status => {
-                self.wire.update(
-                    &self.thread,
-                    observe::chunk(
-                        "agent_message_chunk",
-                        "status",
-                        &format!(
-                            "Thread {} · Agent {} · {} messages pending",
-                            self.thread, thread.config.agent_id, thread.pending_mailbox_count
+                self.wire
+                    .update(
+                        &self.thread,
+                        observe::chunk(
+                            "agent_message_chunk",
+                            "status",
+                            &format!(
+                                "Thread {} · Agent {} · {} messages pending",
+                                self.thread, thread.config.agent_id, thread.pending_mailbox_count
+                            ),
                         ),
-                    ),
-                )?;
+                    )
+                    .await?;
                 Ok(end())
             }
             Prompt::Clear => {
@@ -313,8 +357,15 @@ impl Turn {
     }
 
     async fn run_prompt(&self, input: StartRun) -> Rpc {
-        let mut ws = self.client.realtime().await?;
-        let result = self.on_focus(&mut ws, input).await;
+        let reserved = reserved_run();
+        let mut ws = if input.mode.as_deref() == Some("goal") {
+            self.client
+                .realtime_for_goal(&self.thread, &reserved)
+                .await?
+        } else {
+            self.client.realtime().await?
+        };
+        let result = self.on_focus(&mut ws, input, &reserved).await;
         let active = self.active.borrow().clone();
         if result.is_err()
             && let Some(run) = active
@@ -326,7 +377,7 @@ impl Turn {
         result
     }
 
-    async fn on_focus(&self, ws: &mut RealtimeSession, input: StartRun) -> Rpc {
+    async fn on_focus(&self, ws: &mut RealtimeSession, input: StartRun, reserved: &str) -> Rpc {
         ws.focus(Some(&self.thread))?;
         loop {
             tokio::select! {
@@ -345,12 +396,11 @@ impl Turn {
         }
         // Once dispatched, hold the admission future even after cancellation. It
         // supplies the only authority to cancel the correctly admitted Run.
-        let reserved = reserved_run();
         let run = self
             .reconcile(
-                &reserved,
+                reserved,
                 self.client
-                    .admit_owned(&self.thread, &input, &reserved)
+                    .admit_owned(&self.thread, &input, reserved)
                     .await,
             )
             .await?;
@@ -380,6 +430,12 @@ impl Turn {
         reason = "one serial owner advances the Run and cancellation fences"
     )]
     async fn observe(&self, ws: &mut RealtimeSession, mut run: Run) -> Rpc {
+        let goal = run
+            .goal
+            .as_ref()
+            .and_then(|goal| goal.prompt_run_id.as_ref())
+            .filter(|id| **id == run.run_id)
+            .cloned();
         let mut projection = observe::Projection::default();
         let mut interact = HashSet::new();
         let mut cancel_sent = false;
@@ -444,6 +500,17 @@ impl Turn {
                     self.active.send_replace(Some(run.clone()));
                     match run.status.as_str() {
                         "completed" | "cancelled" => {
+                            if let Some(owner) = &goal
+                                && run.status == "completed"
+                                && let Some(next) = self.advance_goal(&run, owner).await?
+                            {
+                                projection.next_run();
+                                interact.clear();
+                                run = next;
+                                self.active.send_replace(Some(run.clone()));
+                                cancel_sent = false;
+                                continue;
+                            }
                             return if rejected {
                                 Err(Error(-32603, "Unattended turn requires interaction"))
                             } else if self.cancel.is_cancelled() || run.status == "cancelled" {
@@ -463,7 +530,10 @@ impl Turn {
                     let mut decisions = Decisions {
                         run: run.clone(),
                         approvals: pending_approvals,
-                        interactions: pending_interactions,
+                        interactions: pending_interactions
+                            .into_iter()
+                            .filter(|entry| entry["run_id"] == run.run_id)
+                            .collect(),
                     };
                     for approval in &mut decisions.approvals {
                         if let Some(tool) = approval["request_id"]
@@ -478,7 +548,7 @@ impl Turn {
                         self.cancel.cancel();
                     }
                     if !self.cancel.is_cancelled() {
-                        self.interactions(&decisions.interactions, &mut interact)
+                        self.interactions(&decisions.interactions, &mut interact, goal.as_deref())
                             .await?;
                     }
                     if decisions.run.status != "waiting_approval" {
@@ -518,7 +588,7 @@ impl Turn {
                     let response = self.client.approve_owned(&run, &approval, &reserved).await;
                     let next = self.reconcile(&reserved, response).await?;
                     if next.run_id != run.run_id {
-                        projection = observe::Projection::default();
+                        projection.next_run();
                         closing = cancelling;
                         cancel_accepted = cancelling;
                         cancel_sent = false;
@@ -529,6 +599,43 @@ impl Turn {
                 _ => (),
             }
         }
+    }
+
+    async fn advance_goal(&self, run: &Run, owner: &str) -> Rpc<Option<Run>> {
+        let settled = self
+            .client
+            .lookup_run(&self.thread, &run.run_id)
+            .await?
+            .ok_or_else(Error::output_lost)?;
+        let goal = settled
+            .goal
+            .as_ref()
+            .filter(|goal| goal.prompt_run_id.as_deref() == Some(owner))
+            .ok_or_else(Error::output_lost)?;
+        if goal.status != GoalStatus::Waiting {
+            return Ok(None);
+        }
+        if self.cancel.is_cancelled() {
+            self.cancel_run(&settled).await?;
+            return Ok(None);
+        }
+        let reserved = reserved_run();
+        let next = self
+            .reconcile(
+                &reserved,
+                self.client
+                    .admit_owned(
+                        &self.thread,
+                        &StartRun {
+                            goal_predecessor: Some(run.run_id.clone()),
+                            ..StartRun::default()
+                        },
+                        &reserved,
+                    )
+                    .await,
+            )
+            .await?;
+        Ok(Some(next))
     }
 
     async fn permission(&self, state: &Decisions) -> Decision {
@@ -616,6 +723,7 @@ impl Turn {
                 json!({"sessionId":self.thread,
             "toolCall":{"toolCallId":tool,"title":title,"status":"pending"},"options":options}),
                 &self.cancel,
+                &self.abandoned,
             )
             .await?;
         let choice = &response["outcome"];
@@ -626,10 +734,9 @@ impl Turn {
 
     async fn elicit(&self, mut request: Value, supported: bool) -> InteractionResponse {
         request["sessionId"] = json!(self.thread);
-        request["requestId"] = self.request.clone();
         let response = if supported {
             self.wire
-                .callback("elicitation/create", request, &self.cancel)
+                .callback("elicitation/create", request, &self.cancel, &self.abandoned)
                 .await
         } else {
             None
@@ -650,7 +757,12 @@ impl Turn {
         }
     }
 
-    async fn interactions(&self, pending: &[Value], seen: &mut HashSet<String>) -> Rpc<()> {
+    async fn interactions(
+        &self,
+        pending: &[Value],
+        seen: &mut HashSet<String>,
+        goal: Option<&str>,
+    ) -> Rpc<()> {
         for entry in pending {
             let Some(id) = entry["interaction_id"].as_str() else {
                 return Err(Error::output_lost());
@@ -674,9 +786,15 @@ impl Turn {
             if self.cancel.is_cancelled() {
                 break;
             }
-            self.client
-                .respond_to_interaction(&self.thread, id, &answer)
-                .await?;
+            if let Some(root) = goal {
+                self.client
+                    .respond_to_owned_interaction(&self.thread, id, &answer, root)
+                    .await?;
+            } else {
+                self.client
+                    .respond_to_interaction(&self.thread, id, &answer)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -712,12 +830,15 @@ impl Turn {
             };
             match event {
                 SideEvent::Text { delta } if !cancelling => {
-                    self.wire
-                        .stream_update(
-                            &self.thread,
-                            observe::chunk("agent_message_chunk", &id, &delta),
-                        )
-                        .await?;
+                    let update = self.wire.update(
+                        &self.thread,
+                        observe::chunk("agent_message_chunk", &id, &delta),
+                    );
+                    tokio::select! {
+                        biased;
+                        () = self.cancel.cancelled() => (),
+                        result = update => result?,
+                    }
                 }
                 SideEvent::Text { .. } => (),
                 SideEvent::Done if !cancelling => return Ok(end()),

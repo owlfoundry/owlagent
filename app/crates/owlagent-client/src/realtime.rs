@@ -34,13 +34,21 @@ enum Command {
     Draft(String, DraftUpdate),
 }
 
-async fn connect(client: &Client) -> Result<Socket> {
+async fn connect(client: &Client, goal: Option<(&str, &str)>) -> Result<Socket> {
     let target = client.target.borrow().clone();
-    let mut request = format!(
+    let mut url = reqwest::Url::parse(&format!(
         "{}/api/v1/realtime/ws",
         target.url.replacen("http", "ws", 1)
-    )
-    .into_client_request()?;
+    ))?;
+    if let Some((thread, _)) = goal {
+        url.query_pairs_mut().append_pair("goal_thread", thread);
+    }
+    let mut request = url.as_str().into_client_request()?;
+    if let Some((_, root)) = goal {
+        request
+            .headers_mut()
+            .insert(owlagent_protocol::RUN_RESERVATION_HEADER, root.parse()?);
+    }
     if target.key.is_empty() {
         request.headers_mut().insert("Origin", target.url.parse()?);
     } else {
@@ -58,7 +66,19 @@ impl Client {
     /// # Errors
     /// Returns the WebSocket handshake or authentication failure.
     pub async fn realtime(&self) -> Result<RealtimeSession> {
-        let mut socket = connect(self).await?;
+        self.open_realtime(None).await
+    }
+
+    /// Reserves Goal ownership for this Focus connection. A disconnect ends the lease.
+    /// # Errors
+    /// Returns the WebSocket handshake or authentication failure.
+    pub async fn realtime_for_goal(&self, thread: &str, root: &str) -> Result<RealtimeSession> {
+        self.open_realtime(Some((thread, root))).await
+    }
+
+    async fn open_realtime(&self, goal: Option<(&str, &str)>) -> Result<RealtimeSession> {
+        let mut socket = connect(self, goal).await?;
+        let reconnect = goal.is_none();
         let (tx, frames) = mpsc::channel(256);
         let (commands, rx) = mpsc::unbounded_channel();
         let (close, shutdown) = oneshot::channel();
@@ -67,7 +87,7 @@ impl Client {
         let task = tokio::spawn(async move {
             tokio::select! {
                 _ = shutdown => (),
-                result = drive(&client,&mut socket,rx,&tx,&state) => if let Err(error)=result { let _ = tx.send(Err(error)).await; },
+                result = drive(&client,&mut socket,rx,&tx,&state,reconnect) => if let Err(error)=result { let _ = tx.send(Err(error)).await; },
             }
             let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
         });
@@ -257,6 +277,7 @@ async fn drive(
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: &Events,
     state: &watch::Sender<bool>,
+    allow_reconnect: bool,
 ) -> Result<()> {
     let mut streams = Subscriptions::default();
     streams.subscribe(socket, true).await?;
@@ -279,6 +300,7 @@ async fn drive(
                 _=>continue,
             }
         }
+        anyhow::ensure!(allow_reconnect, "Goal focus disconnected");
         state.send_replace(true);
         *socket = reconnect(client, &streams).await?;
         state.send_replace(false);
@@ -297,7 +319,7 @@ async fn reconnect(client: &Client, streams: &Subscriptions) -> Result<Socket> {
         } else {
             client.clone()
         };
-        if let Ok(mut socket) = connect(&next).await
+        if let Ok(mut socket) = connect(&next, None).await
             && streams.subscribe(&mut socket, true).await.is_ok()
             && streams.subscribe(&mut socket, false).await.is_ok()
         {

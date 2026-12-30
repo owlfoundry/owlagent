@@ -4,6 +4,7 @@ use owlagent_protocol::{
     AcpOptionValue, AcpSessionSetup, AgentRuntime, ConfigPatch, CreateThread, MetadataPatch,
     ModelAuthStatus, Selectors, SessionWorkspace, Thread, ThreadRole,
 };
+use owlagent_server::acp_scope::saved_roots;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -259,7 +260,7 @@ impl Service {
                 Ok(json!({"sessionId":id,"status":if open { "open" } else { "saved" }}))
             }
             "session/set_config_option" => self.configure(params).await,
-            "session/set_mode" => self.mode(params),
+            "session/set_mode" => self.mode(params).await,
             "session/set_title" => self.metadata(params, None).await,
             "session/archive" => self.metadata(params, Some(true)).await,
             "session/unarchive" => self.metadata(params, Some(false)).await,
@@ -298,12 +299,14 @@ impl Service {
         } else {
             ModelAuthStatus::Unknown
         };
-        Ok(json!({"status":status,"agentId":id}))
+        Ok(json!({"state":status,"agentId":id}))
     }
 
     async fn eligible(&self, id: &str) -> Rpc<Thread> {
         let thread = self.client.thread(id).await?;
-        ordinary(&thread)?;
+        if !eligible(&thread, &self.client.projects().await?) {
+            return Err(Error::missing());
+        }
         Ok(thread)
     }
 
@@ -357,18 +360,15 @@ impl Service {
                 source.config.agent_runtime,
                 &source.config.environment_profile_id,
             )?;
-            let retained = saved_roots(&source, &self.client.projects().await?);
+            let projects = self.client.projects().await?;
+            let retained = saved_roots(&source, &projects);
             let extras = request
                 .additional_directories
                 .unwrap_or_else(|| retained.get(1..).unwrap_or_default().to_vec());
             let roots = workspace(&self.client, request.cwd, extras).await?;
-            if !retained.is_empty()
-                && workspace(&self.client, retained[0].clone(), vec![]).await?[0] != roots[0]
-            {
+            let saved = retained.first().ok_or_else(Error::missing)?;
+            if workspace(&self.client, saved.clone(), vec![]).await?[0] != roots[0] {
                 return Err(Error::invalid("cwd does not match the saved session"));
-            }
-            if kind == SetupKind::Load {
-                observe::replay(&self.client, &self.wire, &source.thread_id).await?;
             }
             let (thread, peer) = if kind == SetupKind::Fork {
                 self.fork(&source, &roots, append.as_deref(), opts).await?
@@ -379,6 +379,9 @@ impl Service {
         };
         let options = config_options(&self.client, &thread, peer).await?;
         let id = &thread.thread_id;
+        if kind == SetupKind::Load {
+            observe::replay(&self.client, &self.wire, id).await?;
+        }
         let pending = thread.pending_mailbox_count;
         self.after_reply.push((id.clone(), json!({"sessionUpdate":"session_info_update", "title":thread.title, "updatedAt":thread.touched_at})));
         self.after_reply.push((id.clone(), commands()));
@@ -406,14 +409,17 @@ impl Service {
     ) -> Rpc<(Thread, Option<Vec<Value>>)> {
         let agent = take_select(&mut opts, "agent")?;
         let env = take_select(&mut opts, "environment")?;
-        let model = take_select(&mut opts, "model")?;
         let native = source.config.agent_runtime == AgentRuntime::Native;
-        if !opts.is_empty()
+        let model = if native {
+            take_select(&mut opts, "model")?
+        } else {
+            None
+        };
+        if (native && !opts.is_empty())
             || (!native
-                && (model.is_some()
-                    || agent
-                        .as_ref()
-                        .is_some_and(|agent| agent != &source.config.agent_id)))
+                && agent
+                    .as_ref()
+                    .is_some_and(|agent| agent != &source.config.agent_id))
         {
             return Err(Error::invalid("Incompatible fork configuration"));
         }
@@ -441,6 +447,7 @@ impl Service {
                 },
                 append.map(str::to_owned),
                 Some(self.ancestry.clone()),
+                peer_options(opts),
             )
             .await?;
         let peer = if native {
@@ -565,10 +572,7 @@ impl Service {
         append: Option<&str>,
         opts: Choices,
     ) -> Rpc<Vec<Value>> {
-        let options = opts
-            .into_iter()
-            .map(|(id, value)| (id.strip_prefix("peer:").unwrap_or(&id).to_owned(), value))
-            .collect();
+        let options = peer_options(opts);
         Ok(self
             .client
             .setup_acp_session(
@@ -624,21 +628,13 @@ impl Service {
                 let roots = self
                     .sessions
                     .get(&thread.thread_id)
-                    .map_or_else(|| saved_roots(&thread, &projects), |s| s.roots.clone());
+                    .map_or_else(|| saved_roots(&thread, &projects), |s| s.roots.as_slice());
                 cursor = Some(thread.thread_id.clone());
-                if ordinary(&thread).is_ok()
-                    && !roots.is_empty()
+                if eligible(&thread, &projects)
                     && cwd.as_ref().is_none_or(|cwd| roots.first() == Some(cwd))
-                    && usable(
-                        thread.config.agent_runtime,
-                        &thread.config.environment_profile_id,
-                    )
-                    .is_ok()
-                    && !active
-                        .iter()
-                        .any(|r| r.thread_id == thread.thread_id && r.status != "waiting_approval")
+                    && !active.iter().any(|r| r.thread_id == thread.thread_id)
                 {
-                    sessions.push(info(&thread, &roots));
+                    sessions.push(info(&thread, roots));
                 }
                 if sessions.len() == PAGE {
                     return Ok(json!({"sessions":sessions,"nextCursor":cursor}));
@@ -725,14 +721,16 @@ impl Service {
             );
         }
         let options = config_options(&self.client, &thread, peer).await?;
-        self.wire.update(
-            id,
-            json!({"sessionUpdate":"config_option_update", "configOptions":options}),
-        )?;
+        self.wire
+            .update(
+                id,
+                json!({"sessionUpdate":"config_option_update", "configOptions":options}),
+            )
+            .await?;
         Ok(json!({"configOptions":options}))
     }
 
-    fn mode(&mut self, params: &Value) -> Rpc {
+    async fn mode(&mut self, params: &Value) -> Rpc {
         let id = id(params)?;
         self.idle(id)?;
         let open = self.sessions.get_mut(id).ok_or_else(Error::missing)?;
@@ -741,10 +739,12 @@ impl Service {
             return Err(Error::invalid("Unknown mode"));
         }
         open.goal = mode == "goal";
-        self.wire.update(
-            id,
-            json!({"sessionUpdate":"current_mode_update", "currentModeId":mode}),
-        )?;
+        self.wire
+            .update(
+                id,
+                json!({"sessionUpdate":"current_mode_update", "currentModeId":mode}),
+            )
+            .await?;
         Ok(json!({}))
     }
 
@@ -780,7 +780,7 @@ impl Service {
             )
             .await?;
         if self.sessions.contains_key(id) {
-            self.wire.update(id, json!({"sessionUpdate":"session_info_update", "title":thread.title,"updatedAt":thread.touched_at}))?;
+            self.wire.update(id, json!({"sessionUpdate":"session_info_update", "title":thread.title,"updatedAt":thread.touched_at})).await?;
         }
         Ok(json!({"title":thread.title}))
     }
@@ -817,12 +817,38 @@ fn version(thread: &Thread) -> Rpc<u64> {
     u64::try_from(thread.config_version).map_err(|_| Error::output_lost())
 }
 
-fn saved_roots(thread: &Thread, projects: &[owlagent_protocol::Project]) -> Vec<String> {
-    if !thread.config.workspace_roots.is_empty() {
-        return thread.config.workspace_roots.clone();
+fn eligible(thread: &Thread, projects: &[owlagent_protocol::Project]) -> bool {
+    ordinary(thread).is_ok()
+        && usable(
+            thread.config.agent_runtime,
+            &thread.config.environment_profile_id,
+        )
+        .is_ok()
+        && !saved_roots(thread, projects).is_empty()
+}
+
+fn unpeer_id(id: &str) -> &str {
+    id.strip_prefix("peer:")
+        .filter(|raw| matches!(*raw, "agent" | "environment") || raw.starts_with("peer:"))
+        .unwrap_or(id)
+}
+
+fn peer_options(opts: Choices) -> Choices {
+    opts.into_iter()
+        .map(|(id, value)| (unpeer_id(&id).to_owned(), value))
+        .collect()
+}
+
+#[test]
+fn peer_option_encoding_round_trips_reserved_and_literal_prefixes() {
+    for id in [
+        "agent",
+        "environment",
+        "model",
+        "peer:theme",
+        "peer:peer:agent",
+    ] {
+        assert_eq!(unpeer_id(&peer_id(id)), id);
     }
-    projects
-        .iter()
-        .find(|p| Some(&p.project_id) == thread.project_id.as_ref())
-        .map_or_else(Vec::new, |p| p.roots.clone())
+    assert_eq!(unpeer_id("peer:theme"), "peer:theme");
 }

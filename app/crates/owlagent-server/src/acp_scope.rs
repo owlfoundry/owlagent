@@ -2,6 +2,7 @@
 use crate::http::{fail, require};
 use anyhow::{Context, Result, ensure};
 use axum::http::StatusCode as Code;
+use owlagent::harness::subagents::acp::Limits;
 use std::{collections::HashSet, path::Path};
 
 pub const CHAIN: &str = "OWLAGENT_ACP_CHAIN";
@@ -57,6 +58,19 @@ fn valid_chain(chain: &[String]) -> bool {
             .all(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+pub(crate) fn peer_limits() -> Limits {
+    Limits {
+        max_frame_bytes: 32 * 1024 * 1024,
+        ..Limits::default()
+    }
+}
+
+/// Read both the ACP steering extension and the OwlAgent compatibility field.
+#[must_use]
+pub fn steering_outcome(ack: &serde_json::Value) -> Option<&str> {
+    ack.get("outcome").or_else(|| ack.get("status"))?.as_str()
+}
+
 pub(crate) fn peer_chain(root: &Path, incoming: &[String]) -> Result<String> {
     require(valid_chain(incoming), Code::UNPROCESSABLE_ENTITY)?;
     let mut chain = connection_chain()?;
@@ -72,6 +86,21 @@ pub(crate) fn peer_chain(root: &Path, incoming: &[String]) -> Result<String> {
     }
     require(valid_chain(&chain), Code::UNPROCESSABLE_ENTITY)?;
     Ok(serde_json::to_string(&chain)?)
+}
+
+/// Workspace roots explicitly retained by the Thread or supplied by its local Project.
+#[must_use]
+pub fn saved_roots<'a>(
+    thread: &'a owlagent_protocol::Thread,
+    projects: &'a [owlagent_protocol::Project],
+) -> &'a [String] {
+    if !thread.config.workspace_roots.is_empty() {
+        return &thread.config.workspace_roots;
+    }
+    projects
+        .iter()
+        .find(|project| Some(&project.project_id) == thread.project_id.as_ref())
+        .map_or(&[], |project| project.roots.as_slice())
 }
 
 pub(crate) fn workspace(roots: Vec<String>) -> Result<Vec<String>> {
@@ -122,7 +151,7 @@ impl PeerScope {
         binding: owlagent::harness::subagents::acp::StdioBinding,
         fork: Option<crate::acp_side_fork::ForkSetup>,
     ) -> Result<owlagent::harness::subagents::acp::Client> {
-        use owlagent::harness::subagents::acp::{Client, Limits};
+        use owlagent::harness::subagents::acp::Client;
         use std::process::Stdio;
         let mut command = tokio::process::Command::new(binding.executable);
         command
@@ -142,7 +171,7 @@ impl PeerScope {
             child.stdin.take().context("peer stdin")?,
         );
         let (client, relay) = tokio::io::duplex(64 * 1024);
-        let limits = Limits::default();
+        let limits = peer_limits();
         let max_frame = limits.max_frame_bytes;
         let scope = self.clone();
         tokio::spawn(async move {
@@ -225,4 +254,17 @@ impl PeerScope {
         }
         Ok(())
     }
+}
+
+#[test]
+fn peer_ancestry_rejects_the_current_daemon_before_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let own = root_id(root.path()).unwrap();
+    assert!(peer_chain(root.path(), std::slice::from_ref(&own)).is_err());
+    let ancestor = "a".repeat(64);
+    let chain: Vec<String> =
+        serde_json::from_str(&peer_chain(root.path(), std::slice::from_ref(&ancestor)).unwrap())
+            .unwrap();
+    assert_eq!(chain[chain.len() - 2..], [ancestor, own]);
+    assert_eq!(peer_limits().max_frame_bytes, 32 * 1024 * 1024);
 }
