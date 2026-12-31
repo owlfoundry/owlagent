@@ -735,7 +735,8 @@ async fn sidebar_filters_and_config_placement_keep_independent_fences() {
     ))
     .await;
     assert_eq!(moved["project_id"], "demo");
-    assert_eq!(moved["config"]["workspace_roots"], json!([root]));
+    let expected = crate::acp_scope::strip_windows_verbatim(root.to_str().unwrap());
+    assert_eq!(moved["config"]["workspace_roots"], json!([expected]));
     assert_eq!(
         patch(
             "config",
