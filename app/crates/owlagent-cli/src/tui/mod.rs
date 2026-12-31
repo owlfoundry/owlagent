@@ -1120,11 +1120,7 @@ async fn configure(
                 agent_id: (kind == Kind::Agents).then(|| id.clone()),
                 default_model_id: (kind == Kind::Models).then(|| id.clone()),
                 environment_profile_id: (kind == Kind::Environments).then_some(id),
-                browser_bindings: None,
-                mcp_servers: None,
-                clear_default_model: false,
-                clear_mcp_servers: false,
-                model_controls: None,
+                ..Default::default()
             },
         )
         .await

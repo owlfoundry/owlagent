@@ -33,7 +33,7 @@ struct Mcp {
 pub(crate) fn routes(app: Shared) -> Router<Shared> {
     let state = Mcp {
         app: app.clone(),
-        owner: http::owner_routes().with_state(app.clone()),
+        owner: http::owner_routes(&app).with_state(app.clone()),
     };
     Router::new()
         .route("/api/automation/mcp", post(post_rpc))

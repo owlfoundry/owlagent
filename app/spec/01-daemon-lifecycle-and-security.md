@@ -42,3 +42,9 @@ A reverse EIP v1 carrier connects at `/api/v1/devices/ws` with the Device's bear
 Stop accepting connections on shutdown, SIGINT or SIGTERM. Drain HTTP under a 15-second budget and abort stalled connections. Close workers and private blob storage, checkpoint the SQLite WAL with `TRUNCATE`, remove `runtime.json`, then release ownership. The Run supervisor reserves restart handoffs at checkpointed boundaries; an HTTP shutdown acknowledgement alone does not prove process exit.
 
 User-service registration, external deployment authority, and trial boot admission are defined in [Application upgrades and distribution](07-upgrade-and-distribution.md).
+
+## Host sharing authority
+
+Guest grants do not authorize Host files, transfers, Git, PTY, Device, Envd, browser, Computer, theme, plugin, or MCP App routes. Owner browser mutations and WebSocket upgrades retain the origin and CSRF checks of other owner routes. `--no-share-computer` disables the Host files, transfers, Git, PTY, Host browser, local computer-use tools, and Live Computer surfaces independently of ordinary Run execution. The option does not silently replace an explicitly chosen sandbox environment.
+
+Host paths are limited to configured Project roots, saved local Thread workspace roots, and owner-authorized worktree links. Daemon credentials, runtime state, and object storage are outside the file and Git surfaces. Text writes and uploads compare the previous file revision and replace it atomically. Transfer URLs use short-lived path tokens bound to the request and still require owner authentication. Upload tokens are single-use. Only approved image, audio, video and PDF types can render inline; scriptable content, including SVG and HTML, is downloaded as inert bytes.

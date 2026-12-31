@@ -77,7 +77,7 @@ pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_v
     (SELECT r.goal_json FROM runs r WHERE r.thread_id=threads.thread_id
         AND r.history_revision=threads.history_revision AND r.purpose!='manual_compact' ORDER BY r.writer_epoch DESC LIMIT 1), mounts_json,
     threads.kind, pinned_at IS NOT NULL, last_primary_input_tokens, context_limit,
-    unread, read_state_version, completion_version, model_controls_json
+    unread, read_state_version, completion_version, model_controls_json, default_mount_alias, git_branch_snapshot_json
     FROM threads JOIN
     thread_configs USING(thread_id)";
 pub(crate) fn json_field<T: DeserializeOwned>(
@@ -158,6 +158,7 @@ fn sample_row(r: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
                 agent_id: r.get(10)?,
                 default_model_id: r.get(11)?,
                 environment_profile_id: r.get(12)?,
+                default_mount_alias: r.get(36)?,
                 browser_bindings: vec![],
                 mcp_servers: None,
                 acp_options: std::collections::BTreeMap::new(),
@@ -192,6 +193,7 @@ fn sample_row(r: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
             unread: r.get(32)?,
             read_state_version: r.get(33)?,
             completion_version: r.get(34)?,
+            git_branch: json_field(r, 37, "null")?,
         },
     })
 }
@@ -286,9 +288,9 @@ pub(crate) fn copy_workspace(
     )?;
     tx.execute(
         "INSERT INTO thread_configs(thread_id,project_id,agent_runtime,agent_id,default_model_id,environment_profile_id,
-         mounts_json,mcp_servers_json,acp_options_json,browser_bindings_json,model_controls_json)
+         mounts_json,mcp_servers_json,acp_options_json,browser_bindings_json,model_controls_json,default_mount_alias)
          SELECT ?1,project_id,agent_runtime,agent_id,default_model_id,environment_profile_id,?2,
-         mcp_servers_json,acp_options_json,browser_bindings_json,model_controls_json FROM thread_configs WHERE thread_id=?3",
+         mcp_servers_json,acp_options_json,browser_bindings_json,model_controls_json,default_mount_alias FROM thread_configs WHERE thread_id=?3",
         params![dest, serde_json::to_string(roots)?, source],
     )?;
     Ok(())
@@ -825,7 +827,8 @@ pub fn preview_config(
     )?;
     require(
         !(patch.clear_default_model && patch.default_model_id.is_some()
-            || patch.clear_mcp_servers && patch.mcp_servers.is_some()),
+            || patch.clear_mcp_servers && patch.mcp_servers.is_some()
+            || patch.clear_default_mount && patch.default_mount_alias.is_some()),
         Code::UNPROCESSABLE_ENTITY,
     )?;
     let mut config = thread.config.clone();
@@ -861,12 +864,35 @@ pub fn preview_config(
     }
     if let Some(env) = &patch.environment_profile_id {
         require(
-            matches!(env.as_str(), "default" | "local" | "envd") || root.devices.contains_key(env),
+            matches!(env.as_str(), "default" | "local" | "envd" | "sandbox")
+                || root.devices.contains_key(env),
             Code::UNPROCESSABLE_ENTITY,
         )?;
         config.environment_profile_id.clone_from(env);
     }
+    if patch.clear_default_mount {
+        config.default_mount_alias = None;
+    }
+    if let Some(alias) = &patch.default_mount_alias {
+        let allowed = if matches!(config.environment_profile_id.as_str(), "default" | "local")
+            && config.workspace_roots.is_empty()
+        {
+            thread
+                .project_id
+                .as_ref()
+                .and_then(|id| root.projects.get(id))
+                .is_some_and(|project| project.mount_aliases().contains(alias))
+        } else {
+            alias == "workspace"
+        };
+        require(allowed, Code::UNPROCESSABLE_ENTITY)?;
+        config.default_mount_alias = Some(alias.clone());
+    }
     if let Some(browsers) = &patch.browser_bindings {
+        require(
+            crate::config::valid_browser_bindings(root, browsers),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
         config.browser_bindings.clone_from(browsers);
     }
     if let Some(servers) = &patch.mcp_servers {
@@ -909,7 +935,7 @@ pub fn patch_config(tx: &Transaction, id: &str, expected: u64, next: &ThreadConf
     }
     let n = tx.execute(
         "UPDATE thread_configs SET agent_runtime=?, agent_id=?, default_model_id=?,
-         environment_profile_id=?, browser_bindings_json=?, mcp_servers_json=?, acp_options_json=?, model_controls_json=?,
+         environment_profile_id=?, browser_bindings_json=?, mcp_servers_json=?, acp_options_json=?, model_controls_json=?, default_mount_alias=?,
          config_version=config_version+1 WHERE thread_id=? AND config_version=?",
         params![
             runtime_name(next.agent_runtime),
@@ -923,6 +949,7 @@ pub fn patch_config(tx: &Transaction, id: &str, expected: u64, next: &ThreadConf
                 .transpose()?,
             serde_json::to_string(&next.acp_options)?,
             serde_json::to_string(&next.model_controls)?,
+            next.default_mount_alias,
             id,
             expected
         ],

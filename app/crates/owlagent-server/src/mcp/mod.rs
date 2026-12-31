@@ -1,4 +1,6 @@
 //! Configuration, project trust, and the SDK Host for MCP registrations.
+mod app_sandbox;
+pub(crate) mod apps;
 pub mod interactions;
 mod oauth;
 mod probe;
@@ -292,6 +294,7 @@ fn explicit_version(mode: McpProtocolMode) -> Option<&'static str> {
 pub struct McpManager {
     cache: Mutex<BTreeMap<DiscoveryKey, Arc<CacheEntry>>>,
     oauth: oauth::OAuthStore,
+    pub(crate) apps: apps::Apps,
 }
 
 type DiscoveryKey = (String, Option<PathBuf>);
@@ -431,6 +434,7 @@ impl Selected {
         app: &Shared,
         identity: RunIdentity,
         access: PrivateNetworkAccess,
+        allow_apps: bool,
     ) -> Result<(McpCapability, McpRunInput)> {
         let c = &self.source.config;
         let prefix = c.tool_prefix.clone().unwrap_or_else(|| prefix(&self.id));
@@ -454,6 +458,8 @@ impl Selected {
             id: self.id.clone(),
             source: self.source.clone(),
             access,
+            allow_apps,
+            app_client: false,
             resolved_version: Mutex::new(None),
         };
         Ok((capability, McpRunInput(Arc::new(host))))
@@ -542,6 +548,8 @@ struct Host {
     id: String,
     source: Source,
     access: PrivateNetworkAccess,
+    allow_apps: bool,
+    app_client: bool,
     resolved_version: Mutex<Option<&'static str>>,
 }
 
@@ -617,7 +625,26 @@ impl McpHost for Host {
         {
             return false;
         }
+        if self.app_client && !self.supports_mcp_apps() {
+            return false;
+        }
         match operation {
+            McpUse::Call(tool)
+                if self.app_client
+                    && matches!(
+                        PermissionMode::from(
+                            *self
+                                .source
+                                .config
+                                .tool_permissions
+                                .get(tool)
+                                .unwrap_or(&self.source.config.default_permission)
+                        ),
+                        PermissionMode::Deny
+                    ) =>
+            {
+                false
+            }
             McpUse::Call(tool) | McpUse::Supervise { tool, .. } => self
                 .source
                 .config
@@ -640,6 +667,23 @@ impl McpHost for Host {
 
     fn schema_compiler(&self) -> Option<&dyn SchemaCompiler> {
         Some(self)
+    }
+
+    fn supports_mcp_apps(&self) -> bool {
+        self.allow_apps
+            && self.identity.principal == "owner"
+            && self
+                .app
+                .upgrade()
+                .is_some_and(|app| apps::enabled(&app, &self.id))
+    }
+
+    fn on_app_tool_result(&self, capture: owlagent::harness::mcp::McpAppToolCapture<'_>) {
+        if self.supports_mcp_apps()
+            && let Some(app) = self.app.upgrade()
+        {
+            apps::capture(&app, self, &capture);
+        }
     }
 
     fn interactions(&self) -> Option<&dyn InteractionHost> {

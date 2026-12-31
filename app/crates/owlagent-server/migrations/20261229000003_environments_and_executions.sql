@@ -17,15 +17,17 @@ CREATE TABLE execution_head (
 );
 
 CREATE TABLE envd_sessions (
-    binding_key TEXT NOT NULL PRIMARY KEY,           -- sha256(thread_id, profile_digest, device_id, root)
+    binding_key TEXT NOT NULL PRIMARY KEY,           -- sha256(thread_id, device_id, config_digest)
     thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     device_id TEXT NOT NULL,
     device_generation TEXT NOT NULL,
+    selection_version INTEGER NOT NULL DEFAULT 1,
+    config_digest TEXT NOT NULL DEFAULT '',
     eip_session_id TEXT NOT NULL,
     eip_owner_epoch INTEGER NOT NULL,
     environment_state_json TEXT,
-    status TEXT NOT NULL CHECK (status IN ('active', 'detached', 'retired')),
+    status TEXT NOT NULL CHECK (status IN ('active', 'detached', 'retiring', 'retired')),
     updated_at TEXT NOT NULL
 );
 
-CREATE INDEX idx_envd_thread ON envd_sessions(thread_id);
+CREATE INDEX idx_envd_thread_device ON envd_sessions(thread_id, device_id);

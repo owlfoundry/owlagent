@@ -763,6 +763,32 @@ impl Client {
     pub async fn delete_key(&self, name: &str) -> Result<()> {
         submit(self.endpoint(Method::DELETE, &["auth", "keys", name])?).await
     }
+    pub async fn host_files(
+        &self,
+        query: &owlagent_protocol::host::HostList,
+    ) -> Result<owlagent_protocol::host::HostDirectory> {
+        read(self.endpoint(Method::GET, &["host", "files"])?.query(query)).await
+    }
+    pub async fn host_file(
+        &self,
+        query: &owlagent_protocol::host::HostPath,
+    ) -> Result<owlagent_protocol::host::HostFile> {
+        read(
+            self.endpoint(Method::GET, &["host", "files", "content"])?
+                .query(query),
+        )
+        .await
+    }
+    pub async fn write_host_file(
+        &self,
+        input: &owlagent_protocol::host::HostWrite,
+    ) -> Result<owlagent_protocol::host::HostRevision> {
+        read(
+            self.endpoint(Method::PUT, &["host", "files", "content"])?
+                .json(input),
+        )
+        .await
+    }
     pub async fn envd_status(&self) -> Result<EnvdStatus> {
         read(self.endpoint(Method::GET, &["envd"])?).await
     }
@@ -771,6 +797,13 @@ impl Client {
     }
     pub async fn envd_stop(&self) -> Result<()> {
         submit(self.endpoint(Method::POST, &["envd", "stop"])?).await
+    }
+    pub async fn envd_reinstall(&self) -> Result<owlagent_protocol::EnvdInstallation> {
+        read(
+            self.endpoint(Method::POST, &["envd", "reinstall"])?
+                .timeout(std::time::Duration::from_secs(110)),
+        )
+        .await
     }
     pub async fn envd_check(&self) -> Result<EnvdStatus> {
         read(self.endpoint(Method::POST, &["envd", "check"])?).await

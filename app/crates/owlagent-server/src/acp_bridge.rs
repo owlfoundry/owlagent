@@ -35,9 +35,11 @@ pub const SERVER: &str = "owlagent-host";
 const MAX_WRITE_IDS: usize = 16_384;
 
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // Independent prompt-scoped tool capabilities.
 pub struct Surface {
     pub file_memory: bool,
     pub questions: bool,
+    pub browser_handback: bool,
     pub web: bool,
     pub network: PrivateNetworkAccess,
     pub collaboration: Option<crate::collaboration::Surface>,
@@ -78,6 +80,13 @@ impl Surface {
                 &[("question", 240)],
             );
         }
+        if self.browser_handback {
+            add(
+                "browser_notify_on_handback",
+                "Register this Thread for a follow-up when the owner returns control of its selected browser.",
+                &[("browser", 64)],
+            );
+        }
         if self.web {
             add(
                 "web_scrape",
@@ -108,6 +117,7 @@ pub struct Dispatcher {
     pub web: Option<Arc<dyn owlagent::WebProvider>>,
     pub network: PrivateNetworkAccess,
     pub bot_reports: bool,
+    pub browser_keys: Vec<String>,
 }
 
 impl Dispatcher {
@@ -168,6 +178,14 @@ impl ToolDispatcher for Dispatcher {
                         .await
                         .map_err(|_| CallbackError::Denied)?;
                     json!({"answer":answer.as_deref().unwrap_or("cancelled")})
+                }
+                "acp/host/browser_notify_on_handback" => {
+                    let browser = string("browser")?;
+                    if !self.browser_keys.iter().any(|key| key == browser) {
+                        return Err(CallbackError::Denied);
+                    }
+                    crate::browser::observe_handback(&self.app, &self.thread, browser)
+                        .map_err(|_| CallbackError::Denied)?
                 }
                 "acp/host/web_scrape" => {
                     let provider = self.web.as_ref().ok_or(CallbackError::Denied)?;
@@ -419,6 +437,7 @@ async fn http_discovery_lists_sdk_memory_tools_before_a_prompt() -> anyhow::Resu
         Surface {
             file_memory: true,
             questions: false,
+            browser_handback: false,
             web: false,
             network: PrivateNetworkAccess::default(),
             collaboration: None,

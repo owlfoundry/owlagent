@@ -549,12 +549,7 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
         None
     } else {
         app.envd
-            .mounts(
-                app.db.clone(),
-                &snapshot,
-                &p.thread,
-                p.workspace_roots.as_deref(),
-            )
+            .mounts(app, &snapshot, &p.thread, p.workspace_roots.as_deref())
             .await?
     };
     let file_memory = crate::native::file_memory(
@@ -927,6 +922,10 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
             crate::bot::bind(app, &snapshot, s.writer_run.as_str(), bindings, builder)?;
     }
     if let Some(mounts) = mounts {
+        if offer.guest.is_none() {
+            builder =
+                builder.capability(owlagent::harness::environment::ComputerCapability::default());
+        }
         let mut environment =
             EnvironmentCapability::default().with_codeact_actions(Action::ALL.iter().copied());
         if shell_review.enabled {
@@ -938,10 +937,22 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
         enable!(workspace_outline, WorkspaceOutlineCapability::default());
         bindings = bindings.with_mounts(mounts);
     }
-    if !conf.browser_bindings.is_empty() {
-        builder =
-            builder.capability(BrowserCapability::default().with_codeact_tools(BrowserTool::ALL));
-        bindings = bindings.with_browsers(app.browsers.catalog(&conf.browser_bindings)?);
+    if offer.guest.is_none() {
+        let browser_keys = crate::browser::thread_keys(app, root, &p.thread);
+        if !browser_keys.is_empty() {
+            builder = builder
+                .capability(BrowserCapability::default().with_codeact_tools(BrowserTool::ALL))
+                .tool(crate::browser::handback_tool(
+                    app,
+                    &p.thread.thread_id,
+                    &browser_keys,
+                ));
+            bindings = bindings.with_browsers(app.browsers.catalog(
+                app,
+                &p.thread.thread_id,
+                &browser_keys,
+            )?);
+        }
     }
     if patch
         .and_then(|patch| patch.codeact)
@@ -980,6 +991,7 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
                 principal: "owner".into(),
             },
             effective_network.unwrap_or_default(),
+            offer.guest.is_none(),
         )?;
         bindings = bindings.with_capability_input(&capability, input);
         builder = builder.capability(capability);

@@ -15,7 +15,7 @@ use yrs::{
 
 pub(super) struct Guest {
     share: String,
-    cookie: String,
+    pub(super) cookie: String,
 }
 
 impl Guest {

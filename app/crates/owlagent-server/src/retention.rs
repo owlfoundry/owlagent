@@ -540,6 +540,7 @@ fn trim_detail(tx: &Transaction<'_>, tree: &[String], now: &str) -> Result<()> {
             params![child, now],
         )?;
         tx.execute("DELETE FROM display_runs WHERE thread_id=?", [child])?;
+        tx.execute("DELETE FROM mcp_app_references WHERE thread_id=?", [child])?;
         tx.execute(
             "UPDATE runs SET input_json=NULL, latest_checkpoint_digest=NULL WHERE thread_id=?",
             [child],
@@ -751,6 +752,31 @@ async fn stale_pending_mail_does_not_protect_a_thread_and_clear_discards_it() ->
             .await?,
         0
     );
+    drop(app);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_store_sweeps_without_mcp_app_references() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, app) = crate::tests::Server::inspected(dir.path()).await;
+    let kind = crate::cas::Kind::Computer;
+    let bytes = b"unreachable fixture blob";
+    let lease = app.db.cas.store(kind, bytes)?;
+    let path = app
+        .db
+        .cas
+        .directory(kind)
+        .join(format!("{}.json", lease.digest()));
+    drop(lease);
+    assert!(path.exists());
+    assert!(app.db.cas.directory(crate::cas::Kind::McpApp).is_dir());
+    let mut collector = gc::Collector::default();
+    let now = OffsetDateTime::now_utc();
+    maintain(&app, &mut collector, now).await?;
+    maintain(&app, &mut collector, now + time::Duration::hours(2)).await?;
+    assert!(!path.exists());
     drop(app);
     server.stop().await;
     Ok(())

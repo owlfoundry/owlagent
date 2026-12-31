@@ -83,6 +83,7 @@ async fn update_routes_authenticate_requests_and_allow_overlapping_checks() {
             child: true,
             key: Some("test-key".into()),
             skip_permissions: false,
+            share_computer: true,
             worker: WorkerCommand {
                 program: std::env::current_exe().unwrap(),
                 args: vec![],

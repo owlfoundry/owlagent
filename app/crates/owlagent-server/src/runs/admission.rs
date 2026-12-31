@@ -657,7 +657,7 @@ async fn admit_acp(
         prepared.acp_ancestry.as_deref().unwrap_or_default(),
     )
     .await?;
-    plan.set_bot_reports(offer.guest.is_none());
+    plan.set_owner_tools(offer.guest.is_none());
     let root = &prepared.snapshot.resolved.root;
     let sticky = crate::model_controls::resolve(root, &prepared.thread.config, None, None)?;
     let effective = match &prepared.model_controls {

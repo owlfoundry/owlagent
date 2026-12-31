@@ -567,3 +567,244 @@ async fn released_mcp_task_keeps_exact_owner_after_run_completes() {
     assert!(counts("tasks/get") >= 2);
     peer_task.abort();
 }
+
+async fn app_peer(
+    State(calls): State<Arc<Mutex<Vec<String>>>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let id = &body["id"];
+    let reply = match body["method"].as_str().unwrap() {
+        "initialize" => {
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}}})
+        }
+        "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+        "tools/list" => json!({"tools":[{
+            "name":"show","inputSchema":{"type":"object"},"_meta":{"ui":{"resourceUri":"ui://fixture/app"}}
+        }]}),
+        "tools/call" => {
+            calls.lock().unwrap().push("call".into());
+            json!({"content":[{"type":"text","text":"fixture UI"}]})
+        }
+        "resources/list" => {
+            json!({"resources":[{"uri":"fixture://assets/static","name":"Static"}]})
+        }
+        "resources/templates/list" => {
+            json!({"resourceTemplates":[{"uriTemplate":"fixture://assets/items/{id}","name":"Item"}]})
+        }
+        "resources/read" => {
+            let uri = body["params"]["uri"].as_str().unwrap();
+            calls.lock().unwrap().push(uri.to_owned());
+            let (mime, text) = if uri == "ui://fixture/app" {
+                (
+                    "text/html;profile=mcp-app",
+                    "<!doctype html><p>Fixture App</p>",
+                )
+            } else {
+                ("text/plain", "Fixture resource")
+            };
+            json!({"contents":[{"uri":uri,"mimeType":mime,"text":text}]})
+        }
+        _ => {
+            return Json(
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported"}}),
+            )
+            .into_response();
+        }
+    };
+    Json(json!({"jsonrpc":"2.0","id":id,"result":reply})).into_response()
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one real daemon and peer own the full App lifecycle"
+)]
+async fn apps_follow_rewind_and_clear_on_a_fresh_daemon() {
+    use base64::Engine as _;
+    use owlagent::model::{FinishReason, PartKind, PartValue};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let router = Router::new()
+        .route("/", post(app_peer))
+        .with_state(calls.clone());
+    let peer = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("owlagent.yaml"),
+        json!({
+            "pricing":{"auto_refresh":false},"defaults":{"mcp_servers":["fixture"]},
+            "agents":{"default":{"private_network_access":"allow_local"}},
+            "mcp":{"fixture":{"url":endpoint,"protocol":"2025-06-18","default_permission":"allow"}},
+            "webui":{"mcp_apps":{"enabled":true,"servers":["fixture"]}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let show = || {
+        super::turn(
+            PartKind::FunctionCall {
+                name: "fixture_show".into(),
+                provider_call_id: None,
+            },
+            PartValue::Arguments("{}".into()),
+            FinishReason::ToolRequest,
+        )
+    };
+    let model = Arc::new(ScriptedModel::from_steps([show(), done(), show(), done()]));
+    let (server, app) = Server::inspected_with(dir.path(), move |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(model);
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({"title":"Fixture Apps"}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let base = format!("threads/{id}/apps");
+    assert_eq!(data(server.get(&base)).await["apps"], json!([]));
+    let mut focus = server.focus(id).await;
+    data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Show the fixture"]}),
+    ))
+    .await;
+    segment(&mut focus, "completed").await;
+    let item = tokio::time::timeout(super::LIMIT, async {
+        loop {
+            let rows = data(server.get(&base)).await;
+            if let Some(item) = rows["apps"].as_array().unwrap().first() {
+                break item.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(item["tool_name"], "show");
+    let path = format!("{base}/{}", item["app_id"].as_str().unwrap());
+    let origin = url::Url::parse(&server.url(""))
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let open = data(
+        server
+            .post(&format!("{path}/open"), &json!({}))
+            .header("origin", &origin),
+    )
+    .await;
+    assert_ne!(open["origin"], origin);
+    let sandbox = reqwest::get(open["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(sandbox.status(), 200);
+    let page = sandbox.text().await.unwrap();
+    let encoded = page
+        .split_once("data-html='")
+        .unwrap()
+        .1
+        .split_once('\'')
+        .unwrap()
+        .0;
+    let html = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    assert!(String::from_utf8(html).unwrap().contains("Fixture App"));
+    let read = |uri| {
+        server.post(
+            &format!("{path}/rpc"),
+            &json!({"method":"resources/read","params":{"uri":uri}}),
+        )
+    };
+    for uri in ["fixture://assets/static", "fixture://assets/items/alpha"] {
+        assert_eq!(
+            data(read(uri)).await["contents"][0]["text"],
+            "Fixture resource"
+        );
+    }
+    assert_eq!(
+        read("fixture://unadvertised/private")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let call = || {
+        server.post(&format!("{path}/rpc"), &json!({"method":"tools/call","request_key":"call_fixture","params":{"name":"show","arguments":{}}}))
+    };
+    assert_eq!(data(call()).await["state"], "pending");
+    let denied = data(server.post(
+        &format!("{path}/requests/call_fixture"),
+        &json!({"approve":false}),
+    ))
+    .await;
+    assert_eq!(denied["state"], "denied");
+    assert_eq!(denied["error"], "denied");
+    assert!(denied.get("result").is_none());
+    assert_eq!(data(call()).await, denied);
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|value| *value == "call")
+            .count(),
+        1
+    );
+    let points = data(server.get(&format!("threads/{id}/branch-points"))).await;
+    let rewind = data(server.post(
+        &format!("threads/{id}/edit-message"),
+        &json!({"head":points["head"],"turn_key":points["points"][0]["turn_key"],"parts":["Replace the first question"]}),
+    )).await;
+    let run = format!("runs?run_id={}", rewind["run_id"].as_str().unwrap());
+    assert_eq!(
+        read("fixture://assets/static")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let replacement = tokio::time::timeout(super::LIMIT, async {
+        loop {
+            let runs = data(server.get(&run)).await;
+            assert_ne!(runs[0]["status"], "failed");
+            let apps = data(server.get(&base)).await;
+            let apps = apps["apps"].as_array().unwrap();
+            assert!(apps.iter().all(|app| app["app_id"] != item["app_id"]));
+            if runs[0]["status"] == "completed"
+                && let Some(new) = apps.first()
+            {
+                assert_eq!(apps.len(), 1);
+                break new["app_id"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let head = data(server.get(&format!("threads/{id}"))).await;
+    data(server.post(
+        &format!("threads/{id}/clear-context"),
+        &json!({
+            "expected_cut_id": head["selected_cut_id"], "writer_epoch":head["writer_epoch"],
+        }),
+    ))
+    .await;
+    assert_eq!(data(server.get(&base)).await["apps"], json!([]));
+    assert_eq!(
+        server
+            .post(
+                &format!("{base}/{replacement}/rpc"),
+                &json!({"method":"ui/tool-input"})
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    drop(app);
+    server.stop().await;
+    peer.abort();
+}

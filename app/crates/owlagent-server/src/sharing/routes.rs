@@ -67,6 +67,7 @@ pub(crate) fn guest_routes(state: Shared) -> Router<Shared> {
             axum::routing::any(forbid_owner_resource),
         )
         .merge(crate::dictation::guest_routes())
+        .merge(forbidden_host_routes())
         .route("/threads", get(list_threads).post(create_thread))
         .route("/threads/{id}", get(thread))
         .route("/threads/{id}/subagents", get(children))
@@ -93,6 +94,44 @@ pub(crate) fn guest_routes(state: Shared) -> Router<Shared> {
             post(exchange).layer(DefaultBodyLimit::max(4096)),
         )
         .route_layer(middleware::from_fn_with_state(state, browser_auth))
+}
+
+fn forbidden_host_routes() -> Router<Shared> {
+    [
+        "host",
+        "transfer",
+        "envd",
+        "devices",
+        "browsers",
+        "computer",
+        "monitoring/environments",
+        "themes",
+        "plugins",
+    ]
+    .into_iter()
+    .fold(Router::new(), |router, base| {
+        router
+            .route(
+                &format!("/{base}"),
+                axum::routing::any(forbid_owner_resource),
+            )
+            .route(
+                &format!("/{base}/{{*rest}}"),
+                axum::routing::any(forbid_owner_resource),
+            )
+    })
+    .route(
+        "/threads/{id}/apps",
+        axum::routing::any(forbid_owner_resource),
+    )
+    .route(
+        "/threads/{id}/apps/{*rest}",
+        axum::routing::any(forbid_owner_resource),
+    )
+    .route(
+        "/threads/thread_computer/checkpoints",
+        axum::routing::any(forbid_owner_resource),
+    )
 }
 
 async fn forbid_owner_resource() -> Code {

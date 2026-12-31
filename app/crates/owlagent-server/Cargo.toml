@@ -50,6 +50,9 @@ zip = { version = "9.10", default-features = false, features = ["deflate-flate2-
 tempfile.workspace = true
 toml_edit = { version = "0.25.22", default-features = false, features = ["parse"] }
 ring = "0.17"
+portable-pty = "0.9.0"
+tokio-tungstenite = "0.29"
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
 semver = { version = "1", features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -63,7 +66,6 @@ windows-spawn = "0.1.0"
 tokio = { workspace = true, features = ["test-util"] }
 owlagent-client = { path = "../owlagent-client" }
 owlagent = { workspace = true, features = ["testing"] }
-tokio-tungstenite = "0.29"
 
 [build-dependencies]
 hex = "0.4"

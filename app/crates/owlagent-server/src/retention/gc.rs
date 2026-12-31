@@ -1,7 +1,7 @@
 //! Immutable CAS files and SDK-managed blob pins have separate ownership.
 use super::BATCH;
 use crate::{
-    cas::{Cas, Key, Kind},
+    cas::{Cas, KINDS, Key, Kind},
     db::Db,
     http::Shared,
 };
@@ -13,12 +13,6 @@ use time::OffsetDateTime;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-const KINDS: [Kind; 4] = [
-    Kind::Checkpoint,
-    Kind::Composition,
-    Kind::DisplayPage,
-    Kind::Computer,
-];
 const GRACE: time::Duration = time::Duration::hours(1);
 
 pub(crate) const fn cas_root_sql(kind: Kind) -> &'static str {
@@ -32,6 +26,9 @@ pub(crate) const fn cas_root_sql(kind: Kind) -> &'static str {
         Kind::Composition => "SELECT EXISTS(SELECT 1 FROM runs WHERE composition_digest=?1)",
         Kind::DisplayPage => "SELECT EXISTS(SELECT 1 FROM display_pages WHERE digest_sha256=?1)",
         Kind::Computer => "SELECT EXISTS(SELECT 1 FROM computer_head WHERE display_digest=?1)",
+        Kind::McpApp => {
+            "SELECT EXISTS(SELECT 1 FROM mcp_app_references WHERE snapshot_digest=?1 OR resource_digest=?1)"
+        }
     }
 }
 

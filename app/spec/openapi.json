@@ -934,6 +934,27 @@
         }
       }
     },
+    "/api/v1/browsers": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "browser_inventory",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/browsers/attach": {
       "get": {
         "tags": [],
@@ -965,8 +986,30 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/BrowserHandback"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "204": {
+            "description": ""
+          },
+          "400": {
+            "description": ""
+          },
+          "403": {
             "description": ""
           },
           "409": {
@@ -999,6 +1042,88 @@
         }
       }
     },
+    "/api/v1/browsers/{key}/viewer/ws": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "browser_viewer",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/computer": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "computer_status",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/computer/clear": {
+      "post": {
+        "tags": [],
+        "operationId": "computer_clear",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ComputerClear"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/computer/config": {
       "get": {
         "tags": [],
@@ -1011,6 +1136,59 @@
                 "schema": {}
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/computer/devices/{id}/targets": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "computer_targets",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "503": {
+            "description": ""
+          },
+          "504": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/computer/ws": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "live_computer",
+        "responses": {
+          "101": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
           }
         }
       }
@@ -1254,6 +1432,27 @@
         }
       }
     },
+    "/api/v1/devices": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "device_inventory",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/devices/ws": {
       "get": {
         "tags": [],
@@ -1266,6 +1465,100 @@
             "description": ""
           },
           "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/devices/{id}/ls": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "device_directory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "503": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/devices/{id}/revoke": {
+      "post": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "revoke_device",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
             "description": ""
           }
         }
@@ -1424,6 +1717,172 @@
             }
           },
           "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/envd/pair": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "pairing_requests",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "device_pairing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/envd/pair/{id}/approve": {
+      "post": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "approve_device",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/envd/reinstall": {
+      "post": {
+        "tags": [],
+        "operationId": "reinstall_envd",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvdInstallation"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "502": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/envd/sandbox/check": {
+      "post": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "sandbox_check",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SandboxCheck"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "503": {
             "description": ""
           }
         }
@@ -2460,6 +2919,478 @@
         }
       }
     },
+    "/api/v1/host/files": {
+      "get": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Omit to list configured workspace roots.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostDirectory"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/host/files/content": {
+      "get": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "content",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostFile"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          },
+          "415": {
+            "description": ""
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "write",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HostWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRevision"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          },
+          "415": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/host/files/download": {
+      "post": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "offer_download",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HostPath"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferUrl"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/host/files/upload": {
+      "post": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "offer_upload",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HostUpload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferUrl"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/host/git/diff": {
+      "get": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "git_diff",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "axis",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/GitDiffAxis"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "base",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitDiff"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/host/git/mutate": {
+      "post": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "git_mutate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GitMutation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRevision"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/host/git/status": {
+      "get": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "git_status",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/host/pty": {
+      "post": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "pty_open",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PtyOpen"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PtyStarted"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "503": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/host/pty/{id}": {
+      "delete": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "pty_close",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/host/pty/{id}/ws": {
+      "get": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "pty_attach",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after_offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/inbox": {
       "get": {
         "tags": [],
@@ -3208,6 +4139,210 @@
             }
           },
           "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/monitoring/environments": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "environment_metrics",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/monitoring/environments/{id}": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "environment_history",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/plugins": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "plugins",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/{id}/assets/{path}": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "plugin_asset",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "v",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": ""
+          },
+          "304": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/{id}/settings": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "plugin_settings",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "update_plugin_settings",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "422": {
             "description": ""
           }
         }
@@ -4315,6 +5450,66 @@
         }
       }
     },
+    "/api/v1/themes": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "themes",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/themes/{id}": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "theme_stylesheet",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "text/css": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/threads": {
       "get": {
         "tags": [],
@@ -4748,6 +5943,193 @@
             "description": ""
           },
           "502": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}/apps": {
+      "get": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "mcp_apps",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}/apps/{app_id}/open": {
+      "post": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "mcp_app_open",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "app_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}/apps/{app_id}/requests/{key}": {
+      "post": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "mcp_app_decision",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "app_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}/apps/{app_id}/rpc": {
+      "post": {
+        "tags": [
+          "control_openapi"
+        ],
+        "operationId": "mcp_app_rpc",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "app_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "409": {
             "description": ""
           }
         }
@@ -6289,6 +7671,154 @@
         }
       }
     },
+    "/api/v1/transfer/{token}": {
+      "get": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "download",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified file bytes (or approved inline media)",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "416": {
+            "description": ""
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "upload",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRevision"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          }
+        }
+      },
+      "head": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "download_meta",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": ""
+          },
+          "206": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "416": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/update": {
       "get": {
         "tags": [
@@ -7219,6 +8749,18 @@
           }
         ]
       },
+      "BrowserHandback": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 4096
+          }
+        }
+      },
       "Callback": {
         "type": "object",
         "required": [
@@ -7294,6 +8836,26 @@
           }
         }
       },
+      "ComputerClear": {
+        "type": "object",
+        "required": [
+          "writer_epoch"
+        ],
+        "properties": {
+          "expected_cut_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "writer_epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "ConfigPatch": {
         "type": "object",
         "required": [
@@ -7319,11 +8881,20 @@
             "type": "boolean",
             "description": "Clear the Thread override and resume inheriting the model."
           },
+          "clear_default_mount": {
+            "type": "boolean"
+          },
           "clear_mcp_servers": {
             "type": "boolean",
             "description": "Clear the Thread override and resume inheriting MCP servers."
           },
           "default_model_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_mount_alias": {
             "type": [
               "string",
               "null"
@@ -8370,6 +9941,21 @@
         },
         "additionalProperties": false
       },
+      "EnvdInstallation": {
+        "type": "object",
+        "required": [
+          "version",
+          "target"
+        ],
+        "properties": {
+          "target": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
       "ForkThread": {
         "type": "object",
         "required": [
@@ -8682,6 +10268,158 @@
             }
           }
         ]
+      },
+      "GitAction": {
+        "type": "string",
+        "enum": [
+          "stage",
+          "unstage",
+          "discard",
+          "commit"
+        ]
+      },
+      "GitBranchSnapshot": {
+        "type": "object",
+        "required": [
+          "dirty",
+          "observed_at"
+        ],
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "head_oid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "type": "string"
+          }
+        }
+      },
+      "GitChange": {
+        "type": "object",
+        "required": [
+          "path",
+          "flags"
+        ],
+        "properties": {
+          "flags": {
+            "type": "string",
+            "description": "Porcelain v2 index and worktree status flags."
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "GitDiff": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "GitMutation": {
+        "type": "object",
+        "required": [
+          "root",
+          "expected_revision",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/GitAction"
+          },
+          "confirm": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "root": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "GitStatus": {
+        "type": "object",
+        "required": [
+          "root",
+          "dirty",
+          "revision",
+          "changes"
+        ],
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GitChange"
+            }
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "head_oid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "revision": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          }
+        }
       },
       "GoalStatus": {
         "type": "string",
@@ -9130,6 +10868,135 @@
           }
         }
       },
+      "HostDirectory": {
+        "type": "object",
+        "required": [
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HostEntry"
+            }
+          },
+          "next_offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "HostEntry": {
+        "type": "object",
+        "required": [
+          "path",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/HostEntryKind"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "HostEntryKind": {
+        "type": "string",
+        "enum": [
+          "file",
+          "directory",
+          "symlink"
+        ]
+      },
+      "HostFile": {
+        "type": "object",
+        "required": [
+          "text",
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "HostPath": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "HostRevision": {
+        "type": "object",
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "string"
+          }
+        }
+      },
+      "HostUpload": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "expected_revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` requires an absent destination."
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "HostWrite": {
+        "type": "object",
+        "required": [
+          "path",
+          "text"
+        ],
+        "properties": {
+          "expected_revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` requires an absent destination."
+          },
+          "path": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "ImportProduct": {
         "type": "string",
         "enum": [
@@ -9409,6 +11276,30 @@
           },
           "target": {
             "type": "string"
+          }
+        }
+      },
+      "LinkState": {
+        "type": "string",
+        "enum": [
+          "open",
+          "draft",
+          "closed",
+          "merged"
+        ]
+      },
+      "LinkStatusSnapshot": {
+        "type": "object",
+        "required": [
+          "state",
+          "observed_at"
+        ],
+        "properties": {
+          "observed_at": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LinkState"
           }
         }
       },
@@ -10300,6 +12191,225 @@
           }
         }
       },
+      "PtyCommand": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "control"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "control_epoch",
+              "text",
+              "type"
+            ],
+            "properties": {
+              "control_epoch": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "input"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "control_epoch",
+              "rows",
+              "cols",
+              "type"
+            ],
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "control_epoch": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "rows": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "resize"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "PtyEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "output_start",
+              "output_end",
+              "control_epoch",
+              "controlling",
+              "type"
+            ],
+            "properties": {
+              "control_epoch": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "controlling": {
+                "type": "boolean"
+              },
+              "exit_code": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "output_end": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "output_start": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "state"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "start",
+              "end",
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "string"
+              },
+              "end": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "start": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "gap"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "code",
+              "type"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "error"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "PtyOpen": {
+        "type": "object",
+        "required": [
+          "cwd",
+          "rows",
+          "cols"
+        ],
+        "properties": {
+          "cols": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "rows": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "PtyStarted": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        }
+      },
       "PushConfiguration": {
         "type": "object",
         "required": [
@@ -10596,6 +12706,18 @@
           "normal",
           "goal"
         ]
+      },
+      "SandboxCheck": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "Schedule": {
         "type": "object",
@@ -11732,6 +13854,16 @@
           "created_at": {
             "type": "string"
           },
+          "git_branch": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GitBranchSnapshot"
+              }
+            ]
+          },
           "goal": {
             "oneOf": [
               {
@@ -11868,6 +14000,12 @@
               "null"
             ]
           },
+          "default_mount_alias": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "environment_profile_id": {
             "type": "string"
           },
@@ -11986,6 +14124,16 @@
               "link_id": {
                 "type": "string"
               },
+              "status": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/LinkStatusSnapshot"
+                  }
+                ]
+              },
               "thread_id": {
                 "type": "string"
               }
@@ -12022,6 +14170,24 @@
           "coordinator",
           "worker"
         ]
+      },
+      "TransferUrl": {
+        "type": "object",
+        "required": [
+          "url",
+          "expires_in"
+        ],
+        "properties": {
+          "expires_in": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "url": {
+            "type": "string",
+            "description": "Relative URL; use the owner's ordinary host credentials."
+          }
+        }
       },
       "TurnAnchor": {
         "type": "object",

@@ -37,6 +37,7 @@ impl Daemon {
             child: false,
             key: Some("fixture-daemon-key".into()),
             skip_permissions: false,
+            share_computer: true,
             bind: "127.0.0.1:0".parse().unwrap(),
             worker: WorkerCommand {
                 program: BIN.into(),

@@ -1,4 +1,5 @@
 //! Signed application updates. The external helper owns the transaction journal.
+pub(crate) mod envd;
 mod release;
 #[cfg(test)]
 pub(crate) use release::Distribution as TestDistribution;

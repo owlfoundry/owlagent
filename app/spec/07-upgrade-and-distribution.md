@@ -59,3 +59,7 @@ On a pre-commit failure the helper revokes trial admission, acquires the databas
 - `GET /api/v1/update/{txn_id}` reads that transaction's journal status under ordinary daemon authentication. Reconnect through normal discovery after a daemon restart. The journal is the authority for the outcome of a successfully acknowledged transaction.
 
 The [OpenAPI snapshot](openapi.json) owns the exact request and response shapes.
+
+## Installing the compatible Envd runtime
+
+`owlagent envd update` and `POST /api/v1/envd/reinstall` install the Envd version pinned by the OwlAgent release. They try the OwlFoundry release mirror first and the matching upstream Agent Foundation GitHub release second. The signed OwlAgent executable carries the expected archive size and SHA-256 for each target; the installer does not use an online checksum as a trust anchor. It verifies both values, extracts only safe archive members, runs the staged binary's `--version`, and atomically replaces the managed executable under the data root. A failure preserves the prior installation. An explicit `envd.binary` is never overwritten.

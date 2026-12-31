@@ -67,6 +67,8 @@ async fn display_app(root: &Path) -> (Shared, Writer) {
     .unwrap();
     let app = Arc::new(App {
         root: root.into(),
+        share_computer: true,
+        host: crate::host::HostSharing::new().unwrap(),
         sources: std::sync::Mutex::default(),
         hub,
         display_cache: Arc::default(),
@@ -82,6 +84,7 @@ async fn display_app(root: &Path) -> (Shared, Writer) {
         executions,
         envd: crate::envd::LocalEnvdManager::default(),
         browsers: crate::browser::BrowserRegistry::default(),
+        computer: crate::computer::ComputerSessionLock::default(),
         runs: crate::runs::RunSupervisor::default(),
         scheduler: tokio::sync::Notify::new(),
         bot: tokio::sync::Notify::new(),

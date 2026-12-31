@@ -1,7 +1,14 @@
 //! Envd owns Session execution. The application owns the child, carrier and
 //! durable acquisition CAS (including uncertain opening and reserved epochs).
+pub(crate) mod devices;
+mod http_access;
+pub(crate) mod monitor;
+mod sandbox;
+mod shared;
+
 use crate::{
     checkpoint::hash,
+    config::{DeviceConfig, DeviceTransport},
     db::Db,
     http::{ApiResult, Shared, fail, require},
     now,
@@ -42,19 +49,22 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     sync::Mutex as AsyncMutex,
 };
+use tokio_util::sync::CancellationToken;
 
 pub fn routes() -> Router<Shared> {
-    Router::new()
+    devices::routes()
+        .merge(monitor::routes())
         .route("/envd", get(status))
         .route("/envd/check", post(status))
+        .route("/envd/sandbox/check", post(sandbox::check))
         .route("/envd/start", post(start))
         .route("/envd/stop", post(stop))
+        .route("/envd/reinstall", post(reinstall))
         .route("/devices/ws", get(reverse))
 }
 struct Local {
@@ -64,10 +74,176 @@ struct Local {
 #[derive(Default)]
 pub struct LocalEnvdManager {
     local: AsyncMutex<Option<Local>>,
-    remote: Mutex<HashMap<String, (String, Device)>>,
+    installation: AsyncMutex<()>,
+    remote: http_access::Registry,
+    enrollment: devices::Enrollment,
+    monitor: monitor::Monitor,
+    #[cfg(test)]
+    http_fixture: Mutex<Option<(String, String)>>,
     direct: Mutex<HashMap<String, Arc<LocalEnvironmentSource>>>,
 }
+struct Carrier {
+    id: uuid::Uuid,
+    device: Device,
+    config: DeviceConfig,
+    stop: CancellationToken,
+}
+
 impl LocalEnvdManager {
+    pub(crate) fn browser_device(&self, app: &Shared, id: &str) -> Option<Device> {
+        let cfg = app.config.borrow();
+        let device = cfg.resolved.root.devices.get(id)?;
+        (device.transport == DeviceTransport::ReverseWs)
+            .then(|| self.online(id, device))
+            .flatten()
+    }
+
+    fn online(&self, id: &str, config: &DeviceConfig) -> Option<Device> {
+        self.online_carrier(id, config).map(|(_, device)| device)
+    }
+
+    fn online_carrier(&self, id: &str, config: &DeviceConfig) -> Option<(uuid::Uuid, Device)> {
+        self.remote
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|carrier| carrier.config == *config && !config.revoked())
+            .map(|carrier| (carrier.id, carrier.device.clone()))
+    }
+
+    async fn device_access(
+        &self,
+        app: &Shared,
+        id: &str,
+        config: &DeviceConfig,
+    ) -> Result<http_access::Access> {
+        let (carrier, device) = self.device_carrier(app, id, config).await?;
+        let http = matches!(config.transport, DeviceTransport::Http { .. })
+            .then(|| http_access::Current::new(&self.remote, id, carrier));
+        Ok(http_access::Access { device, http })
+    }
+
+    async fn mount_device(
+        &self,
+        app: &Shared,
+        id: &str,
+        config: &DeviceConfig,
+    ) -> Result<http_access::Access> {
+        let access = self.device_access(app, id, config).await?;
+        if access.http.is_some() {
+            // Bind the mount to the current incarnation before building its generation fence.
+            access
+                .describe()
+                .await
+                .map_err(|_| fail(Code::BAD_GATEWAY))?;
+        }
+        Ok(access)
+    }
+
+    async fn device_carrier(
+        &self,
+        app: &Shared,
+        id: &str,
+        config: &DeviceConfig,
+    ) -> Result<(uuid::Uuid, Device)> {
+        require(!config.revoked(), Code::FORBIDDEN)?;
+        {
+            let current = app.config.borrow();
+            require(
+                current.resolved.root.devices.get(id) == Some(config),
+                Code::CONFLICT,
+            )?;
+            if let Some(carrier) = self.online_carrier(id, config) {
+                return Ok(carrier);
+            }
+        }
+        let DeviceTransport::Http { url } = &config.transport else {
+            return Err(fail(Code::SERVICE_UNAVAILABLE));
+        };
+        let key = app
+            .credentials
+            .key(config.key_ref().context("device credential reference")?)
+            .map_err(|_| fail(Code::SERVICE_UNAVAILABLE))?;
+        let client = self
+            .http_client(url, &key)
+            .map_err(|_| fail(Code::BAD_GATEWAY))?;
+        let device = register(client, id, config).await?;
+        let current = app.config.borrow();
+        require(
+            current.resolved.root.devices.get(id) == Some(config),
+            Code::CONFLICT,
+        )?;
+        Ok(self.install_http(id, config, device))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_http_fixture(&self, url: String, loopback: String) {
+        *self.http_fixture.lock().unwrap() = Some((url, loopback));
+    }
+
+    #[allow(clippy::unused_self)] // The scoped fixture redirect is only compiled in tests.
+    fn http_client(
+        &self,
+        url: &str,
+        key: &str,
+    ) -> Result<transport::Client, transport::TransportError> {
+        #[cfg(test)]
+        if let Some((expected, endpoint)) = self.http_fixture.lock().unwrap().as_ref()
+            && expected == url
+        {
+            return transport::http::connect_with_access(
+                endpoint,
+                key,
+                false,
+                transport::Config::default(),
+                owlagent::core::PrivateNetworkAccess::AllowLocal,
+            );
+        }
+        transport::http::connect(url, key, false, transport::Config::default())
+    }
+
+    fn install_http(
+        &self,
+        id: &str,
+        config: &DeviceConfig,
+        device: Device,
+    ) -> (uuid::Uuid, Device) {
+        let mut online = self.remote.lock().unwrap();
+        if let Some(carrier) = online.get(id).filter(|c| c.config == *config) {
+            return (carrier.id, carrier.device.clone());
+        }
+        let carrier_id = uuid::Uuid::new_v4();
+        online.insert(
+            id.into(),
+            Carrier {
+                id: carrier_id,
+                device: device.clone(),
+                config: config.clone(),
+                stop: CancellationToken::new(),
+            },
+        );
+        (carrier_id, device)
+    }
+
+    async fn ensure_local(&self, app: &Shared) -> Result<Device> {
+        self.local_device(app, false).await
+    }
+
+    async fn local_device(&self, app: &Shared, explicit_start: bool) -> Result<Device> {
+        let mut slot = self.local.lock().await;
+        if let Some(local) = slot.as_mut()
+            && local.child.try_wait()?.is_none()
+        {
+            require(!explicit_start, Code::CONFLICT)?;
+            return Ok(local.device.clone());
+        }
+        *slot = None;
+        let local = launch_local(app).await?;
+        let device = local.device.clone();
+        *slot = Some(local);
+        Ok(device)
+    }
+
     pub async fn shutdown(&self) {
         if let Some(mut l) = self.local.lock().await.take() {
             drop(l.device);
@@ -131,13 +307,16 @@ impl LocalEnvdManager {
     }
     pub async fn mounts(
         &self,
-        db: Db,
+        app: &Shared,
         config: &crate::config::Config,
         t: &Thread,
         workspace_roots: Option<&[String]>,
     ) -> Result<Option<MountCatalog>> {
         let profile = t.config.environment_profile_id.as_str();
         let root = &config.resolved.root;
+        if profile == "sandbox" {
+            return Ok(Some(sandbox::mounts(app, root, t, workspace_roots).await?));
+        }
         if matches!(profile, "local" | "default") {
             if let Some(roots) = workspace_roots.or_else(|| {
                 (!t.config.workspace_roots.is_empty())
@@ -151,58 +330,75 @@ impl LocalEnvdManager {
             let project = root.projects.get(id).ok_or_else(|| fail(Code::CONFLICT))?;
             let mut mounts = self.direct_mount_entries(profile, &project.roots)?;
             let aliases = project.mount_aliases();
+            let default = t
+                .config
+                .default_mount_alias
+                .as_deref()
+                .or(project.default_environment.as_deref());
+            if !project.remote_roots.is_empty() && aliases.len() > 1 && default.is_none() {
+                return Err(crate::http::ApiError(
+                    Code::UNPROCESSABLE_ENTITY,
+                    Some("default_mount_required"),
+                )
+                .into());
+            }
+            let mut shared = HashMap::<String, Arc<dyn EnvironmentSource>>::new();
             for (index, remote) in project.remote_roots.iter().enumerate() {
                 let alias = aliases[project.roots.len() + index].clone();
-                mounts.push(self.project_remote_entry(db.clone(), t, root, remote, alias)?);
+                let mut mount = self
+                    .project_remote_entry(app, t, root, remote, alias)
+                    .await?;
+                let key = mount.binding.target.target.clone();
+                mount.source = shared
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(shared::Source::new(mount.source.clone())))
+                    .clone();
+                mounts.push(mount);
             }
             return Ok(Some(MountCatalog::new(
                 mounts,
-                project
-                    .default_environment
-                    .as_deref()
-                    .or_else(|| aliases.first().map(String::as_str)),
+                default.or_else(|| aliases.first().map(String::as_str)),
             )?));
         }
-        let (device, settings) = if profile == "envd" {
+        let (device, settings, desktop) = if profile == "envd" {
             (
-                self.local.lock().await.as_ref().map(|l| l.device.clone()),
+                self.local
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|l| http_access::Access {
+                        device: l.device.clone(),
+                        http: None,
+                    }),
                 root.envd.as_ref().map(|config| &config.mount),
+                app.share_computer && root.envd.as_ref().is_some_and(|e| e.computer_use),
             )
         } else {
             let settings = root
                 .devices
                 .get(profile)
                 .ok_or_else(|| fail(Code::CONFLICT))?;
-            let remote = self.remote.lock().unwrap();
-            let device = remote.get(profile).map(|(_, device)| device.clone());
-            if let Some(device) = &device {
-                let actual = device.identity();
-                require(
-                    settings.device_id.as_deref().unwrap_or(profile) == actual.id
-                        && settings.generation == actual.generation,
-                    Code::CONFLICT,
-                )?;
-            }
-            (device, Some(&settings.mount))
+            let device = self.mount_device(app, profile, settings).await?;
+            (Some(device), Some(&settings.mount), settings.full_control)
         };
         let device = device.ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
         let settings = settings.ok_or_else(|| fail(Code::CONFLICT))?;
         Ok(Some(MountCatalog::new(
             [Self::remote_entry(
-                db,
-                t,
+                app.db.clone(),
+                &t.thread_id,
                 device,
                 settings,
                 "workspace".into(),
+                desktop,
             )?],
             Some("workspace"),
         )?))
     }
     fn project_device<'a>(
-        &self,
         root: &'a crate::config::RootConfig,
         remote: &crate::config::ProjectRemoteRoot,
-    ) -> Result<(Device, &'a crate::config::DeviceMountConfig)> {
+    ) -> Result<(&'a str, &'a DeviceConfig)> {
         let (profile, settings) = root
             .devices
             .get_key_value(&remote.device_id)
@@ -212,19 +408,7 @@ impl LocalEnvdManager {
                     .find(|(_, d)| d.device_id.as_ref() == Some(&remote.device_id))
             })
             .ok_or_else(|| fail(Code::CONFLICT))?;
-        let device = self
-            .remote
-            .lock()
-            .unwrap()
-            .get(profile)
-            .map(|(_, d)| d.clone())
-            .ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
-        require(
-            device.identity().id == settings.device_id.as_ref().unwrap_or(profile).as_str()
-                && device.identity().generation == settings.generation,
-            Code::CONFLICT,
-        )?;
-        Ok((device, &settings.mount))
+        Ok((profile, settings))
     }
 
     pub(crate) fn project_device_online(
@@ -232,31 +416,142 @@ impl LocalEnvdManager {
         root: &crate::config::RootConfig,
         remote: &crate::config::ProjectRemoteRoot,
     ) -> bool {
-        self.project_device(root, remote).is_ok()
+        Self::project_device(root, remote)
+            .is_ok_and(|(id, config)| self.online(id, config).is_some())
     }
 
-    pub(crate) fn project_remote_entry(
+    pub(crate) async fn project_remote_entry(
         &self,
-        db: Db,
+        app: &Shared,
         thread: &Thread,
         root: &crate::config::RootConfig,
         remote: &crate::config::ProjectRemoteRoot,
         alias: String,
     ) -> Result<EnvironmentMount> {
-        let (device, config) = self.project_device(root, remote)?;
-        let mut entry = Self::remote_entry(db, thread, device, config, alias)?;
+        let (id, config) = Self::project_device(root, remote)?;
+        let device = self.mount_device(app, id, config).await?;
+        let mut entry = Self::remote_entry(
+            app.db.clone(),
+            &thread.thread_id,
+            device,
+            &config.mount,
+            alias,
+            config.full_control,
+        )?;
         entry.working_directory = Some(remote.working_directory.clone());
+        if let Some(ceiling) = &remote.ceiling {
+            entry.ceiling.retain(|action| ceiling.contains(action));
+        }
+        Ok(entry)
+    }
+
+    pub(crate) fn host_desktop_allowed(app: &Shared) -> bool {
+        app.share_computer
+            && app
+                .config
+                .borrow()
+                .resolved
+                .root
+                .envd
+                .as_ref()
+                .is_some_and(|config| config.computer_use)
+    }
+
+    async fn desktop_device(
+        &self,
+        app: &Shared,
+        target: &str,
+    ) -> Result<(http_access::Access, crate::config::DeviceMountConfig)> {
+        let snapshot = app.config.borrow().resolved.clone();
+        Ok(if target == "host-desktop" {
+            require(Self::host_desktop_allowed(app), Code::FORBIDDEN)?;
+            let config = snapshot
+                .root
+                .envd
+                .as_ref()
+                .ok_or_else(|| fail(Code::FORBIDDEN))?;
+            (
+                http_access::Access {
+                    device: self.local_device(app, false).await?,
+                    http: None,
+                },
+                config.mount.clone(),
+            )
+        } else {
+            let config = snapshot
+                .root
+                .devices
+                .get(target)
+                .ok_or_else(|| fail(Code::NOT_FOUND))?;
+            require(config.full_control && !config.revoked(), Code::FORBIDDEN)?;
+            (
+                self.mount_device(app, target, config).await?,
+                config.mount.clone(),
+            )
+        })
+    }
+
+    pub(crate) async fn desktop_targets(&self, app: &Shared, target: &str) -> Result<Value> {
+        let (access, settings) = self.desktop_device(app, target).await?;
+        let check = sandbox::check_policy(&settings.configuration);
+        let session = access
+            .device
+            .acquire(
+                &SessionPolicy {
+                    configuration: settings.configuration,
+                    path_style: settings
+                        .path_style
+                        .map_or("", |style| style.as_str())
+                        .into(),
+                    required_methods: vec!["computer.describe".into()],
+                    check,
+                },
+                Recovery {
+                    state: Acquisition::Vacant,
+                    close: Cleanup::Close,
+                    store: Arc::new(sandbox::ProbeState::default()),
+                },
+                owlagent::envd_client::session::Acquire::Ordinary,
+                None,
+            )
+            .await
+            .inspect_err(|error| access.failed(error))?;
+        let targets = session
+            .call("computer.describe", json!({}))
+            .await
+            .map_err(owlagent::envd_client::session::SessionError::from)
+            .inspect_err(|error| access.failed(error));
+        session
+            .close()
+            .await
+            .inspect_err(|error| access.failed(error))?;
+        Ok(targets?)
+    }
+
+    pub(crate) async fn desktop_mount(
+        &self,
+        app: &Shared,
+        thread: &str,
+        target: &str,
+        alias: String,
+    ) -> Result<EnvironmentMount> {
+        let (device, settings) = self.desktop_device(app, target).await?;
+        let mut entry = Self::remote_entry(app.db.clone(), thread, device, &settings, alias, true)?;
+        entry.ceiling.retain(|action| {
+            Action::COMPUTER.contains(action) || Action::ACCESSIBILITY.contains(action)
+        });
         Ok(entry)
     }
 
     fn remote_entry(
         db: Db,
-        t: &Thread,
-        device: Device,
+        thread: &str,
+        access: http_access::Access,
         settings: &crate::config::DeviceMountConfig,
         alias: String,
+        desktop: bool,
     ) -> Result<EnvironmentMount> {
-        let profile = &t.config.environment_profile_id;
+        let http_access::Access { device, http } = access;
         let policy = SessionPolicy {
             configuration: settings.configuration.clone(),
             path_style: settings
@@ -264,7 +559,7 @@ impl LocalEnvdManager {
                 .map_or("", |style| style.as_str())
                 .into(),
             required_methods: vec![],
-            check: Arc::new(|_| true),
+            check: sandbox::check_policy(&settings.configuration),
         };
         let root = &settings.root;
         let style = if policy.path_style == "windows" {
@@ -277,21 +572,19 @@ impl LocalEnvdManager {
             target: device.identity().id.clone(),
             generation: device.identity().generation.to_string(),
         };
-        let key = hash(&serde_json::to_vec(&(
-            &t.thread_id,
-            profile,
-            &alias,
-            settings,
-            &target.target,
-            &target.generation,
+        let digest = hash(&serde_json::to_vec(&(
+            &policy.configuration,
+            &policy.path_style,
         ))?);
+        let key = hash(&serde_json::to_vec(&(thread, &target.target, &digest))?);
         let binding = Arc::new(Binding {
             db,
             key,
-            thread: t.thread_id.clone(),
+            digest,
+            thread: thread.to_owned(),
             identity: device.identity().clone(),
         });
-        let descriptor = EnvironmentDescriptor {
+        let mut descriptor = EnvironmentDescriptor {
             target,
             style,
             root: root.clone(),
@@ -314,6 +607,13 @@ impl LocalEnvdManager {
             shell_egress: EgressPolicy::Unrestricted,
             hard_deadline: false,
         };
+        if desktop {
+            descriptor.actions.extend(
+                [Action::COMPUTER, Action::ACCESSIBILITY]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
         let config = EnvdConfig {
             descriptor,
             policy,
@@ -332,9 +632,24 @@ impl LocalEnvdManager {
                 })
             }),
         )?;
-        Ok(mount(Arc::new(source), alias))
+        let source: Arc<dyn EnvironmentSource> = if let Some(http) = http {
+            Arc::new(http_access::Source(source, http))
+        } else {
+            Arc::new(source)
+        };
+        Ok(mount(source, alias))
     }
 }
+
+fn evict_failed_http(registry: &Mutex<HashMap<String, Carrier>>, id: &str, attempted: uuid::Uuid) {
+    let mut remote = registry.lock().unwrap();
+    if remote.get(id).is_some_and(|carrier| {
+        carrier.id == attempted && matches!(carrier.config.transport, DeviceTransport::Http { .. })
+    }) {
+        remote.remove(id);
+    }
+}
+
 fn mount(source: Arc<dyn EnvironmentSource>, alias: String) -> EnvironmentMount {
     let d = source.descriptor();
     let target = d.target.clone();
@@ -357,104 +672,87 @@ fn mount(source: Arc<dyn EnvironmentSource>, alias: String) -> EnvironmentMount 
 struct Binding {
     db: Db,
     key: String,
+    digest: String,
     thread: String,
     identity: DeviceIdentity,
 }
+
+struct Selected {
+    binding: Arc<Binding>,
+    version: u64,
+}
+
 impl Binding {
     async fn access(self: Arc<Self>, device: Device, key: Option<String>) -> Result<EnvdAccess> {
-        require(key.as_ref().is_none_or(|k| k == &self.key), Code::CONFLICT)?;
-        let binding = self.key.clone();
-        let state = self
-            .db
-            .read(move |c| {
-                let raw: Option<String> = c
-                    .query_row(
-                        "SELECT environment_state_json
-                         FROM envd_sessions
-                         WHERE binding_key=?",
-                        [binding],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                Ok(raw
-                    .map(|s| serde_json::from_str(&s))
-                    .transpose()?
-                    .unwrap_or(Acquisition::Vacant))
-            })
-            .await?;
-        let k = self.key.clone();
+        let generation = self.identity.generation.to_string();
+        let recovery_key = hash(format!("{}:{generation}", self.key).as_bytes());
+        require(
+            key.as_ref().is_none_or(|k| k == &recovery_key),
+            Code::CONFLICT,
+        )?;
+        let exact = key.is_some();
+        let binding = self.clone();
+        let (version, state) = self.db.write(move |tx| {
+            let stored = tx.query_row("SELECT device_generation,selection_version,environment_state_json FROM envd_sessions WHERE binding_key=?", [&binding.key], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, Option<String>>(2)?))
+            }).optional()?;
+            if let Some((prior, version, raw)) = stored {
+                if prior == generation {
+                    return Ok((version, raw.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or(Acquisition::Vacant)));
+                }
+                require(!exact, Code::CONFLICT)?;
+                tx.execute("UPDATE envd_sessions SET device_generation=?,selection_version=selection_version+1,eip_session_id='',eip_owner_epoch=0,environment_state_json=NULL,status='detached',updated_at=? WHERE binding_key=?", params![generation, now()?, binding.key])?;
+                return Ok((version.checked_add(1).context("Envd selection version exhausted")?, Acquisition::Vacant));
+            }
+            require(!exact, Code::CONFLICT)?;
+            tx.execute("INSERT INTO envd_sessions(binding_key,thread_id,device_id,device_generation,config_digest,eip_session_id,eip_owner_epoch,status,updated_at) VALUES(?,?,?,?,?,'',0,'detached',?)", params![binding.key,binding.thread,binding.identity.id,generation,binding.digest,now()?])?;
+            Ok((1, Acquisition::Vacant))
+        }).await?;
         Ok(EnvdAccess {
             device,
             recovery: Recovery {
                 state,
                 close: Cleanup::Detach,
-                store: self,
+                store: Arc::new(Selected {
+                    binding: self,
+                    version,
+                }),
             },
             previous_owner: None,
             references: Arc::new(move |e| {
                 Ok(EnvdReferences {
                     effect_session: hash(
-                        format!("{k}:{}", e.descriptor()["session_id"]).as_bytes(),
+                        format!("{recovery_key}:{}", e.descriptor()["session_id"]).as_bytes(),
                     ),
-                    recovery_key: Some(k.clone()),
+                    recovery_key: Some(recovery_key.clone()),
                 })
             }),
         })
     }
 }
-impl AcquisitionStore for Binding {
+impl AcquisitionStore for Selected {
     fn compare_exchange(&self, previous: Acquisition, next: Acquisition) -> BoxFuture<'_, bool> {
         Box::pin(async move {
-            let key = self.key.clone();
-            let thread = self.thread.clone();
-            let device = self.identity.clone();
-            self.db
-                .write(move |tx| {
-                    let raw: Option<String> = tx
-                        .query_row(
-                            "SELECT environment_state_json
-                             FROM envd_sessions
-                             WHERE binding_key=?",
-                            [&key],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if raw
-                        .map(|s| serde_json::from_str(&s))
-                        .transpose()?
-                        .unwrap_or(Acquisition::Vacant)
-                        != previous
-                    {
-                        return Ok(false);
-                    }
-                    let (sid, epoch, status) = match &next {
-                        Acquisition::Bound(e) => (
-                            e.descriptor()["session_id"].as_str().context("session")?,
-                            e.owner_epoch().get(),
-                            "active",
-                        ),
-                        Acquisition::Opening { .. } => ("", 0, "detached"),
-                        _ => ("", 0, "retired"),
-                    };
-                    tx.execute(
-                        "INSERT OR REPLACE INTO envd_sessions(binding_key,thread_id,device_id,device_generation,
-                         eip_session_id,eip_owner_epoch,environment_state_json,status,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                        params![
-                            key,
-                            thread,
-                            device.id,
-                            device.generation.to_string(),
-                            sid,
-                            epoch,
-                            serde_json::to_string(&next)?,
-                            status,
-                            now()?
-                        ],
-                    )?;
-                    Ok(true)
-                })
-                .await
-                .unwrap_or(false)
+            let key = self.binding.key.clone();
+            let version = self.version;
+            self.binding.db.write(move |tx| {
+                let state = tx.query_row(
+                    "SELECT environment_state_json FROM envd_sessions WHERE binding_key=? AND selection_version=?",
+                    params![key, version], |r| r.get::<_, Option<String>>(0),
+                ).optional()?;
+                let Some(raw) = state else { return Ok(false); };
+                if raw.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or(Acquisition::Vacant) != previous {
+                    return Ok(false);
+                }
+                let (sid, epoch, status) = match &next {
+                    Acquisition::Bound(e) => (e.descriptor()["session_id"].as_str().context("session")?, e.owner_epoch().get(), "active"),
+                    Acquisition::Opening { .. } => ("", 0, "detached"),
+                    _ => ("", 0, "retired"),
+                };
+                tx.execute("UPDATE envd_sessions SET eip_session_id=?,eip_owner_epoch=?,environment_state_json=?,status=?,updated_at=? WHERE binding_key=? AND selection_version=?",
+                    params![sid,epoch,serde_json::to_string(&next)?,status,now()?,key,version])?;
+                Ok(true)
+            }).await.unwrap_or(false)
         })
     }
 }
@@ -479,24 +777,43 @@ async fn status(State(app): State<Shared>) -> ApiResult<Json<Value>> {
     ))
 }
 async fn start(State(app): State<Shared>) -> ApiResult<Json<Value>> {
-    let mut slot = app.envd.local.lock().await;
-    require(slot.is_none(), Code::CONFLICT)?;
+    app.envd.local_device(&app, true).await?;
+    status(State(app)).await
+}
+
+async fn launch_local(app: &Shared) -> Result<Local> {
     let configuration = app.config.borrow().resolved.clone();
-    let envd = configuration
-        .root
-        .envd
-        .as_ref()
-        .ok_or_else(|| fail(Code::BAD_REQUEST))?;
-    let mut cmd = Command::new(&envd.binary);
-    cmd.env_clear();
+    let envd = configuration.root.envd.as_ref();
+    let managed = crate::upgrade::envd::path(&app.root);
+    let configured = envd.and_then(|e| e.binary.as_deref());
+    let binary = configured.map_or(managed.as_path(), std::path::Path::new);
+    if configured.is_none() {
+        require(binary.is_file(), Code::SERVICE_UNAVAILABLE)?;
+    }
+    let runtime_dir = app.root.join("runtimes/envd/local");
+    crate::files::private_dir(&runtime_dir).context("envd runtime directory")?;
+    let mut cmd = Command::new(binary);
+    let computer = app.share_computer && envd.is_some_and(|e| e.computer_use);
+    let selected = sandbox::launch_configuration(&runtime_dir, computer)?;
+    cmd.env_clear()
+        .env("A13N_ENVD_TRANSPORT", "stdio")
+        .env("A13N_ENVD_RUNTIME_DIR", runtime_dir)
+        .env("A13N_ENVD_CONFIG_JSON", serde_json::to_string(&selected)?);
     #[cfg(windows)]
     if let Some(root) = std::env::var_os("SystemRoot") {
         cmd.env("SystemRoot", root);
     }
-    if let Some(args) = &envd.args {
+    if computer {
+        for key in ["DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "HOME"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+    }
+    if let Some(args) = envd.and_then(|e| e.args.as_ref()) {
         cmd.args(args);
     } else {
-        cmd.arg("stdio");
+        cmd.arg("daemon");
     }
     let mut child = cmd
         .kill_on_drop(true)
@@ -511,58 +828,105 @@ async fn start(State(app): State<Shared>) -> ApiResult<Json<Value>> {
         transport::Config::default(),
     )
     .context("envd transport")?;
-    let initialized = tokio::select! {()=app.stop.cancelled()=>None,d=Device::register(client,Capabilities::all())=>d.ok()};
+    let initialized = tokio::select! {
+        ()=app.stop.cancelled()=>None,
+        d=tokio::time::timeout(Duration::from_secs(5), Device::register(client,Capabilities::all()))=>d.ok().and_then(Result::ok),
+    };
     let Some(device) = initialized else {
         let _ = child.kill().await;
-        return Err(fail(Code::BAD_GATEWAY).into());
+        return Err(fail(Code::BAD_GATEWAY));
     };
-    *slot = Some(Local { device, child });
-    drop(slot);
-    status(State(app)).await
+    Ok(Local { device, child })
 }
+async fn reinstall(
+    State(app): State<Shared>,
+) -> ApiResult<Json<owlagent_protocol::EnvdInstallation>> {
+    use crate::upgrade::envd::{Distribution, REQUIRED_ENVD_VERSION, TARGET};
+    let explicit = || {
+        app.config
+            .borrow()
+            .resolved
+            .root
+            .envd
+            .as_ref()
+            .is_some_and(|e| e.binary.is_some())
+    };
+    let managed = || require(!explicit(), Code::CONFLICT);
+    managed()?;
+    let _flight = app
+        .envd
+        .installation
+        .try_lock()
+        .map_err(|_| fail(Code::CONFLICT))?;
+    let candidate = Distribution::production()?
+        .prepare(&app.root)
+        .await
+        .map_err(|error| {
+            eprintln!("owlagent: envd installation failed: {error:#}");
+            fail(Code::BAD_GATEWAY)
+        })?;
+    let local = app.envd.local.lock().await;
+    require(local.is_none(), Code::CONFLICT)?;
+    managed()?;
+    candidate.publish()?;
+    Ok(Json(owlagent_protocol::EnvdInstallation {
+        version: REQUIRED_ENVD_VERSION.into(),
+        target: TARGET.into(),
+    }))
+}
+
 async fn stop(State(app): State<Shared>) -> Code {
     app.envd.shutdown().await;
     Code::NO_CONTENT
 }
 
-fn device_identity(app: &Shared, request: &Request) -> ApiResult<(String, DeviceIdentity)> {
-    require(
-        request.uri().query().is_none() && !request.headers().contains_key(header::COOKIE),
-        Code::BAD_REQUEST,
-    )?;
-    let value = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .ok_or_else(|| fail(Code::UNAUTHORIZED))?;
+fn device_identity(app: &Shared, request: &Request) -> ApiResult<(String, DeviceConfig, String)> {
+    require(request.uri().query().is_none(), Code::BAD_REQUEST)?;
+    let digest = hash(devices::bearer(request.headers())?.as_bytes());
     let configuration = app.config.borrow();
-    let mut selected = None;
-    for (name, device) in &configuration.resolved.root.devices {
-        if let Ok(key) = app.credentials.key(&device.credential_ref)
-            && bool::from(
-                hash(key.as_bytes())
-                    .as_bytes()
-                    .ct_eq(hash(value.as_bytes()).as_bytes()),
-            )
-        {
-            require(selected.is_none(), Code::CONFLICT)?;
-            selected = Some((
-                name.clone(),
-                DeviceIdentity {
-                    id: device.device_id.clone().unwrap_or_else(|| name.clone()),
-                    generation: device.generation,
-                },
-            ));
-        }
+    let mut candidates = configuration
+        .resolved
+        .root
+        .devices
+        .iter()
+        .filter(|(_, device)| devices::auth_matches(app, device, &digest));
+    let (name, device) = candidates.next().ok_or_else(|| fail(Code::UNAUTHORIZED))?;
+    require(candidates.next().is_none(), Code::CONFLICT)?;
+    Ok((name.clone(), device.clone(), digest))
+}
+
+async fn register(client: transport::Client, id: &str, config: &DeviceConfig) -> Result<Device> {
+    let expected = config.device_id.as_deref().unwrap_or(id);
+    let host = Capabilities::all();
+    let device = if let Some(generation) = config.generation {
+        Device::initialize(
+            client,
+            DeviceIdentity {
+                id: expected.to_owned(),
+                generation,
+            },
+            host,
+        )
+        .await
+    } else {
+        Device::register(client, host).await
     }
-    Ok(selected.ok_or_else(|| fail(Code::UNAUTHORIZED))?)
+    .map_err(|_| fail(Code::BAD_GATEWAY))?;
+    require(
+        config.matches_identity(id, device.identity()),
+        Code::CONFLICT,
+    )?;
+    Ok(device)
 }
 
 // Hyper owns the HTTP parser and any read-ahead. Feed its exact upgrade headers
 // to the SDK handshake, then splice the upgraded byte stream, not a second WS codec.
 async fn reverse(State(app): State<Shared>, request: Request) -> ApiResult<Response> {
-    let (name, expected) = device_identity(&app, &request)?;
+    let (name, config, digest) = device_identity(&app, &request)?;
+    let tunnel = request
+        .headers()
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .is_some_and(|value| value == "a13n.cdp.v1");
     let mut bytes = b"GET /api/v1/devices/ws HTTP/1.1\r\n".to_vec();
     for (k, v) in request.headers() {
         bytes.extend_from_slice(k.as_str().as_bytes());
@@ -574,6 +938,28 @@ async fn reverse(State(app): State<Shared>, request: Request) -> ApiResult<Respo
     require(bytes.len() < 16384, Code::BAD_REQUEST)?;
     let (mut bridge, sdk) = tokio::io::duplex(65536);
     bridge.write_all(&bytes).await.context("upgrade")?;
+    if tunnel {
+        let device = app
+            .envd
+            .online(&name, &config)
+            .ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
+        let browser = device.browser().map_err(|_| fail(Code::FORBIDDEN))?;
+        let checking = app.tasks.spawn(async move { browser.accept(sdk).await });
+        let accept = upgrade_accept(&mut bridge).await?;
+        checking
+            .await
+            .context("browser tunnel acceptance")?
+            .map_err(|_| fail(Code::UNAUTHORIZED))?;
+        let upgrade = hyper::upgrade::on(request);
+        let stop = app.stop.clone();
+        app.tasks.spawn(async move {
+            if let Ok(upgraded) = upgrade.await {
+                let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                tokio::select! { _ = tokio::io::copy_bidirectional(&mut bridge,&mut io) => (), () = stop.cancelled() => () }
+            }
+        });
+        return Ok(switching(&accept, "a13n.cdp.v1"));
+    }
     let auth = request.headers()[header::AUTHORIZATION].clone();
     let client = ws::accept(
         sdk,
@@ -583,19 +969,7 @@ async fn reverse(State(app): State<Shared>, request: Request) -> ApiResult<Respo
     )
     .await
     .map_err(|_| fail(Code::BAD_REQUEST))?;
-    let mut reply = vec![];
-    while !reply.ends_with(b"\r\n\r\n") {
-        reply.push(bridge.read_u8().await.context("upgrade")?);
-    }
-    let accept = std::str::from_utf8(&reply)
-        .context("header")?
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-accept"))
-        .context("accept")?
-        .1
-        .trim()
-        .to_owned();
+    let accept = upgrade_accept(&mut bridge).await?;
     let upgrade = hyper::upgrade::on(request);
     let state = app.clone();
     app.tasks.spawn(async move {
@@ -603,41 +977,85 @@ async fn reverse(State(app): State<Shared>, request: Request) -> ApiResult<Respo
         let mut io = hyper_util::rt::TokioIo::new(upgraded);
         let pump = tokio::io::copy_bidirectional(&mut bridge, &mut io);
         tokio::pin!(pump);
-        let device = tokio::select! {
-            result = Device::initialize(client, expected, Capabilities::all()) => result,
+        let initialized = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(5), register(client, &name, &config)) => result,
             _ = &mut pump => return,
             () = state.stop.cancelled() => return,
         };
-        if let Ok(device) = device {
-            let token = crate::threads::new_id("carrier");
-            state
-                .envd
-                .remote
-                .lock()
-                .unwrap()
-                .insert(name.clone(), (token.clone(), device));
-            state.hub.invalidate("device", &name);
-            tokio::select! {
-                _ = &mut pump => (),
-                () = state.stop.cancelled() => (),
-            }
+        let Ok(Ok(device)) = initialized else { return };
+        let config = tokio::select! {
+            result = devices::resolve_pairing_mount(&state, &name, config, &device) => match result {
+                Ok(config) => config,
+                Err(_) => return,
+            },
+            _ = &mut pump => return,
+            () = state.stop.cancelled() => return,
+        };
+        let stop = state.stop.child_token();
+        let carrier_id = uuid::Uuid::new_v4();
+        let mut configs = state.config.clone();
+        let is_current = |cfg: &crate::config::Config| {
+            cfg.resolved.root.devices.get(&name).is_some_and(|selected| {
+                *selected == config && devices::auth_matches(&state, selected, &digest)
+            })
+        };
+        {
+            // Keep the configuration fence through publication. All code holding
+            // both guards takes the configuration read guard first.
+            let current = configs.borrow_and_update();
+            if !is_current(&current) { return; }
             let mut remote = state.envd.remote.lock().unwrap();
-            if remote.get(&name).is_some_and(|(id, _)| id == &token) {
-                remote.remove(&name);
-                state.hub.invalidate("device", &name);
+            if let Some(old) = remote.insert(name.clone(), Carrier { id: carrier_id, device, config: config.clone(), stop: stop.clone() }) {
+                old.stop.cancel();
             }
         }
+        state.hub.invalidate("device", &name);
+        tokio::select! {
+            _ = &mut pump => (),
+            () = stop.cancelled() => (),
+            _ = configs.wait_for(|cfg| !is_current(cfg)) => (),
+        }
+        let mut remote = state.envd.remote.lock().unwrap();
+        if remote.get(&name).is_some_and(|carrier| carrier.id == carrier_id) {
+            remote.remove(&name);
+            state.hub.invalidate("device", &name);
+        }
     });
-    Ok((
+    Ok(switching(&accept, "eip.v1"))
+}
+
+async fn upgrade_accept(bridge: &mut tokio::io::DuplexStream) -> ApiResult<String> {
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut reply = vec![];
+        while !reply.ends_with(b"\r\n\r\n") && reply.len() < 4096 {
+            reply.push(bridge.read_u8().await?);
+        }
+        Ok::<_, std::io::Error>(reply)
+    })
+    .await
+    .map_err(|_| fail(Code::GATEWAY_TIMEOUT))?
+    .context("upgrade reply")?;
+    let headers = std::str::from_utf8(&reply).context("upgrade header")?;
+    require(headers.starts_with("HTTP/1.1 101 "), Code::UNAUTHORIZED)?;
+    headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case("sec-websocket-accept"))
+        .map(|(_, value)| value.trim().to_owned())
+        .ok_or_else(|| fail(Code::BAD_REQUEST).into())
+}
+
+fn switching(accept: &str, protocol: &str) -> Response {
+    (
         Code::SWITCHING_PROTOCOLS,
         [
             (header::UPGRADE, "websocket"),
             (header::CONNECTION, "Upgrade"),
-            (header::SEC_WEBSOCKET_ACCEPT, &accept),
-            (header::SEC_WEBSOCKET_PROTOCOL, "eip.v1"),
+            (header::SEC_WEBSOCKET_ACCEPT, accept),
+            (header::SEC_WEBSOCKET_PROTOCOL, protocol),
         ],
     )
-        .into_response())
+        .into_response()
 }
 
 #[test]

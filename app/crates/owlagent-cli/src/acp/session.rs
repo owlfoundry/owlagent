@@ -502,14 +502,9 @@ impl Service {
                     &thread.thread_id,
                     &ConfigPatch {
                         expected_config_version: version(&thread)?,
-                        agent_id: None,
                         default_model_id: model,
                         environment_profile_id: env,
-                        browser_bindings: None,
-                        mcp_servers: None,
-                        clear_default_model: false,
-                        clear_mcp_servers: false,
-                        model_controls: None,
+                        ..Default::default()
                     },
                 )
                 .await?;
@@ -679,14 +674,7 @@ impl Service {
             };
             let mut patch = ConfigPatch {
                 expected_config_version: version(&thread)?,
-                agent_id: None,
-                default_model_id: None,
-                environment_profile_id: None,
-                browser_bindings: None,
-                mcp_servers: None,
-                clear_default_model: false,
-                clear_mcp_servers: false,
-                model_controls: None,
+                ..Default::default()
             };
             match option.config_id.as_str() {
                 "agent" => {

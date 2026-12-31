@@ -14,11 +14,13 @@ mod browser;
 mod cas;
 mod checkpoint;
 pub mod codeact;
+mod computer;
 mod config;
 mod content_plugins;
 mod presence;
 mod push;
 mod pwa;
+mod web_extensions;
 pub use config::{
     validate_file as validate_configuration, validate_file_at as validate_configuration_at,
 };
@@ -32,6 +34,7 @@ mod envd;
 mod executions;
 mod files;
 mod goal;
+mod host;
 mod http;
 mod inbox;
 mod mcp;
@@ -86,6 +89,7 @@ pub struct Options {
     pub child: bool,
     pub key: Option<String>,
     pub skip_permissions: bool,
+    pub share_computer: bool,
     pub worker: WorkerCommand,
     pub ready: Option<tokio::sync::oneshot::Sender<SocketAddr>>,
 }
@@ -361,6 +365,7 @@ async fn listen(
         child,
         key,
         skip_permissions,
+        share_computer,
         worker,
         ready,
     } = options;
@@ -378,8 +383,8 @@ async fn listen(
     let stop = CancellationToken::new();
     let _stop_guard = stop.clone().drop_guard();
     let sources = std::sync::Mutex::new(config.clone());
-    for name in ["checkpoints", "compositions", "display_pages", "computer"] {
-        files::private_dir(&root.join("cas").join(name))?;
+    for kind in cas::KINDS {
+        files::private_dir(&db.cas.directory(kind))?;
     }
     let (config, watcher) = config::start(db.clone(), config, &root, stop.clone()).await?;
     let supervisor = startup.as_ref().and_then(|mode| mode.supervisor);
@@ -424,6 +429,8 @@ async fn listen(
     let app = Arc::new(http::App {
         root,
         sources,
+        share_computer,
+        host: host::HostSharing::new()?,
         hub,
         display_cache: Arc::default(),
         credentials,
@@ -435,6 +442,7 @@ async fn listen(
         executions: executions.clone(),
         envd: envd::LocalEnvdManager::default(),
         browsers: browser::BrowserRegistry::default(),
+        computer: computer::ComputerSessionLock::default(),
         runs: runs::RunSupervisor::default(),
         scheduler: tokio::sync::Notify::new(),
         bot: tokio::sync::Notify::new(),
@@ -488,6 +496,12 @@ async fn listen(
             tx.execute("UPDATE auxiliary_jobs SET status='cancelled',ended_at=? WHERE status='running'", [now()?])?;
             Ok(())
         }).await?;
+        if !app.share_computer {
+            app.db.write(|tx| {
+                tx.execute("UPDATE threads SET git_branch_snapshot_json=NULL WHERE git_branch_snapshot_json IS NOT NULL", [])?;
+                Ok(())
+            }).await?;
+        }
         runs::recover(&app).await?;
         schedules::recover(&app).await?;
         let planned_restart = match std::fs::remove_file(app.root.join("planned-restart")) {
@@ -501,6 +515,8 @@ async fn listen(
         app.tasks.spawn(retention::run(app.clone()));
         app.tasks.spawn(schedules::drive(app.clone()));
         app.tasks.spawn(bot::drive(app.clone()));
+        app.tasks.spawn(envd::monitor::drive(app.clone()));
+        app.tasks.spawn(host::snapshots::drive(app.clone()));
         let pushing=app.clone();
         app.tasks.spawn(async move { if let Err(e)=push::drive(pushing,push_rx).await { eprintln!("owlagent: push driver: {e}"); } });
         if let Some(tx) = ready {

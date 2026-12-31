@@ -1,4 +1,4 @@
-use super::{Mcp, RpcError, RpcResult, api_error, error, projects, segment, success, threads};
+use super::{Mcp, RpcError, RpcResult, api_error, projects, segment, success, threads};
 use axum::http::{Method, StatusCode as Code};
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
@@ -286,7 +286,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
                 "browser_handback",
                 "browser_takeover",
             ],
-            json!({"server_id":string,"agent_id":string,"browser_id":string}),
+            json!({"server_id":string,"agent_id":string,"browser_id":string,"note":{"type":"string","maxLength":4096}}),
         ),
         daemon,
     ]
@@ -596,14 +596,11 @@ async fn operations(mcp: &Mcp, name: &str, a: &Value) -> Result<Value, Code> {
             )
         }
         ("inspect_runtime", "browsers") => {
-            return Ok(success(crate::browser::inventory(&mcp.app.browsers)));
+            return Ok(success(crate::browser::inventory(&mcp.app)));
         }
         ("inspect_runtime", "all") => {
             let mut all = Map::new();
-            all.insert(
-                "browsers".into(),
-                crate::browser::inventory(&mcp.app.browsers),
-            );
+            all.insert("browsers".into(), crate::browser::inventory(&mcp.app));
             for (key, path) in [
                 ("selectors", "/selectors"),
                 ("config", "/config/status"),
@@ -653,22 +650,14 @@ async fn operations(mcp: &Mcp, name: &str, a: &Value) -> Result<Value, Code> {
                 "envd_check" => ("/envd/check".into(), None),
                 "envd_start" => ("/envd/start".into(), None),
                 "envd_stop" => ("/envd/stop".into(), None),
-                "browser_handback" | "browser_takeover" => {
-                    if a["browser_id"] == "host-desktop" {
-                        return Ok(error(
-                            "unavailable",
-                            "Host desktop is not configured in this release.",
-                        ));
-                    }
-                    (
-                        format!(
-                            "/browsers/{}/{}",
-                            segment(a, "browser_id")?,
-                            v.trim_start_matches("browser_")
-                        ),
-                        None,
-                    )
-                }
+                "browser_handback" | "browser_takeover" => (
+                    format!(
+                        "/browsers/{}/{}",
+                        segment(a, "browser_id")?,
+                        v.trim_start_matches("browser_")
+                    ),
+                    (v == "browser_handback").then(|| json!({"note": a.get("note")})),
+                ),
                 _ => return Err(Code::BAD_REQUEST),
             };
             (M::POST, path, none(), body)

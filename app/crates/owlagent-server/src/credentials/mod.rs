@@ -607,6 +607,11 @@ impl CredentialRegistry {
             }
         }
     }
+    pub(crate) fn realtime_key(&self, id: &str, config: &ProviderConfig) -> Result<String> {
+        let (provider, config) = api_provider(config).ok_or_else(invalid)?;
+        self.api_key(id, provider, config)
+    }
+
     fn api_key(
         &self,
         id: &str,

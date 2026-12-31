@@ -100,6 +100,9 @@ enum Command {
         trial: Option<uuid::Uuid>,
         #[arg(long)]
         dangerously_skip_permissions: bool,
+        /// Disable the host computer sharing surfaces.
+        #[arg(long)]
+        no_share_computer: bool,
     },
     #[command(subcommand)]
     Daemon(Daemon),
@@ -230,6 +233,8 @@ enum Projects {
 }
 #[derive(Subcommand)]
 enum Envd {
+    /// Install the compatible pinned a13n-envd build.
+    Update,
     Status,
     Start,
     Stop,
@@ -400,6 +405,7 @@ async fn run(args: Cli) -> Result<()> {
         probation_oneshot,
         trial,
         dangerously_skip_permissions,
+        no_share_computer,
     }) = args.command
     {
         if args.remote.is_some() {
@@ -419,6 +425,7 @@ async fn run(args: Cli) -> Result<()> {
                 child,
                 key,
                 skip_permissions: dangerously_skip_permissions,
+                share_computer: !no_share_computer,
                 bind,
                 worker,
                 ready: None,
@@ -673,6 +680,7 @@ async fn dispatch(
                 .await?;
         }
         Command::Envd(op) => match op {
+            Envd::Update => print_json(&client.envd_reinstall().await?)?,
             Envd::Status => print_json(&client.envd_status().await?)?,
             Envd::Start => print_json(&client.envd_start().await?)?,
             Envd::Stop => client.envd_stop().await?,

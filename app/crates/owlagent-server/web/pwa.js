@@ -11,7 +11,10 @@ async function api(path, method = 'GET', body) {
   const headers = { 'X-OwlAgent-Csrf': '1' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch(`/api/v1${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+  if (!response.ok) {
+    const error = await response.json().catch(() => null);
+    throw new Error(`${response.status} ${error?.code ?? response.statusText}`);
+  }
   const data = await response.text();
   return data ? JSON.parse(data) : undefined;
 }
@@ -89,6 +92,14 @@ async function load() {
   $('#login').hidden = true;
   $('#notifications').hidden = false;
   $('#view').hidden = false;
+  void import('/extensions.js').then(({ installExtensions }) => installExtensions({ api, action, thread: pathThread, composer: compose })).catch(error => { message.textContent = error.message; });
+  if (location.pathname === '/control') {
+    $('#view').hidden = true;
+    $('#notifications').hidden = true;
+    const { openControl } = await import('/control.js');
+    await openControl({ api, action });
+    return;
+  }
   void preparePush();
   const items = $('#items');
   items.replaceChildren();
@@ -104,10 +115,32 @@ async function load() {
     $('#compose').hidden = false;
     return;
   }
+  const gitBadge = item => {
+    const git = item.git_branch;
+    if (!git) return '';
+    return Object.assign(document.createElement('span'), {
+      className: 'badge', textContent: `${git.branch ?? git.head_oid?.slice(0, 8) ?? 'Unborn'}${git.dirty ? ' • changes' : ''}`,
+      title: `Git status observed ${git.observed_at}`,
+    });
+  };
   if (pathThread) {
-    const thread = await api(`/threads/${pathThread}`);
+    const [thread, links] = await Promise.all([api(`/threads/${pathThread}`), api(`/threads/${pathThread}/links`)]);
     $('#heading').textContent = thread.title ?? 'Thread';
+    $('#heading').append(gitBadge(thread));
     list([thread.latest_input_excerpt, thread.latest_reply_excerpt].filter(Boolean), item => item);
+    list(links, resource => {
+      const row = document.createElement('span');
+      if (resource.kind === 'url') {
+        const anchored = link(resource.target, resource.label || resource.target);
+        anchored.target = '_blank';
+        anchored.rel = 'noopener noreferrer';
+        row.append(anchored);
+      } else row.textContent = resource.label || resource.target;
+      if (resource.status) row.append(Object.assign(document.createElement('span'), {
+        className: 'badge', textContent: resource.status.state, title: `Observed ${resource.status.observed_at}`,
+      }));
+      return row;
+    });
     $('#compose').hidden = false;
     return;
   }
@@ -118,7 +151,11 @@ async function load() {
     return;
   }
   $('#heading').textContent = 'Threads';
-  list(await api('/threads'), item => link(`/threads/${item.thread_id}`, item.title ?? 'Untitled thread'));
+  list(await api('/threads'), item => {
+    const row = document.createElement('span');
+    row.append(link(`/threads/${item.thread_id}`, item.title ?? 'Untitled thread'), gitBadge(item));
+    return row;
+  });
 }
 $('#login-form').onsubmit = action(async () => {
   const key = $('#login-form').elements.key.value;
@@ -206,7 +243,7 @@ $('#dictate').onclick = action(async () => {
 void action(async () => {
   const key = new URLSearchParams(location.hash.slice(1)).get('api_key');
   if (key) {
-    history.replaceState(null, '', location.pathname);
+    history.replaceState(null, '', `${location.pathname}${location.search}`);
     await api('/auth/session', 'POST', { api_key: key });
   }
   await load();

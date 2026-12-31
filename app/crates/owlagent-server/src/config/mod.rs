@@ -469,7 +469,7 @@ fn validate_automation(root: &RootConfig) -> Result<()> {
     Ok(())
 }
 
-fn device_directory(mount: &DeviceMountConfig, cwd: &str) -> bool {
+pub(crate) fn device_directory(mount: &DeviceMountConfig, cwd: &str) -> bool {
     let windows = matches!(mount.path_style, Some(RemotePathStyle::Windows));
     let normalize = |value: &str| {
         if windows {
@@ -485,17 +485,102 @@ fn device_directory(mount: &DeviceMountConfig, cwd: &str) -> bool {
         !path.contains('\0') && !path.split('/').any(|part| matches!(part, "." | ".."))
     };
     let absolute = if windows {
-        cwd.starts_with("//") || cwd.as_bytes().get(1..3) == Some(b":/")
+        cwd.strip_prefix("//").is_some_and(|rest| {
+            rest.split_once('/').is_some_and(|(host, share)| {
+                !host.is_empty() && !share.starts_with('/') && !share.is_empty()
+            })
+        }) || (cwd.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && cwd.as_bytes().get(1..3) == Some(b":/"))
     } else {
         cwd.starts_with('/')
     };
     absolute
         && valid(&cwd)
         && valid(base)
-        && (cwd == base
+        && ((windows && mount.root.is_empty())
+            || cwd == base
             || cwd
                 .strip_prefix(base)
                 .is_some_and(|rest| rest.starts_with('/')))
+}
+
+fn validate_devices(root: &RootConfig) -> Result<()> {
+    if let Some(envd) = &root.envd {
+        ensure!(
+            (10..=60).contains(&envd.monitoring_interval_seconds),
+            "envd.monitoring_interval_seconds must be 10..=60"
+        );
+        ensure!(
+            !envd.sandbox.full_disk_read
+                || (cfg!(windows) && matches!(envd.sandbox.mode, SandboxMode::Restricted)),
+            "envd.sandbox.full_disk_read requires Windows restricted mode"
+        );
+    }
+    let mut identities = BTreeSet::new();
+    let mut paired = BTreeSet::new();
+    for (id, device) in &root.devices {
+        ensure!(
+            !matches!(
+                id.as_str(),
+                "default" | "local" | "envd" | "sandbox" | "host" | "desktop"
+            ),
+            "device {id}: ID is reserved"
+        );
+        let identity = device.device_id.as_deref().unwrap_or(id);
+        ensure!(
+            valid_id(identity) && identities.insert(identity),
+            "device {id}: invalid or duplicate identity"
+        );
+        ensure!(
+            device.auth.is_some() != device.credential_ref.is_some(),
+            "device {id}: expected exactly one authentication configuration"
+        );
+        if let Some(DeviceAuth::Paired {
+            credential_sha256, ..
+        }) = &device.auth
+        {
+            ensure!(
+                matches!(device.transport, DeviceTransport::ReverseWs)
+                    && valid_sha256(credential_sha256)
+                    && paired.insert(credential_sha256),
+                "device {id}: invalid paired authentication"
+            );
+        }
+        if let DeviceTransport::Http { url } = &device.transport {
+            let url = url::Url::parse(url).context("device HTTP URL")?;
+            ensure!(
+                url.scheme() == "https"
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "device {id}: expected a credential-free HTTPS endpoint"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn valid_browser_bindings(root: &RootConfig, keys: &[String]) -> bool {
+    let mut unique = BTreeSet::new();
+    keys.len() <= 64
+        && keys.iter().all(|key| {
+            valid_id(key)
+                && unique.insert(key)
+                && (matches!(key.as_str(), "host" | "desktop")
+                    || root
+                        .devices
+                        .get(key)
+                        .is_some_and(|device| device.transport == DeviceTransport::ReverseWs))
+        })
 }
 
 #[expect(
@@ -517,9 +602,20 @@ fn validate(root: &RootConfig) -> Result<()> {
     {
         ensure!(valid_id(id), "invalid resource ID");
     }
+    validate_devices(root)?;
+    if root.browser.mode == BrowserMode::ExternalCdp {
+        ensure!(
+            root.browser
+                .cdp_url
+                .as_deref()
+                .and_then(crate::browser::config_url)
+                .is_some(),
+            "browser.external_cdp requires HTTPS/WSS or an explicit loopback HTTP/WS endpoint"
+        );
+    }
     let env = |id: &str| -> Result<()> {
         ensure!(
-            matches!(id, "default" | "local" | "envd") || root.devices.contains_key(id),
+            matches!(id, "default" | "local" | "envd" | "sandbox") || root.devices.contains_key(id),
             "unknown environment profile {id}"
         );
         Ok(())
@@ -530,6 +626,14 @@ fn validate(root: &RootConfig) -> Result<()> {
         }
         Ok(())
     };
+    if let Some(computer) = &root.computer {
+        model(computer.model.as_deref()).context("computer.model")?;
+        model(computer.compaction_model.as_deref()).context("computer.compaction_model")?;
+        ensure!(
+            computer.instructions.len() <= 64 * 1024,
+            "computer.instructions exceeds 64 KiB"
+        );
+    }
     let servers = |ids: &[String]| -> Result<()> {
         for id in ids {
             ensure!(root.mcp.contains_key(id), "unknown MCP server {id}");
@@ -634,6 +738,16 @@ fn validate(root: &RootConfig) -> Result<()> {
                     .as_ref()
                     .is_none_or(|name| !name.trim().is_empty() && name.len() <= 512),
             "project {id}: expected roots"
+        );
+        ensure!(
+            valid_browser_bindings(root, project.browsers.as_deref().unwrap_or_default()),
+            "project {id}: invalid or duplicate browser binding"
+        );
+        let aliases = project.mount_aliases();
+        ensure!(
+            aliases.iter().collect::<BTreeSet<_>>().len() == aliases.len()
+                && aliases.iter().all(|alias| valid_id(alias)),
+            "project {id}: invalid or duplicate mount alias"
         );
         let mut remote = BTreeSet::new();
         for binding in &project.remote_roots {

@@ -12,6 +12,8 @@ pub struct ThreadConfig {
     pub workspace_roots: Vec<String>,
     pub default_model_id: Option<String>,
     pub environment_profile_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mount_alias: Option<String>,
     pub browser_bindings: Vec<String>,
     pub mcp_servers: Option<Vec<String>>,
     #[serde(default)]
@@ -51,6 +53,9 @@ pub struct ConfigPatch {
     pub agent_id: Option<String>,
     pub default_model_id: Option<String>,
     pub environment_profile_id: Option<String>,
+    pub default_mount_alias: Option<String>,
+    #[serde(default)]
+    pub clear_default_mount: bool,
     pub browser_bindings: Option<Vec<String>>,
     pub mcp_servers: Option<Vec<String>>,
     /// Clear the Thread override and resume inheriting the model.
@@ -256,6 +261,25 @@ pub struct Attachment {
     pub filename: Option<String>,
     pub media_type: Option<String>,
 }
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct BrowserHandback {
+    #[schema(max_length = 4096)]
+    pub note: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxCheck {
+    pub project_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ComputerClear {
+    pub expected_cut_id: Option<String>,
+    pub writer_epoch: u64,
+}
+
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct ComputerCheckpoint {
     pub expected_cut_id: Option<String>,

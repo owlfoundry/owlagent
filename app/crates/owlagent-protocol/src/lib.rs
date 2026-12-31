@@ -8,10 +8,12 @@ pub mod automation;
 mod automation_openapi;
 mod collaboration;
 mod content;
+mod control_openapi;
 pub use content::*;
 mod copilot_sources;
 pub use copilot_sources::*;
 pub mod draft;
+pub mod host;
 mod mcp;
 mod memory;
 pub use memory::*;
@@ -172,6 +174,16 @@ pub struct Thread {
     #[serde(default)]
     pub completion_version: u64,
     pub goal: Option<GoalView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<GitBranchSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GitBranchSnapshot {
+    pub branch: Option<String>,
+    pub head_oid: Option<String>,
+    pub dirty: bool,
+    pub observed_at: String,
 }
 
 impl Thread {
@@ -714,6 +726,16 @@ fn stop_envd() {}
 )]
 fn check_envd() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/envd/reinstall", responses(
+    (status = 200, body = EnvdInstallation), (status = 403), (status = 409), (status = 502)))]
+fn reinstall_envd() {}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct EnvdInstallation {
+    pub version: String,
+    pub target: String,
+}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     get,
     path = "/api/v1/devices/ws",
@@ -748,7 +770,8 @@ fn takeover() {}
     post,
     path = "/api/v1/browsers/{key}/handback",
     params(("key" = String, Path)),
-    responses((status = 204), (status = 409))
+    request_body = Option<BrowserHandback>,
+    responses((status = 204), (status = 400), (status = 403), (status = 409))
 )]
 fn handback() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -758,6 +781,14 @@ fn handback() {}
     responses((status = 200, body = Value))
 )]
 fn computer() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/computer/clear",
+    request_body = ComputerClear,
+    responses((status = 200, body = Value), (status = 403), (status = 409))
+)]
+fn computer_clear() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     post,
@@ -1235,12 +1266,28 @@ fn side_delete() {}
         start_envd,
         stop_envd,
         check_envd,
+        reinstall_envd,
+        host::list,
+        host::content,
+        host::write,
+        host::offer_download,
+        host::offer_upload,
+        host::download,
+        host::download_meta,
+        host::upload,
+        host::git_status,
+        host::git_diff,
+        host::git_mutate,
+        host::pty_open,
+        host::pty_close,
+        host::pty_attach,
         devices,
         realtime,
         browser,
         takeover,
         handback,
         computer,
+        computer_clear,
         computer_checkpoint,
         accounts,
         quotas,
@@ -1295,6 +1342,30 @@ fn side_delete() {}
         side,
         side_cancel,
         side_delete,
+        control_openapi::sandbox_check,
+        control_openapi::pairing_requests,
+        control_openapi::device_pairing,
+        control_openapi::approve_device,
+        control_openapi::device_inventory,
+        control_openapi::device_directory,
+        control_openapi::revoke_device,
+        control_openapi::environment_metrics,
+        control_openapi::environment_history,
+        control_openapi::browser_inventory,
+        control_openapi::browser_viewer,
+        control_openapi::computer_status,
+        control_openapi::computer_targets,
+        control_openapi::live_computer,
+        control_openapi::themes,
+        control_openapi::theme_stylesheet,
+        control_openapi::plugins,
+        control_openapi::plugin_asset,
+        control_openapi::plugin_settings,
+        control_openapi::update_plugin_settings,
+        control_openapi::mcp_apps,
+        control_openapi::mcp_app_open,
+        control_openapi::mcp_app_rpc,
+        control_openapi::mcp_app_decision,
         automation_openapi::mcp,
         automation_openapi::mcp_v1,
         automation_openapi::schedules,
@@ -1332,6 +1403,8 @@ fn side_delete() {}
         Position,
         BrowserAction,
         BrowserAttach,
+        host::PtyCommand,
+        host::PtyEvent,
         BindMode,
         draft::DraftFrame,
         draft::EditorPresence

@@ -235,6 +235,7 @@ impl Turn {
                                 writer: run.clone(),
                                 epoch: self.epoch,
                                 run_cancel: self.cancel.clone(),
+                                browser_keys: self.plan.browser_keys.clone(),
                                 memory,
                                 peer: session.clone(),
                                 broker: self.broker.clone(),

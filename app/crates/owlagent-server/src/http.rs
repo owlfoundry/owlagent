@@ -64,6 +64,8 @@ pub fn require(ok: bool, code: Code) -> anyhow::Result<()> {
 pub struct App {
     pub db: Db,
     pub root: std::path::PathBuf,
+    pub(crate) share_computer: bool,
+    pub(crate) host: crate::host::HostSharing,
     pub sources: std::sync::Mutex<std::path::PathBuf>,
     pub hub: Arc<crate::realtime::LiveThreadHub>,
     pub(crate) display_cache: Arc<crate::display::PageCache>,
@@ -79,6 +81,7 @@ pub struct App {
     pub credentials: crate::credentials::CredentialRegistry,
     pub prices: owlagent::PriceCache,
     pub browsers: crate::browser::BrowserRegistry,
+    pub(crate) computer: crate::computer::ComputerSessionLock,
     pub envd: crate::envd::LocalEnvdManager,
     pub blobs: Arc<owlagent::storage::reference::LocalDirStateBlobStore>,
     pub(crate) blob_users: Arc<tokio::sync::RwLock<()>>,
@@ -93,6 +96,16 @@ pub struct App {
     pub stop: CancellationToken,
     pub auth: Auth,
     pub deployment: Option<crate::upgrade::routes::Deployment>,
+}
+
+impl App {
+    pub(crate) fn require_computer_sharing(&self) -> ApiResult<()> {
+        if self.share_computer {
+            Ok(())
+        } else {
+            Err(ApiError(Code::FORBIDDEN, Some("computer_sharing_disabled")))
+        }
+    }
 }
 
 pub struct Auth {
@@ -418,6 +431,31 @@ pub(crate) fn browser_origin(app: &App, req: &Request) -> Result<(), Code> {
     Ok(())
 }
 
+fn at_or_under(path: &str, base: &str) -> bool {
+    path.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn thread_apps_path(path: &str) -> bool {
+    path.strip_prefix("/api/v1/threads/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(_, suffix)| at_or_under(suffix, "apps"))
+}
+
+const COMPUTER_CHECKPOINTS: &str = "/api/v1/threads/thread_computer/checkpoints";
+
+fn computer_sharing_path(path: &str) -> bool {
+    [
+        "/api/v1/host",
+        "/api/v1/transfer",
+        "/api/v1/computer",
+        "/api/v1/browsers/attach",
+        COMPUTER_CHECKPOINTS,
+    ]
+    .iter()
+    .any(|base| at_or_under(path, base))
+}
+
 fn guest_forbidden_resource(path: &str) -> bool {
     [
         "/api/v1/usage",
@@ -428,12 +466,21 @@ fn guest_forbidden_resource(path: &str) -> bool {
         "/api/v1/bot",
         "/api/v1/schedules",
         "/api/v1/push",
+        "/api/v1/host",
+        "/api/v1/transfer",
+        "/api/v1/computer",
+        "/api/v1/envd",
+        "/api/envd/pair",
+        "/api/v1/devices",
+        "/api/v1/browsers",
+        "/api/v1/monitoring/environments",
+        "/api/v1/themes",
+        "/api/v1/plugins",
+        COMPUTER_CHECKPOINTS,
     ]
     .iter()
-    .any(|base| {
-        path.strip_prefix(base)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    })
+    .any(|base| at_or_under(path, base))
+        || thread_apps_path(path)
 }
 
 async fn owner_guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
@@ -441,26 +488,32 @@ async fn owner_guard(State(app): State<Shared>, req: Request, next: Next) -> Res
         .extensions()
         .get::<OriginalUri>()
         .map_or_else(|| req.uri().path(), |uri| uri.0.path());
-    if path == "/api/v1/devices/ws" {
+    let device_carrier = path == "/api/v1/devices/ws"
+        || (matches!(path, "/api/v1/envd/pair" | "/api/envd/pair") && req.method() == Method::POST);
+    let owner = app.auth.owner_socket(req.headers());
+    if (device_carrier || !owner) && guest_forbidden_resource(path) && app.auth.sharing_enabled() {
+        let guest = if app.auth.guests.authenticates(req.headers()) {
+            true
+        } else if let Some(key) =
+            header(req.headers(), header::AUTHORIZATION).and_then(|v| v.strip_prefix("Bearer "))
+        {
+            match crate::sharing::is_guest_key(&app, key).await {
+                Ok(guest) => guest,
+                Err(_) => return Code::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        } else {
+            false
+        };
+        if guest {
+            return Code::FORBIDDEN.into_response();
+        }
+    }
+    if device_carrier {
         return next.run(req).await;
     }
     let exchange = path == "/api/v1/auth/session";
-    if !exchange && !app.auth.owner_socket(req.headers()) {
-        return if path.starts_with("/api/v1/memory/")
-            || (guest_forbidden_resource(path)
-                && app.auth.sharing_enabled()
-                && (app.auth.guests.authenticates(req.headers()) || {
-                    if let Some(key) = header(req.headers(), header::AUTHORIZATION)
-                        .and_then(|v| v.strip_prefix("Bearer "))
-                    {
-                        crate::sharing::is_guest_key(&app, key)
-                            .await
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    }
-                }))
-        {
+    if !exchange && !owner {
+        return if path.starts_with("/api/v1/memory/") {
             Code::FORBIDDEN
         } else {
             Code::UNAUTHORIZED
@@ -475,11 +528,16 @@ async fn owner_guard(State(app): State<Shared>, req: Request, next: Next) -> Res
     next.run(req).await
 }
 
+pub(crate) const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
 async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
     let mut response = match common(&app, &req) {
         Ok(()) => next.run(req).await,
         Err(code) => code.into_response(),
     };
+    let transfer = response
+        .extensions_mut()
+        .remove::<crate::host::TransferHeaders>();
     let h = response.headers_mut();
     h.entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
@@ -488,7 +546,11 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
         HeaderValue::from_static("nosniff"),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"));
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(WEB_CSP));
+    if let Some(transfer) = transfer {
+        transfer.apply(h);
+    }
     response
 }
 
@@ -611,7 +673,20 @@ async fn status(State(app): State<Shared>) -> Json<Status> {
     Json(status)
 }
 
-pub(crate) fn owner_routes() -> Router<Shared> {
+async fn computer_sharing_guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
+    let path = req
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| req.uri().path(), |uri| uri.0.path());
+    if computer_sharing_path(path)
+        && let Err(error) = app.require_computer_sharing()
+    {
+        return error.into_response();
+    }
+    next.run(req).await
+}
+
+pub(crate) fn owner_routes(app: &Shared) -> Router<Shared> {
     Router::new()
         .route("/api/v1/status", get(status))
         .route("/api/v1/openapi.json", get(async || Json(api::openapi())))
@@ -652,14 +727,23 @@ pub(crate) fn owner_routes() -> Router<Shared> {
                 .merge(crate::presence::owner_routes())
                 .merge(crate::credentials::routes())
                 .merge(crate::browser::routes())
-                .merge(crate::envd::routes()),
+                .merge(crate::computer::routes())
+                .merge(crate::web_extensions::routes())
+                .merge(crate::mcp::apps::routes())
+                .merge(crate::envd::routes())
+                .merge(crate::host::routes()),
         )
+        .route_layer(middleware::from_fn_with_state(
+            app.clone(),
+            computer_sharing_guard,
+        ))
 }
 
 pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
     let stop = app.stop.clone();
-    let owner =
-        owner_routes().route_layer(middleware::from_fn_with_state(app.clone(), owner_guard));
+    let owner = owner_routes(&app)
+        .merge(crate::envd::devices::compatibility())
+        .route_layer(middleware::from_fn_with_state(app.clone(), owner_guard));
     let routes: Router = Router::new()
         .merge(owner)
         .merge(crate::pwa::routes())
@@ -700,6 +784,7 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
         }
     }
     drop(listener);
+    app.host.shutdown().await;
     app.tasks.close();
     app.runs.cancel_all();
     if tokio::time::timeout(Duration::from_secs(15), async {
