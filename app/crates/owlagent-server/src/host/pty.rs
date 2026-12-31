@@ -154,6 +154,7 @@ impl Session {
         let _ = self.killer.lock().unwrap().kill();
     }
 
+    #[cfg_attr(not(unix), allow(clippy::unused_async))] // Only Unix waits for the process group.
     async fn close(&self) {
         if self.inner.lock().unwrap().exit.is_some() {
             return;

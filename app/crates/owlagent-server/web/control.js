@@ -323,7 +323,7 @@ async function browsers(panel, { api, button }) {
     const rect = screen.getBoundingClientRect();
     e.preventDefault();
     const position = (value, edge) => Math.min(1, Math.max(0, value / edge));
-    control({ type: 'pointer', event: kind, x: position(e.clientX - rect.left, rect.width), y: position(e.clientY - rect.top, rect.height), button: ['left', 'middle', 'right'][e.button] ?? null, modifiers: modifiers(e), wheel: e.deltaY ?? null });
+    control({ type: 'pointer', event: kind, x: position(e.clientX - rect.left, rect.width), y: position(e.clientY - rect.top, rect.height), button: ['left', 'middle', 'right'][e.button] ?? null, buttons: e.buttons & 7, modifiers: modifiers(e), wheel: e.deltaY ?? null });
   }
   screen.onpointerdown = event => { screen.focus(); if (epoch != null) screen.setPointerCapture(event.pointerId); pointer(event, 'down'); };
   screen.onpointermove = event => pointer(event, 'move');

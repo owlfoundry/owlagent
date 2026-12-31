@@ -35,7 +35,7 @@ async fn git_loop(app: &Shared) {
 async fn git_batch(app: &Shared, after: &str) -> Result<String> {
     let cursor = after.to_owned();
     let candidates = app.db.read(move |db| {
-        let mut query = db.prepare_cached(&format!("SELECT t.thread_id, t.project_id, t.config_version,
+        let mut query = db.prepare_cached(&format!("SELECT t.thread_id, c.project_id, c.config_version,
             c.mounts_json, {SOURCE} FROM ordinary_visible_roots t JOIN thread_configs c USING(thread_id)
             WHERE t.archived=0 AND t.thread_id>? ORDER BY t.thread_id LIMIT 32"))?;
         Ok(query.query_map([cursor], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?,
@@ -53,33 +53,64 @@ async fn git_batch(app: &Shared, after: &str) -> Result<String> {
     let config = app.config.borrow().resolved.clone();
     let spec = &config.root.projects;
     let roots = &roots;
-    stream::iter(candidates).map(|(id, project, version, mounts, attached)| async move {
-        let path = attached.as_deref().or_else(|| mounts.first().map(String::as_str)).or_else(|| {
-            project.as_ref().and_then(|id| spec.get(id)).and_then(|p| p.roots.first()).map(String::as_str)
-        });
-        let snap = async {
-            let root = git::resolve_worktree(roots, path?).await.ok()?;
-            let status = git::view(&root).await.ok()?;
-            let observed_at = now().ok()?;
-            serde_json::to_string(&GitBranchSnapshot {
-                branch: status.branch, head_oid: status.head_oid, dirty: status.dirty, observed_at,
-            }).ok()
-        }.await;
-        let key = id.clone();
-        let changed = app.db.write(move |db| {
-            // A refresh does not touch Thread activity or its optimistic edit version.
-            Ok(db.execute(&format!("UPDATE threads AS t SET git_branch_snapshot_json=?1
-                WHERE t.thread_id=?2 AND t.archived=0 AND t.config_version=?3 AND {SOURCE} IS ?4
+    stream::iter(candidates)
+        .map(|(id, project, version, mounts, attached)| async move {
+            let path = attached
+                .as_deref()
+                .or_else(|| mounts.first().map(String::as_str))
+                .or_else(|| {
+                    project
+                        .as_ref()
+                        .and_then(|id| spec.get(id))
+                        .and_then(|p| p.roots.first())
+                        .map(String::as_str)
+                });
+            let snap = async {
+                let root = git::resolve_worktree(roots, path?).await.ok()?;
+                let status = git::view(&root).await.ok()?;
+                let observed_at = now().ok()?;
+                serde_json::to_string(&GitBranchSnapshot {
+                    branch: status.branch,
+                    head_oid: status.head_oid,
+                    dirty: status.dirty,
+                    observed_at,
+                })
+                .ok()
+            }
+            .await;
+            let key = id.clone();
+            let changed = app
+                .db
+                .write(move |db| {
+                    store_git_snapshot(db, &key, version, attached.as_deref(), snap.as_deref())
+                })
+                .await
+                .unwrap_or_default();
+            if changed > 0 {
+                app.hub.invalidate("thread", &id);
+            }
+        })
+        .buffer_unordered(4)
+        .for_each(|()| async {})
+        .await;
+    Ok(next)
+}
+
+fn store_git_snapshot(
+    db: &rusqlite::Connection,
+    thread: &str,
+    version: u64,
+    attached: Option<&str>,
+    snapshot: Option<&str>,
+) -> Result<usize> {
+    // A refresh does not touch Thread activity or its optimistic edit version.
+    Ok(db.execute(&format!("UPDATE threads AS t SET git_branch_snapshot_json=?1
+                WHERE t.thread_id=?2 AND t.archived=0 AND {SOURCE} IS ?4
+                AND EXISTS(SELECT 1 FROM thread_configs c WHERE c.thread_id=t.thread_id AND c.config_version=?3)
                 AND (json_extract(git_branch_snapshot_json,'$.branch') IS NOT json_extract(?1,'$.branch')
                 OR json_extract(git_branch_snapshot_json,'$.dirty') IS NOT json_extract(?1,'$.dirty')
                 OR json_extract(git_branch_snapshot_json,'$.head_oid') IS NOT json_extract(?1,'$.head_oid'))"),
-                params![snap, key, version, attached])?)
-        }).await.unwrap_or_default();
-        if changed > 0 {
-            app.hub.invalidate("thread", &id);
-        }
-    }).buffer_unordered(4).for_each(|()| async {}).await;
-    Ok(next)
+                params![snapshot, thread, version, attached])?)
 }
 
 fn provider_endpoint(target: &str) -> Option<Url> {
@@ -254,4 +285,83 @@ fn provider_requests_are_canonical_and_cannot_choose_an_origin() {
     ] {
         assert!(provider_endpoint(target).is_none(), "{target}");
     }
+}
+
+#[tokio::test]
+async fn git_refresh_joins_thread_config_and_rejects_a_stale_version() -> Result<()> {
+    use crate::tests::{Server, data};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let workspace = dir.path().join("repo");
+    std::fs::create_dir(&workspace)?;
+    for args in [
+        &["init", "-b", "fixture-branch"][..],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Fixture",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&workspace)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::write(
+        dir.path().join("owlagent.yaml"),
+        json!({"projects":{"fixture":{"roots":[workspace]}}}).to_string(),
+    )?;
+    let (server, app) = Server::inspected(dir.path()).await;
+    let thread = data(server.post("threads", &json!({"project_id":"fixture"}))).await;
+    git_batch(&app, "").await?;
+    let id = thread["thread_id"].as_str().unwrap().to_owned();
+    let version = thread["config_version"].as_u64().unwrap();
+    app.db
+        .write(move |db| {
+            let version_before: u64 = db.query_row(
+                "SELECT config_version FROM thread_configs WHERE thread_id=?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(version_before, version);
+            let snapshot: String = db.query_row(
+                "SELECT git_branch_snapshot_json FROM threads WHERE thread_id=?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&snapshot)?["branch"],
+                "fixture-branch"
+            );
+            db.execute(
+                "UPDATE thread_configs SET config_version=config_version+1 WHERE thread_id=?1",
+                [&id],
+            )?;
+            assert_eq!(
+                store_git_snapshot(db, &id, version, None, Some(r#"{"branch":"stale"}"#))?,
+                0
+            );
+            let after: String = db.query_row(
+                "SELECT git_branch_snapshot_json FROM threads WHERE thread_id=?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(snapshot, after);
+            Ok(())
+        })
+        .await?;
+    drop(app);
+    server.stop().await;
+    Ok(())
 }

@@ -16,6 +16,14 @@ pub(crate) enum Kind {
     McpApp,
 }
 
+pub(crate) const KINDS: [Kind; 5] = [
+    Kind::Checkpoint,
+    Kind::Composition,
+    Kind::DisplayPage,
+    Kind::Computer,
+    Kind::McpApp,
+];
+
 impl Kind {
     pub fn directory(self) -> &'static str {
         match self {

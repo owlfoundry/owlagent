@@ -11,6 +11,7 @@ use owlagent_protocol::{Frame, Position};
 mod automation;
 mod conversation_power;
 mod drafts;
+mod extensions;
 mod host;
 mod memory_ledger;
 mod sharing;

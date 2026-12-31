@@ -1,4 +1,6 @@
-use super::{CredentialRegistry, Server, Socket, data, json, recv, send, sharing::Guest};
+use super::{CredentialRegistry, Server, data, json, sharing::Guest};
+#[cfg(unix)]
+use super::{Socket, recv, send};
 use reqwest::Method;
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
@@ -21,6 +23,11 @@ async fn file_fences_upload_download_headers_and_guest_authority() {
     let workspace = workspace(dir.path());
     let file = workspace.join("note.txt");
     fs::write(&file, "initial").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let server = Server::start(dir.path(), CredentialRegistry::open).await;
     let listed = data(server.get("host/files").query(&[("path", &workspace)])).await;
     assert_eq!(listed["entries"][0]["kind"], "file");
@@ -36,6 +43,14 @@ async fn file_fences_upload_download_headers_and_guest_authority() {
         200
     );
     assert_eq!(write.send().await.unwrap().status(), 409);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
     let protected = dir.path().join("data/runtime.json");
     let escape = workspace.join("out");
     #[cfg(unix)]

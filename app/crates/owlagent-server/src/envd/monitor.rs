@@ -1,15 +1,15 @@
 //! Bounded live history; no sample or connection starts the local runtime.
 use super::{
-    ApiResult, Code, Duration, Json, Mutex, Result, Router, Shared, State, Value, fail, get, json,
+    ApiResult, Code, Duration, Json, Mutex, Router, Shared, State, Value, fail, get, json,
 };
 use axum::extract::Path;
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     num::NonZeroU64,
 };
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep_until};
 
 const TARGETS: usize = 64;
 const WINDOW: usize = 60;
@@ -106,90 +106,87 @@ async fn history(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult
 }
 
 pub(crate) async fn drive(app: Shared) {
+    let mut samples = FuturesUnordered::new();
+    let mut in_flight = HashSet::new();
+    let mut next_tick = Instant::now();
     loop {
-        let config = app.config.borrow().resolved.clone();
-        let interval = config
-            .root
-            .envd
-            .as_ref()
-            .map_or_else(crate::config::monitor_interval, |envd| {
-                envd.monitoring_interval_seconds
-            });
-        sample(&app, &config.root).await;
         tokio::select! {
+            biased;
+            // These futures are owned here, so shutdown drops even stalled requests.
             () = app.stop.cancelled() => return,
-            () = sleep(Duration::from_secs(u64::from(interval))) => (),
+            () = sleep_until(next_tick) => {
+                let current = app.config.borrow();
+                let root = &current.resolved.root;
+                let interval = root.envd.as_ref().map_or_else(crate::config::monitor_interval,
+                    |envd| envd.monitoring_interval_seconds);
+                let cadence = Duration::from_secs(u64::from(interval));
+                next_tick = (next_tick + cadence).max(Instant::now() + Duration::from_millis(1));
+                let mut ids = root.devices.iter().filter(|(_, config)| !config.revoked()).collect::<Vec<_>>();
+                ids.sort_unstable_by_key(|(id, _)| *id);
+                ids.truncate(TARGETS - 1);
+                app.envd.monitor.0.lock().unwrap().retain(|id, _| {
+                    id == "envd" || ids.iter().any(|(target, _)| *target == id)
+                });
+                for (id, config) in std::iter::once(("envd", None))
+                    .chain(ids.into_iter().map(|(id, config)| (id.as_str(), Some(config))))
+                {
+                    if in_flight.insert(id.to_owned()) {
+                        samples.push(sample(&app, id.to_owned(), config.cloned()));
+                    }
+                }
+            }
+            Some((id, config, sample)) = samples.next(), if !samples.is_empty() => {
+                in_flight.remove(&id);
+                let current = app.config.borrow();
+                if current.resolved.root.devices.get(&id) == config.as_ref() {
+                    let (generation, report) = sample.unzip();
+                    app.envd.monitor.0.lock().unwrap().entry(id).or_default()
+                        .observe(minute(), generation, report);
+                }
+            }
         }
     }
 }
 
-async fn sample(app: &Shared, root: &crate::config::RootConfig) {
-    let mut ids = root
-        .devices
-        .iter()
-        .filter(|(_, config)| !config.revoked())
-        .collect::<Vec<_>>();
-    ids.sort_unstable_by_key(|(id, _)| *id);
-    ids.truncate(TARGETS - 1);
-    let local = app
-        .envd
-        .local
-        .lock()
-        .await
-        .as_ref()
-        .map(|l| l.device.clone());
-    let requests = ids
-        .iter()
-        .map(|(id, cfg)| ((*id).clone(), (*cfg).clone()))
-        .collect::<Vec<_>>();
-    let rows = stream::iter(requests.into_iter().map(|(id, config)| async move {
-        let result = timeout(Duration::from_secs(5), async {
-            let device = app.envd.device(&app.credentials, &id, &config).await.ok()?;
-            let report = device.metrics().await.ok();
-            Some((device.identity().generation, report))
-        })
-        .await
-        .ok()
-        .flatten();
-        (id, result)
-    }))
-    .buffer_unordered(4)
-    .collect::<Vec<_>>();
-    let local_sample = async {
-        let device = local?;
-        let report = timeout(Duration::from_secs(5), device.metrics())
-            .await
-            .ok()
-            .and_then(Result::ok);
-        Some((device.identity().generation, report))
-    };
-    // At most four remote requests run in a pass; local waits for those to finish.
-    let rows = rows.await;
-    let local = local_sample.await;
-    let captured = minute();
-    let current = app.config.borrow();
-    let mut cache = app.envd.monitor.0.lock().unwrap();
-    cache.retain(|id, _| {
-        id == "envd"
-            || ids.iter().any(|(candidate, cfg)| {
-                *candidate == id && current.resolved.root.devices.get(id) == Some(*cfg)
-            })
-    });
-    let mut observe = |id: &str, row: Option<(NonZeroU64, Option<Value>)>| {
-        let (generation, report) = row.map_or((None, None), |(generation, report)| {
-            (Some(generation), report)
-        });
-        cache
-            .entry(id.into())
-            .or_default()
-            .observe(captured, generation, report);
-    };
-    observe("envd", local);
-    for (id, report) in rows {
-        if current.resolved.root.devices.get(&id) == root.devices.get(&id) {
-            observe(&id, report);
+async fn sample(
+    app: &Shared,
+    id: String,
+    config: Option<super::DeviceConfig>,
+) -> (
+    String,
+    Option<super::DeviceConfig>,
+    Option<(NonZeroU64, Value)>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let device = tokio::time::timeout_at(deadline, async {
+        if let Some(config) = config.as_ref() {
+            let (carrier, device) = app
+                .envd
+                .device_carrier(&app.credentials, &id, config)
+                .await
+                .ok()?;
+            Some((Some(carrier), device))
+        } else {
+            let local = app.envd.local.lock().await;
+            Some((None, local.as_ref()?.device.clone()))
         }
-    }
+    })
+    .await
+    .ok()
+    .flatten();
+    let report = if let Some((carrier, device)) = device {
+        if let Ok(Ok(report)) = tokio::time::timeout_at(deadline, device.metrics()).await {
+            Some((device.identity().generation, report))
+        } else {
+            if let Some(carrier) = carrier {
+                app.envd.evict_failed_http(&id, carrier);
+            }
+            None
+        }
+    } else {
+        None
+    };
+    (id, config, report)
 }
 
 #[test]

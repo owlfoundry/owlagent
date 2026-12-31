@@ -175,13 +175,17 @@ impl AuthorizedHostRoots {
     }
 
     fn require_revision(&self, path: &Path, expected: Option<&str>) -> Result<()> {
+        self.checked_destination(path, expected).map(|_| ())
+    }
+
+    fn checked_destination(&self, path: &Path, expected: Option<&str>) -> Result<Option<File>> {
         require(self.destination(path)? == path, Code::CONFLICT)?;
-        let actual = if maybe_meta(path)?.is_some() {
-            Some(self.open(path)?.1)
-        } else {
-            None
-        };
-        require(actual.as_deref() == expected, Code::CONFLICT)
+        let actual = maybe_meta(path)?.map(|_| self.open(path)).transpose()?;
+        require(
+            actual.as_ref().map(|(_, revision)| revision.as_str()) == expected,
+            Code::CONFLICT,
+        )?;
+        Ok(actual.map(|(file, _)| file))
     }
 }
 
@@ -313,6 +317,18 @@ async fn read(
     ))
 }
 
+fn preserve_host_mode(stage: &File, existing: Option<File>) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(file) = existing {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata()?.permissions().mode() & 0o777;
+        stage.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (stage, existing);
+    Ok(())
+}
+
 async fn write(
     State(app): State<Shared>,
     Json(input): Json<HostWrite>,
@@ -326,16 +342,15 @@ async fn write(
             let _lock = app.host.mutation.lock().unwrap();
             roots.require_revision(&path, input.expected_revision.as_deref())?;
             let mut rejected = None;
-            let result =
-                crate::files::publish_checked(&path, input.text.as_bytes(), || {
-                    match roots.require_revision(&path, input.expected_revision.as_deref()) {
-                        Ok(()) => Ok(()),
-                        Err(error) => {
-                            rejected = Some(error);
-                            Err(io::ErrorKind::PermissionDenied.into())
-                        }
+            let result = crate::files::publish_prepared(&path, input.text.as_bytes(), |stage| {
+                match roots.checked_destination(&path, input.expected_revision.as_deref()) {
+                    Ok(existing) => preserve_host_mode(stage, existing),
+                    Err(error) => {
+                        rejected = Some(error);
+                        Err(io::ErrorKind::PermissionDenied.into())
                     }
-                });
+                }
+            });
             if let Some(error) = rejected {
                 return Err(error);
             }

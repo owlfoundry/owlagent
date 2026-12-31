@@ -1,7 +1,7 @@
 //! Immutable CAS files and SDK-managed blob pins have separate ownership.
 use super::BATCH;
 use crate::{
-    cas::{Cas, Key, Kind},
+    cas::{Cas, KINDS, Key, Kind},
     db::Db,
     http::Shared,
 };
@@ -13,13 +13,6 @@ use time::OffsetDateTime;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-const KINDS: [Kind; 5] = [
-    Kind::Checkpoint,
-    Kind::Composition,
-    Kind::DisplayPage,
-    Kind::Computer,
-    Kind::McpApp,
-];
 const GRACE: time::Duration = time::Duration::hours(1);
 
 pub(crate) const fn cas_root_sql(kind: Kind) -> &'static str {

@@ -90,6 +90,10 @@ async function showApps({ api, action, thread, composer }) {
         addEventListener('message', async event => {
           const { data } = event;
           if (event.source !== frame.contentWindow || event.origin !== open.origin || data?.jsonrpc !== '2.0' || typeof data.method !== 'string') return;
+          if (data.method === 'owlagent/sandbox-ready') {
+            send({ method: 'owlagent/sandbox-start' });
+            return;
+          }
           if (data.method === 'ui/notifications/initialized') {
             try {
               send({ method: 'ui/notifications/tool-input', params: await apiCall('ui/tool-input', {}) });
@@ -101,6 +105,12 @@ async function showApps({ api, action, thread, composer }) {
           const { id, method } = data;
           const params = data.params ?? {};
           const reply = result => send({ id, result });
+          const reject = message => send({ id, error: { code: -32000, message } });
+          const settle = data => {
+            if (data.error) reject(data.error);
+            else if (data.state === 'settled') reply(data.result);
+            else reject('App request did not settle');
+          };
           try {
             if (JSON.stringify(params).length > 64 * 1024) throw new Error('App request is too large');
             if (requests.size >= 128 && !requests.has(id)) throw new Error('App request limit reached');
@@ -124,8 +134,15 @@ async function showApps({ api, action, thread, composer }) {
                   }
                   reply({ accepted: approve });
                 } else {
-                  const followup = await api(`${path}/requests/${encodeURIComponent(key)}`, 'POST', { approve });
-                  reply(followup.state === 'settled' ? followup.result : { state: followup.state });
+                  let followup;
+                  try {
+                    followup = await api(`${path}/requests/${encodeURIComponent(key)}`, 'POST', { approve });
+                  } catch (error) {
+                    reject(error.message);
+                    card.remove();
+                    return;
+                  }
+                  settle(followup);
                   if (approve && method === 'ui/open-link' && followup.result?.url) {
                     card.replaceChildren(node('a', { href: followup.result.url, textContent: `Open ${followup.result.url}`, target: '_blank', rel: 'noopener noreferrer' }));
                     return;
@@ -137,9 +154,9 @@ async function showApps({ api, action, thread, composer }) {
                 node('button', { textContent: 'Deny', onclick: action(() => decide(false)) }));
               card.append(buttons);
               approvals.append(card);
-            } else if (result.state === 'settled') reply(result.result);
+            } else if (['tools/call', 'ui/message', 'ui/open-link'].includes(method)) settle(result);
             else reply(result);
-          } catch (error) { send({ id, error: { code: -32000, message: error.message } }); }
+          } catch (error) { reject(error.message); }
         }, { signal: lifecycle.signal });
         addEventListener('pagehide', () => lifecycle.abort(), { once: true });
       }),

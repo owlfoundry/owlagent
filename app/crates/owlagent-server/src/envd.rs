@@ -97,12 +97,26 @@ impl LocalEnvdManager {
     }
 
     fn online(&self, id: &str, config: &DeviceConfig) -> Option<Device> {
+        self.online_carrier(id, config).map(|(_, device)| device)
+    }
+
+    fn online_carrier(&self, id: &str, config: &DeviceConfig) -> Option<(uuid::Uuid, Device)> {
         self.remote
             .lock()
             .unwrap()
             .get(id)
             .filter(|carrier| carrier.config == *config && !config.revoked())
-            .map(|carrier| carrier.device.clone())
+            .map(|carrier| (carrier.id, carrier.device.clone()))
+    }
+
+    fn evict_failed_http(&self, id: &str, attempted: uuid::Uuid) {
+        let mut remote = self.remote.lock().unwrap();
+        if remote.get(id).is_some_and(|carrier| {
+            carrier.id == attempted
+                && matches!(carrier.config.transport, DeviceTransport::Http { .. })
+        }) {
+            remote.remove(id);
+        }
     }
 
     pub(crate) async fn device(
@@ -111,9 +125,18 @@ impl LocalEnvdManager {
         id: &str,
         config: &DeviceConfig,
     ) -> Result<Device> {
+        Ok(self.device_carrier(credentials, id, config).await?.1)
+    }
+
+    async fn device_carrier(
+        &self,
+        credentials: &CredentialRegistry,
+        id: &str,
+        config: &DeviceConfig,
+    ) -> Result<(uuid::Uuid, Device)> {
         require(!config.revoked(), Code::FORBIDDEN)?;
-        if let Some(device) = self.online(id, config) {
-            return Ok(device);
+        if let Some(carrier) = self.online_carrier(id, config) {
+            return Ok(carrier);
         }
         let DeviceTransport::Http { url } = &config.transport else {
             return Err(fail(Code::SERVICE_UNAVAILABLE));
@@ -126,18 +149,19 @@ impl LocalEnvdManager {
         let device = register(client, id, config).await?;
         let mut online = self.remote.lock().unwrap();
         if let Some(carrier) = online.get(id).filter(|c| c.config == *config) {
-            return Ok(carrier.device.clone());
+            return Ok((carrier.id, carrier.device.clone()));
         }
+        let carrier_id = uuid::Uuid::new_v4();
         online.insert(
             id.into(),
             Carrier {
-                id: uuid::Uuid::new_v4(),
+                id: carrier_id,
                 device: device.clone(),
                 config: config.clone(),
                 stop: CancellationToken::new(),
             },
         );
-        Ok(device)
+        Ok((carrier_id, device))
     }
 
     async fn ensure_local(&self, app: &Shared) -> Result<Device> {
@@ -861,6 +885,14 @@ async fn reverse(State(app): State<Shared>, request: Request) -> ApiResult<Respo
             () = state.stop.cancelled() => return,
         };
         let Ok(Ok(device)) = initialized else { return };
+        let config = tokio::select! {
+            result = devices::resolve_pairing_mount(&state, &name, config, &device) => match result {
+                Ok(config) => config,
+                Err(_) => return,
+            },
+            _ = &mut pump => return,
+            () = state.stop.cancelled() => return,
+        };
         let stop = state.stop.child_token();
         let carrier_id = uuid::Uuid::new_v4();
         let mut configs = state.config.clone();
@@ -870,8 +902,11 @@ async fn reverse(State(app): State<Shared>, request: Request) -> ApiResult<Respo
             })
         };
         {
+            // Keep the configuration fence through publication. All code holding
+            // both guards takes the configuration read guard first.
+            let current = configs.borrow_and_update();
+            if !is_current(&current) { return; }
             let mut remote = state.envd.remote.lock().unwrap();
-            if !is_current(&configs.borrow_and_update()) { return; }
             if let Some(old) = remote.insert(name.clone(), Carrier { id: carrier_id, device, config: config.clone(), stop: stop.clone() }) {
                 old.stop.cancel();
             }

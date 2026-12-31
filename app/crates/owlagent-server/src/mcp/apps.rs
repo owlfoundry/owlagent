@@ -181,15 +181,22 @@ async fn app_ref(app: &Shared, thread: &str, id: &str) -> Result<AppRef> {
     let key = thread.to_owned();
     let id = id.to_owned();
     let cas = app.db.cas.clone();
-    let (run,server,snapshot,resource) = app.db.read(move |db| {
-        let (run,server,snapshot,resource): (String,String,String,String) = db.query_row("SELECT run_id,server_id,snapshot_digest,resource_digest FROM mcp_app_references WHERE thread_id=?1 AND app_id=?2 AND resource_digest IS NOT NULL",params![key,id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.ok_or_else(|| fail(Code::NOT_FOUND))?;
-        Ok((run,server,cas.lease(Kind::McpApp,snapshot)?,cas.lease(Kind::McpApp,resource)?))
+    let (run, server, snapshot, resource, lineage) = app.db.read(move |db| {
+        let (run,server,snapshot,resource,lineage): (String,String,String,String,String) = db.query_row(
+            "SELECT a.run_id,a.server_id,a.snapshot_digest,a.resource_digest,t.lineage_id
+             FROM mcp_app_references a JOIN turn_display d ON d.run_id=a.run_id AND d.thread_id=a.thread_id
+             JOIN threads t ON t.thread_id=a.thread_id
+             WHERE a.thread_id=?1 AND a.app_id=?2 AND d.active=1 AND a.resource_digest IS NOT NULL",
+            params![key,id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))
+        ).optional()?.ok_or_else(|| fail(Code::NOT_FOUND))?;
+        Ok((run,server,cas.lease(Kind::McpApp,snapshot)?,cas.lease(Kind::McpApp,resource)?,lineage))
     }).await?;
-    require(enabled(app, &server), Code::FORBIDDEN)?;
     let snapshot = tokio::task::spawn_blocking(move || -> Result<Snapshot> {
         Ok(serde_json::from_slice(&snapshot.read()?)?)
     })
     .await??;
+    require(snapshot.lineage == lineage, Code::NOT_FOUND)?;
+    require(enabled(app, &server), Code::FORBIDDEN)?;
     Ok(AppRef {
         run,
         server,
@@ -202,12 +209,35 @@ async fn list(State(app): State<Shared>, Path(thread): Path<String>) -> ApiResul
     let config = app.config.borrow().resolved.root.webui.mcp_apps.clone();
     let enabled = config.enabled;
     let rows = if enabled {
-        app.db.read(move |db| {
-            let mut sql = db.prepare("SELECT app_id, run_id, server_id, tool_name, created_at FROM mcp_app_references WHERE thread_id=?1 AND resource_digest IS NOT NULL ORDER BY created_at DESC LIMIT 64")?;
-            let rows = sql.query_map([thread],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?;
-            let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows.into_iter().filter(|row| config.servers.contains(&row.2)).map(|(id,run,server,tool,created)| json!({"app_id":id,"run_id":run,"server_id":server,"tool_name":tool,"created_at":created})).collect::<Vec<_>>())
-        }).await?
+        let cas = app.db.cas.clone();
+        let rows = app.db.read(move |db| {
+            let mut sql = db.prepare(
+                "SELECT a.app_id,a.run_id,a.server_id,a.tool_name,a.created_at,a.snapshot_digest,t.lineage_id
+                 FROM mcp_app_references a JOIN turn_display d ON d.run_id=a.run_id AND d.thread_id=a.thread_id
+                 JOIN threads t ON t.thread_id=a.thread_id
+                 WHERE a.thread_id=?1 AND d.active=1 AND a.resource_digest IS NOT NULL
+                 ORDER BY a.created_at DESC LIMIT 64")?;
+            let rows = sql.query_map([thread],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?)))?;
+            rows.filter_map(|row| match row {
+                Ok((id,run,server,tool,created,digest,lineage)) if config.servers.contains(&server) => {
+                    Some(cas.lease(Kind::McpApp,digest).map(|snapshot| (json!({"app_id":id,"run_id":run,"server_id":server,"tool_name":tool,"created_at":created}),snapshot,lineage)))
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(error.into())),
+            }).collect::<Result<Vec<_>>>()
+        }).await?;
+        tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+            let mut visible = Vec::with_capacity(rows.len());
+            for (row, snapshot, lineage) in rows {
+                let snapshot: Snapshot = serde_json::from_slice(&snapshot.read()?)?;
+                if snapshot.lineage == lineage {
+                    visible.push(row);
+                }
+            }
+            Ok(visible)
+        })
+        .await
+        .context("MCP App list reader")??
     } else {
         vec![]
     };
@@ -271,17 +301,20 @@ async fn rpc(
         "ui/tool-input" => json!({"arguments":reference.snapshot.arguments}),
         "ui/tool-result" => reference.snapshot.result,
         "resources/read" => {
-            require(
-                input.params["uri"] == reference.snapshot.uri,
-                Code::FORBIDDEN,
-            )?;
-            let uri = reference.snapshot.uri;
-            let html = tokio::task::spawn_blocking(move || -> Result<String> {
-                Ok(String::from_utf8(reference.resource.read()?)?)
-            })
-            .await
-            .context("MCP App resource reader")??;
-            json!({"contents":[{"uri":uri,"mimeType":MIME,"text":html}]})
+            let uri = input.params["uri"]
+                .as_str()
+                .filter(|uri| uri.len() <= 2048)
+                .ok_or_else(|| fail(Code::BAD_REQUEST))?;
+            if uri == reference.snapshot.uri {
+                let html = tokio::task::spawn_blocking(move || -> Result<String> {
+                    Ok(String::from_utf8(reference.resource.read()?)?)
+                })
+                .await
+                .context("MCP App resource reader")??;
+                json!({"contents":[{"uri":uri,"mimeType":MIME,"text":html}]})
+            } else {
+                read_advertised_resource(&app, &thread, &reference, uri).await?
+            }
         }
         "ui/update-model-context" => {
             let raw = serde_json::to_string(&input.params).context("App context")?;
@@ -324,10 +357,138 @@ async fn rpc(
     Ok(Json(value))
 }
 
+async fn read_advertised_resource(
+    app: &Shared,
+    thread: &str,
+    reference: &AppRef,
+    uri: &str,
+) -> Result<Value> {
+    let _permit = app
+        .mcp
+        .apps
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| fail(Code::TOO_MANY_REQUESTS))?;
+    let client = client_for(app, thread, reference).await?;
+    let cancel = app.stop.child_token();
+    let result = async {
+        let resources = client.list_resources(&cancel).await;
+        let listed = resources
+            .as_ref()
+            .is_ok_and(|rows| rows.iter().any(|row| row["uri"] == uri));
+        if !listed {
+            let templates = client.list_resource_templates(&cancel).await;
+            require(
+                templates.is_ok_and(|rows| {
+                    rows.iter().any(|row| {
+                        row["uriTemplate"]
+                            .as_str()
+                            .is_some_and(|template| matches_resource_template(template, uri))
+                    })
+                }),
+                Code::FORBIDDEN,
+            )?;
+        }
+        let result = client
+            .read_resource(uri, &cancel)
+            .await
+            .map_err(|_| fail(Code::BAD_GATEWAY))?;
+        require(
+            serde_json::to_vec(&result)?.len() <= RPC_LIMIT,
+            Code::PAYLOAD_TOO_LARGE,
+        )?;
+        Ok(result)
+    }
+    .await;
+    let _ = client.close().await;
+    result
+}
+
+// Match unambiguous RFC 6570 simple string expressions within URI segments.
+// Other operators and ambiguous patterns are not allowlists; use an exact catalog entry instead.
+fn matches_resource_template(template: &str, uri: &str) -> bool {
+    fn component(template: &str, candidate: &str) -> bool {
+        let Some((prefix, tail)) = template.split_once('{') else {
+            return template == candidate;
+        };
+        let Some((name, suffix)) = tail.split_once('}') else {
+            return false;
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+            || suffix.contains(['{', '}'])
+        {
+            return false;
+        }
+        let Some(value) = candidate
+            .strip_prefix(prefix)
+            .and_then(|value| value.strip_suffix(suffix))
+        else {
+            return false;
+        };
+        if value.is_empty() {
+            return false;
+        }
+        let mut bytes = value.bytes();
+        while let Some(b) = bytes.next() {
+            match b {
+                b'%' if bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                    && bytes.next().is_some_and(|b| b.is_ascii_hexdigit()) => {}
+                b if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') => (),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    // Delimiters are literal, so equivalent-looking component lists are not enough.
+    let separators = |b: &u8| matches!(b, b'/' | b'?' | b'#' | b'&' | b'=');
+    if !template
+        .bytes()
+        .filter(separators)
+        .eq(uri.bytes().filter(separators))
+    {
+        return false;
+    }
+    let mut template = template.split(['/', '?', '#', '&', '=']);
+    let mut parts = uri.split(['/', '?', '#', '&', '=']);
+    if template
+        .clone()
+        .next()
+        .is_none_or(|scheme| scheme.contains('{'))
+    {
+        return false;
+    }
+    loop {
+        match (template.next(), parts.next()) {
+            (Some(part), Some(value)) if component(part, value) => (),
+            (None, None) => break,
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn outcome(key: &str, state: &str, result: Option<&str>) -> Result<Value> {
-    Ok(
-        json!({"request_key":key,"state":if state=="dispatched" { "delivery_unconfirmed" } else { state },"result":result.map(serde_json::from_str::<Value>).transpose()?}),
-    )
+    let result = result.map(serde_json::from_str::<Value>).transpose()?;
+    let error = match state {
+        "denied" => Some("denied"),
+        "dispatched" => Some("delivery_unconfirmed"),
+        _ => result.as_ref().and_then(|result| result["error"].as_str()),
+    };
+    let state = if state == "dispatched" {
+        "delivery_unconfirmed"
+    } else {
+        state
+    };
+    Ok(if let Some(error) = error {
+        json!({"request_key":key,"state":state,"error":error})
+    } else {
+        json!({"request_key":key,"state":state,"result":result})
+    })
 }
 
 fn message_text(params: &Value) -> Result<String> {
@@ -461,7 +622,7 @@ async fn decide_owned(
         let target = crate::threads::find(db,&thread)?;
         let current: String = db.query_row("SELECT lineage_id FROM threads WHERE thread_id=?1",[&thread],|r|r.get(0))?;
         require(!target.archived && target.kind == ThreadKind::Root && current == lineage,Code::CONFLICT)?;
-        require(db.query_row("SELECT EXISTS(SELECT 1 FROM mcp_app_references WHERE app_id=?1 AND thread_id=?2)",params![id,thread],|r|r.get(0))?,Code::NOT_FOUND)?;
+        require(db.query_row("SELECT EXISTS(SELECT 1 FROM mcp_app_references a JOIN turn_display d ON d.run_id=a.run_id AND d.thread_id=a.thread_id WHERE a.app_id=?1 AND a.thread_id=?2 AND d.active=1)",params![id,thread],|r|r.get(0))?,Code::NOT_FOUND)?;
         let changed = db.execute("UPDATE mcp_app_requests SET state=?3,result_json=?4 WHERE app_id=?1 AND request_key=?2 AND state='pending'",params![id,key,state,inline.as_ref().map(serde_json::to_string).transpose()?])? > 0;
         if changed && let Some(text)=text {
             let message = crate::thread_bus::insert(db,&thread,None,"task",&text)?;

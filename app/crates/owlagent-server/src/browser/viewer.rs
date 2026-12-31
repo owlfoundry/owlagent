@@ -50,7 +50,7 @@ impl Slot {
                     stream.command("Input.dispatchKeyEvent",json!({"type":"keyUp","code":code,"key":key})).await?;
                 }
                 if let Some((button,x,y)) = writer.mouse {
-                    stream.command("Input.dispatchMouseEvent",json!({"type":"mouseReleased","button":button,"x":x,"y":y,"clickCount":1})).await?;
+                    stream.command("Input.dispatchMouseEvent",json!({"type":"mouseReleased","button":button,"x":x,"y":y,"clickCount":1,"buttons":0})).await?;
                 }
                 Ok::<_, anyhow::Error>(())
             }).await;
@@ -69,6 +69,15 @@ impl Slot {
 }
 
 impl Stream {
+    fn dimensions(&self) -> (u64, u64) {
+        self.channel
+            .frames
+            .borrow()
+            .as_ref()
+            .filter(|frame| frame.session == self.session)
+            .map_or((0, 0), |frame| (frame.width, frame.height))
+    }
+
     async fn command(&self, method: &str, params: Value) -> Result<Value> {
         self.channel
             .call(method, params, Some(&self.session))
@@ -112,12 +121,15 @@ async fn capture(channel: &Arc<Channel>, target: String, watchers: usize) -> Res
         target,
         watchers,
     };
-    if let Err(error) = stream
-        .command(
+    if let Err(error) = async {
+        stream.command("Page.enable", json!({})).await?;
+        stream.command("Page.bringToFront", json!({})).await?;
+        stream.command(
             "Page.startScreencast",
             json!({"format":"jpeg","quality":65,"maxWidth":1280,"maxHeight":800,"everyNthFrame":1}),
-        )
-        .await
+        ).await
+    }
+    .await
     {
         channel.detach(&stream.session).await;
         return Err(error);
@@ -127,18 +139,17 @@ async fn capture(channel: &Arc<Channel>, target: String, watchers: usize) -> Res
 
 async fn initial(slot: &Slot, channel: &Arc<Channel>) -> Result<Value> {
     let mut view = slot.viewer.lock().await;
+    let targets = tabs(channel).await?;
     if let Some(stream) = view.stream.as_mut() {
         stream.watchers += 1;
-        return Ok(json!({"type":"state","target":stream.target}));
+        return Ok(json!({"type":"state","target":stream.target,"tabs":targets}));
     }
-    let mut targets = tabs(channel).await?;
     if targets.is_empty() {
         // Creating a new tab is a write; a passive viewer does not create one.
         return Err(fail(Code::NOT_FOUND));
     }
     let target = targets[0]["id"].as_str().context("page id")?.to_owned();
     view.stream = Some(capture(channel, target.clone(), 1).await?);
-    targets.truncate(64);
     Ok(json!({"type":"state","target":target,"tabs":targets}))
 }
 
@@ -175,6 +186,8 @@ async fn serve(app: &Shared, key: &str, slot: Arc<Slot>, mut socket: WebSocket) 
     if send(&mut socket, state).await {
         let mut clock = interval(Duration::from_secs(1));
         let mut dimensions = (0, 0);
+        // Observe the cached frame immediately, even if the page is static.
+        frames.mark_changed();
         loop {
             tokio::select! {
                 () = app.stop.cancelled() => break,
@@ -183,7 +196,7 @@ async fn serve(app: &Shared, key: &str, slot: Arc<Slot>, mut socket: WebSocket) 
                 message = socket.recv() => match message {
                     Some(Ok(Message::Text(text))) => {
                         let result = match serde_json::from_str(&text) {
-                            Ok(input) => input_action(app,key,&slot,id,input,dimensions).await,
+                            Ok(input) => input_action(app,key,&slot,id,input).await,
                             Err(_) => Err(fail(Code::BAD_REQUEST)),
                         };
                         if !send(&mut socket,result.unwrap_or_else(|error| {
@@ -194,11 +207,16 @@ async fn serve(app: &Shared, key: &str, slot: Arc<Slot>, mut socket: WebSocket) 
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
                     _ => break,
                 },
-                frame = frames.recv() => if let Ok(frame) = frame {
-                    let next = (frame.width,frame.height);
-                    if dimensions != next && !send(&mut socket,json!({"type":"dimensions","width":frame.width,"height":frame.height})).await { break; }
-                    dimensions = next;
-                    if !transmit(&mut socket,Message::Binary(frame.data)).await { break; }
+                change = frames.changed() => {
+                    if change.is_err() { break; }
+                    let frame = frames.borrow_and_update().clone();
+                    let current = slot.viewer.lock().await.stream.as_ref().map(|stream| stream.session.clone());
+                    if let Some(frame) = frame.filter(|frame| current.as_ref() == Some(&frame.session)) {
+                        let next = (frame.width,frame.height);
+                        if dimensions != next && !send(&mut socket,json!({"type":"dimensions","width":frame.width,"height":frame.height})).await { break; }
+                        dimensions = next;
+                        if !transmit(&mut socket,Message::Binary(frame.data)).await { break; }
+                    }
                 },
             }
         }
@@ -273,6 +291,8 @@ enum Input {
         x: Number,
         y: Number,
         button: Option<String>,
+        #[serde(default)]
+        buttons: u8,
         modifiers: u8,
         wheel: Option<Number>,
     },
@@ -302,13 +322,16 @@ impl Input {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "viewer actions retain the same ownership guard"
+)]
 async fn input_action(
     app: &Shared,
     key: &str,
     slot: &Slot,
     id: Uuid,
     input: Input,
-    dimensions: (u64, u64),
 ) -> Result<Value> {
     let mut view = slot.viewer.lock().await;
     if matches!(input, Input::Takeover) {
@@ -397,18 +420,25 @@ async fn input_action(
             )?;
             target.clone()
         };
-        if current.target != target {
+        if current.target == target {
+            current.command("Page.bringToFront", json!({})).await?;
+        } else {
             let next = capture(&current.channel, target.clone(), current.watchers).await?;
             let old = stream.replace(next).context("viewer stream")?;
             let _ = old.command("Page.stopScreencast", json!({})).await;
             old.channel.detach(&old.session).await;
         }
-        return Ok(json!({"type":"state","target":target}));
+        let current = stream.as_ref().context("viewer stream")?;
+        return Ok(json!({"type":"state","target":target,"tabs":tabs(&current.channel).await?}));
     }
-    dispatch(current, writer, input, dimensions).await?;
+    dispatch(current, writer, input, current.dimensions()).await?;
     Ok(json!({"type":"ack"}))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "viewer input validation and translation are local to the CDP dispatch"
+)]
 async fn dispatch(
     stream: &Stream,
     writer: &mut Writer,
@@ -457,6 +487,7 @@ async fn dispatch(
             x,
             y,
             button,
+            buttons,
             modifiers,
             wheel,
             ..
@@ -469,12 +500,18 @@ async fn dispatch(
                     && height > 0
                     && (0.0..=1.0).contains(&x)
                     && (0.0..=1.0).contains(&y)
-                    && modifiers <= 15,
+                    && modifiers <= 15
+                    && buttons <= 7,
                 Code::BAD_REQUEST,
             )?;
             #[allow(clippy::cast_precision_loss)]
             let (x, y) = (x * width as f64, y * height as f64);
-            let button = button.as_deref().unwrap_or("none");
+            let click = matches!(event, PointerEvent::Down | PointerEvent::Up);
+            let button = if click {
+                button.as_deref().unwrap_or("none")
+            } else {
+                "none"
+            };
             require(
                 matches!(button, "none" | "left" | "middle" | "right"),
                 Code::BAD_REQUEST,
@@ -488,7 +525,7 @@ async fn dispatch(
             if event == PointerEvent::Down {
                 writer.mouse = Some((button.into(), x, y));
             }
-            let mut data = json!({"type":kind,"x":x,"y":y,"button":button,"modifiers":modifiers,"clickCount":1});
+            let mut data = json!({"type":kind,"x":x,"y":y,"button":button,"buttons":buttons,"modifiers":modifiers,"clickCount":u8::from(click)});
             if event == PointerEvent::Wheel {
                 data["deltaX"] = json!(0);
                 data["deltaY"] = json!(

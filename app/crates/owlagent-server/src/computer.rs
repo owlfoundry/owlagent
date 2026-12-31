@@ -1,5 +1,5 @@
 //! Owner-only, text-first live desktop sessions.
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -16,8 +16,8 @@ use futures_util::StreamExt;
 use owlagent::{
     AgentBuilder, ModelBinding, OutputContract, RunBindings, RunInput,
     core::{
-        BoxFuture, CutId, HistoryScope, LineageId, PrivateNetworkAccess, ProviderOrigin,
-        ResponseId, RunId, SafeFailure, ThreadId,
+        BoxFuture, CutId, HistoryScope, LineageId, Message as HistoryMessage, PrivateNetworkAccess,
+        ProviderOrigin, ResponseId, RunId, SafeFailure, ThreadId,
     },
     harness::{
         capability::{
@@ -36,8 +36,11 @@ use owlagent::{
         realtime::{
             DesktopMode, DesktopShare, LiveDesktopConfig, LiveOutput, ObservedDesktopFrame,
         },
-        run::{RunEvent, RunIdentity, RunObservation},
-        tools::{PermissionMode, ToolPermissions},
+        run::{
+            CompactionBinding, CompactionOperator, CompactionTarget, HostConfiguration,
+            RunAuthority, RunEvent, RunIdentity, RunLimits, RunObservation,
+        },
+        tools::{PermissionMode, ThreadOrdering, ToolPermissions},
     },
     model::{
         ModelCapabilities, ModelProfile, ModelRoute, Support,
@@ -52,8 +55,8 @@ use owlagent::{
         observer::AguiObserver,
     },
 };
-use owlagent_protocol::ComputerCheckpoint;
-use rusqlite::OptionalExtension;
+use owlagent_protocol::{ComputerCheckpoint, ComputerClear};
+use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -87,6 +90,7 @@ pub(crate) fn routes() -> Router<Shared> {
     Router::new()
         .route("/computer", get(status))
         .route("/computer/config", get(browser::config))
+        .route("/computer/clear", post(clear))
         .route("/computer/devices/{id}/targets", get(targets))
         .route("/computer/ws", get(upgrade))
         .route("/threads/thread_computer/checkpoints", post(browser::save))
@@ -110,6 +114,39 @@ async fn status(State(app): State<Shared>) -> ApiResult<Json<Value>> {
     ))
 }
 
+async fn clear(
+    State(app): State<Shared>,
+    Json(input): Json<ComputerClear>,
+) -> ApiResult<Json<Value>> {
+    app.require_computer_sharing()?;
+    let _session = app.computer.try_lock()?;
+    let result = app
+        .db
+        .write(move |tx| {
+            let current = browser::read_computer_head(tx)?;
+            require(
+                current == (input.expected_cut_id, input.writer_epoch),
+                Code::CONFLICT,
+            )?;
+            let epoch = input
+                .writer_epoch
+                .checked_add(1)
+                .context("computer writer epoch")?;
+            tx.execute(
+                "INSERT OR REPLACE INTO computer_head(singleton,writer_epoch) VALUES(1,?1)",
+                [epoch],
+            )?;
+            tx.execute(
+                "UPDATE threads SET lineage_id=?2 WHERE thread_id=?1",
+                params![THREAD, crate::threads::new_id("lineage")],
+            )?;
+            Ok(json!({"cut_id":null,"writer_epoch":epoch}))
+        })
+        .await?;
+    app.hub.invalidate("thread", THREAD);
+    Ok(Json(result))
+}
+
 async fn targets(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     require(grant(&app, &id), Code::FORBIDDEN)?;
     let result = timeout(LIMIT, app.envd.desktop_targets(&app, &id))
@@ -122,10 +159,12 @@ async fn upgrade(State(app): State<Shared>, ws: WebSocketUpgrade) -> Response {
     ws.max_message_size(20 * 1024)
         .max_frame_size(20 * 1024)
         .on_upgrade(move |mut socket| async move {
+            let _task = app.tasks.token();
             if let Err(error) = serve(&app, &mut socket).await {
                 let reason = error
                     .downcast_ref::<ApiError>()
                     .and_then(|e| e.1)
+                    .or_else(|| error.downcast_ref::<SafeFailure>().map(|e| e.code.as_str()))
                     .unwrap_or("computer_session_unavailable");
                 let _ = send(&mut socket, json!({"type":"error","code":reason})).await;
             }
@@ -322,6 +361,99 @@ impl RestoreAuthority for ComputerCut {
     }
 }
 
+fn rebound_cut(
+    cut: Arc<CheckpointCandidate>,
+    next: &ModelProfile,
+    compatibility: &CheckpointCompatibility,
+) -> Result<Arc<CheckpointCandidate>> {
+    let previous = cut.state();
+    if &previous.model_profile == next && previous.compatibility.as_ref() == Some(compatibility) {
+        return Ok(cut);
+    }
+    let wire = serde_json::to_value(previous)?;
+    require(
+        wire["version"] == 1
+            && wire["pending_native"].is_null()
+            && previous.deferred.is_none()
+            && previous.unresolved_primary.is_none(),
+        Code::CONFLICT,
+    )?;
+    let mut state = previous.clone();
+    if !previous
+        .model_profile
+        .route
+        .origin
+        .is_compatible_with(&next.route.origin)
+    {
+        for message in &mut state.history.messages {
+            if let HistoryMessage::Response(response) = message {
+                response.provider_response_id = None;
+            }
+        }
+    }
+    state.model_profile = next.clone();
+    state.compatibility = Some(compatibility.clone());
+    // Adapt only the payload given to the SDK. The original cut and display stay
+    // selected until a successful Live terminal cut replaces the pair.
+    let selection = PublicationSelection {
+        scope: state.history.scope.clone(),
+        writer_run: cut.run_id().clone(),
+        predecessor_cut_id: cut.predecessor_cut_id().cloned(),
+        base_revision: cut.base_revision(),
+        writer_epoch: cut.writer_epoch(),
+    };
+    let rebound = CheckpointCandidate::new(
+        cut.cut_id().clone(),
+        &selection,
+        cut.boundary_seq(),
+        cut.observation_through(),
+        state,
+        cut.incorporated_inputs().to_vec(),
+    )?;
+    require(rebound.refs() == cut.refs(), Code::CONFLICT)?;
+    Ok(Arc::new(rebound))
+}
+
+async fn register_run(
+    app: &Shared,
+    selection: &PublicationSelection,
+    model: &ModelProfile,
+    computer: &crate::config::ComputerConfig,
+    generation: &str,
+) -> Result<String> {
+    let run = selection.writer_run.as_str().to_owned();
+    let lineage = selection.scope.lineage_id.as_str().to_owned();
+    let predecessor = selection
+        .predecessor_cut_id
+        .as_ref()
+        .map(|id| id.as_str().to_owned());
+    let epoch = selection.writer_epoch;
+    let instance = app.status.instance_id.clone();
+    let alias = computer.model.clone();
+    let bytes = serde_json::to_vec(
+        &json!({"runtime":"computer-live-v1","generation":generation,
+        "model_profile":model,"compaction_model":computer.compaction_model}),
+    )?;
+    let cas = app.db.cas.clone();
+    let composition =
+        tokio::task::spawn_blocking(move || cas.store(Kind::Composition, &bytes)).await??;
+    let digest = composition.digest().to_owned();
+    let selected = digest.clone();
+    app.db.write_guarded(composition, move |tx| {
+        let now = crate::now()?;
+        tx.execute("INSERT INTO threads(thread_id,lineage_id,kind,auto_followup,created_at,updated_at,activity_at,touched_at,writer_epoch)
+            VALUES(?1,?2,'computer',0,?3,?3,?3,?3,?4) ON CONFLICT(thread_id) DO UPDATE SET lineage_id=excluded.lineage_id,updated_at=excluded.updated_at,writer_epoch=excluded.writer_epoch",
+            params![THREAD,lineage,now,epoch])?;
+        tx.execute("INSERT INTO thread_configs(thread_id,agent_id,environment_profile_id,default_model_id)
+            VALUES(?1,'computer-live','default',?2) ON CONFLICT(thread_id) DO UPDATE SET default_model_id=excluded.default_model_id",
+            params![THREAD,alias])?;
+        tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,predecessor_cut_id,status,started_at)
+            VALUES(?1,?2,?3,?4,?5,?6,'running',?7)",params![run,THREAD,instance,epoch,digest,predecessor,now])?;
+        Ok(())
+    }).await?;
+    Ok(selected)
+}
+
 #[allow(clippy::too_many_lines)] // Own the live session and its socket pump in one scope.
 async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
     let first = timeout(LIMIT, socket.recv())
@@ -340,7 +472,7 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
     };
     let (device, display) = target(&target_id)?;
     require(grant(app, device), Code::FORBIDDEN)?;
-    let _session = app.computer.try_lock()?;
+    let session_lock = app.computer.try_lock()?;
     let (cut_id, epoch) = browser::computer_head(app).await?;
     let previous = app
         .db
@@ -349,9 +481,10 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
             move |db| {
                 let digest: Option<String> = db
                     .query_row("SELECT checkpoint_digest FROM computer_head", [], |r| {
-                        r.get(0)
+                        r.get::<_, Option<String>>(0)
                     })
-                    .optional()?;
+                    .optional()?
+                    .flatten();
                 digest
                     .map(|digest| crate::checkpoint::load(cas.lease(Kind::Checkpoint, digest)?))
                     .transpose()
@@ -368,7 +501,11 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
         thread_id: thread.clone(),
         lineage_id: lineage,
     };
-    let snapshot = app.config.borrow().resolved.clone();
+    let mut authority = app.config.clone();
+    let (snapshot, generation) = {
+        let config = authority.borrow_and_update();
+        (config.resolved.clone(), config.status.generation.clone())
+    };
     let computer = snapshot
         .root
         .computer
@@ -408,12 +545,6 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
             .desktop_mount(app, THREAD, device, "desktop".into()),
     )
     .await??;
-    let lineage_id = scope.lineage_id.as_str().to_owned();
-    app.db.write(move |db| {
-        let now = crate::now()?;
-        db.execute("INSERT OR IGNORE INTO threads(thread_id,lineage_id,kind,auto_followup,created_at,updated_at,activity_at,touched_at) VALUES(?1,?2,'computer',0,?3,?3,?3,?3)", rusqlite::params![THREAD,lineage_id,now])?;
-        Ok(())
-    }).await?;
     let mut mounts = app.envd.direct_mount_entries(
         "default",
         &[workspace
@@ -451,9 +582,12 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
         ..Default::default()
     };
     let compatibility = CheckpointCompatibility {
-        definition: crate::checkpoint::hash(instructions.as_bytes()),
+        definition: "computer-live-v1".into(),
         output: "computer-live-text-v1".into(),
     };
+    let previous = previous
+        .map(|cut| rebound_cut(cut, model.profile(), &compatibility))
+        .transpose()?;
     let owner = Arc::new(ComputerCut {
         app: app.clone(),
         previous: previous.clone(),
@@ -462,11 +596,11 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
         scope: scope.clone(),
         writer_run: run.clone(),
         predecessor_cut_id: cut_id.as_ref().map(CutId::new),
-        base_revision: epoch,
+        base_revision: if cut_id.is_some() { epoch } else { 0 },
         writer_epoch: epoch.checked_add(1).context("writer epoch")?,
     };
     let cancel = app.stop.child_token();
-    let _cancel = cancel.clone().drop_guard();
+    let cancel_on_exit = cancel.clone().drop_guard();
     let memory = if computer.files_enabled
         && snapshot.root.memory.enabled
         && snapshot.root.capabilities.file_memory
@@ -478,7 +612,31 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
     } else {
         None
     };
+    let composition = register_run(
+        app,
+        &selection,
+        model.profile(),
+        computer,
+        generation.as_deref().unwrap_or_default(),
+    )
+    .await?;
+    let effect_gate = Arc::new(crate::checkpoint::Owner {
+        db: app.db.clone(),
+        app: Arc::downgrade(app),
+        selection: selection.clone(),
+        composition,
+        revoked: cancel.clone(),
+        approval: None,
+        approved_edits: BTreeMap::new(),
+        takeover: None,
+        closing: false,
+    });
+    let mut settled = false;
+    let mut terminal = None;
+    let operation = async {
     let session = {
+        let run_authority: Arc<RunAuthority> = Arc::new(|i, _| i.principal == "owner");
+        let ordering = Arc::new(ThreadOrdering::new(thread.clone(), run_authority.clone()));
         let mut bindings = RunBindings::new(
             RunIdentity {
                 history: scope,
@@ -486,13 +644,32 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
                 principal: "owner".into(),
             },
             ModelBinding::from_realtime(model.clone()),
-            Arc::new(|i, _| i.principal == "owner"),
+            run_authority,
             cancel.clone(),
         )
+        .replace_host_configuration(HostConfiguration {
+            limits: RunLimits { private_network_access: Some(model.private_network_access()), ..Default::default() },
+            ..Default::default()
+        })
         .with_mounts(mounts)
         .with_publication_selection(selection)
         .with_checkpoint_compatibility(compatibility)
-        .with_restore_authority(owner);
+        .with_restore_authority(owner)
+        .with_execution_guards(ordering, effect_gate)
+        .with_tool_execution_runtime(app.executions.clone())
+        .with_generation_admission(Arc::new(crate::native_usage::Admission {
+            db: app.db.clone(), tasks: app.tasks.clone(), writer: run.clone(), cancel: cancel.clone(),
+        }))
+        .with_usage_delta_reporter(Arc::new(crate::native_usage::UsageReporter(app.db.clone())));
+        if let Some(reference) = &computer.compaction_model {
+            let target = crate::credentials::ModelCandidate::with_fallback_order(
+                app.credentials.model_candidates(&snapshot.root, reference, &thread)?,
+            ).into_iter().next().ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
+            let deadline = Duration::from_secs(30);
+            bindings = bindings.with_compaction(CompactionBinding {
+                summary_timeout: Some(deadline), ..Default::default()
+            }).with_compaction_operator(CompactionOperator::new(CompactionTarget::new(target), deadline));
+        }
         let mut agent = AgentBuilder::new("computer-live")
             .instructions(instructions)
             .default_dependencies(|| ())
@@ -577,7 +754,6 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
     let mut closing = None;
     let mut connected = true;
     let mut delivery_unconfirmed = false;
-    let mut authority = app.config.clone();
     let mut command: Option<BoxFuture<'static, Result<Value, SafeFailure>>> = None;
     send(
         socket,
@@ -596,7 +772,8 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
             Ok(()) = authority.changed(), if closing.is_none() => {
                 let active = authority.borrow_and_update().resolved.clone();
                 if !grant(app, device) || active.root.computer.as_ref().is_none_or(|config| {
-                    config.model != computer.model || config.files_enabled != computer.files_enabled
+                    config.model != computer.model || config.compaction_model != computer.compaction_model
+                        || config.instructions != computer.instructions || config.files_enabled != computer.files_enabled
                         || config.shell_enabled != computer.shell_enabled
                 }) {
                     desktop.yield_control();
@@ -713,14 +890,25 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
                 }
                 if let RunEvent::Result(event) = event {
                     delivery_unconfirmed |= uncertain.borrow().is_some();
+                    if !delivery_unconfirmed && let owlagent::harness::run::RunResultView::Failed(failure) = event.result.view() {
+                        return Err(failure.clone().into());
+                    }
+                    let usage = &event.result.pending_usage;
+                    // This Host resumes history without transferring unsettled model accounting.
+                    let usage_unconfirmed = usage.unconfirmed.is_some() || !usage.holds.is_empty()
+                        || !usage.native_effects.is_empty() || !usage.unfenced.is_empty()
+                        || usage.provisional.is_some() || usage.accounting_gap.is_some()
+                        || usage.suspension().is_some() || event.result.unresolved_primary.is_some();
                     let candidate = event.result.checkpoint.latest_candidate();
-                    if connected && delivery_unconfirmed {
-                        emit(socket, &mut connected, json!({"type":"stopped","checkpoint":"delivery_unconfirmed"})).await;
-                    } else if !delivery_unconfirmed && let Some(cut) = candidate.filter(|cut| cut.kind() == owlagent::harness::checkpoint::BoundaryKind::Terminal && cut.refs().is_empty()) {
+                    if connected && (delivery_unconfirmed || usage_unconfirmed) {
+                        let checkpoint = if delivery_unconfirmed { "delivery_unconfirmed" } else { "usage_unconfirmed" };
+                        terminal = Some(json!({"type":"stopped","checkpoint":checkpoint}));
+                    } else if !delivery_unconfirmed && !usage_unconfirmed && let Some(cut) = candidate.filter(|cut| cut.kind() == owlagent::harness::checkpoint::BoundaryKind::Terminal && cut.refs().is_empty()) {
                         let head = browser::save_computer(app, ComputerCheckpoint { expected_cut_id:cut_id,writer_epoch:epoch,checkpoint:serde_json::to_value(&*cut)?,display:serde_json::to_value(fold.export_paged_snapshot())? }).await?;
-                        if connected { emit(socket, &mut connected, json!({"type":"stopped","head":head})).await; }
+                        settled = true;
+                        if connected { terminal = Some(json!({"type":"stopped","head":head})); }
                     } else if connected {
-                        emit(socket, &mut connected, json!({"type":"stopped","checkpoint":"unchanged"})).await;
+                        terminal = Some(json!({"type":"stopped","checkpoint":"unchanged"}));
                     }
                     break;
                 }
@@ -728,6 +916,30 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
         }
     }
     Ok(())
+    }.await;
+    let status = if operation.is_err() {
+        "failed"
+    } else if settled {
+        "completed"
+    } else {
+        "cancelled"
+    };
+    app.db
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE runs SET status=?2,ended_at=?3 WHERE run_id=?1 AND ended_at IS NULL",
+                params![run.as_str(), status, crate::now()?],
+            )?;
+            Ok(())
+        })
+        .await?;
+    // A client can clear or start again as soon as it observes `stopped`.
+    drop(cancel_on_exit);
+    drop(session_lock);
+    if let Some(terminal) = terminal {
+        let _ = send(socket, terminal).await;
+    }
+    operation
 }
 
 async fn wait_close(deadline: Option<tokio::time::Instant>) {

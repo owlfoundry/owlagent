@@ -383,8 +383,8 @@ async fn listen(
     let stop = CancellationToken::new();
     let _stop_guard = stop.clone().drop_guard();
     let sources = std::sync::Mutex::new(config.clone());
-    for name in ["checkpoints", "compositions", "display_pages", "computer"] {
-        files::private_dir(&root.join("cas").join(name))?;
+    for kind in cas::KINDS {
+        files::private_dir(&db.cas.directory(kind))?;
     }
     let (config, watcher) = config::start(db.clone(), config, &root, stop.clone()).await?;
     let supervisor = startup.as_ref().and_then(|mode| mode.supervisor);

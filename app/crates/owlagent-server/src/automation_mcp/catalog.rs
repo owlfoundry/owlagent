@@ -286,7 +286,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
                 "browser_handback",
                 "browser_takeover",
             ],
-            json!({"server_id":string,"agent_id":string,"browser_id":string}),
+            json!({"server_id":string,"agent_id":string,"browser_id":string,"note":{"type":"string","maxLength":4096}}),
         ),
         daemon,
     ]
@@ -656,7 +656,7 @@ async fn operations(mcp: &Mcp, name: &str, a: &Value) -> Result<Value, Code> {
                         segment(a, "browser_id")?,
                         v.trim_start_matches("browser_")
                     ),
-                    None,
+                    (v == "browser_handback").then(|| json!({"note": a.get("note")})),
                 ),
                 _ => return Err(Code::BAD_REQUEST),
             };

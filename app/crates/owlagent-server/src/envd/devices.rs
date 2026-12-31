@@ -281,6 +281,31 @@ async fn revoke(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<
     Ok(Code::NO_CONTENT)
 }
 
+pub(super) async fn resolve_pairing_mount(
+    app: &Shared,
+    id: &str,
+    config: DeviceConfig,
+    device: &super::Device,
+) -> super::Result<DeviceConfig> {
+    if config.mount.path_style.is_some() || !matches!(config.auth, Some(DeviceAuth::Paired { .. }))
+    {
+        return Ok(config);
+    }
+    let descriptor = device.describe().await?;
+    let style = match descriptor["path_style"].as_str() {
+        Some("windows") => config::RemotePathStyle::Windows,
+        Some("posix") => config::RemotePathStyle::Posix,
+        _ => return Ok(config),
+    };
+    let _mutation = app.envd.enrollment.mutation.lock().await;
+    let mut resolved = config.clone();
+    resolved.mount.path_style = Some(style);
+    if app.config.borrow().resolved.root.devices.get(id) != Some(&resolved) {
+        change(app, id, Some(config), resolved.clone()).await?;
+    }
+    Ok(resolved)
+}
+
 async fn change(
     app: &Shared,
     id: &str,

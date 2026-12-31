@@ -2,7 +2,7 @@
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(post, path = "/api/v1/envd/sandbox/check",
-    request_body = Value,
+    request_body = Option<crate::SandboxCheck>,
     responses((status = 200, body = Value), (status = 403), (status = 503)))]
 pub(crate) fn sandbox_check() {}
 
@@ -71,7 +71,7 @@ pub(crate) fn computer_status() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/computer/devices/{id}/targets",
     params(("id" = String, Path)),
-    responses((status = 200, body = Value), (status = 403), (status = 503)))]
+    responses((status = 200, body = Value), (status = 403), (status = 503), (status = 504)))]
 pub(crate) fn computer_targets() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -97,7 +97,7 @@ pub(crate) fn plugins() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/plugins/{id}/assets/{path}",
-    params(("id" = String, Path), ("path" = String, Path)),
+    params(("id" = String, Path), ("path" = String, Path), ("v" = Option<String>, Query)),
     responses((status = 200), (status = 304), (status = 403), (status = 404)))]
 pub(crate) fn plugin_asset() {}
 

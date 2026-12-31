@@ -986,8 +986,30 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/BrowserHandback"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "204": {
+            "description": ""
+          },
+          "400": {
+            "description": ""
+          },
+          "403": {
             "description": ""
           },
           "409": {
@@ -1070,6 +1092,38 @@
         }
       }
     },
+    "/api/v1/computer/clear": {
+      "post": {
+        "tags": [],
+        "operationId": "computer_clear",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ComputerClear"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/computer/config": {
       "get": {
         "tags": [],
@@ -1115,6 +1169,9 @@
             "description": ""
           },
           "503": {
+            "description": ""
+          },
+          "504": {
             "description": ""
           }
         }
@@ -1800,10 +1857,18 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SandboxCheck"
+                  }
+                ]
+              }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -4174,6 +4239,14 @@
             "name": "path",
             "in": "path",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "v",
+            "in": "query",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -8676,6 +8749,18 @@
           }
         ]
       },
+      "BrowserHandback": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 4096
+          }
+        }
+      },
       "Callback": {
         "type": "object",
         "required": [
@@ -8750,6 +8835,26 @@
             "minimum": 0
           }
         }
+      },
+      "ComputerClear": {
+        "type": "object",
+        "required": [
+          "writer_epoch"
+        ],
+        "properties": {
+          "expected_cut_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "writer_epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "ConfigPatch": {
         "type": "object",
@@ -12601,6 +12706,18 @@
           "normal",
           "goal"
         ]
+      },
+      "SandboxCheck": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "Schedule": {
         "type": "object",

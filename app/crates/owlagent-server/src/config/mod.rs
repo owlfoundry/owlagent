@@ -485,14 +485,20 @@ pub(crate) fn device_directory(mount: &DeviceMountConfig, cwd: &str) -> bool {
         !path.contains('\0') && !path.split('/').any(|part| matches!(part, "." | ".."))
     };
     let absolute = if windows {
-        cwd.starts_with("//") || cwd.as_bytes().get(1..3) == Some(b":/")
+        cwd.strip_prefix("//").is_some_and(|rest| {
+            rest.split_once('/').is_some_and(|(host, share)| {
+                !host.is_empty() && !share.starts_with('/') && !share.is_empty()
+            })
+        }) || (cwd.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && cwd.as_bytes().get(1..3) == Some(b":/"))
     } else {
         cwd.starts_with('/')
     };
     absolute
         && valid(&cwd)
         && valid(base)
-        && (cwd == base
+        && ((windows && mount.root.is_empty())
+            || cwd == base
             || cwd
                 .strip_prefix(base)
                 .is_some_and(|rest| rest.starts_with('/')))
@@ -563,6 +569,20 @@ pub(crate) fn valid_sha256(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub(crate) fn valid_browser_bindings(root: &RootConfig, keys: &[String]) -> bool {
+    let mut unique = BTreeSet::new();
+    keys.len() <= 64
+        && keys.iter().all(|key| {
+            valid_id(key)
+                && unique.insert(key)
+                && (matches!(key.as_str(), "host" | "desktop")
+                    || root
+                        .devices
+                        .get(key)
+                        .is_some_and(|device| device.transport == DeviceTransport::ReverseWs))
+        })
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "validate one typed configuration with all cross-resource references visible"
@@ -606,6 +626,14 @@ fn validate(root: &RootConfig) -> Result<()> {
         }
         Ok(())
     };
+    if let Some(computer) = &root.computer {
+        model(computer.model.as_deref()).context("computer.model")?;
+        model(computer.compaction_model.as_deref()).context("computer.compaction_model")?;
+        ensure!(
+            computer.instructions.len() <= 64 * 1024,
+            "computer.instructions exceeds 64 KiB"
+        );
+    }
     let servers = |ids: &[String]| -> Result<()> {
         for id in ids {
             ensure!(root.mcp.contains_key(id), "unknown MCP server {id}");
@@ -710,6 +738,10 @@ fn validate(root: &RootConfig) -> Result<()> {
                     .as_ref()
                     .is_none_or(|name| !name.trim().is_empty() && name.len() <= 512),
             "project {id}: expected roots"
+        );
+        ensure!(
+            valid_browser_bindings(root, project.browsers.as_deref().unwrap_or_default()),
+            "project {id}: invalid or duplicate browser binding"
         );
         let aliases = project.mount_aliases();
         ensure!(

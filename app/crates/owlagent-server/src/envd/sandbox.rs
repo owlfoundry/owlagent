@@ -9,18 +9,11 @@ use crate::{
     http::ApiError,
 };
 use owlagent::envd_client::session::{Acquire, ReadySession, fresh_operation};
-use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Check {
-    project_id: Option<String>,
-}
 
 fn unavailable() -> ApiError {
     ApiError(Code::SERVICE_UNAVAILABLE, Some("sandbox_unavailable"))
@@ -28,7 +21,7 @@ fn unavailable() -> ApiError {
 
 pub(super) async fn check(
     State(app): State<Shared>,
-    input: Option<Json<Check>>,
+    input: Option<Json<owlagent_protocol::SandboxCheck>>,
 ) -> ApiResult<Json<Value>> {
     let root = app.config.borrow().resolved.root.clone();
     let selection = input.and_then(|Json(input)| input.project_id);

@@ -400,7 +400,8 @@ async fn upload(
     let roots = AuthorizedHostRoots::load(&app).await?;
     let revision = tokio::task::spawn_blocking(move || -> Result<_> {
         let _lock = app.host.mutation.lock().unwrap();
-        roots.require_revision(&path, expected_revision.as_deref())?;
+        let existing = roots.checked_destination(&path, expected_revision.as_deref())?;
+        super::preserve_host_mode(stage.as_file(), existing).map_err(fs_error)?;
         if expected_revision.is_some() {
             stage.persist(&path).map_err(|e| fs_error(e.error))?;
         } else {

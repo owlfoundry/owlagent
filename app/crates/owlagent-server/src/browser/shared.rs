@@ -9,7 +9,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
-use tokio::sync::{OnceCell, broadcast, mpsc, oneshot};
+use tokio::sync::{OnceCell, mpsc, oneshot, watch};
 
 // Chromium's CDP parser accepts only signed 32-bit request IDs.
 const VIEWER_IDS: u64 = 1 << 30;
@@ -93,6 +93,7 @@ impl BrowserSource for Source {
 
 #[derive(Clone)]
 pub(super) struct Frame {
+    pub session: String,
     pub data: axum::body::Bytes,
     pub width: u64,
     pub height: u64,
@@ -105,14 +106,14 @@ pub(super) struct Channel {
     next: AtomicU64,
     sdk_ready: AtomicBool,
     sdk_rx: AsyncMutex<mpsc::Receiver<String>>,
-    pub frames: broadcast::Sender<Frame>,
+    pub frames: watch::Sender<Option<Frame>>,
     pub stop: CancellationToken,
 }
 
 impl Channel {
     fn spawn(wire: Arc<dyn Wire>, stop: CancellationToken) -> Arc<Self> {
-        let (tx, rx) = mpsc::channel(32);
-        let (frames, _) = broadcast::channel(4);
+        let (tx, rx) = mpsc::channel(1024);
+        let (frames, _) = watch::channel(None);
         let channel = Arc::new(Self {
             wire: wire.clone(),
             pending: Mutex::default(),
@@ -133,7 +134,7 @@ impl Channel {
                 let Some(channel) = owner.upgrade() else {
                     break;
                 };
-                if message.len() > 16 * 1024 * 1024 || !channel.dispatch(message, &tx) {
+                if message.len() > 16 * 1024 * 1024 || !channel.dispatch(message, &tx).await {
                     break;
                 }
             }
@@ -146,7 +147,7 @@ impl Channel {
         channel
     }
 
-    fn dispatch(self: &Arc<Self>, message: String, sdk: &mpsc::Sender<String>) -> bool {
+    async fn dispatch(self: &Arc<Self>, message: String, sdk: &mpsc::Sender<String>) -> bool {
         let Ok(value) = serde_json::from_str::<Value>(&message) else {
             return false;
         };
@@ -171,30 +172,37 @@ impl Channel {
         {
             return true;
         }
-        !self.sdk_ready.load(Ordering::Acquire) || sdk.try_send(message).is_ok()
+        if !self.sdk_ready.load(Ordering::Acquire) {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => false,
+            result = sdk.send(message) => result.is_ok(),
+        }
     }
 
     fn frame(self: &Arc<Self>, params: &Value, session: String) {
         use base64::{Engine, engine::general_purpose::STANDARD};
-        if self.frames.receiver_count() > 0
-            && let Some(data) = params["data"]
-                .as_str()
-                .filter(|encoded| encoded.len() <= 3 * 1024 * 1024)
+        if let Some(data) = params["data"]
+            .as_str()
+            .filter(|encoded| encoded.len() <= 3 * 1024 * 1024)
             && let Ok(decoded) = STANDARD.decode(data)
             && decoded.starts_with(&[0xff, 0xd8, 0xff])
         {
             let dimensions = &params["metadata"];
             let dimension = |key: &str| {
-                dimensions[key]
-                    .as_u64()
-                    .filter(|n| (1..=32_768).contains(n))
+                let n = dimensions[key].as_f64()?.round();
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                (1.0..=32_768.0).contains(&n).then_some(n as u64)
             };
             if let Some((width, height)) = dimension("deviceWidth").zip(dimension("deviceHeight")) {
-                let _ = self.frames.send(Frame {
+                self.frames.send_replace(Some(Frame {
+                    session: session.clone(),
                     data: decoded.into(),
                     width,
                     height,
-                });
+                }));
             }
         }
         if let Some(id) = params["sessionId"].as_u64() {

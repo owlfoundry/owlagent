@@ -262,6 +262,25 @@ pub struct Attachment {
     pub media_type: Option<String>,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
+pub struct BrowserHandback {
+    #[schema(max_length = 4096)]
+    pub note: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxCheck {
+    pub project_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ComputerClear {
+    pub expected_cut_id: Option<String>,
+    pub writer_epoch: u64,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct ComputerCheckpoint {
     pub expected_cut_id: Option<String>,
     pub writer_epoch: u64,

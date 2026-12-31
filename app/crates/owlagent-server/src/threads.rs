@@ -889,6 +889,10 @@ pub fn preview_config(
         config.default_mount_alias = Some(alias.clone());
     }
     if let Some(browsers) = &patch.browser_bindings {
+        require(
+            crate::config::valid_browser_bindings(root, browsers),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
         config.browser_bindings.clone_from(browsers);
     }
     if let Some(servers) = &patch.mcp_servers {

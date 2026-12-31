@@ -66,7 +66,7 @@ impl ToolAdapter for Operation {
                                 Target::Remote(remote) => app.envd.project_device_online(root, remote),
                             };
                             json!({"id":id,"status":if ready {"available"} else {"unavailable"}})
-                        }).chain([json!({"id":"host-desktop","status":if crate::envd::LocalEnvdManager::host_desktop_allowed(&app) {"available"} else {"unavailable"}})]).collect::<Vec<_>>();
+                        }).chain([json!({"id":"host-desktop","status":if desktop_allowed(&app, &root.webui.bot) {"available"} else {"unavailable"}})]).collect::<Vec<_>>();
                         Ok::<_, SafeFailure>(json!({"default":"bot","targets":targets}))
                     }
                     Self::Open(app, snapshot, controller, targets) => {
@@ -74,6 +74,9 @@ impl ToolAdapter for Operation {
                         let root = &snapshot.resolved.root;
                         let config = &root.webui.bot;
                         let mount = if input == "host-desktop" {
+                            if !desktop_allowed(&app, config) {
+                                return Err(unavailable("computer_sharing_disabled"));
+                            }
                             app.envd
                                 .desktop_mount(&app, super::ID, &input, alias.clone())
                                 .await
@@ -200,7 +203,7 @@ pub(crate) fn bind<'a>(
             })
             .collect::<BTreeMap<_, _>>(),
     );
-    if crate::envd::LocalEnvdManager::host_desktop_allowed(app) {
+    if desktop_allowed(app, &snapshot.resolved.root.webui.bot) {
         builder = builder.capability(ComputerCapability::default());
     }
     let snapshot = Arc::new(snapshot.clone());
@@ -236,4 +239,42 @@ pub(crate) fn bind<'a>(
         ));
     }
     Ok((bindings, builder))
+}
+
+fn desktop_allowed(app: &Shared, config: &crate::config::BotConfig) -> bool {
+    config.computer_enabled.unwrap_or(false)
+        && app
+            .config
+            .borrow()
+            .resolved
+            .root
+            .webui
+            .bot
+            .computer_enabled
+            .unwrap_or(false)
+        && crate::envd::LocalEnvdManager::host_desktop_allowed(app)
+}
+
+#[tokio::test]
+async fn bot_desktop_requires_opt_in_in_the_captured_and_current_config() -> Result<()> {
+    for (setting, allowed) in [(None, false), (Some(false), false), (Some(true), true)] {
+        let dir = tempfile::tempdir()?;
+        let bot = setting.map_or_else(|| json!({}), |value| json!({"computer_enabled":value}));
+        std::fs::write(
+            dir.path().join("owlagent.yaml"),
+            json!({
+                "envd":{"computer_use":true},"webui":{"bot":bot},
+            })
+            .to_string(),
+        )?;
+        let (server, app) = crate::tests::Server::inspected(dir.path()).await;
+        let captured = app.config.borrow().resolved.root.webui.bot.clone();
+        assert_eq!(desktop_allowed(&app, &captured), allowed);
+        let mut stale = captured;
+        stale.computer_enabled = Some(!allowed);
+        assert!(!desktop_allowed(&app, &stale));
+        drop(app);
+        server.stop().await;
+    }
+    Ok(())
 }

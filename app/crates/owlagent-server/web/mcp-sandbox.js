@@ -11,8 +11,15 @@ window.addEventListener('message', ({ origin, source, data }) => {
   if (source === frame.contentWindow && origin === 'null' && data?.jsonrpc === '2.0') {
     parent.postMessage(data, host);
   } else if (source === parent && origin === host && data?.jsonrpc === '2.0') {
-    frame.contentWindow.postMessage(data, '*'); // Delivery is pinned to this opaque frame's WindowProxy.
+    if (!frame.isConnected) {
+      if (data.method !== 'owlagent/sandbox-start') return;
+      frame.srcdoc = content;
+      document.body.append(frame);
+    } else {
+      frame.contentWindow.postMessage(data, '*'); // Delivery is pinned to this opaque frame's WindowProxy.
+    }
   }
 });
-frame.srcdoc = content;
-document.body.append(frame);
+// An IPv6 literal cannot be an exact CSP ancestor source. Only the specific
+// Host origin that minted this ticket can acknowledge and start the App.
+parent.postMessage({ jsonrpc: '2.0', method: 'owlagent/sandbox-ready' }, host);

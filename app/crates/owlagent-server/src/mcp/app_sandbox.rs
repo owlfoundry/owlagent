@@ -33,6 +33,7 @@ pub(super) struct Sandbox {
 struct Instance {
     addr: std::net::SocketAddr,
     requested_port: u16,
+    ipv4_alternative: Option<std::net::SocketAddr>,
 }
 
 struct Grant {
@@ -64,12 +65,44 @@ impl Sandbox {
                 instance.addr.ip() == config.bind && instance.requested_port == config.port,
                 Code::CONFLICT,
             )?;
-            return public.map_or_else(|| local_origin(instance.addr, parent), Ok);
         }
-        require(config.bind.is_loopback(), Code::UNPROCESSABLE_ENTITY)?;
-        let listener = tokio::net::TcpListener::bind((config.bind, config.port)).await?;
+        if instance.is_none() {
+            require(config.bind.is_loopback(), Code::UNPROCESSABLE_ENTITY)?;
+            let addr = self.listen(app, config.bind, config.port).await?;
+            *instance = Some(Instance {
+                addr,
+                requested_port: config.port,
+                ipv4_alternative: None,
+            });
+        }
+        if let Some(public) = public {
+            return Ok(public);
+        }
+        let instance = instance.as_mut().context("sandbox listener")?;
+        let mut addr = instance.addr;
+        // Browser CSP source matching cannot express a literal IPv6 host.
+        if addr.is_ipv6() {
+            addr = if let Some(alternative) = instance.ipv4_alternative {
+                alternative
+            } else {
+                let alternative = self
+                    .listen(app, std::net::Ipv4Addr::LOCALHOST.into(), config.port)
+                    .await?;
+                instance.ipv4_alternative = Some(alternative);
+                alternative
+            };
+        }
+        local_origin(addr, parent)
+    }
+
+    async fn listen(
+        &self,
+        app: &Shared,
+        bind: std::net::IpAddr,
+        port: u16,
+    ) -> Result<std::net::SocketAddr> {
+        let listener = tokio::net::TcpListener::bind((bind, port)).await?;
         let addr = listener.local_addr()?;
-        let origin = public.map_or_else(|| local_origin(addr, parent), Ok)?;
         let router = Router::new()
             .route("/sandbox.html", get(html))
             .route("/sandbox.js", get(script))
@@ -80,11 +113,7 @@ impl Sandbox {
                 .with_graceful_shutdown(stop.cancelled_owned())
                 .await;
         });
-        *instance = Some(Instance {
-            addr,
-            requested_port: config.port,
-        });
-        Ok(origin)
+        Ok(addr)
     }
 
     pub(super) fn launch(
@@ -128,7 +157,7 @@ fn local_origin(addr: std::net::SocketAddr, parent: &Url) -> Result<Url> {
         return Ok(literal);
     }
     require(
-        matches!(addr.ip().to_string().as_str(), "127.0.0.1" | "::1"),
+        addr.ip() == std::net::Ipv4Addr::LOCALHOST,
         Code::UNPROCESSABLE_ENTITY,
     )?;
     Ok(Url::parse(&format!("http://localhost:{}", addr.port()))?)
@@ -191,12 +220,22 @@ pub(super) fn policy(meta: &Value, parent: &Url, sandbox: &Url) -> Result<String
     let frames = origins(&csp["frameDomains"], parent, sandbox)?;
     let bases = origins(&csp["baseUriDomains"], parent, sandbox)?;
     let no_empty = |v: String| if v.is_empty() { " 'none'".into() } else { v };
+    let ancestor = if matches!(parent.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback()) {
+        // CSP can constrain the scheme and port here; the sandbox bootstrap verifies
+        // the exact parent origin before it instantiates any App-supplied HTML.
+        let port = parent
+            .port_or_known_default()
+            .context("parent origin port")?;
+        format!("{}://*:{port}", parent.scheme())
+    } else {
+        parent.origin().ascii_serialization()
+    };
     Ok(format!(
         "default-src 'none'; script-src 'self' 'unsafe-inline'{resource}; style-src 'unsafe-inline'{resource}; img-src data: blob:{resource}; media-src blob:{resource}; font-src data:{resource}; connect-src{}; frame-src{}; base-uri{}; form-action 'none'; object-src 'none'; frame-ancestors {}",
         no_empty(connect),
         no_empty(frames),
         no_empty(bases),
-        parent.origin().ascii_serialization()
+        ancestor
     ))
 }
 
@@ -276,4 +315,13 @@ fn rejects_wildcard_and_both_privileged_hosts() {
     .unwrap();
     assert!(policy.contains("connect-src https://api.example"));
     assert!(policy.contains("frame-ancestors https://owl.example"));
+}
+
+#[cfg(test)]
+#[test]
+fn ipv6_ancestor_csp_keeps_scheme_and_port_for_the_origin_handshake() {
+    let parent = distinct_origin("http://[::1]:33400").unwrap();
+    let sandbox = distinct_origin("http://127.0.0.1:33401").unwrap();
+    let csp = policy(&Value::Null, &parent, &sandbox).unwrap();
+    assert!(csp.ends_with("frame-ancestors http://*:33400"));
 }

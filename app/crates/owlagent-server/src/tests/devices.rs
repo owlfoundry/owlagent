@@ -314,17 +314,27 @@ async fn upstream_pairing_enrolls_a_digest_and_revokes_the_live_carrier() {
     let call = recv(&mut socket).await;
     let mut device = descriptor(None);
     device["directory_discovery"] = json!(true);
+    device["path_style"] = json!("windows");
+    device["default_working_directory"] = json!("C:/test");
     reply(
         &mut socket,
         &call,
         json!({"server":{"name":"a13n-envd","version":"1.2.2"},"descriptor":device}),
     )
     .await;
+    let describe = recv(&mut socket).await;
+    assert_eq!(describe["method"], "device.describe");
+    reply(&mut socket, &describe, json!({"descriptor":device})).await;
     assert_eq!(invalidation(&mut updates, "device").await, "fixture");
+    assert!(
+        fs::read_to_string(directory.path().join("devices/fixture.yaml"))
+            .unwrap()
+            .contains("path_style: windows")
+    );
     let listed = data(
         server
             .get("devices/fixture/ls")
-            .query(&[("path", "/test"), ("limit", "8")]),
+            .query(&[("path", "C:/test"), ("limit", "8")]),
     );
     let carrier = async {
         let describe = recv(&mut socket).await;
@@ -337,12 +347,23 @@ async fn upstream_pairing_enrolls_a_digest_and_revokes_the_live_carrier() {
         reply(
             &mut socket,
             &ls,
-            json!({"path":"/test","parent_path":"/","next_offset":null,"entries":[{"name":"src","path":"/test/src"}]}),
+            json!({"path":"C:/test","parent_path":"C:/","next_offset":null,"entries":[{"name":"src","path":"C:/test/src"}]}),
         )
         .await;
     };
     let (listed, ()) = tokio::join!(listed, carrier);
-    assert_eq!(listed["entries"][0]["name"], "src");
+    assert_eq!(listed["entries"][0]["path"], "C:/test/src");
+    fs::create_dir(directory.path().join("projects")).unwrap();
+    fs::write(
+        directory.path().join("projects/remote.yaml"),
+        "remote_roots:\n  - device_id: fixture\n    working_directory: C:/test/src\n",
+    )
+    .unwrap();
+    crate::config::validate_file_at(
+        &directory.path().join("owlagent.yaml"),
+        &directory.path().join("data"),
+    )
+    .unwrap();
     assert_eq!(
         response(server.post("devices/fixture/revoke", &json!({})))
             .await
@@ -406,7 +427,9 @@ async fn viewer_multiplexes_cdp_and_notifies_one_registered_thread_after_handbac
                     seen.send(request["params"].clone()).unwrap();
                     json!({})
                 }
-                "Page.startScreencast"
+                "Page.enable"
+                | "Page.bringToFront"
+                | "Page.startScreencast"
                 | "Page.screencastFrameAck"
                 | "Page.stopScreencast"
                 | "Target.detachFromTarget" => json!({}),
@@ -415,7 +438,7 @@ async fn viewer_multiplexes_cdp_and_notifies_one_registered_thread_after_handbac
             send(&mut attachment, json!({"id":request["id"],"result":result})).await;
             if method == "Page.startScreencast" {
                 send(&mut attachment, json!({"method":"Page.screencastFrame","sessionId":"viewer-session",
-                    "params":{"data":"/9j/2Q==","sessionId":1,"metadata":{"deviceWidth":640,"deviceHeight":480}}})).await;
+                    "params":{"data":"/9j/2Q==","sessionId":1,"metadata":{"deviceWidth":639.8,"deviceHeight":480.2}}})).await;
             }
         }
     });
@@ -424,7 +447,14 @@ async fn viewer_multiplexes_cdp_and_notifies_one_registered_thread_after_handbac
     assert_eq!(recv(&mut owner).await["width"], 640);
     assert!(matches!(owner.next().await, Some(Ok(Message::Binary(_)))));
     let mut observer = server.ws("browsers/desktop/viewer/ws").await;
-    assert_eq!(recv(&mut observer).await["target"], "tab");
+    let state = recv(&mut observer).await;
+    assert_eq!(state["target"], "tab");
+    assert_eq!(state["tabs"][0]["id"], "tab");
+    assert_eq!(recv(&mut observer).await["width"], 640);
+    assert!(matches!(
+        observer.next().await,
+        Some(Ok(Message::Binary(_)))
+    ));
     send(&mut owner, json!({"type":"takeover"})).await;
     let epoch = recv(&mut owner).await["epoch"].clone();
     send(&mut observer, json!({"type":"takeover"})).await;
@@ -437,13 +467,15 @@ async fn viewer_multiplexes_cdp_and_notifies_one_registered_thread_after_handbac
         crate::browser::observe_handback(&app, thread, "desktop").unwrap()["status"],
         "registered"
     );
-    send(&mut owner, json!({"type":"pointer","epoch":epoch,"event":"down","x":0.25,"y":0.5,"button":"left","modifiers":0})).await;
+    send(&mut owner, json!({"type":"pointer","epoch":epoch,"event":"down","x":0.25,"y":0.5,"button":"left","buttons":1,"modifiers":0})).await;
     assert_eq!(recv(&mut owner).await["type"], "ack");
     let down = tokio::time::timeout(super::LIMIT, input.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(down["x"], 160.0);
+    assert_eq!(down["buttons"], 1);
+    assert_eq!(down["clickCount"], 1);
     assert_eq!(down["y"], 240.0);
     assert_eq!(
         response(server.post("browsers/desktop/handback", &json!({"note":"Ready"})))
@@ -492,4 +524,296 @@ async fn viewer_multiplexes_cdp_and_notifies_one_registered_thread_after_handbac
     cdp.abort();
     drop(app);
     server.stop().await;
+}
+
+async fn fixture_realtime(
+    mut socket: axum::extract::ws::WebSocket,
+    report: tokio::sync::mpsc::UnboundedSender<Value>,
+) {
+    use axum::extract::ws::Message;
+    let mut long_answer = false;
+    while let Some(Ok(Message::Text(text))) = socket.recv().await {
+        let request: Value = serde_json::from_str(&text).unwrap();
+        let method = request["type"].as_str().unwrap();
+        report.send(request.clone()).unwrap();
+        let events = match method {
+            "session.update" => vec![
+                json!({"type":"session.created"}),
+                json!({"type":"session.updated","session":{"audio":{"input":{"turn_detection":null,"transcription":null}}}}),
+            ],
+            "conversation.item.create" => {
+                long_answer = request["item"]["content"][0]["text"] == "Write a long answer";
+                vec![json!({"type":"conversation.item.added","item":request["item"]})]
+            }
+            "response.create" => {
+                let text = if long_answer {
+                    "a".repeat(70 * 1024)
+                } else {
+                    "Fixture answer".into()
+                };
+                let mut events = vec![
+                    json!({"type":"response.created","response":{"id":"realtime-fixture","metadata":request["response"]["metadata"]}}),
+                ];
+                for chunk in text.as_bytes().chunks(4096) {
+                    events.push(json!({"type":"response.output_text.delta","response_id":"realtime-fixture","item_id":"item-fixture","output_index":0,"content_index":0,"delta":std::str::from_utf8(chunk).unwrap()}));
+                }
+                events.push(json!({"type":"response.output_text.done","response_id":"realtime-fixture","item_id":"item-fixture","output_index":0,"content_index":0,"text":text}));
+                events.push(json!({"type":"response.done","response":{"id":"realtime-fixture","status":"completed","metadata":request["response"]["metadata"],"usage":{"input_tokens":20,"output_tokens":6}}}));
+                events
+            }
+            _ => continue,
+        };
+        for event in events {
+            if socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+async fn computer_event(socket: &mut Socket, event: &str) -> Value {
+    loop {
+        let message = recv(socket).await;
+        if message["type"] == event {
+            return message;
+        }
+        assert_ne!(message["type"], "error", "{message}");
+        assert_ne!(message["type"], "stopped", "{message}");
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise Desktop, Live resume and compaction, and the fenced reset through one daemon"
+)]
+async fn computer_websocket_restores_desktop_and_rebinds_across_model_and_instruction_updates() {
+    use axum::{
+        Router,
+        extract::{Query, State, WebSocketUpgrade},
+        routing::get,
+    };
+    use owlagent::model::testing::{Step, StepBarrier};
+    use std::collections::BTreeMap;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (observed, mut reports) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let provider = Router::new()
+        .route(
+            "/v1/realtime",
+            get(
+                async |Query(query): Query<BTreeMap<String, String>>,
+                       State(observed): State<tokio::sync::mpsc::UnboundedSender<Value>>,
+                       socket: WebSocketUpgrade| {
+                    observed.send(json!({"model": query["model"]})).unwrap();
+                    socket.on_upgrade(move |socket| fixture_realtime(socket, observed))
+                },
+            ),
+        )
+        .with_state(observed);
+    let provider = tokio::spawn(async move {
+        axum::serve(listener, provider).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("devices")).unwrap();
+    fs::write(dir.path().join("devices/remote.yaml"), "transport: reverse_ws\ndevice_id: fixture\ngeneration: 7\ncredential_ref: remote\npath_style: posix\nroot: /test\nfull_control: true\nconfiguration:\n  working_directory: /test\n").unwrap();
+    let configure = |model, instructions| {
+        fs::write(dir.path().join("owlagent.yaml"), json!({
+        "pricing":{"auto_refresh":false},
+        "providers":{"fixture":{"kind":"openai_compatible","base_url":endpoint,"allow_loopback":true,"auth":{"key_ref":"fixture"}}},
+        "computer":{"enabled":true,"model":model,"compaction_model":"fixture/summary","instructions":instructions}
+    }).to_string()).unwrap();
+    };
+    configure("fixture/first", "Initial instructions");
+    let (mut compaction, pause) = StepBarrier::pair();
+    let server = Server::start(dir.path(), move |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() =
+            Some(Arc::new(ScriptedModel::from_steps([vec![Step::Pause(
+                pause,
+            )]])));
+        Ok(registry)
+    })
+    .await;
+    server.vault("remote", "device-secret").await;
+    server.vault("fixture", "fixture-provider-secret").await;
+    let mut device = remote(&server).await;
+    let carrier = tokio::spawn(async move {
+        while let Some(Ok(message)) = device.next().await {
+            let Ok(text) = message.to_text() else {
+                continue;
+            };
+            let Ok(call) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            let result = match call["method"].as_str().unwrap_or_default() {
+                "session.open" | "session.attach" => {
+                    let mut session =
+                        descriptor(Some(call["eip_owner_epoch"].as_u64().unwrap_or(1)));
+                    // A text-only device can settle without starting a separate media stream.
+                    session["available_methods"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|method| {
+                            !matches!(
+                                method.as_str(),
+                                Some(
+                                    "computer.open_screen_stream" | "computer.close_screen_stream"
+                                )
+                            )
+                        });
+                    json!({"descriptor":session})
+                }
+                "environment.readiness" => {
+                    json!({"ready":true,"device_id":"fixture","generation":7,"session_id":"retained"})
+                }
+                "session.detach" => json!({"detached":true}),
+                "session.close" => json!({"closed":true}),
+                "device.metrics" => json!({"sample":{}}),
+                unexpected => panic!("unexpected EIP call {unexpected}"),
+            };
+            reply(&mut device, &call, result).await;
+        }
+    });
+    let mut head = data(server.post("threads/thread_computer/checkpoints", &computer())).await;
+    for (model, instructions) in [
+        ("first", "Initial instructions"),
+        ("second", "Updated instructions"),
+    ] {
+        if model == "second" {
+            configure("fixture/second", instructions);
+            tokio::time::timeout(super::LIMIT, async {
+                while data(server.get("computer/config")).await["model_id"] != "fixture/second" {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let mut ws = server.ws("computer/ws").await;
+        send(
+            &mut ws,
+            json!({"type":"start","target_id":"remote#screen","mode":"guide"}),
+        )
+        .await;
+        assert_eq!(
+            computer_event(&mut ws, "started").await["cut_id"],
+            head["cut_id"]
+        );
+        let clear = || {
+            server.post(
+                "computer/clear",
+                &json!({"expected_cut_id":head["cut_id"],"writer_epoch":head["writer_epoch"]}),
+            )
+        };
+        assert_eq!(clear().send().await.unwrap().status(), 409);
+        let handshake = tokio::select! {
+            report = tokio::time::timeout(super::LIMIT, reports.recv()) => report.unwrap().unwrap(),
+            message = computer_event(&mut ws, "unexpected") => panic!("{message}"),
+        };
+        assert_eq!(handshake["model"], model);
+        let update = tokio::time::timeout(super::LIMIT, reports.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            update["session"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains(instructions),
+            "{update}"
+        );
+        if model == "second" {
+            let previous = tokio::time::timeout(super::LIMIT, reports.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(previous["item"]["content"][0]["text"], "Prior question");
+        }
+        send(&mut ws, json!({"type":"text","text":"Prior question"})).await;
+        computer_event(&mut ws, "response").await;
+        loop {
+            let display = computer_event(&mut ws, "display").await;
+            if display["event"].to_string().contains("Fixture answer") {
+                break;
+            }
+        }
+        send(&mut ws, json!({"type":"stop"})).await;
+        let stopped = computer_event(&mut ws, "stopped").await;
+        assert!(stopped["head"]["cut_id"].is_string(), "{stopped}");
+        assert_ne!(stopped["head"]["cut_id"], head["cut_id"]);
+        head = stopped["head"].clone();
+        ws.close(None).await.ok();
+        while reports.try_recv().is_ok() {}
+    }
+    let start = json!({"type":"start","target_id":"remote#screen","mode":"guide"});
+    let mut ws = server.ws("computer/ws").await;
+    send(&mut ws, start.clone()).await;
+    assert_eq!(
+        computer_event(&mut ws, "started").await["cut_id"],
+        head["cut_id"]
+    );
+    send(&mut ws, json!({"type":"text","text":"Write a long answer"})).await;
+    computer_event(&mut ws, "response").await;
+    tokio::time::timeout(super::LIMIT, compaction.arrived())
+        .await
+        .unwrap()
+        .unwrap();
+    send(&mut ws, json!({"type":"stop"})).await;
+    assert_eq!(
+        computer_event(&mut ws, "stopped").await["checkpoint"],
+        "usage_unconfirmed"
+    );
+    ws.close(None).await.ok();
+    while reports.try_recv().is_ok() {}
+    let mut ws = server.ws("computer/ws").await;
+    send(&mut ws, start).await;
+    assert_eq!(
+        computer_event(&mut ws, "started").await["cut_id"],
+        head["cut_id"]
+    );
+    assert_eq!(
+        tokio::time::timeout(super::LIMIT, reports.recv())
+            .await
+            .unwrap()
+            .unwrap()["model"],
+        "second"
+    );
+    send(&mut ws, json!({"type":"stop"})).await;
+    let restarted = computer_event(&mut ws, "stopped").await;
+    if let Some(next) = restarted.get("head") {
+        head = next.clone();
+    }
+    let clear = || {
+        server.post(
+            "computer/clear",
+            &json!({"expected_cut_id":head["cut_id"],"writer_epoch":head["writer_epoch"]}),
+        )
+    };
+    let reset = data(clear()).await;
+    assert_eq!(
+        reset,
+        json!({"cut_id":null,"writer_epoch":head["writer_epoch"].as_u64().unwrap()+1})
+    );
+    assert_eq!(clear().send().await.unwrap().status(), 409);
+    assert_eq!(
+        data(server.get("computer/config")).await["cut_id"],
+        Value::Null
+    );
+    assert_eq!(
+        server
+            .post("threads/thread_computer/checkpoints", &computer())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    server.stop().await;
+    carrier.abort();
+    provider.abort();
 }

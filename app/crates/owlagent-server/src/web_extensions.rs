@@ -106,7 +106,22 @@ async fn names(root: &FsPath) -> Result<Vec<String>> {
     Ok(names)
 }
 
+fn strip_css_comments(mut css: &str) -> Option<String> {
+    let mut result = String::with_capacity(css.len());
+    while let Some((head, comment)) = css.split_once("/*") {
+        result.push_str(head);
+        let (_, rest) = comment.split_once("*/")?;
+        result.push(' ');
+        css = rest;
+    }
+    result.push_str(css);
+    Some(result)
+}
+
 fn theme_css(id: &str, css: &str) -> bool {
+    let Some(css) = strip_css_comments(css) else {
+        return false;
+    };
     let theme = format!(":root[data-theme=\"{id}\"]");
     let selector = format!("[data-theme=\"{id}\"]");
     let mut css = css.trim();
@@ -158,7 +173,10 @@ async fn load_theme(root: &FsPath, id: &str) -> Result<Vec<u8>> {
     let bytes = bounded(root, FsPath::new(&format!("{id}.css")), THEME_LIMIT).await?;
     let css = std::str::from_utf8(&bytes).map_err(|_| fail(Code::UNPROCESSABLE_ENTITY))?;
     require(theme_css(id, css), Code::UNPROCESSABLE_ENTITY)?;
-    Ok(bytes)
+    // Serve the exact tokens that passed validation, not commented source.
+    Ok(strip_css_comments(css)
+        .context("validated theme comments")?
+        .into_bytes())
 }
 
 async fn themes(State(app): State<Shared>) -> ApiResult<Json<Value>> {

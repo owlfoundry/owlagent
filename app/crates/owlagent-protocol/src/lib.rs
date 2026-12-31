@@ -770,7 +770,8 @@ fn takeover() {}
     post,
     path = "/api/v1/browsers/{key}/handback",
     params(("key" = String, Path)),
-    responses((status = 204), (status = 409))
+    request_body = Option<BrowserHandback>,
+    responses((status = 204), (status = 400), (status = 403), (status = 409))
 )]
 fn handback() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -780,6 +781,14 @@ fn handback() {}
     responses((status = 200, body = Value))
 )]
 fn computer() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/computer/clear",
+    request_body = ComputerClear,
+    responses((status = 200, body = Value), (status = 403), (status = 409))
+)]
+fn computer_clear() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     post,
@@ -1278,6 +1287,7 @@ fn side_delete() {}
         takeover,
         handback,
         computer,
+        computer_clear,
         computer_checkpoint,
         accounts,
         quotas,

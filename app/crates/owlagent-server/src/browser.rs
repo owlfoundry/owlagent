@@ -510,15 +510,10 @@ async fn takeover(State(app): State<Shared>, Path(key): Path<String>) -> ApiResu
     app.hub.invalidate("browser", &key);
     Ok(Code::NO_CONTENT)
 }
-#[derive(serde::Deserialize)]
-struct Handback {
-    note: Option<String>,
-}
-
 async fn handback(
     State(app): State<Shared>,
     Path(key): Path<String>,
-    input: Option<Json<Handback>>,
+    input: Option<Json<owlagent_protocol::BrowserHandback>>,
 ) -> ApiResult<Code> {
     if matches!(key.as_str(), "desktop" | "host" | "host-desktop") {
         app.require_computer_sharing()?;
@@ -533,18 +528,17 @@ async fn handback(
     app.hub.invalidate("browser", &key);
     Ok(Code::NO_CONTENT)
 }
-pub(crate) async fn computer_head(app: &Shared) -> ApiResult<(Option<String>, u64)> {
-    Ok(app
-        .db
-        .read(|db| {
-            Ok(db
-                .query_row("SELECT cut_id,writer_epoch FROM computer_head", [], |r| {
-                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u64>(1)?))
-                })
-                .optional()?
-                .unwrap_or_default())
+pub(crate) fn read_computer_head(db: &rusqlite::Connection) -> Result<(Option<String>, u64)> {
+    Ok(db
+        .query_row("SELECT cut_id,writer_epoch FROM computer_head", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
         })
-        .await?)
+        .optional()?
+        .unwrap_or_default())
+}
+
+pub(crate) async fn computer_head(app: &Shared) -> ApiResult<(Option<String>, u64)> {
+    Ok(app.db.read(read_computer_head).await?)
 }
 
 pub(crate) async fn config(State(app): State<Shared>) -> ApiResult<Json<Value>> {
@@ -581,7 +575,12 @@ pub(crate) async fn save_computer(app: &Shared, input: ComputerCheckpoint) -> Ap
         require(
             cut.predecessor_cut_id().map(owlagent::core::CutId::as_str) == predecessor.as_deref()
                 && cut.writer_epoch().checked_sub(1) == Some(input.writer_epoch)
-                && cut.base_revision() == input.writer_epoch
+                && cut.base_revision()
+                    == if predecessor.is_some() {
+                        input.writer_epoch
+                    } else {
+                        0
+                    }
                 && Some(cut.cut_id().as_str()) != predecessor.as_deref(),
             Code::CONFLICT,
         )?;
@@ -608,12 +607,7 @@ pub(crate) async fn save_computer(app: &Shared, input: ComputerCheckpoint) -> Ap
     let result = app
         .db
         .write_guarded((c, d), move |tx| {
-            let current = tx
-                .query_row("SELECT cut_id,writer_epoch FROM computer_head", [], |r| {
-                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u64>(1)?))
-                })
-                .optional()?
-                .unwrap_or_default();
+            let current = read_computer_head(tx)?;
             require(
                 current == (input.expected_cut_id, input.writer_epoch),
                 Code::CONFLICT,
