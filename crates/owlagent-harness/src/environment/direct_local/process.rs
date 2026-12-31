@@ -326,11 +326,9 @@ impl Process {
         self.change(|state| {
             state.stdin_open = false;
             state.child_reaped = exit.is_some();
-            #[cfg(not(unix))]
-            if state.child_reaped {
-                state.cleanup = ProcessTreeCleanup::Unverified;
+            if exit.is_some() {
+                state.exit = exit;
             }
-            state.exit = exit;
         });
     }
 
@@ -374,43 +372,7 @@ async fn supervise(mut child: Child, process: Arc<Process>, cancellation: Cancel
     let stderr = child.stderr.take().expect("piped stderr");
     let out = tokio::spawn(pump(process.clone(), stdout, true));
     let err = tokio::spawn(pump(process.clone(), stderr, false));
-    #[cfg(unix)]
-    let pgid = child
-        .id()
-        .and_then(|id| i32::try_from(id).ok())
-        .and_then(rustix::process::Pid::from_raw)
-        .expect("spawned POSIX process group");
-    let status = tokio::select! {
-        result = child.wait() => Some(result),
-        () = process.stop.cancelled() => None,
-        () = cancellation.cancelled() => None,
-    };
-    #[cfg(unix)]
-    {
-        let reap = async {
-            let status = match status {
-                Some(status) => status.ok(),
-                None => tokio::time::timeout(DRAIN_BUDGET * 3, child.wait())
-                    .await
-                    .ok()
-                    .and_then(std::io::Result::ok),
-            };
-            record_exit(&process, status).await;
-        };
-        let ((), cleanup) = tokio::join!(reap, cleanup_group(pgid));
-        process.change(|state| state.cleanup = cleanup);
-    }
-    #[cfg(not(unix))]
-    {
-        let status = match status {
-            Some(status) => status,
-            None => {
-                let _ = child.kill().await;
-                child.wait().await
-            }
-        };
-        record_exit(&process, status.ok()).await;
-    }
+    supervise_child(child, &process, cancellation).await;
     let deadline = tokio::time::Instant::now() + DRAIN_BUDGET;
     tokio::join!(
         drain(&process, deadline, out, true),
@@ -425,35 +387,196 @@ async fn record_exit(process: &Process, status: Option<ExitStatus>) {
     process.publish_exit(status.map(exit));
 }
 
-#[cfg(unix)]
-async fn cleanup_group(pgid: rustix::process::Pid) -> ProcessTreeCleanup {
-    use rustix::{
-        io::Errno,
-        process::{Signal, kill_process_group, test_kill_process_group},
-    };
-    use tokio::time::{Instant, sleep_until};
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "espidf",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "vita",
+    ))
+))]
+use group::supervise_child;
 
-    for signal in [Signal::TERM, Signal::KILL] {
-        match kill_process_group(pgid, signal) {
-            Ok(()) => (),
-            Err(Errno::SRCH | Errno::PERM) => return ProcessTreeCleanup::Verified,
-            Err(_) => return ProcessTreeCleanup::Failed,
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "espidf",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "vita",
+    ))
+))]
+mod group {
+    use super::{
+        CancellationToken, Child, DRAIN_BUDGET, NativeExit, Process, ProcessTreeCleanup,
+        record_exit,
+    };
+    use rustix::{
+        io::{Errno, Result},
+        process::{
+            Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group,
+            test_kill_process_group, waitid,
+        },
+    };
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    const POLL: Duration = Duration::from_millis(20);
+    // Linux can report a group containing just its zombie leader as present until reaping it.
+    // Keep this grace short; a stream reaching EOF doesn't prove that the group is empty.
+    const TERM_GRACE: Duration = Duration::from_millis(250);
+
+    pub(super) async fn supervise_child(
+        mut child: Child,
+        process: &Process,
+        cancellation: CancellationToken,
+    ) {
+        let pgid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw)
+            .expect("spawned POSIX process group");
+        let observed = tokio::select! {
+            result = observe_root_exit(pgid) => result.map(Some),
+            () = process.stop.cancelled() => Ok(None),
+            () = cancellation.cancelled() => Ok(None),
+        };
+        if let Ok(Some(status)) = &observed {
+            process.exited.cancel();
+            process.stdin.lock().await.take();
+            publish_observed_exit(process, status);
         }
-        let deadline = Instant::now() + DRAIN_BUDGET;
+        let signaled = observed.is_ok() && stop_group(pgid).await.is_ok();
+        // Child::wait and Child::try_wait reap; never send a group signal after this point.
+        let status = timeout(DRAIN_BUDGET * 3, child.wait())
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        let reaped = status.is_some();
+        record_exit(process, status).await;
+        let cleanup = if signaled
+            && reaped
+            && matches!(
+                timeout(DRAIN_BUDGET, observe_group_exit(pgid)).await,
+                Ok(Ok(()))
+            ) {
+            ProcessTreeCleanup::Verified
+        } else {
+            ProcessTreeCleanup::Failed
+        };
+        process.change(|state| state.cleanup = cleanup);
+    }
+
+    pub(super) fn root_status(pgid: Pid) -> Result<Option<WaitIdStatus>> {
         loop {
-            match test_kill_process_group(pgid) {
-                Ok(()) => (),
-                Err(Errno::SRCH | Errno::PERM) => return ProcessTreeCleanup::Verified,
-                Err(_) => return ProcessTreeCleanup::Failed,
+            match waitid(
+                WaitId::Pid(pgid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            ) {
+                Err(Errno::INTR) => (),
+                result => return result,
             }
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            sleep_until(deadline.min(now + std::time::Duration::from_millis(10))).await;
         }
     }
-    ProcessTreeCleanup::Failed
+
+    async fn observe_root_exit(pgid: Pid) -> Result<WaitIdStatus> {
+        loop {
+            if let Some(status) = root_status(pgid)? {
+                return Ok(status);
+            }
+            sleep(POLL).await;
+        }
+    }
+
+    fn publish_observed_exit(process: &Process, status: &WaitIdStatus) {
+        // Rustix does not expose the exit code and signal on these targets; use wait() there.
+        #[cfg(not(any(target_os = "emscripten", target_os = "fuchsia", target_os = "netbsd")))]
+        let exit = Some(NativeExit {
+            success: status.exit_status() == Some(0),
+            code: status.exit_status(),
+            signal: status.terminating_signal(),
+            signal_name: None,
+            phase: None,
+            termination_reason: None,
+        });
+        #[cfg(any(target_os = "emscripten", target_os = "fuchsia", target_os = "netbsd"))]
+        let exit = {
+            let _ = status;
+            None
+        };
+        process.change(|state| {
+            state.stdin_open = false;
+            state.exit = exit;
+        });
+    }
+
+    pub(super) async fn stop_group(pgid: Pid) -> Result<()> {
+        for signal in [Signal::TERM, Signal::KILL] {
+            // Check that we still own a live or waitable leader before each destructive signal.
+            // In particular, ECHILD precludes sending a signal to this numeric group ID.
+            root_status(pgid)?;
+            match kill_process_group(pgid, signal) {
+                Ok(()) => (),
+                Err(Errno::SRCH) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+            if signal == Signal::TERM
+                && let Ok(result) = timeout(TERM_GRACE, observe_group_exit(pgid)).await
+            {
+                return result;
+            }
+        }
+        Ok(())
+    }
+
+    async fn observe_group_exit(pgid: Pid) -> Result<()> {
+        loop {
+            match test_kill_process_group(pgid) {
+                Ok(()) => sleep(POLL).await,
+                Err(Errno::SRCH) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(any(
+    not(unix),
+    target_os = "cygwin",
+    target_os = "espidf",
+    target_os = "horizon",
+    target_os = "openbsd",
+    target_os = "redox",
+    target_os = "vita",
+))]
+async fn supervise_child(mut child: Child, process: &Process, cancellation: CancellationToken) {
+    let status = tokio::select! {
+        result = child.wait() => Some(result),
+        () = process.stop.cancelled() => None,
+        () = cancellation.cancelled() => None,
+    };
+    let status = match status {
+        Some(status) => status.ok(),
+        None => {
+            let _ = child.start_kill();
+            tokio::time::timeout(DRAIN_BUDGET * 3, child.wait())
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+        }
+    };
+    let cleanup = if status.is_some() {
+        ProcessTreeCleanup::Unverified
+    } else {
+        ProcessTreeCleanup::Failed
+    };
+    record_exit(process, status).await;
+    process.change(|state| state.cleanup = cleanup);
 }
 
 fn exit(status: ExitStatus) -> NativeExit {
@@ -901,7 +1024,67 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn group_signals_finish_while_leader_is_still_waitable() {
+        use rustix::{
+            io::Errno,
+            process::{Pid, Signal, test_kill_process_group},
+        };
+        use std::os::unix::process::ExitStatusExt as _;
+        use tokio::io::AsyncBufReadExt as _;
+
+        let mut root = Command::new("/bin/sh")
+            .args(["-c", "read input; exit 23"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let id = i32::try_from(root.id().unwrap()).unwrap();
+        let pgid = Pid::from_raw(id).unwrap();
+        let mut member = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+            .process_group(id)
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::io::BufReader::new(member.stdout.take().unwrap()).read_line(&mut ready),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        drop(root.stdin.take());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while group::root_status(pgid).unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        group::stop_group(pgid).await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), member.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+        assert_eq!(
+            group::root_status(pgid).unwrap().unwrap().exit_status(),
+            Some(23)
+        );
+        assert_eq!(test_kill_process_group(pgid), Ok(()));
+        assert_eq!(root.wait().await.unwrap().code(), Some(23));
+        assert_eq!(test_kill_process_group(pgid), Err(Errno::SRCH));
+        assert_eq!(group::stop_group(pgid).await, Err(Errno::CHILD));
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn posix_group_escalation_preserves_root_result_even_when_cleanup_cannot_be_verified() {
         use std::os::unix::process::ExitStatusExt;
@@ -997,7 +1180,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     async fn assert_retained_root_observation(process: Arc<Process>) {
         let root = tempfile::tempdir().unwrap();
         let mount = process_fixture_mount(root.path().to_str().unwrap(), process);

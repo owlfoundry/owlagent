@@ -313,6 +313,7 @@ impl BrowserRuntime {
             deadline,
             cancel: &self.retired,
             dialog: None,
+            lost: None,
             admission: Box::new(|commit| commit()),
             late,
         };
@@ -468,6 +469,22 @@ pub(super) enum CleanupMode {
     Input,
 }
 
+struct Inflight {
+    control: Arc<Control>,
+    activity: Arc<super::scope::ScopeActivity>,
+    admitted: Arc<AtomicBool>,
+    cleanup: CleanupMode,
+}
+
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        if self.admitted.load(Ordering::Acquire) {
+            self.activity.finish_send(self.cleanup);
+            self.control.finish();
+        }
+    }
+}
+
 impl DispatchScope {
     fn authorized(&self) -> bool {
         self.authorize.as_ref().is_none_or(|check| check())
@@ -512,21 +529,6 @@ impl DispatchScope {
         params: Value,
         mut target: CommandTarget,
     ) -> super::cdp::ResultValue {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        struct Inflight {
-            control: Arc<Control>,
-            activity: Arc<super::scope::ScopeActivity>,
-            admitted: Arc<AtomicBool>,
-            cleanup: CleanupMode,
-        }
-        impl Drop for Inflight {
-            fn drop(&mut self) {
-                if self.admitted.load(Ordering::Acquire) {
-                    self.activity.finish_send(self.cleanup);
-                    self.control.finish();
-                }
-            }
-        }
         self.check_yield()?;
         let cdp = self.runtime.ready(self.deadline, &self.cancel).await?;
         let count = Arc::new(AtomicBool::new(false));
@@ -571,8 +573,13 @@ impl DispatchScope {
         } else {
             target.page.as_ref().map(|page| page.dialog_signal())
         };
+        let lost = target
+            .page
+            .as_ref()
+            .filter(|_| !target.close_page)
+            .map(|page| page.destroyed_signal());
         let result = cdp.command(Command {
-            session: session.as_ref(), method, params, deadline: self.deadline, cancel: &self.cancel, dialog: dialog.as_ref(),
+            session: session.as_ref(), method, params, deadline: self.deadline, cancel: &self.cancel, dialog: dialog.as_ref(), lost: lost.as_ref(),
             late,
             admission: Box::new(move |commit| {
                 control.admit(epoch, cleanup == CleanupMode::Input, || {

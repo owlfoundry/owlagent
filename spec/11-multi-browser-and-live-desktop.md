@@ -126,11 +126,14 @@ only owned targets.
 A caller-local cancellation or deadline ends that call, not the shared transport. On disconnect,
 `BrowserRuntime::replace_connection` accepts a fresh Host-authorized transport for the same
 browser. It enumerates exact live targets before reopening admission, preserves ownership and
-selections only for survivors, and advances the reference epoch. It never claims foreign tabs
-or replays a command. A replacement connection preserves a human-control pause until normal
-handback. If old input cleanup remains uncertain, reads can observe the page but mutations stay
-fenced until the Host resolves input and confirms the exact target during human control. A preflight disconnect is `not_dispatched`; a disconnect during attach
-after `Target.createTarget` is `unknown` and the newly created tab remains cleanup-owned.
+selections only for survivors, and advances the reference epoch. If the selected tab is lost,
+the Run must explicitly select or create a tab before acting again. A replacement never claims
+foreign tabs or replays a command. It preserves a human-control pause until normal handback.
+A sent input release awaits its correlated acknowledgment; the browser never replays it.
+If old input cleanup remains uncertain, reads can observe the page but mutations stay fenced
+until the Host resolves input and confirms the exact target during human control. A preflight
+disconnect is `not_dispatched`; a disconnect during attach after `Target.createTarget` is
+`unknown` and the newly created tab remains cleanup-owned.
 
 ### Lifetime and cleanup
 
@@ -140,9 +143,11 @@ also drains operations on its owned pages, reconciles late creations and closes 
 The cleanup owner retains failed work for an authorized retry. A cancelled or preempted tab
 creation still records a late-created target for cleanup.
 
-Disconnect retires affected scopes and invalidates selections and observations. In-flight
-commands with uncertain delivery keep that uncertainty. The connection owner closes the client;
-process lifetime follows the original provisioning contract.
+A transport disconnect invalidates the old connection's observations and fences new dispatch
+until recovery. Surviving scopes can resume with a verified replacement connection. Explicit
+runtime retirement ends those scopes and invalidates their selections. In-flight commands with
+uncertain delivery keep that uncertainty. The connection owner closes the client; process
+lifetime follows the original provisioning contract.
 
 An [inline child](08-delegation-and-external-acp.md) gets browser access by explicit delegation
 only. Give it a separate `BrowserScope` and reference owner. Sharing a runtime preserves existing
@@ -181,8 +186,9 @@ Observation includes roles, names, states, redacted values and CSS viewport dime
 passwords; escape line separators in observation fields. An observation includes at most
 24,000 characters of text and at least one row when rows exist. A hidden native file input can
 appear once as an upload-only handle; other hidden controls are not added. A pending dialog
-gets a bounded single-line summary; dialog inspection returns full details. Rendered reads
-preserve actionable handles and return continuation offsets. Navigation defaults to 25 seconds
+gets a bounded single-line summary; dialog inspection returns full details. Both apply the same
+local approval and identity recheck for the exact dialog before disclosing its contents. Rendered
+reads preserve actionable handles and return continuation offsets. Navigation defaults to 25 seconds
 and reports dispatch, load verification and final URL and title separately. Navigation and wait
 report `verification: "timed_out"` if the total deadline expires during setup or observation. Resize requests use
 320–3840 by 320–2160 CSS pixels without device emulation; report `ok`, `clamped`, `cannot_fit`

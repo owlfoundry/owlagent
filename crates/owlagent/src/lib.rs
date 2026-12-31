@@ -107,10 +107,11 @@ pub use owlagent_harness::{
         ExecutionAction, ExecutionAuthorizer, ExecutionRecordHead, ExecutionRecordPointer,
         ExecutionRecordStore, ExternalContractResolver, InMemoryExecutionRecordStore,
         IntoToolOutput, Inventory, Json, LocalExecutionLimits, LocalExecutionSummary,
-        LocalToolExecutionRuntime, ModelToolReviewer, ReviewRequest, TargetHandle, Tool,
-        ToolAdapter, ToolCallContext, ToolDeclaration, ToolExecutionCapability,
+        LocalToolExecutionRuntime, ModelToolReviewer, PermissionMode, ReviewRequest, TargetHandle,
+        Tool, ToolAdapter, ToolCallContext, ToolDeclaration, ToolExecutionCapability,
         ToolExecutionRuntime, ToolGroup, ToolPresentation, ToolReviewer, ToolSource, ToolTransport,
         Toolset, ToolsetLayer, ValidatedInvocation,
+        collect_host_toolset_instructions_from_declarations,
     },
 };
 

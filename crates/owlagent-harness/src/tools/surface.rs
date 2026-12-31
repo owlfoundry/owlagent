@@ -392,19 +392,33 @@ impl PreparedSurface {
 /// can be direct or grouped; external MCP servers never contribute instructions here.
 #[must_use]
 pub fn collect_host_toolset_instructions(surface: &PreparedSurface) -> Vec<String> {
+    collect_host_toolset_instructions_from_declarations(
+        surface
+            .targets
+            .iter()
+            .map(|target| (&target.candidate.tool.declaration, target.permission)),
+        !surface.controls.is_empty(),
+    )
+}
+
+/// Collect the same guidance for a Host-built tool surface, using effective permissions.
+/// Set `has_search_controls` only if the Host publishes `ToolSearch` controls to the peer.
+#[must_use]
+pub fn collect_host_toolset_instructions_from_declarations<'a>(
+    declarations: impl IntoIterator<Item = (&'a super::ToolDeclaration, PermissionMode)>,
+    has_search_controls: bool,
+) -> Vec<String> {
     let mut seen = BTreeSet::new();
-    surface
-        .targets
-        .iter()
-        .filter_map(|target| {
-            let d = &target.candidate.tool.declaration;
-            (target.permission != PermissionMode::Deny
+    declarations
+        .into_iter()
+        .filter_map(|(d, permission)| {
+            (permission != PermissionMode::Deny
                 && d.authority == super::DefinitionAuthority::Operator
                 && !matches!(d.source, ToolSource::Mcp(_)))
             .then_some(d.presentation.instructions.as_deref())
             .flatten()
         })
-        .chain((!surface.controls.is_empty()).then_some(INSTRUCTION))
+        .chain(has_search_controls.then_some(INSTRUCTION))
         .filter(|text| !text.is_empty() && seen.insert(*text))
         .map(str::to_owned)
         .collect()

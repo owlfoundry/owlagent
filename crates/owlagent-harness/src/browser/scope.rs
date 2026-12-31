@@ -105,6 +105,7 @@ pub(super) struct InputCleanup {
     pub params: Value,
     pub session: Arc<str>,
     pub frame: Option<FrameTarget>,
+    pub sent: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -313,6 +314,10 @@ impl Page {
     pub fn invalidate(&self) {
         self.state.lock().expect("browser page lock").observations += 1;
     }
+    pub fn destroyed_signal(&self) -> CancellationToken {
+        self.destroyed.clone()
+    }
+
     pub fn dialog_signal(&self) -> CancellationToken {
         self.state
             .lock()
@@ -417,6 +422,17 @@ impl Page {
             .uncertain_input
             .clone()
     }
+    pub(super) fn confirm_input_release(&self, sent: &Arc<AtomicBool>) {
+        let mut state = self.state.lock().expect("browser page lock");
+        if state
+            .uncertain_input
+            .as_ref()
+            .is_some_and(|data| Arc::ptr_eq(&data.sent, sent))
+        {
+            state.uncertain_input = None;
+        }
+    }
+
     pub fn hold_input(&self, release: Option<InputCleanup>) {
         self.state
             .lock()
@@ -734,7 +750,6 @@ impl Pages {
         self.sessions.clear();
         self.targets.retain(|id, page| {
             let mut state = page.state.lock().expect("browser page lock");
-            state.dialog_signal.cancel();
             if !surviving.contains(id.as_ref()) {
                 state.dead = true;
                 page.destroyed.cancel();
@@ -871,7 +886,6 @@ impl Pages {
                     let owner = self.targets.remove(&target).and_then(|page| {
                         let mut state = page.state.lock().expect("browser page lock");
                         state.dead = true;
-                        state.dialog_signal.cancel();
                         page.destroyed.cancel();
                         self.sessions.retain(|_, found| !Arc::ptr_eq(&page, found));
                         state.cleanup_owner
@@ -1147,7 +1161,68 @@ pub struct BrowserScopeSnapshot {
     pub access: TabAccess,
 }
 
-pub(super) type Selection = Mutex<Option<Arc<Page>>>;
+#[derive(Clone, Default)]
+pub(super) enum SelectedPage {
+    #[default]
+    Unselected,
+    Selected(Arc<Page>),
+    Invalidated,
+}
+
+impl SelectedPage {
+    pub(super) const fn page(&self) -> Option<&Arc<Page>> {
+        match self {
+            Self::Selected(page) => Some(page),
+            Self::Unselected | Self::Invalidated => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Selection(Mutex<SelectedPage>);
+
+impl Selection {
+    pub(super) fn snapshot(&self) -> SelectedPage {
+        let snapshot = self.0.lock().expect("selection lock").clone();
+        if let SelectedPage::Selected(page) = &snapshot
+            && !page.live()
+        {
+            self.invalidate(page);
+            return self.0.lock().expect("selection lock").clone();
+        }
+        snapshot
+    }
+
+    pub(super) fn is(&self, page: &Arc<Page>) -> bool {
+        self.0
+            .lock()
+            .expect("selection lock")
+            .page()
+            .is_some_and(|current| Arc::ptr_eq(current, page))
+    }
+
+    pub(super) fn set(&self, page: Arc<Page>) -> Option<Arc<Page>> {
+        let prior = std::mem::replace(
+            &mut *self.0.lock().expect("selection lock"),
+            SelectedPage::Selected(page),
+        );
+        if let SelectedPage::Selected(page) = prior {
+            Some(page)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn invalidate(&self, page: &Arc<Page>) {
+        let mut selection = self.0.lock().expect("selection lock");
+        if selection
+            .page()
+            .is_some_and(|current| Arc::ptr_eq(current, page))
+        {
+            *selection = SelectedPage::Invalidated;
+        }
+    }
+}
 
 /// A Host lifetime. Dropping a Run's catalog only drops its borrow of this scope.
 pub struct BrowserScope {
@@ -1227,15 +1302,9 @@ impl BrowserScope {
             .lock()
             .expect("browser scope selection lock")
             .upgrade();
-        let selected = selection.and_then(|selection| {
-            let mut selected = selection.lock().expect("selection lock");
-            if selected.as_ref().is_some_and(|page| !page.live()) {
-                *selected = None;
-            }
-            selected.clone()
-        });
+        let selected = selection.and_then(|selection| selection.snapshot().page().cloned());
         let selected_target_id = selected
-            .filter(|page| self.visible(page))
+            .filter(|page| !self.runtime.retired.is_cancelled() && self.visible(page))
             .map(|page| page.id.to_string());
         let owned_target_ids = self
             .runtime
@@ -1377,9 +1446,9 @@ impl BrowserScope {
     }
 
     async fn discover(&self, call: &DispatchScope) -> Result<(), BrowserError> {
-        self.runtime
-            .discovery
-            .get_or_try_init(|| async {
+        super::tools::bounded(
+            call,
+            self.runtime.discovery.get_or_try_init(|| async {
                 call.command(
                     "Target.setDiscoverTargets",
                     json!({"discover":true,"filter":[{"type":"page"}]}),
@@ -1387,9 +1456,10 @@ impl BrowserScope {
                 )
                 .await?;
                 Ok(())
-            })
-            .await
-            .copied()
+            }),
+        )
+        .await?
+        .copied()
     }
 
     async fn list_targets(
@@ -1476,9 +1546,13 @@ impl BrowserScope {
         url: &str,
     ) -> Result<Arc<Page>, BrowserError> {
         if self.claimed.load(Ordering::Acquire) {
-            self.discover(call).await?;
+            self.discover(call)
+                .await
+                .map_err(super::tools::tab_preflight)?;
         } else {
-            self.refresh(call).await?;
+            self.refresh(call)
+                .await
+                .map_err(super::tools::tab_preflight)?;
         }
         let owner = self.id;
         let pages = Arc::downgrade(&self.runtime.pages);

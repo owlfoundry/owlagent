@@ -164,6 +164,7 @@ async fn command(
             deadline: Instant::now() + LIMIT,
             cancel: &CancellationToken::new(),
             dialog: None,
+            lost: None,
             late: None,
             admission: Box::new(move |write| {
                 if admit() {

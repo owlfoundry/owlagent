@@ -445,7 +445,8 @@ impl Client {
         if !cancellation.is_cancelled()
             && let Some(on_written) = on_written
         {
-            on_written();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_written))
+                .map_err(|_| AcpError::Unknown)?;
         }
         Ok(())
     }
@@ -724,6 +725,30 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    #[tokio::test]
+    async fn action_acknowledgement_panic_preserves_transport_uncertainty() {
+        let (host, peer) = tokio::io::duplex(128);
+        let mut client = Client::connected(host, super::super::Limits::default());
+        let token = CancellationToken::new();
+        let write = client.write_action(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            &token,
+            json!(1),
+            Ok(DispatchOutcome {
+                value: json!("sent"),
+                on_written: Some(Box::new(|| panic!("acknowledgement failed"))),
+            }),
+        );
+        let receive = async {
+            crate::rpc_stdio::read_frame(&mut tokio::io::BufReader::new(peer), 2048)
+                .await
+                .unwrap()
+        };
+        let (result, frame) = tokio::join!(write, receive);
+        assert!(matches!(result, Err(AcpError::Unknown)));
+        assert_eq!(frame["result"], "sent");
+    }
 
     #[tokio::test]
     async fn action_acknowledges_only_a_successful_uncancelled_transport_write() {

@@ -543,8 +543,16 @@ impl MemoryRuntime {
     }
 
     #[cfg(feature = "realtime")]
-    pub fn guard_first_reads(&self) {
-        self.lock().guard_first_reads = true;
+    pub(super) fn accept_live_opening(
+        &self,
+        blocks: Vec<FrozenBlock>,
+        delivered: &BTreeSet<usize>,
+    ) {
+        let mut state = self.lock();
+        state.input = None;
+        state.next_input = None;
+        state.guard_first_reads = true;
+        Self::deliver_blocks(&mut state, blocks, delivered);
     }
 
     pub fn select(&self, delivered: BTreeSet<usize>) {
@@ -746,7 +754,7 @@ mod tests {
     #[cfg(feature = "realtime")]
     #[test]
     fn live_opening_commit_and_first_read_guards_do_not_promote_rereads() {
-        use owlagent_core::{LineageId, ThreadId};
+        use owlagent_core::{InputId, InputSource, LineageId, ThreadId};
         let memory = MemoryRuntime::from_mounts(
             CapabilityId::new(FILE_OWNER),
             &HistoryScope {
@@ -770,10 +778,36 @@ mod tests {
             digests: BTreeMap::new(),
             truncated: false,
         };
+        let input = |id| InputKey {
+            source: InputSource::new("fixture"),
+            input_id: InputId::new(id),
+        };
+        let interrupted = input("interrupted");
+        let queued = input("queued");
+        let older = FrozenBlock {
+            cursor: Some("interrupted".into()),
+            paths: observation("always.md", "c"),
+            ..opening.clone()
+        };
+        {
+            let mut state = memory.lock();
+            state.input = Some(FirstInput {
+                key: interrupted.clone(),
+                blocks: Some(vec![older]),
+                delivered: BTreeSet::from([0]),
+            });
+            state.next_input = Some(queued);
+        }
         assert_eq!(memory.cursor("notes"), None);
         assert!(memory.guards("notes").active.is_empty());
-        memory.accept_detached(vec![opening], &BTreeSet::from([0]));
-        memory.guard_first_reads();
+        memory.accept_live_opening(vec![opening], &BTreeSet::from([0]));
+        assert_eq!(memory.prepare(|_| true), None);
+        assert!(memory.blocks().is_none());
+        assert_eq!(memory.accept(), [] as [crate::run::MemoryDelivery; 0]);
+        assert_eq!(
+            memory.guards("notes").active["always.md"],
+            ExpectedFile::Version("a".repeat(64))
+        );
         memory.fold(memory.evidence("notes", observation("first.md", "a"), false));
         memory.fold(memory.evidence("notes", observation("first.md", "b"), false));
         assert_eq!(memory.cursor("notes").as_deref(), Some("current"));

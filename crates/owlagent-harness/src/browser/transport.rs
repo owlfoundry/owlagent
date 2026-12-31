@@ -416,6 +416,7 @@ mod tests {
                 deadline,
                 cancel: &CancellationToken::new(),
                 dialog: None,
+                lost: None,
                 admission: Box::new(|commit| commit()),
                 late: None,
             })

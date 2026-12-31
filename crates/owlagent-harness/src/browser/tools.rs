@@ -290,10 +290,6 @@ impl BrowserTool {
             return Err(BrowserError::refused("browser_arguments_invalid"));
         }
         match self {
-            Self::Cdp => raw_method(
-                string(args, "method"),
-                args.get("params").unwrap_or(&json!({})),
-            ),
             Self::Act if args["action"]["kind"] == "press" => {
                 key_events(string(&args["action"], "key")).map(|_| ())
             }
@@ -322,6 +318,10 @@ impl BrowserTool {
     // These local refusals retain browser dispatch evidence, independently of schema correction.
     fn preflight(self, args: &Value) -> Result<(), BrowserError> {
         match self {
+            Self::Cdp => raw_method(
+                string(args, "method"),
+                args.get("params").unwrap_or(&json!({})),
+            ),
             Self::Read
                 if !matches!(
                     args["kind"].as_str().unwrap_or("text"),
@@ -520,6 +520,14 @@ impl BrowserOutput {
         }
         Self::new(body, error.dispatch).for_kind(kind)
     }
+    pub(crate) fn failure_reason(&self) -> Option<&str> {
+        if self.value["ok"] == false {
+            self.value["error"]["reason"].as_str()
+        } else {
+            self.value["reason"].as_str()
+        }
+    }
+
     fn for_kind(mut self, kind: BrowserTool) -> Self {
         if matches!(kind, BrowserTool::Js | BrowserTool::Cdp)
             && let Some(reason) = self.value["reason"].as_str()
@@ -1000,15 +1008,11 @@ impl BrowserRun {
         {
             deadline = deadline.min(Instant::now() + max);
         }
-        let mut expected = {
-            let mut selected = lane.selected.lock().expect("selection lock");
-            if selected.as_ref().is_some_and(|page| !page.live()) {
-                *selected = None;
-            }
-            selected
-                .clone()
-                .map(|page| (page.clone(), page.revision(), page.origin()))
-        };
+        let mut expected = lane
+            .selected
+            .snapshot()
+            .page()
+            .map(|page| (page.clone(), page.revision(), page.origin()));
         let mut prior_wait = None;
         loop {
             let epoch = match handback(&binding, kind, args, deadline, &cancel, wait).await? {
@@ -1087,18 +1091,18 @@ impl BrowserRun {
             }
             Ok(())
         };
-        let chosen = lane.selected.lock().expect("selection lock").clone();
-        if prior_wait.as_ref().is_some_and(|prior| {
-            chosen
-                .as_ref()
-                .is_none_or(|page| !Arc::ptr_eq(page, &prior.page))
-        }) {
+        let selection = lane.selected.snapshot();
+        let chosen = selection.page();
+        if prior_wait
+            .as_ref()
+            .is_some_and(|prior| chosen.is_none_or(|page| !Arc::ptr_eq(page, &prior.page)))
+        {
             return Err(refused("tab_unavailable"));
         }
         if prior_wait.is_none()
             && let Some((prior, document, origin)) = expected
         {
-            if chosen.as_ref().is_none_or(|page| !Arc::ptr_eq(page, prior)) {
+            if chosen.is_none_or(|page| !Arc::ptr_eq(page, prior)) {
                 return Err(refused("tab_unavailable"));
             }
             if prior.revision() != *document || prior.origin() != *origin {
@@ -1111,7 +1115,7 @@ impl BrowserRun {
                 let page = tab_page(lane, &call, handle)?;
                 let _page = lock_in_epoch(&page.lane, &call).await?;
                 ensure_live().await?;
-                let session = page.attach(&call).await?;
+                let session = page.attach(&call).await.map_err(tab_preflight)?;
                 let document = page.document_target(&session)?;
                 fingerprint["tab"] = json!(page.id);
                 fingerprint["page_session"] = json!(document.session);
@@ -1138,7 +1142,7 @@ impl BrowserRun {
                 .and_then(Value::as_str))
         {
             let refs = lane.refs.lock().expect("browser refs lock");
-            if chosen.as_ref().is_none_or(|page| {
+            if chosen.is_none_or(|page| {
                 refs.elements
                     .get(reference)
                     .is_none_or(|entry| !entry.value.stamp.matches(page, call.epoch))
@@ -1158,7 +1162,7 @@ impl BrowserRun {
             {
                 return Err(refused("reference_unavailable"));
             }
-            if chosen.as_ref().is_none_or(|page| {
+            if chosen.is_none_or(|page| {
                 refs.screenshots
                     .get(reference)
                     .is_none_or(|entry| !entry.value.stamp.matches(page, call.epoch))
@@ -1178,18 +1182,18 @@ impl BrowserRun {
             });
         }
         let page = if let Some(page) = chosen {
-            page
+            page.clone()
         } else {
+            if matches!(selection, super::scope::SelectedPage::Invalidated) {
+                return Err(refused("tab_unavailable"));
+            }
             let page = scope
                 .refresh(&call)
                 .await?
                 .into_iter()
                 .next()
                 .ok_or_else(|| refused("tab_unavailable"))?;
-            lane.selected
-                .lock()
-                .expect("selection lock")
-                .replace(page.clone());
+            lane.selected.set(page.clone());
             scope.observe_selection(&lane.selected);
             page
         };
@@ -1201,11 +1205,14 @@ impl BrowserRun {
             return Err(refused("tab_unavailable"));
         }
         page.take_reference_owner(lane.owner, scope.id);
-        let uses_dialog = kind == BrowserTool::Dialog
+        let summarize_dialog = kind == BrowserTool::Observe && page.dialog().is_some();
+        let uses_dialog = summarize_dialog
+            || kind == BrowserTool::Dialog
             || kind == BrowserTool::Cdp && args["method"] == "Page.handleJavaScriptDialog";
         let input_cleanup = page.input_cleanup();
         if let Some(cleanup) = &input_cleanup
             && kind == BrowserTool::Observe
+            && !cleanup.sent.load(Ordering::Acquire)
             && page.session().as_ref() == Some(&cleanup.session)
             && page.dialog().is_none()
         {
@@ -1227,14 +1234,7 @@ impl BrowserRun {
         let session = if uses_dialog {
             page.attach_dialog(&call).await?
         } else {
-            if let Some(pending) = page.dialog() {
-                if kind == BrowserTool::Observe {
-                    let message = single_line(&pending.details["message"], 240);
-                    let dialog_type = single_line(&pending.details["type"], 40);
-                    return Ok(BrowserOutput::local(
-                        json!({"reason":"browser_dialog_pending","dialog_pending":true,"summary":format!("{dialog_type}: {message}")}),
-                    ));
-                }
+            if page.dialog().is_some() {
                 return Err(refused("browser_dialog_pending"));
             }
             page.attach(&call).await?
@@ -1336,10 +1336,12 @@ impl BrowserRun {
             };
             let mut stamp = fixed_element.as_ref().map_or_else(
                 || {
-                    if matches!(
-                        kind,
-                        BrowserTool::Observe | BrowserTool::Read | BrowserTool::Js
-                    ) {
+                    if !summarize_dialog
+                        && matches!(
+                            kind,
+                            BrowserTool::Observe | BrowserTool::Read | BrowserTool::Js
+                        )
+                    {
                         let frame = page.frame_target(index(args, "frame_index", 0))?;
                         bound_frame = Some(frame.clone());
                         stamp.in_frame(frame)
@@ -1423,12 +1425,7 @@ impl BrowserRun {
             if !stamp.matches(&page, runtime.control.current().epoch)
                 || !same_origin()
                 || !scope.visible(&page)
-                || lane
-                    .selected
-                    .lock()
-                    .expect("selection lock")
-                    .as_ref()
-                    .is_none_or(|selected| !Arc::ptr_eq(selected, &page))
+                || !lane.selected.is(&page)
             {
                 return Err(refused("reference_unavailable"));
             }
@@ -1449,6 +1446,29 @@ impl BrowserRun {
             bound_frame,
         };
         match kind {
+            _ if inspecting_dialog || summarize_dialog => page_call.call.local(|| {
+                if !scope.visible(&page) {
+                    return Err(refused("browser_dialog_unavailable"));
+                }
+                page.inspect_dialog(
+                    lane.owner,
+                    page_call.document,
+                    &page_call.session,
+                    pending_dialog.as_ref().map(|dialog| dialog.id),
+                    |found| {
+                        call.check_effect(true)?;
+                        let value = if summarize_dialog {
+                            let dialog = found.ok_or_else(|| refused("browser_dialog_unavailable"))?;
+                            let message = single_line(&dialog.details["message"], 240);
+                            let kind = single_line(&dialog.details["type"], 40);
+                            json!({"reason":"browser_dialog_pending","dialog_pending":true,"summary":format!("{kind}: {message}")})
+                        } else {
+                            json!({"dialog":found.map(|dialog| &dialog.details)})
+                        };
+                        Ok(BrowserOutput::local(value))
+                    },
+                )
+            }),
             BrowserTool::Observe | BrowserTool::Read => {
                 let mut result = inspect(&page_call, lane, kind, args).await?;
                 if page.input_cleanup().is_some() {
@@ -1461,23 +1481,6 @@ impl BrowserRun {
                 act(&page_call, lane, &args["action"], action_target, focus_only).await
             }
             BrowserTool::Navigate => navigate(&page_call, args).await,
-            BrowserTool::Dialog if inspecting_dialog => page_call.call.local(|| {
-                if !scope.visible(&page) {
-                    return Err(refused("browser_dialog_unavailable"));
-                }
-                page.inspect_dialog(
-                    lane.owner,
-                    page_call.document,
-                    &page_call.session,
-                    pending_dialog.as_ref().map(|dialog| dialog.id),
-                    |found| {
-                        call.check_effect(true)?;
-                        Ok(BrowserOutput::local(
-                            json!({"dialog":found.map(|dialog| &dialog.details)}),
-                        ))
-                    },
-                )
-            }),
             BrowserTool::Dialog => dialog(&page_call, args, pending_dialog.as_ref()).await,
             BrowserTool::Screenshot => screenshot(&page_call, lane, args).await,
             BrowserTool::Resize => resize(&page_call, args).await,
@@ -1619,12 +1622,12 @@ async fn tabs(
     let scope = &call.scope;
     match string(args, "action") {
         "list" => {
-            let pages = scope.refresh(call).await?;
+            let pages = scope.refresh(call).await.map_err(tab_preflight)?;
             let offset = index(args, "offset", 0).min(pages.len());
             let end = offset
                 .saturating_add(index(args, "limit", 100).min(200))
                 .min(pages.len());
-            let selected = lane.selected.lock().expect("selection lock").clone();
+            let selected = lane.selected.snapshot();
             let mut handles = lane.refs.lock().expect("browser refs lock");
             let tabs = pages[offset..end]
                 .iter()
@@ -1633,7 +1636,7 @@ async fn tabs(
                     body["tab"] = json!(handles.tab(page.clone(), call.epoch));
                     body["selected"] = json!(
                         selected
-                            .as_ref()
+                            .page()
                             .is_some_and(|current| Arc::ptr_eq(page, current))
                     );
                     body
@@ -1655,12 +1658,7 @@ async fn tabs(
                 .lock()
                 .expect("browser refs lock")
                 .tab(page.clone(), call.epoch);
-            if let Some(old) = lane
-                .selected
-                .lock()
-                .expect("selection lock")
-                .replace(page.clone())
-            {
+            if let Some(old) = lane.selected.set(page.clone()) {
                 old.invalidate();
             }
             scope.observe_selection(&lane.selected);
@@ -1680,23 +1678,13 @@ async fn tabs(
             }
             if args["action"] == "close" {
                 scope.close_page(call, page, Some(document)).await?;
-                let mut selection = lane.selected.lock().expect("selection lock");
-                if selection
-                    .as_ref()
-                    .is_some_and(|selected| Arc::ptr_eq(selected, page))
-                {
-                    *selection = None;
-                }
+                lane.selected.invalidate(page);
                 Ok(BrowserOutput::ok(json!({"verification":"verified"})))
             } else {
                 call.local(|| {
                     let previous = page.select(scope, owner, document, || {
                         call.check_effect(true)?;
-                        Ok(lane
-                            .selected
-                            .lock()
-                            .expect("selection lock")
-                            .replace(page.clone()))
+                        Ok(lane.selected.set(page.clone()))
                     })?;
                     scope.observe_selection(&lane.selected);
                     if let Some(old) = previous.filter(|old| !Arc::ptr_eq(old, page)) {
@@ -1710,6 +1698,10 @@ async fn tabs(
         }
         _ => unreachable!("validated tab operation"),
     }
+}
+
+pub(super) fn tab_preflight(error: BrowserError) -> BrowserError {
+    BrowserError::refused(error.reason)
 }
 
 fn after_tab_creation(error: BrowserError) -> BrowserError {
@@ -2497,12 +2489,7 @@ fn recheck_wait(call: &PageCall<'_>, lane: &Lane) -> Result<(), BrowserError> {
         call.bound_document.as_ref().expect("wait document"),
         call.bound_frame.as_ref(),
     ) || !call.call.scope.visible(&call.page)
-        || lane
-            .selected
-            .lock()
-            .expect("selection lock")
-            .as_ref()
-            .is_none_or(|page| !Arc::ptr_eq(page, &call.page))
+        || !lane.selected.is(&call.page)
     {
         return Err(refused("reference_unavailable"));
     }
@@ -3308,7 +3295,7 @@ async fn reconcile_input(
     let Some(data) = page.input_cleanup() else {
         return Ok(());
     };
-    if page.session().as_ref() != Some(&data.session) {
+    if data.sent.load(Ordering::Acquire) || page.session().as_ref() != Some(&data.session) {
         return Err(refused("browser_input_cleanup_incomplete"));
     }
     call.command(
@@ -3326,11 +3313,30 @@ async fn reconcile_input(
             } else {
                 CleanupMode::None
             },
+            permit: Some(Box::new({
+                let sent = data.sent.clone();
+                move |commit| {
+                    let result = commit();
+                    sent.store(!matches!(&result, Err(error) if error.dispatch == Dispatch::NotDispatched), Ordering::Release);
+                    result
+                }
+            })),
+            late: Some(Box::new({
+                let page = Arc::downgrade(page);
+                move |result| {
+                    if let Some(page) = page.upgrade() {
+                        if result.is_ok() {
+                            page.confirm_input_release(&data.sent);
+                        } else if matches!(result, Err(error) if error.dispatch == Dispatch::NotDispatched) {
+                            data.sent.store(false, Ordering::Release);
+                        }
+                    }
+                }
+            })),
             ..CommandTarget::default()
         },
     )
     .await?;
-    page.hold_input(None);
     Ok(())
 }
 
@@ -3392,6 +3398,7 @@ async fn press_release(
         params: up,
         session: call.session.clone(),
         frame: frame.cloned(),
+        sent: Arc::default(),
     }));
     let mut release = InputRelease {
         page: call.page.clone(),

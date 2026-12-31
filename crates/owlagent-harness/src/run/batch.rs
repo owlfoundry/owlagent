@@ -232,7 +232,11 @@ impl RunDriver {
             let runner = false;
             #[cfg(feature = "codeact")]
             if runner && graph_siblings {
-                self.reserve_tool_calls(live, 1)?;
+                if let Err(error) = self.reserve_tool_calls(live, 1) {
+                    state.stop(error);
+                    self.settle_reply(skipped(&call.key))?;
+                    continue;
+                }
                 self.settle_reply(super::pipeline::failed(
                     &call.key,
                     "codeact_requires_sole_call",

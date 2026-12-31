@@ -268,6 +268,7 @@ async fn websocket_routes_out_of_order_responses_without_crossing_sessions() {
         deadline,
         cancel: &cancel,
         dialog: None,
+        lost: None,
         admission: Box::new(|send| send()),
         late: None,
     };
@@ -532,23 +533,138 @@ async fn owned_initial_claims_are_one_shot_and_do_not_commit_after_close() {
     assert_eq!(replacement.await.unwrap().unwrap()[0].id.as_ref(), "c");
 }
 
+#[tokio::test(start_paused = true)]
+async fn waiting_for_shared_discovery_observes_each_scope_deadline_and_cancellation() {
+    let (transport, mut commands, wire) = carrier(None);
+    let source = Source::new(transport);
+    source.ready.notify_one();
+    let runtime = BrowserRuntime::new(source);
+    let owner = BrowserScope::new(runtime.clone(), TabAccess::Global, vec![]);
+    let other = BrowserScope::new(runtime.clone(), TabAccess::Global, vec![]);
+    let refresh = |scope: Arc<BrowserScope>, seconds, cancel| {
+        let call = runtime.dispatch_scope(
+            scope.clone(),
+            Instant::now() + Duration::from_secs(seconds),
+            cancel,
+        );
+        tokio::spawn(async move { scope.refresh(&call).await })
+    };
+    let initialize = refresh(owner, 30, CancellationToken::new());
+    let discovery = next_command(&mut commands, "Target.setDiscoverTargets").await;
+    let expires = refresh(other.clone(), 1, CancellationToken::new());
+    let cancel = CancellationToken::new();
+    let cancelled = refresh(other, 10, cancel.clone());
+    tokio::task::yield_now().await;
+    cancel.cancel();
+    assert!(matches!(cancelled.await.unwrap(), Err(error) if error.reason == "browser_cancelled"));
+    assert!(matches!(expires.await.unwrap(), Err(error) if error.reason == "browser_deadline"));
+    assert!(!initialize.is_finished());
+    acknowledge(&wire, &discovery, json!({})).await;
+    let get = next_command(&mut commands, "Target.getTargets").await;
+    acknowledge(&wire, &get, page_targets(&["target"])).await;
+    assert_eq!(initialize.await.unwrap().unwrap()[0].id.as_ref(), "target");
+}
+
+#[tokio::test]
+async fn tab_creation_reports_disconnection_at_its_own_dispatch_boundary() {
+    for stage in [
+        "Target.setDiscoverTargets",
+        "Target.getTargets",
+        "Target.attachToTarget",
+    ] {
+        let (transport, mut commands, wire) = carrier(None);
+        let source = Source::new(transport);
+        source.ready.notify_one();
+        let runtime = BrowserRuntime::new(source);
+        let scope = BrowserScope::new(runtime.clone(), TabAccess::Owned, vec!["target".into()]);
+        let run = BrowserRun::new(Arc::new(fixture_catalog(&scope)), "new".into());
+        let invoke = run.execute(
+            BrowserTool::Tabs,
+            json!({"action":"new"}),
+            CancellationToken::new(),
+            None,
+            CallPolicy::default(),
+        );
+        let fault = async {
+            loop {
+                let frame = decode(&commands.recv().await.unwrap());
+                let method = frame["method"].as_str().unwrap();
+                if method == stage {
+                    runtime
+                        .ready(
+                            Instant::now() + Duration::from_secs(3),
+                            &CancellationToken::new(),
+                        )
+                        .await
+                        .unwrap()
+                        .retire();
+                    break;
+                }
+                let reply = match method {
+                    "Target.getTargets" => page_targets(&["target"]),
+                    "Target.createTarget" => json!({"targetId":"created"}),
+                    _ => json!({}),
+                };
+                acknowledge(&wire, &frame, reply).await;
+            }
+        };
+        let (output, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(invoke, fault)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("did not reach {stage}"));
+        assert_eq!(
+            output.dispatch,
+            if stage == "Target.attachToTarget" {
+                Dispatch::Unknown
+            } else {
+                Dispatch::NotDispatched
+            },
+            "{stage}: {}",
+            output.value
+        );
+        assert_ne!(output.value["dialog_pending"], true);
+    }
+}
+
 fn page_targets(ids: &[&str]) -> Value {
     json!({"targetInfos": ids.iter().map(|id| json!({"type":"page","targetId":id})).collect::<Vec<_>>()})
 }
 
-#[test]
-fn raw_commands_reject_session_overrides_and_every_file_path_variant() {
+#[tokio::test]
+async fn raw_commands_reject_session_overrides_and_every_file_path_variant() {
+    let (transport, mut commands, _wire) = carrier(None);
+    let source = Source::new(transport);
+    let scope = BrowserScope::new(BrowserRuntime::new(source), TabAccess::Global, vec![]);
+    let run = BrowserRun::new(Arc::new(fixture_catalog(&scope)), "raw".into());
+    assert!(
+        BrowserTool::Cdp
+            .validate(&json!({"method":"Page.getFrameTree","sessionId":"other"}))
+            .is_err()
+    );
     for args in [
         json!({"method":"DOM.setFileInputFiles","params":{"files":["/tmp/local"]}}),
         json!({"method":"DOM.getFileInfo","params":{"objectId":"a"}}),
         json!({"method":"Target.attachToTarget","params":{"targetId":"other"}}),
         json!({"method":"Page.setDownloadBehavior","params":{"downloadPath":"/tmp/local"}}),
         json!({"method":"Runtime.disable"}),
-        json!({"method":"Page.getFrameTree","sessionId":"other"}),
         json!({"method":"Input.dispatchDragEvent","params":{"type":"drop","x":1,"y":2,"data":{"items":[],"dragOperationsMask":1,"files":["/tmp/local"]}}}),
     ] {
-        assert!(BrowserTool::Cdp.validate(&args).is_err(), "{args}");
+        assert!(BrowserTool::Cdp.validate(&args).is_ok(), "{args}");
+        let output = run
+            .execute(
+                BrowserTool::Cdp,
+                args,
+                CancellationToken::new(),
+                None,
+                CallPolicy::default(),
+            )
+            .await;
+        assert_eq!(output.dispatch, Dispatch::NotDispatched);
+        assert_eq!(output.value["ok"], false);
+        assert!(output.failure_reason().unwrap().ends_with("_denied"));
     }
+    assert!(commands.try_recv().is_err());
     assert!(BrowserTool::Cdp.validate(&json!({"method":"Input.dispatchDragEvent","params":{"type":"drop","x":1,"y":2,"data":{"items":[{"mimeType":"text/plain","data":"text"}],"dragOperationsMask":1}}})).is_ok());
 }
 
@@ -848,7 +964,36 @@ async fn chromium_observe_act_and_retire_references() {
     )
     .await;
     assert_eq!(resumed.value["value"], "2026-12-31", "{}", resumed.value);
-    scope.close().await.unwrap();
+
+    let original = execute(BrowserTool::Tabs, json!({"action":"list"}))
+        .await
+        .value["tabs"][0]["tab"]
+        .clone();
+    let created = execute(BrowserTool::Tabs, json!({"action":"new"})).await;
+    assert_eq!(created.dispatch, Dispatch::Dispatched, "{}", created.value);
+    let closed = execute(
+        BrowserTool::Tabs,
+        json!({"action":"close","tab":created.value["tab"]}),
+    )
+    .await;
+    assert_eq!(closed.dispatch, Dispatch::Dispatched, "{}", closed.value);
+    let missing = execute(BrowserTool::Js, json!({"expression":"document.title"})).await;
+    assert_eq!(missing.failure_reason(), Some("tab_unavailable"));
+    assert_eq!(missing.dispatch, Dispatch::NotDispatched);
+    assert_eq!(scope.snapshot().selected_target_id, None);
+    let selected = execute(BrowserTool::Tabs, json!({"action":"select","tab":original})).await;
+    assert_eq!(
+        selected.value["verification"], "verified",
+        "{}",
+        selected.value
+    );
+    assert!(scope.snapshot().selected_target_id.is_some());
+    runtime.retire();
+    assert_eq!(scope.snapshot().selected_target_id, None);
+    assert_eq!(
+        scope.close().await.unwrap_err().reason,
+        "browser_disconnected"
+    );
     process.kill().await.unwrap();
 }
 
@@ -1161,6 +1306,81 @@ async fn real_run_unknown_effect_stops_other_browser_writes_in_the_same_batch() 
     assert_eq!(result.execution_obligations.len(), 1);
 }
 
+#[tokio::test]
+async fn real_run_records_raw_cdp_failures_and_does_not_mistake_target_loss_for_a_dialog() {
+    use crate::testing::{TestExecution, TestHost};
+    use owlagent_core::{CallDisposition, CallReply, EffectDisposition, TerminalEffectOutcome};
+    use owlagent_model::testing::ScriptedModel;
+
+    for lost in [false, true] {
+        let (transport, commands, wire) = carrier(None);
+        let source = Source::new(transport);
+        source.ready.notify_one();
+        let scope = BrowserScope::new(BrowserRuntime::new(source), TabAccess::Global, vec![]);
+        let (sent, mut dispatched) = mpsc::channel(1);
+        let fixture = tokio::spawn(upload_responder(commands, wire.clone(), sent));
+        let model = Arc::new(ScriptedModel::from_steps([
+            tool_steps(&[(
+                "browser_cdp",
+                json!({"method":"Input.dispatchKeyEvent","params":{"type":"keyUp","key":"a"}}),
+            )]),
+            finish_steps(),
+        ]));
+        let execution = Arc::new(TestExecution::default());
+        let host = TestHost::new(model).with_execution(execution.clone(), true);
+        let bindings = host.bindings().0.with_browsers(fixture_catalog(&scope));
+        let agent = allowed_run();
+        let reply = async {
+            let command = dispatched.recv().await.unwrap();
+            assert_eq!(command["method"], "Input.dispatchKeyEvent");
+            if lost {
+                target_destroyed(&wire, "target").await;
+            } else {
+                wire.send(json!({"id":command["id"],"sessionId":command["sessionId"],"error":{"code":-32000}}).to_string()).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                Box::pin(agent.run(input("raw command")).host(bindings)),
+                reply
+            )
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap();
+        let gates = execution.gate_records();
+        let [(_, evidence)] = gates.as_slice() else {
+            panic!("{gates:?}");
+        };
+        let (reason, disposition) = if lost {
+            ("tab_unavailable", EffectDisposition::UnknownEffect)
+        } else {
+            (
+                "browser_cdp_command_failed",
+                EffectDisposition::Terminal {
+                    outcome: TerminalEffectOutcome::Failed,
+                },
+            )
+        };
+        assert_eq!(evidence.disposition, disposition);
+        assert!(
+            matches!(evidence.reply.as_deref(), Some(CallReply::Return(part))
+            if matches!(&part.disposition, CallDisposition::Failed(error) if error.code == reason))
+        );
+        let proof = serde_json::to_string(
+            &result
+                .checkpoint
+                .latest_candidate()
+                .unwrap()
+                .state()
+                .history,
+        )
+        .unwrap();
+        assert!(!proof.contains("\"dialog_pending\":true"), "{proof}");
+        fixture.abort();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 #[expect(
     clippy::too_many_lines,
@@ -1382,6 +1602,7 @@ async fn real_run_denied_browser_reads_hide_locally_cached_content_direct_and_pr
         let calls = [
             ("browser_files", json!({"action":"downloads"})),
             ("browser_dialog", json!({"action":"inspect"})),
+            ("browser_observe", json!({})),
         ];
         #[cfg(feature = "otel")]
         let (_provider, spans) = {
@@ -1457,7 +1678,11 @@ async fn real_run_denied_browser_reads_hide_locally_cached_content_direct_and_pr
         );
         let mut seen = seen.lock().unwrap().clone();
         seen.sort_unstable();
-        assert_eq!(seen, ["browser_dialog", "browser_files"], "proxy={proxy}");
+        assert_eq!(
+            seen,
+            ["browser_dialog", "browser_files", "browser_observe"],
+            "proxy={proxy}"
+        );
         #[cfg(feature = "otel")]
         {
             use opentelemetry::KeyValue;
@@ -1492,7 +1717,7 @@ async fn real_run_denied_browser_reads_hide_locally_cached_content_direct_and_pr
             history
                 .matches("\"code\":\"browser_approval_denied\"")
                 .count(),
-            2,
+            3,
             "{history}"
         );
         assert!(
@@ -1516,8 +1741,13 @@ async fn browser_preflight_refusals_do_not_consume_correction_budget() {
         vec![],
     );
     let invalid = || tool_steps(&[("browser_read", json!({"kind":"invalid"}))]);
+    let raw_denied = tool_steps(&[(
+        "browser_cdp",
+        json!({"method":"Target.attachToTarget","params":{"targetId":"other"}}),
+    )]);
     let model = Arc::new(ScriptedModel::from_steps([
         invalid(),
+        raw_denied,
         invalid(),
         invalid(),
         finish_steps(),
@@ -1533,6 +1763,15 @@ async fn browser_preflight_refusals_do_not_consume_correction_budget() {
     assert_eq!(execution.gate_records(), []);
     let checkpoint = result.checkpoint.latest_candidate().unwrap();
     let history = serde_json::to_string(&checkpoint.state().history).unwrap();
+    assert!(
+        history.contains("\"dispatch\":\"not_dispatched\""),
+        "{history}"
+    );
+    assert!(history.contains("\"ok\":false"), "{history}");
+    assert!(
+        history.contains("\"reason\":\"browser_cdp_method_denied\"},\"ok\":false"),
+        "{history}"
+    );
     assert_eq!(
         history
             .matches("\"reason\":\"browser_arguments_invalid\"")
@@ -2609,6 +2848,58 @@ async fn tab_select_and_close_reject_approval_after_epoch_or_document_changes() 
 }
 
 #[tokio::test]
+async fn late_release_acknowledgement_clears_the_input_fence_without_replay() {
+    let (transport, commands, wire) = carrier(None);
+    let source = Source::new(transport);
+    source.ready.notify_one();
+    let runtime = BrowserRuntime::new(source);
+    let scope = BrowserScope::new(runtime.clone(), TabAccess::Global, vec![]);
+    let run = BrowserRun::new(Arc::new(fixture_catalog(&scope)), "late-release".into());
+    let (sent, mut dispatches) = mpsc::channel(1);
+    let fixture = tokio::spawn(upload_responder(commands, wire.clone(), sent));
+    let execute = |tool, args| {
+        run.execute(
+            tool,
+            args,
+            CancellationToken::new(),
+            None,
+            CallPolicy::default(),
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let press = execute(BrowserTool::Act, json!({"action":{"kind":"press","key":"Enter"}}));
+        let open_dialog = async {
+            let down = dispatches.recv().await.unwrap();
+            acknowledge(&wire, &down, json!({})).await;
+            let up = dispatches.recv().await.unwrap();
+            assert_eq!(up["params"]["type"], "keyUp");
+            wire.send(json!({"method":"Page.javascriptDialogOpening","sessionId":"page","params":{"type":"confirm","message":"after up"}}).to_string()).await.unwrap();
+            up
+        };
+        let (interrupted, up) = tokio::join!(press, open_dialog);
+        assert_eq!(interrupted.value["dialog_pending"], true, "{}", interrupted.value);
+
+        wire.send(json!({"method":"Page.javascriptDialogClosed","sessionId":"page","params":{}}).to_string()).await.unwrap();
+        let call = runtime.dispatch_scope(scope.clone(), Instant::now() + Duration::from_secs(3), CancellationToken::new());
+        call.command("Browser.getVersion", json!({}), CommandTarget::default()).await.unwrap();
+        let observed = execute(BrowserTool::Observe, json!({})).await;
+        assert!(observed.value["elements"].is_array(), "{}", observed.value);
+        assert!(dispatches.try_recv().is_err());
+        let fenced = execute(BrowserTool::Js, json!({"expression":"true"})).await;
+        assert_eq!(fenced.failure_reason(), Some("browser_input_cleanup_required"));
+
+        acknowledge(&wire, &up, json!({})).await;
+        call.command("Browser.getVersion", json!({}), CommandTarget::default()).await.unwrap();
+        let observed = execute(BrowserTool::Observe, json!({})).await;
+        assert!(observed.value["elements"].is_array(), "{}", observed.value);
+        let cleared = execute(BrowserTool::Cdp, json!({"method":"Runtime.enable"})).await;
+        assert_eq!(cleared.value["ok"], true, "{}", cleared.value);
+        assert!(dispatches.try_recv().is_err());
+    }).await.unwrap();
+    fixture.abort();
+}
+
+#[tokio::test]
 async fn input_evidence_preserves_the_first_click_and_quarantines_a_failed_release() {
     let (transport, commands, replies) = carrier(None);
     let source = Source::new(transport);
@@ -2730,6 +3021,7 @@ async fn independent_writer_and_interruption_agree_on_the_actual_commit() {
             deadline,
             cancel: &cancel,
             dialog: None,
+            lost: None,
             admission: Box::new({
                 let entered = entered.clone();
                 move |commit| {
@@ -3051,8 +3343,8 @@ async fn real_run_wait_binds_before_polling_and_stops_at_navigation_unknown_or_t
 
 #[tokio::test(start_paused = true)]
 async fn wait_approval_interrupted_by_first_takeover_reenters_handback() {
-    wait_approval_handback(false).await;
-    wait_approval_handback(true).await;
+    Box::pin(wait_approval_handback(false)).await;
+    Box::pin(wait_approval_handback(true)).await;
 }
 
 #[expect(

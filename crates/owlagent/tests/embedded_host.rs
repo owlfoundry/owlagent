@@ -5,7 +5,26 @@ use std::{
     time::{Duration, Instant},
 };
 
-use owlagent::BoxFuture;
+use owlagent::{BoxFuture, PermissionMode, collect_host_toolset_instructions_from_declarations};
+
+#[test]
+fn embedded_host_can_collect_instructions_from_public_declarations() {
+    let mut allowed =
+        owlagent::ToolDeclaration::new("allowed", serde_json::json!({"type":"object"}));
+    allowed.presentation.instructions = Some("Use the public host tool first.".into());
+    let mut denied = allowed.clone();
+    denied.presentation.instructions = Some("Do not expose this instruction.".into());
+    let declarations = [
+        (&allowed, PermissionMode::Allow),
+        (&allowed, PermissionMode::Ask),
+        (&denied, PermissionMode::Deny),
+    ];
+    let plain = collect_host_toolset_instructions_from_declarations(declarations, false);
+    assert_eq!(plain, ["Use the public host tool first."]);
+    let with_search = collect_host_toolset_instructions_from_declarations(declarations, true);
+    assert_eq!(&with_search[..1], plain);
+    assert_eq!(with_search.len(), 2);
+}
 use owlagent::{
     Agent, CancellationToken, EmbeddedHost, Model, ModelBinding, RunInput, Tool, ToolCallContext,
     Toolset,

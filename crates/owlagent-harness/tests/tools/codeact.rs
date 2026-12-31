@@ -1785,6 +1785,64 @@ async fn nested_admission_at_the_scope_deadline_does_not_fail_the_run() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn graph_runner_sibling_budget_failure_drains_foreground_lease() {
+    let finished = Arc::new(AtomicBool::new(false));
+    let mut first = ToolDeclaration::new("first", json!({"type":"object"}));
+    first.ordering = OrderingPolicy::Independent;
+    let agent = builder()
+        .capability(CodeActCapability::new([CodeActRunner::Inline]))
+        .tool(Tool::raw_standalone(
+            first,
+            Ok,
+            None,
+            {
+                let finished = finished.clone();
+                move |_: Value, _| {
+                    let finished = finished.clone();
+                    Box::pin(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        finished.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }
+            },
+            |()| Ok(Vec::new()),
+        ))
+        .build()
+        .unwrap();
+    let host = TestHost::new(model([vec![
+        call(0, "first", false),
+        close(0, &json!({})),
+        call(1, "run_code", false),
+        close(1, &inline(&json!([]))),
+        finish(FinishReason::ToolRequest),
+    ]]))
+    .with_execution(Arc::new(TestExecution::default()), false);
+    let runtime = Arc::new(Runtime::default());
+    let mut overrides = RunOverrides::default();
+    overrides.limits.budget.tool_calls = Some(1);
+    let result = agent
+        .run(input())
+        .overrides(overrides)
+        .host(host.bindings().0.with_codeact_runtime(runtime.clone()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "tool_call_limit")
+    );
+    assert!(finished.load(Ordering::SeqCst));
+    assert_eq!(
+        result.execution_obligations,
+        [] as [owlagent_harness::tools::ExecutionObligation; 0]
+    );
+    assert_eq!(runtime.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        disposition(&reply_group(&result, 0)[0]),
+        &CallDisposition::Returned
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn graph_runner_with_siblings_fails_before_review_or_inline_session_creation() {
     use owlagent_harness::tools::{ModelToolReviewer, ToolPermissions};
 

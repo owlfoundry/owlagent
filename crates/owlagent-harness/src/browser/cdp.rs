@@ -169,6 +169,7 @@ impl CdpClient {
             deadline,
             cancel,
             dialog,
+            lost,
             admission,
             late,
         } = command;
@@ -234,6 +235,7 @@ impl CdpClient {
             let cancel = cancel.clone();
             let retired = self.retired.clone();
             let dialog = dialog.cloned();
+            let lost = lost.cloned();
             let pending = self.pending.clone();
             move |commit| {
                 let check = || {
@@ -243,6 +245,8 @@ impl CdpClient {
                         Err(cancelled())
                     } else if Instant::now() >= deadline {
                         Err(timeout())
+                    } else if lost.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                        Err(BrowserError::refused("tab_unavailable"))
                     } else if dialog.as_ref().is_some_and(CancellationToken::is_cancelled) {
                         Err(BrowserError::refused("browser_dialog_pending"))
                     } else {
@@ -269,12 +273,6 @@ impl CdpClient {
                 })
             }
         }));
-        let dialog_cancelled = || async {
-            match dialog {
-                Some(token) => token.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
         let write = async {
             let _writer = self.writer.lock().await;
             self.transport.send(body, permit).await
@@ -283,7 +281,8 @@ impl CdpClient {
             biased;
             () = self.retired.cancelled() => return Err(pending_guard.interrupt("browser_disconnected")),
             () = cancel.cancelled() => return Err(pending_guard.interrupt("browser_cancelled")),
-            () = dialog_cancelled() => return Err(pending_guard.interrupt("browser_dialog_pending")),
+            () = cancelled_if(lost) => return Err(pending_guard.interrupt("tab_unavailable")),
+            () = cancelled_if(dialog) => return Err(pending_guard.interrupt("browser_dialog_pending")),
             result = timeout_at(deadline, write) => match result {
                 Ok(Ok(())) => {},
                 Ok(Err(error)) => {
@@ -299,11 +298,19 @@ impl CdpClient {
         tokio::select! {
             biased;
             result = &mut reply_rx => result.unwrap_or_else(|_| Err(pending_guard.interrupt("browser_disconnected"))),
-            () = dialog_cancelled() => Err(pending_guard.interrupt("browser_dialog_pending")),
+            () = cancelled_if(lost) => Err(pending_guard.interrupt("tab_unavailable")),
+            () = cancelled_if(dialog) => Err(pending_guard.interrupt("browser_dialog_pending")),
             () = self.retired.cancelled() => Err(pending_guard.interrupt("browser_disconnected")),
             () = cancel.cancelled() => Err(pending_guard.interrupt("browser_cancelled")),
             () = tokio::time::sleep_until(deadline) => Err(pending_guard.interrupt("browser_deadline")),
         }
+    }
+}
+
+async fn cancelled_if(token: Option<&CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -356,6 +363,7 @@ pub(super) struct Command<'a> {
     pub deadline: Instant,
     pub cancel: &'a CancellationToken,
     pub dialog: Option<&'a CancellationToken>,
+    pub lost: Option<&'a CancellationToken>,
     pub admission: Admission,
     pub late: Option<LateReply>,
 }

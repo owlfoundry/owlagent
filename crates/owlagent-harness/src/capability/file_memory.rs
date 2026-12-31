@@ -264,8 +264,7 @@ impl FileMemoryProjection<'_> {
 
     #[cfg(feature = "realtime")]
     pub(crate) fn confirm_live_opening(self, delivered: &BTreeSet<usize>) {
-        self.state.accept_detached(self.blocks, delivered);
-        self.state.guard_first_reads();
+        self.state.accept_live_opening(self.blocks, delivered);
     }
 }
 

@@ -138,6 +138,260 @@ async fn gemini_live_compacts_a_long_turn_downgrades_and_seeds_a_successor() {
     }).await.unwrap();
 }
 
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one checkpoint lineage across Graph, Live and Graph"
+)]
+async fn live_opening_replaces_interrupted_graph_file_memory_projection() {
+    use owlagent_core::{
+        BytesValue, Content, ErrorKind, InputId, InputKey, InputSource, SafeFailure,
+    };
+    use owlagent_harness::{
+        RunInput,
+        capability::{
+            MemoryAccess,
+            file_memory::{FileMemoryCapability, FileMemoryMount, FileMemoryMounts},
+        },
+        checkpoint::{BoundaryKind, CheckpointCandidate},
+        run::{ModelRecoveryPolicy, RunDisposition},
+        testing::{CutFault, TestExecution},
+    };
+    use owlagent_model::{PartValue, realtime::RealtimeModel as _};
+    use owlagent_storage::{
+        memory::file::{
+            ExpectedFile, FileDependencies, FileMemoryStore, FileMutation, FileMutationOutcome,
+            MutationOrigin,
+        },
+        reference::InMemoryFileStore,
+        state::StateBlobStore,
+    };
+
+    timeout(
+        DEADLINE,
+        Box::pin(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (live_host, realtime) = gemini(&listener);
+            let live_host = live_host.with_execution(Arc::new(TestExecution::default()), true);
+            let model = Arc::new(
+                ScriptedModel::from_steps([
+                    vec![Step::Emit(ProviderEvent::Interrupted(SafeFailure {
+                        kind: ErrorKind::ModelOrTransport,
+                        code: "fixture_interruption".into(),
+                        message: "Graph transport interrupted after receiving context.".into(),
+                        correlation: None,
+                        retry_hint: None,
+                        effect: None,
+                    }))],
+                    vec![
+                        Step::Emit(ProviderEvent::PartStart {
+                            id: 1,
+                            kind: PartKind::Text,
+                        }),
+                        Step::Emit(ProviderEvent::PartEnd {
+                            id: 1,
+                            value: Some(PartValue::Text("done".into())),
+                        }),
+                        Step::Emit(ProviderEvent::Finished {
+                            reason: FinishReason::Stop,
+                            safe_detail: None,
+                        }),
+                    ],
+                ])
+                .with_profile(realtime.profile().clone()),
+            );
+            let graph_host = live_host.clone().with_model(model.clone());
+            let store = Arc::new(InMemoryFileStore::default());
+            let write = |expected, text: &'static str| async {
+                let FileMutationOutcome::Applied {
+                    entry: Some(entry), ..
+                } = store
+                    .mutate(
+                        MutationOrigin {
+                            conversation: "fixture",
+                            operation: text,
+                        },
+                        &FileDependencies::new(),
+                        FileMutation::Write {
+                            path: "a.md".into(),
+                            expected,
+                            text: text.into(),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("file write failed");
+                };
+                entry.version
+            };
+            let v1 = write(ExpectedFile::Absent, "graph-memory-v1").await;
+            let capabilities = Arc::new(FileMemoryCapability::default());
+            let owner = capabilities.owner().clone();
+            let mount = || {
+                FileMemoryMounts(vec![FileMemoryMount {
+                    name: "notes".into(),
+                    cursor_key: "fixture".into(),
+                    access: MemoryAccess::ReadWrite,
+                    always_load: vec!["a.md".into()],
+                    store: store.clone(),
+                }])
+            };
+            let agent = AgentBuilder::new("file-memory-graph-live-graph")
+                .unpriced()
+                .capability_arc(capabilities)
+                .output_text()
+                .build()
+                .unwrap();
+            let memory = async |cut: &CheckpointCandidate| -> Value {
+                let namespace = cut.state().capabilities.get(&owner).unwrap();
+                match &namespace.payload {
+                    BytesValue::Inline(bytes) => serde_json::from_slice(bytes).unwrap(),
+                    BytesValue::Ref(reference) => {
+                        let bytes = graph_host
+                            .checkpoints()
+                            .blobs()
+                            .load(reference)
+                            .await
+                            .unwrap();
+                        serde_json::from_slice(&bytes).unwrap()
+                    }
+                }
+            };
+            graph_host
+                .checkpoints()
+                .fault_next(BoundaryKind::Terminal, CutFault::Decline);
+            let interrupted = Box::pin(
+                agent
+                    .run(RunInput {
+                        key: InputKey {
+                            source: InputSource::new("memory"),
+                            input_id: InputId::new("graph"),
+                        },
+                        content: vec![Content::Text("Start Graph".into())],
+                    })
+                    .host(
+                        graph_host
+                            .checkpoint_bindings()
+                            .0
+                            .with_erased_capability_input(owner.clone(), mount()),
+                    ),
+            )
+            .await
+            .unwrap();
+            let diagnostic = interrupted.checkpoint.latest_candidate().unwrap();
+            let cut = graph_host
+                .checkpoints()
+                .head(&diagnostic.state().history.scope)
+                .unwrap();
+            assert_eq!(
+                cut.kind(),
+                BoundaryKind::Interrupted,
+                "{:?}",
+                interrupted.outcome.disposition()
+            );
+            let frozen = memory(&cut).await;
+            assert!(
+                frozen["input"]["blocks"]
+                    .to_string()
+                    .contains("graph-memory-v1"),
+                "{frozen}; requests={}, disposition={:?}",
+                model.received().len(),
+                interrupted.outcome.disposition()
+            );
+            let v2 = write(ExpectedFile::Version(v1), "live-memory-v2").await;
+            let recovery = || ModelRecoveryPolicy {
+                verify_effects: Some(Arc::new(|_, evidence| {
+                    assert_eq!(
+                        evidence.native_effects,
+                        [] as [owlagent_model::NativeEffectEvidence; 0]
+                    );
+                    Box::pin(std::future::ready(Ok(())))
+                })),
+                ..Default::default()
+            };
+
+            let (disconnect, hold) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = setup(&listener).await;
+                let seed = receive(&mut socket).await.to_string();
+                assert!(
+                    seed.contains("live-memory-v2") && !seed.contains("graph-memory-v1"),
+                    "{seed}"
+                );
+                hold.await.unwrap();
+                socket.close(None).await.unwrap();
+            });
+            let live = agent
+                .resume_live(RestoreRequest::new(cut.clone()), realtime)
+                .host(
+                    live_host
+                        .successor_bindings(&cut)
+                        .unwrap()
+                        .0
+                        .with_erased_capability_input(owner.clone(), mount())
+                        .with_model_recovery(recovery()),
+                );
+            let handle = live.handle();
+            let driver = tokio::spawn(live.collect());
+            if let Err(error) = handle.ready().await {
+                let result = driver.await.unwrap().unwrap();
+                panic!(
+                    "{error:?}; Live disposition: {:?}",
+                    result.outcome.disposition()
+                );
+            }
+            disconnect.send(()).unwrap();
+            server.await.unwrap();
+            handle.close();
+            let live = driver.await.unwrap().unwrap();
+            let cut = live.checkpoint.latest_candidate().unwrap();
+            let opening = memory(&cut).await;
+            let guard = json!({"version":v2});
+            assert!(
+                opening["input"].is_null() && opening["next_input"].is_null(),
+                "{opening}"
+            );
+            assert_eq!(opening["guards"]["notes"]["active"]["a.md"], guard);
+            assert!(opening["cursors"]["notes"].is_string());
+
+            let mut restore = RestoreRequest::new(cut.clone());
+            restore.input = Some(RunInput {
+                key: InputKey {
+                    source: InputSource::new("memory"),
+                    input_id: InputId::new("graph-again"),
+                },
+                content: vec![Content::Text("Continue Graph".into())],
+            });
+            let restored = Box::pin(
+                agent.resume(restore).host(
+                    graph_host
+                        .successor_bindings(&cut)
+                        .unwrap()
+                        .0
+                        .with_erased_capability_input(owner.clone(), mount())
+                        .with_model_recovery(recovery()),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
+            let requests = model.received();
+            assert_eq!(requests.len(), 2);
+            assert!(
+                !serde_json::to_string(requests[1].0.history())
+                    .unwrap()
+                    .contains("graph-memory-v1")
+            );
+            let restored = memory(&restored.checkpoint.latest_candidate().unwrap()).await;
+            assert_eq!(restored["cursors"], opening["cursors"]);
+            assert_eq!(restored["guards"]["notes"]["active"]["a.md"], guard);
+        }),
+    )
+    .await
+    .unwrap();
+}
+
 fn gemini(listener: &TcpListener) -> (TestHost, Arc<GoogleRealtime>) {
     let mut profile = fixture_profile();
     profile.route.model_id = "gemini-live-fixture".into();

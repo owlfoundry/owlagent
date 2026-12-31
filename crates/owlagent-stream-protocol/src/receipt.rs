@@ -29,7 +29,15 @@ pub fn extract_host_tool_receipt(value: &Value) -> Option<HostToolReceipt> {
         HostToolReceipt::deserialize(value).ok()?
     } else {
         let blocks = if let Some(object) = value.as_object() {
-            if object.len() != 2 || object.get("isError")?.as_bool() != Some(false) {
+            if object.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "content" | "isError" | "structuredContent" | "_meta"
+                )
+            }) || object
+                .get("isError")
+                .is_some_and(|error| error.as_bool() != Some(false))
+            {
                 return None;
             }
             object.get("content")?.as_array()?
@@ -43,7 +51,18 @@ pub fn extract_host_tool_receipt(value: &Value) -> Option<HostToolReceipt> {
         if block.len() != 2 || block.get("type")?.as_str() != Some("text") {
             return None;
         }
-        serde_json::from_str(block.get("text")?.as_str()?).ok()?
+        let receipt = serde_json::from_str(block.get("text")?.as_str()?).ok()?;
+        if let Some(structured) = value.get("structuredContent") {
+            let inner = structured
+                .as_object()
+                .filter(|map| map.len() == 1)
+                .and_then(|map| map.get("data"))
+                .unwrap_or(structured);
+            if HostToolReceipt::deserialize(inner).ok()? != receipt {
+                return None;
+            }
+        }
+        receipt
     };
     (receipt.kind == "tool_execution_receipt"
         && receipt
@@ -80,6 +99,30 @@ mod tests {
         );
         assert_eq!(
             extract_host_tool_receipt(&json!({"content":blocks,"isError":true})),
+            None
+        );
+        for wrapper in [
+            json!({"content": blocks}),
+            json!({"content": blocks, "structuredContent": {"data": receipt}, "_meta": {"fixture": true}}),
+            json!({"content": blocks, "structuredContent": receipt, "isError": false}),
+        ] {
+            assert_eq!(
+                extract_host_tool_receipt(&wrapper),
+                extract_host_tool_receipt(&receipt)
+            );
+        }
+        for invalid in [
+            json!({"content": blocks, "isError": null}),
+            json!({"content": blocks, "unknown": true}),
+            json!({"content": blocks, "structuredContent": {"data": receipt, "unrelated": true}}),
+            json!({"content": blocks, "structuredContent": {"data": {"native": true}}}),
+        ] {
+            assert_eq!(extract_host_tool_receipt(&invalid), None);
+        }
+        let mut mismatch = receipt.clone();
+        mismatch["status"] = json!("succeeded");
+        assert_eq!(
+            extract_host_tool_receipt(&json!({"content":blocks, "structuredContent": mismatch})),
             None
         );
         assert_eq!(extract_host_tool_receipt(&json!({"result":receipt})), None);

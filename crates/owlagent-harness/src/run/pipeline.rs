@@ -1375,7 +1375,7 @@ fn result(
         #[cfg(feature = "browser")]
         ToolResult::Browser(output, max_result_bytes) => {
             use crate::browser::Dispatch;
-            let reason = output.value["reason"].as_str().map(str::to_owned);
+            let reason = output.failure_reason().map(str::to_owned);
             let effect = match (output.dispatch, reason.is_some()) {
                 (Dispatch::NotDispatched, true) => EffectDisposition::NotDispatched,
                 (Dispatch::Unknown, _) => EffectDisposition::UnknownEffect,
