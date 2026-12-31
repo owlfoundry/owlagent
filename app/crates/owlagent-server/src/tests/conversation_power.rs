@@ -774,6 +774,41 @@ async fn restart_settles_a_compaction_whose_cut_was_already_selected() {
 }
 
 #[tokio::test]
+async fn preview_and_create_use_the_same_sticky_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = owlagent::model::testing::fixture_profile();
+    profile.route.origin.adapter = "openai".into();
+    profile.route.origin.api_family = "responses".into();
+    profile.route.origin.endpoint_or_deployment = "https://api.openai.com/v1".into();
+    let model = Arc::new(ScriptedModel::from_steps([text("No dispatch")]).with_profile(profile));
+    let (server, client, app) =
+        configured(dir.path(), json!({"auto_chat_title":false}), model).await;
+    let preview = data(server.get("models/controls?model_id=openai%2Fgpt-5-fixture")).await;
+    assert_eq!(preview["controls"]["fast"]["available"], true);
+    let refused = server
+        .post(
+            "threads",
+            &json!({"config_patch":{"model_controls":{"fast":"on","service_tier":"auto"}}}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 422);
+    let thread = root(&server, json!({"config_patch":{"default_model_id":"openai/gpt-5-fixture","model_controls":{"fast":"on"}}})).await;
+    let config = client.thread(&thread.thread_id).await.unwrap().config;
+    assert_eq!(
+        config.default_model_id.as_deref(),
+        Some("openai/gpt-5-fixture")
+    );
+    assert_eq!(
+        serde_json::to_value(config.model_controls).unwrap(),
+        json!({"fast":"on"})
+    );
+    drop(app);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn run_override_cannot_admit_an_invalid_sticky_control() {
     let dir = tempfile::tempdir().unwrap();
     let mut profile = owlagent::model::testing::fixture_profile();

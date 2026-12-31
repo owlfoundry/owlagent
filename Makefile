@@ -188,10 +188,10 @@ app-deny: ## Check the application dependency graph
 
 .PHONY: app-webui-install app-webui-check app-webui-build
 app-webui-install: ## Install locked application WebUI dependencies
-	$(PNPM) -C app/frontend/webui install --frozen-lockfile
+	cd app/frontend/webui && $(PNPM) install --frozen-lockfile
 
 app-webui-check: ## Check the browser contract, types, lint, tests and licenses
-	$(PNPM) -C app/frontend/webui check
+	cd app/frontend/webui && $(PNPM) check
 
 app-webui-build: ## Build and precompress the embedded application WebUI
-	$(PNPM) -C app/frontend/webui build
+	cd app/frontend/webui && $(PNPM) build

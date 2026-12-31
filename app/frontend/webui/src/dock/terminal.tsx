@@ -6,7 +6,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { Store, socket, enc, result, idPath } from "../transport/wire";
 import type { Api } from "../transport/wire";
-import { api, refresh, useData } from "../transport/owner";
+import { api, refresh, useData, useWorkspace } from "../transport/owner";
 import { Action, useLanguage } from "../ui";
 class TerminalClient extends Store<{ epoch?: number; status: string }> {
   private ws?: WebSocket;
@@ -81,11 +81,12 @@ class TerminalClient extends Store<{ epoch?: number; status: string }> {
     };
   }
 }
-export default function TerminalPane() {
+export default function TerminalPane({ thread }: { thread: string }) {
   const [id, set] = useState(""),
-    [cwd, choose] = useState(""),
+    [chosen, choose] = useState<string>(),
     sessions = useData("pty", () => api.GET("/api/v1/host/pty")),
-    roots = useData("host:roots", () => api.GET("/api/v1/host/files")),
+    { roots, root } = useWorkspace(thread),
+    cwd = chosen ?? root ?? "",
     t = useLanguage();
   return (
     <>

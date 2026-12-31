@@ -53,11 +53,18 @@ pub fn next(db: &Connection, thread: &Thread) -> Result<Option<GoalView>> {
 
 /// The prompt can only advance the exact completed head of its own Goal.
 pub fn prompt_head(db: &Connection, thread: &Thread, predecessor: &str) -> Result<bool> {
-    if !thread
-        .goal
-        .as_ref()
-        .is_some_and(|goal| goal.prompt_run_id.is_some() && goal.status == GoalStatus::Waiting)
-    {
+    waiting_head(db, thread, predecessor, true)
+}
+
+pub fn waiting_head(
+    db: &Connection,
+    thread: &Thread,
+    predecessor: &str,
+    prompt_owned: bool,
+) -> Result<bool> {
+    if !thread.goal.as_ref().is_some_and(|goal| {
+        goal.prompt_run_id.is_some() == prompt_owned && goal.status == GoalStatus::Waiting
+    }) {
         return Ok(false);
     }
     Ok(db.query_row(

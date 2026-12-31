@@ -3446,6 +3446,7 @@ export interface components {
             target_id: string;
         };
         CreateThread: {
+            config_patch?: null | components["schemas"]["InitialConfig"];
             consume_draft_scope?: null | components["schemas"]["DraftTransfer"];
             project_id?: string | null;
             /** @description Reserve a create-only Thread identity. */
@@ -3998,6 +3999,11 @@ export interface components {
         InboxSection: "needs_human" | "updates";
         /** @enum {string} */
         InboxState: "open" | "done";
+        InitialConfig: {
+            agent_id?: string | null;
+            default_model_id?: string | null;
+            model_controls?: null | components["schemas"]["ModelControls"];
+        };
         InstallContentPlugin: {
             plugin_id?: string | null;
             ref?: string | null;
@@ -4254,11 +4260,7 @@ export interface components {
             fast?: "on" | "off" | "ultrafast" | "default" | null;
             /** @enum {string|null} */
             reasoning_mode?: "standard" | "pro" | "default" | null;
-            /**
-             * @default null
-             * @example default
-             */
-            service_tier: string | null;
+            service_tier?: string | null;
             /** @enum {string|null} */
             thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "default" | null;
         };
@@ -8824,9 +8826,11 @@ export interface operations {
     };
     controls: {
         parameters: {
-            query: {
-                thread_id: string;
+            query?: {
+                thread_id?: string;
                 model_id?: string;
+                agent_id?: string;
+                project_id?: string;
             };
             header?: never;
             path?: never;

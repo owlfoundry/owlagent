@@ -16,7 +16,11 @@ export function mount(container, sdk) {
     const label = () => toggle.textContent = hidden() ? t('Show DeskBot', '显示桌宠') : t('Hide DeskBot', '隐藏桌宠');
     label();
     narrow.addEventListener('change', label, { signal });
-    container.append(toggle, button(t('Reset', '重置'), reset));
+    const bar=node('div', {className:'toolbar'});
+    const restore=button(t('Reset', '重置'),reset);
+    bar.append(toggle,restore);
+    sdk.subscribeEnvironment(()=>{label();restore.textContent=t('Reset','重置');});
+    container.append(bar);
     return;
   }
   const pet = node('div', { className: 'deskbot' });

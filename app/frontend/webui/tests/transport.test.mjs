@@ -190,3 +190,18 @@ test("a new incarnation cannot absorb unacknowledged changes from a previous dra
   assert.equal(room.read().text, "not acknowledged");
   assert.throws(() => room.capture(true));
 });
+
+test("a clean empty draft adopts a fresh document without replaying old options", (t) => {
+  const { room, connect } = roomFixture(t),
+    first = connect();
+  first.open([0, 1]);
+  room.mode("goal");
+  first.frame({ op: "ack", seq: 3 });
+  assert.equal(room.dirty, false);
+  const next = connect();
+  next.frame({ op: "hello", draft_id: "draft-two", docs: [0, 1] });
+  assert.equal(room.id, "draft-two");
+  assert.equal(room.read().phase, "Syncing");
+  assert.equal(room.read().mode, "normal");
+  assert.equal(next.sent.length, 2);
+});

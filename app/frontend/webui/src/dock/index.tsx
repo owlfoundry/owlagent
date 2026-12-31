@@ -88,9 +88,9 @@ export default function Dock({
           ) : tab === 1 ? (
             <Work id={id} />
           ) : tab === 2 || tab === 3 ? (
-            <Files key={tab} git={tab === 3} />
+            <Files key={`${id}:${tab}`} id={id} git={tab === 3} />
           ) : tab === 4 ? (
-            <Terminal />
+            <Terminal key={id} thread={id} />
           ) : tab === 5 ? (
             <BrowserViewer />
           ) : (
@@ -314,7 +314,7 @@ function Context({ id }: { id: string }) {
             )}
             {list.data?.map((g) => (
               <div className="row" key={g.share_id}>
-                <span className="truncate">{g.share_id}</span>
+                <span className="grow truncate">{g.share_id}</span>
                 <Action
                   run={async () => {
                     await result(

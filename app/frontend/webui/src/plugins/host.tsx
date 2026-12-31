@@ -118,6 +118,10 @@ function Island({
   latest.current = ctx;
   const [error, fail] = useState(false);
   const thread = "threadId" in ctx ? ctx.threadId : "";
+  // A new query can return a structurally identical message. Only remount a
+  // renderer when its serialized display item actually changes.
+  const revision =
+    ctx.slot === "message-renderer" ? JSON.stringify(ctx.message) : undefined;
   useEffect(() => {
     const owner = ref.current!,
       root = owner.shadowRoot ?? owner.attachShadow({ mode: "open" }),
@@ -174,7 +178,7 @@ function Island({
       }
     });
     return cleanup;
-  }, [plugin.entry_url, thread]);
+  }, [plugin.entry_url, thread, revision]);
   return error ? (
     <small role="status">{plugin.name} unavailable</small>
   ) : (

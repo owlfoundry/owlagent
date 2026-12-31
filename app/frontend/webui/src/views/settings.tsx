@@ -1,9 +1,11 @@
-import { useEffect, useState } from "react";
-import { Link, useSearchParams } from "react-router";
+import Resources, { structured } from "./resources";
+import { useSyncExternalStore, useEffect, useState } from "react";
+import { Link, NavLink, useSearchParams } from "react-router";
 import { parse, parseDocument, stringify } from "yaml";
 import {
   api,
   notice,
+  appearance,
   refresh,
   useData,
   usePlugins,
@@ -111,6 +113,12 @@ export default function Settings({ section }: { section: string }) {
       options.find((k) => k === params.get("tab")) ?? options[0],
     ),
     row = sections.find((s) => s[0] === section);
+  useEffect(() => {
+    const current = document.querySelector<HTMLElement>(
+      ".settings-strip .active",
+    );
+    current?.scrollIntoView({ block: "nearest", inline: "center" });
+  }, [section]);
   const files = useData("sources", () => api.GET("/api/v1/config/sources")),
     source =
       section === "source"
@@ -123,6 +131,16 @@ export default function Settings({ section }: { section: string }) {
       : source;
   return (
     <div className="settings scroll grow">
+      <nav
+        className="settings-strip"
+        aria-label={t("Settings sections", "设置分类")}
+      >
+        {sections.map(([key, en, zh]) => (
+          <NavLink end key={key} to={key ? `/settings/${key}` : "/settings"}>
+            {t(en, zh)}
+          </NavLink>
+        ))}
+      </nav>
       <section className="page">
         <div className="row sticky">
           <h1>{title}</h1>
@@ -150,9 +168,11 @@ export default function Settings({ section }: { section: string }) {
         ) : (
           <>
             {section === "accounts" && <Accounts />}
-            {section === "models" && <ModelTools />}
-            {section === "environments" && <Environments />}
-            {section === "connections" && <Connections />}
+
+            {section === "environments" && tab !== "projects" && (
+              <Environments />
+            )}
+            {section === "connections" && tab !== "mcp" && <Connections />}
             {section === "plugins" && <Plugins />}
             {section === "agents" && <Agents />}
             {section === "bot" && (
@@ -200,6 +220,8 @@ export default function Settings({ section }: { section: string }) {
                 field={tab}
               />
             </State>
+            {section === "connections" && tab === "mcp" && <Connections />}
+            {section === "models" && <ModelTools />}
           </>
         )}
       </section>
@@ -400,17 +422,29 @@ function ConfigEditor({
           ))}
         </div>
       )}
-      <h3>{field ? `owlagent.yaml · ${field}` : path}</h3>
-      <textarea
-        className="code"
-        rows={field ? 10 : 22}
-        aria-label={field || path}
-        value={value}
-        onChange={(e) => edit(e.target.value)}
-        spellCheck={false}
-        placeholder="YAML"
-      />
-      {!valid && <p role="alert">Invalid YAML</p>}
+      {valid && structured(key) && (
+        <Resources
+          key={`${key}:${base.digest}`}
+          field={key}
+          record={record}
+          edit={edit}
+        />
+      )}
+      <details open={!field || !valid || !structured(key)}>
+        <summary>
+          {field ? `${t("Advanced", "高级")} · owlagent.yaml · ${field}` : path}
+        </summary>
+        <textarea
+          className="code"
+          rows={field ? 10 : 22}
+          aria-label={field || path}
+          value={value}
+          onChange={(e) => edit(e.target.value)}
+          spellCheck={false}
+          placeholder="YAML"
+        />
+        {!valid && <p role="alert">Invalid YAML</p>}
+      </details>
     </>
   );
 }
@@ -588,11 +622,16 @@ function ModelTools() {
 function Preferences() {
   const themes = useData("themes", () => api.GET("/api/v1/themes")),
     t = useLanguage();
+  const current = useSyncExternalStore(appearance.subscribe, appearance.read);
   function change(key: string, value: string) {
     localStorage.setItem(key, value);
-    const url = new URL(location.href);
-    url.searchParams.delete("theme");
-    location.replace(url);
+    if (key === "ownerLanguage") locale.set(value);
+    else {
+      const url = new URL(location.href);
+      url.searchParams.delete("theme");
+      history.replaceState(history.state, "", url);
+      appearance.set(value);
+    }
   }
   return (
     <>
@@ -601,7 +640,7 @@ function Preferences() {
         <label className="setting">
           {t("Theme", "主题")}
           <select
-            value={localStorage.getItem("ownerTheme") ?? ""}
+            value={current}
             onChange={(e) => change("ownerTheme", e.target.value)}
           >
             <option value="">{t("System", "跟随系统")}</option>
@@ -1238,7 +1277,6 @@ function Plugins() {
   const list = usePlugins();
   return (
     <>
-      <Preferences />
       {list.data?.plugins.map((p) => (
         <div key={p.id} className="group">
           <strong>

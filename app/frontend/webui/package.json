@@ -12,6 +12,9 @@
   },
   "dependencies": {
     "@base-ui/react": "^1.10.0",
+    "@mermaid-js/diagram-flowchart": "13.0.0",
+    "@mermaid-js/diagram-sequence": "13.0.0",
+    "@mermaid-js/mermaid-base": "13.0.0",
     "@phosphor-icons/react": "^2.1.10",
     "@tanstack/react-query": "^5.109.0",
     "@xterm/addon-fit": "^0.11.0",

@@ -490,6 +490,7 @@ async fn create_worker(
     let (thread, _) = create_root(
         &app,
         CreateThread {
+            config_patch: None,
             thread_id: None,
             consume_draft_scope: None,
             workspace: None,
@@ -544,7 +545,8 @@ pub(crate) async fn create_root_origin(
     agent_override: Option<String>,
     explicit_project: bool,
 ) -> Result<(Thread, Option<String>)> {
-    let snapshot = app.config.borrow().resolved.clone();
+    let snapshot = app.config.borrow().clone();
+    let initial = input.config_patch.unwrap_or_default();
     let authorize = app.clone();
     let _draft = if let Some(transfer) = &input.consume_draft_scope {
         Some(app.runs.lock_draft(&transfer.scope_key).await)
@@ -556,7 +558,7 @@ pub(crate) async fn create_root_origin(
         app.db
             .publish(
                 move |tx| {
-                    let cfg = &snapshot.root;
+                    let cfg = &snapshot.resolved.root;
                     let project_id = if let Some(spawn) = &spawn {
                         require(!authorize.thread_bus.closing(spawn.owner.thread()),Code::CONFLICT)?;
                         let owner = match &spawn.owner {
@@ -604,6 +606,7 @@ pub(crate) async fn create_root_origin(
                         .as_ref()
                         .and_then(|spawn| spawn.agent.as_ref())
                         .or(agent_override.as_ref())
+                        .or(initial.agent_id.as_ref())
                         .or_else(|| input.workspace.as_ref().and_then(|s| s.agent_id.as_ref()))
                         .or_else(|| project.and_then(|p| p.agent.as_ref()))
                         .unwrap_or(&cfg.defaults.agent);
@@ -613,7 +616,7 @@ pub(crate) async fn create_root_origin(
                             .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?
                             .runtime(),
                     );
-                    let explicit_model = spawn.as_ref().and_then(|spawn|spawn.model.as_ref());
+                    let explicit_model = spawn.as_ref().and_then(|spawn|spawn.model.as_ref()).or(initial.default_model_id.as_ref());
                     require(explicit_model.is_none_or(|model|runtime=="native" && cfg.route(model).is_ok()),Code::UNPROCESSABLE_ENTITY)?;
                     let model = explicit_model.cloned().or_else(|| input.workspace.as_ref().and_then(|s|s.model_id.clone()))
                         .or_else(|| project.and_then(|p| p.model.clone()));
@@ -680,6 +683,13 @@ pub(crate) async fn create_root_origin(
                             serde_json::to_string(&roots)?
                         ],
                     )?;
+                    if let Some(update) = initial.model_controls {
+                        let thread = find(tx, &id)?;
+                        let mut controls = thread.config.model_controls.clone();
+                        crate::model_controls::patch(&mut controls, &update)?;
+                        crate::model_controls::validate_thread_patch(&authorize, tx, &snapshot, &thread, &thread.config, &update)?;
+                        tx.execute("UPDATE thread_configs SET model_controls_json=? WHERE thread_id=?",params![serde_json::to_string(&controls)?,id])?;
+                    }
                     // An independent chat's first prompt has neutral attribution.
                     let message = spawn
                         .as_ref()

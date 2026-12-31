@@ -50,8 +50,19 @@ pub struct ModelControls {
     #[cfg_attr(feature = "openapi", schema(schema_with = reasoning_mode_schema))]
     pub reasoning_mode: Option<Option<ReasoningMode>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
-    #[cfg_attr(feature = "openapi", schema(example = "default"))]
+    #[cfg_attr(feature = "openapi", schema(schema_with = service_tier_schema))]
     pub service_tier: Option<Option<String>>,
+}
+
+#[cfg(feature = "openapi")]
+fn service_tier_schema() -> RefOr<Schema> {
+    ObjectBuilder::new()
+        .schema_type(
+            [Type::String, Type::Null]
+                .into_iter()
+                .collect::<SchemaType>(),
+        )
+        .into()
 }
 
 #[expect(

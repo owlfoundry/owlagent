@@ -1,3 +1,11 @@
+import {
+  approvalArgs,
+  editedArgs,
+  groupItems,
+  itemKey,
+  mergeItems,
+  valueText,
+} from "./transport/display";
 import { useQuery } from "@tanstack/react-query";
 import {
   lazy,
@@ -23,6 +31,7 @@ import {
   notice,
   palette,
   composer,
+  attachment,
   quote,
   realtime,
   refresh,
@@ -79,10 +88,24 @@ export default function Chat({
     selectors = useSelectors(),
     runs = useRuns(),
     active = runs.data?.find((r) => r.thread_id === id);
-  const [model, choose] = useState(""),
+  const [initial, choose] = useState<Api["InitialConfig"]>({}),
+    [iterations, setIterations] = useState("5"),
     [options, show] = useState(false),
     [details, toggle] = useState(false);
-  const live = useSyncExternalStore(realtime.subscribe, realtime.read);
+  const state = useSyncExternalStore(realtime.subscribe, realtime.read);
+  const focus = state.id === id ? state.focus : undefined;
+  const goal = tr?.goal;
+  const ongoing = goal?.status === "running" || goal?.status === "waiting";
+  const display = useData(
+    `goal-head:${id}:${goal?.iteration}:${tr?.writer_epoch}`,
+    () =>
+      api.GET("/api/v1/threads/{id}/display", {
+        params: { ...idPath(id), query: { limit: 1 } },
+      }),
+    !!id && !!ongoing && !active,
+  );
+  const goalRun = active?.run_id ?? display.data?.runs[0]?.run_id;
+  const config_patch = Object.keys(initial).length ? initial : undefined;
   const skills = useData(
     `skills:${id}`,
     () => api.GET("/api/v1/skills", { params: { query: { thread_id: id } } }),
@@ -96,6 +119,14 @@ export default function Chat({
   async function send(room: DraftRoomClient) {
     const captured = room.capture(!bot && !active),
       mode = room.read().mode;
+    if (
+      !active &&
+      mode === "goal" &&
+      (!Number.isInteger(Number(iterations)) ||
+        Number(iterations) < 2 ||
+        Number(iterations) > 20)
+    )
+      throw Error("Goal requires 2–20 iterations");
     if (bot) {
       await result(api.POST("/api/v1/bot/messages", { body: captured }));
       await refresh("bot");
@@ -108,6 +139,7 @@ export default function Chat({
           body: {
             project_id: project || null,
             title: room.read().text.trim().slice(0, 70) || null,
+            config_patch,
             consume_draft_scope: { scope_key: scope, draft_id: room.id },
           },
         }),
@@ -145,7 +177,7 @@ export default function Chat({
             body: {
               ...captured,
               mode,
-              run_model_id: model || undefined,
+              max_iterations: mode === "goal" ? Number(iterations) : undefined,
               skill_mentions: refs.length ? refs : undefined,
             },
           }),
@@ -158,7 +190,7 @@ export default function Chat({
     }
   }
   useEffect(() => {
-    if (tr?.unread && document.visibilityState === "visible")
+    if (!bot && tr?.unread && document.visibilityState === "visible")
       void act(async () => {
         await result(
           api.POST("/api/v1/threads/{id}/read", {
@@ -186,6 +218,7 @@ export default function Chat({
             body: {
               thread_id: target,
               project_id: project || null,
+              config_patch,
               consume_draft_scope: { scope_key: scope, draft_id: room.id },
             },
           }),
@@ -206,7 +239,7 @@ export default function Chat({
     return item;
   };
   const targetModel =
-    model ||
+    initial.default_model_id ||
     tr?.config?.default_model_id ||
     selectors.data?.default_model_id ||
     t("Model", "模型");
@@ -223,9 +256,8 @@ export default function Chat({
                 <McpAppCard id={id} />
               </State>
             )}
-            {live.delta && <div className="message">{live.delta}</div>}
             {active && <small>{active.status}</small>}
-            {live.focus?.pending_interactions.map((raw) => {
+            {focus?.pending_interactions.map((raw) => {
               const request = object(raw);
               return (
                 <Interaction
@@ -235,11 +267,11 @@ export default function Chat({
                 />
               );
             })}
-            {id && live.focus && (
+            {id && focus && (
               <Decisions
                 id={id}
-                key={JSON.stringify(live.focus.pending_approvals)}
-                focus={live.focus}
+                key={JSON.stringify(focus.pending_approvals)}
+                focus={focus}
               />
             )}
             {restore && (
@@ -332,8 +364,39 @@ export default function Chat({
             </button>
           </div>
         )}
+        {goal && ongoing && (
+          <div className="goal-bar row" role="status">
+            <strong>
+              {t("Goal", "目标")} · {goal.iteration}/{goal.max_iterations}
+            </strong>
+            <span className="grow truncate" title={goal.objective}>
+              {goal.status === "waiting" && !!tr?.active_worker_count
+                ? t("Waiting for workers", "等待工作线程")
+                : goal.objective}
+            </span>
+            <Action
+              disabled={!goalRun || !!goal.prompt_run_id}
+              run={async () => {
+                await result(
+                  api.POST("/api/v1/threads/{id}/runs/{run_id}/cancel", {
+                    params: { path: { id, run_id: goalRun! } },
+                  }),
+                );
+                await refresh("runs", "thread", "goal-head");
+              }}
+            >
+              {t("End Goal", "结束目标")}
+            </Action>
+          </div>
+        )}
         {options && (
-          <ModelPicker id={id} thread={tr} model={model} choose={choose} />
+          <ModelPicker
+            id={id}
+            thread={tr}
+            initial={initial}
+            choose={choose}
+            project={project}
+          />
         )}
         <Editor
           key={scope}
@@ -342,6 +405,7 @@ export default function Chat({
           send={send}
           upload={upload}
           transfer={transfer}
+          registerUpload={attachment.set}
           command={() => palette.set(true)}
           stop={
             active
@@ -391,6 +455,33 @@ export default function Chat({
                 >
                   <GitBranchIcon />
                 </IconButton>
+              )}
+              {!bot && !active && !ongoing && (
+                <>
+                  <button
+                    type="button"
+                    aria-pressed={room.read().mode === "goal"}
+                    onClick={() =>
+                      room.mode(room.read().mode === "goal" ? "normal" : "goal")
+                    }
+                  >
+                    {t("Goal", "目标")}
+                  </button>
+                  {room.read().mode === "goal" && (
+                    <label className="iterations">
+                      <input
+                        aria-label="Max iterations"
+                        title="Max iterations"
+                        type="number"
+                        min={2}
+                        max={20}
+                        value={iterations}
+                        onChange={(e) => setIterations(e.target.value)}
+                      />
+                      {t("turns", "轮")}
+                    </label>
+                  )}
+                </>
               )}
               <Slot
                 slot="composer-action"
@@ -498,65 +589,79 @@ function Picker({
 function ModelPicker({
   id,
   thread,
-  model,
+  initial,
   choose,
+  project,
 }: {
   id: string;
   thread?: Api["Thread"];
-  model: string;
-  choose: (s: string) => void;
+  initial: Api["InitialConfig"];
+  choose: (next: Api["InitialConfig"]) => void;
+  project: string;
 }) {
   const selectors = useSelectors(),
-    controls = useData(
-      `controls:${id}`,
-      () =>
-        api.GET("/api/v1/models/controls", {
-          params: { query: { thread_id: id, model_id: model || undefined } },
-        }),
-      !!id,
-    );
-  async function patch(value: Partial<Api["ConfigPatch"]>) {
-    if (thread) {
-      await result(
-        api.PATCH("/api/v1/threads/{id}/config", {
-          params: idPath(id),
-          body: { expected_config_version: thread.config_version, ...value },
-        }),
-      );
-      await refresh("thread", "controls");
+    model = thread?.config?.default_model_id ?? initial.default_model_id ?? "",
+    agent = thread?.config?.agent_id ?? initial.agent_id ?? "";
+  const controls = useData(`controls:${id}:${project}:${agent}:${model}`, () =>
+    api.GET("/api/v1/models/controls", {
+      params: {
+        query: {
+          thread_id: id || undefined,
+          model_id: model || undefined,
+          agent_id: agent || undefined,
+          project_id: project || undefined,
+        },
+      },
+    }),
+  );
+  async function patch(value: Api["InitialConfig"]) {
+    if (!id) {
+      if (value.model_controls) {
+        const next = { ...initial.model_controls, ...value.model_controls };
+        if (value.model_controls.fast) delete next.service_tier;
+        if (value.model_controls.service_tier) delete next.fast;
+        choose({ ...initial, model_controls: next });
+      } else choose({ ...initial, ...value, model_controls: undefined });
+      return;
     }
+    if (!thread) return;
+    await result(
+      api.PATCH("/api/v1/threads/{id}/config", {
+        params: idPath(id),
+        body: {
+          expected_config_version: thread.config_version,
+          ...value,
+          clear_default_model: value.default_model_id === null,
+        },
+      }),
+    );
+    await refresh("thread", "controls");
   }
   return (
     <div className="group options">
-      {thread && (
-        <label>
-          Agent
-          <select
-            value={thread.config?.agent_id}
-            onChange={(e) => act(() => patch({ agent_id: e.target.value }))()}
-          >
-            {selectors.data?.agents.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name || a.id}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
+      <label>
+        Agent
+        <select
+          value={agent}
+          onChange={(e) =>
+            act(() => patch({ agent_id: e.target.value || null }))()
+          }
+        >
+          {!id && <option value="">Default</option>}
+          {selectors.data?.agents.map((a) => (
+            <option key={a.id} value={a.id}>
+              {a.name || a.id}
+            </option>
+          ))}
+        </select>
+      </label>
       <label>
         Model
         <select
-          value={model || thread?.config?.default_model_id || ""}
-          onChange={(e) => {
-            const v = e.target.value;
-            if (id)
-              void act(() =>
-                patch(
-                  v ? { default_model_id: v } : { clear_default_model: true },
-                ),
-              )();
-            else choose(v);
-          }}
+          value={model}
+          onChange={(e) =>
+            act(() => patch({ default_model_id: e.target.value || null }))()
+          }
         >
           <option value="">Default</option>
           {selectors.data?.model_presets.map((m) => (
@@ -566,24 +671,30 @@ function ModelPicker({
           ))}
         </select>
       </label>
-      {thread &&
-        Object.entries(controls.data?.controls ?? {}).map(([axis, c]) => (
+      {controls.error && <small role="alert">{String(controls.error)}</small>}
+      {Object.entries(controls.data?.controls ?? {}).map(([axis, c]) => {
+        const draft = initial.model_controls;
+        const current =
+          draft && axis in draft
+            ? draft[axis as keyof Api["ModelControls"]]
+            : c.value;
+        return (
           <label key={axis}>
             {axis}
             <select
-              value={c.value ?? "default"}
               disabled={!c.available}
-              onChange={(e) =>
-                act(() =>
+              title={c.reason ?? undefined}
+              value={current ?? "default"}
+              onChange={(e) => {
+                const value = e.target.value;
+                void act(() =>
                   patch({
                     model_controls: {
-                      service_tier:
-                        thread.config?.model_controls?.service_tier ?? null,
-                      [axis]: e.target.value,
+                      [axis]: value === "default" ? null : value,
                     },
                   }),
-                )()
-              }
+                )();
+              }}
             >
               <option value="default">Default</option>
               {c.choices.map((v) => (
@@ -591,8 +702,66 @@ function ModelPicker({
               ))}
             </select>
           </label>
-        ))}
+        );
+      })}
     </div>
+  );
+}
+function formatted(field: unknown) {
+  const text = valueText(field);
+  if (!/^[{[]/.test(text.trim())) return text;
+  try {
+    const parsed = JSON.parse(text);
+    const body = object(object(parsed).data).content;
+    if (
+      typeof parsed?.source === "string" &&
+      Array.isArray(body) &&
+      body.every((part) => typeof object(part).text === "string")
+    )
+      return body.map((part) => part.text).join("\n");
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return text;
+  }
+}
+function Worked({ steps }: { steps: unknown[] }) {
+  const t = useLanguage();
+  return (
+    <details className="worked">
+      <summary>
+        {t("Worked", "执行过程")} · {steps.length}{" "}
+        {t(steps.length === 1 ? "step" : "steps", "步")}
+      </summary>
+      {steps.map((raw) => {
+        const item = object(raw),
+          data = object(item.data),
+          tool = object(item.shape).name;
+        return (
+          <section key={itemKey(item)}>
+            <strong>
+              {typeof tool === "string" ? tool : t("Reasoning", "思考")}
+            </strong>
+            {data.content != null && (
+              <Suspense fallback={valueText(data.content)}>
+                <Prose text={valueText(data.content)} />
+              </Suspense>
+            )}
+            {data.args != null && (
+              <>
+                <small>{t("Arguments", "参数")}</small>
+                <pre>{formatted(data.args) || t("No arguments", "无参数")}</pre>
+              </>
+            )}
+            {data.result != null && (
+              <>
+                <small>{t("Output", "结果")}</small>
+                <pre>{formatted(data.result)}</pre>
+              </>
+            )}
+          </section>
+        );
+      })}
+    </details>
   );
 }
 function History({ id }: { id: string }) {
@@ -615,11 +784,29 @@ function History({ id }: { id: string }) {
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: "end" });
   }, [display.data?.runs[0]?.run_id]);
+  const state = useSyncExternalStore(realtime.subscribe, realtime.read);
+  const live = state.id === id ? state.live : undefined;
   const runs = [
     ...new Map(
       [...(display.data?.runs ?? []), ...older].map((r) => [r.run_id, r]),
     ).values(),
   ].reverse();
+  const active = useRuns().data?.find((run) => run.thread_id === id);
+  if (
+    live &&
+    active?.run_id === live.run_id &&
+    !runs.some((r) => r.run_id === live.run_id) &&
+    live.items.length
+  )
+    runs.push({
+      run_id: live.run_id,
+      items: live.items,
+      watermark: live.watermark,
+      run_ordinal: 0,
+      history_revision: display.data?.history_revision ?? 0,
+      active_tail: [],
+      sealed_page_digests: [],
+    });
   return (
     <State query={display}>
       {!exhausted && runs.length >= 10 && (
@@ -639,122 +826,118 @@ function History({ id }: { id: string }) {
       )}
       {runs.map((r) => (
         <section key={r.run_id}>
-          {r.items?.map((raw, index) => {
-            const item = object(raw),
-              shape = object(item.shape),
-              data = object(item.data),
-              role = String(shape.role ?? ""),
-              text = String(
-                object(data.content).value ?? object(data.text).value ?? "",
+          {groupItems(mergeItems({ ...r, items: r.items ?? [] }, live)).map(
+            (group) => {
+              if ("steps" in group)
+                return (
+                  <Worked key={itemKey(group.steps[0])} steps={group.steps} />
+                );
+              const raw = group.message;
+              const item = object(raw),
+                shape = object(item.shape),
+                data = object(item.data),
+                role = String(shape.role ?? ""),
+                text = valueText(data.content ?? data.text);
+              const metadata = object(
+                data["metadata.owlagent.attachments"],
+              ).value;
+              const files = Array.isArray(metadata)
+                ? metadata.map((raw) => object(object(raw).attachment))
+                : [];
+              const point = branch.data?.points.find(
+                (p) => p.input_run_id === r.run_id,
               );
-            const metadata = object(
-              data["metadata.owlagent.attachments"],
-            ).value;
-            const files = Array.isArray(metadata)
-              ? metadata.map((raw) => object(object(raw).attachment))
-              : [];
-            const point = branch.data?.points.find(
-              (p) => p.input_run_id === r.run_id,
-            );
-            if (!role && data.event) return null;
-            if (!role)
+              if (!role || (!text && !files.length)) return null;
               return (
-                <details key={index}>
-                  <summary>
-                    {String(
-                      shape.name ??
-                        shape.kind ??
-                        object(item.id).kind ??
-                        "Worked",
-                    )}
-                  </summary>
-                  <pre>{JSON.stringify(data, null, 2)}</pre>
-                </details>
-              );
-            return (
-              <div className={`message ${role}`} key={index}>
-                {role === "user" ? (
-                  text
-                ) : (
-                  <Suspense fallback={text}>
-                    <Prose text={text} />
-                  </Suspense>
-                )}
-                {files.length > 0 && (
-                  <div className="chips">
-                    {files.map((file, i) => (
-                      <a
-                        key={i}
-                        href={`/api/v1/threads/${enc(id)}/attachments/${enc(String(file.attachment_id))}`}
-                      >
-                        {String(file.filename)}
-                      </a>
-                    ))}
-                  </div>
-                )}
-                <Slot slot="message-renderer" threadId={id} message={raw} />
-                <div className="row message-actions">
-                  <IconButton
-                    label={t("Copy", "复制")}
-                    onClick={act(() => navigator.clipboard.writeText(text))}
-                  >
-                    <CopyIcon />
-                  </IconButton>
-                  {role === "user" && point?.editable && (
+                <div className={`message ${role}`} key={itemKey(item)}>
+                  {role === "user" ? (
+                    text
+                  ) : (
+                    <Suspense fallback={text}>
+                      <Prose
+                        text={text}
+                        complete={
+                          item.status === "completed" && role === "assistant"
+                        }
+                      />
+                    </Suspense>
+                  )}
+                  {files.length > 0 && (
+                    <div className="chips">
+                      {files.map((file, i) => (
+                        <a
+                          key={i}
+                          href={`/api/v1/threads/${enc(id)}/attachments/${enc(String(file.attachment_id))}`}
+                        >
+                          {String(file.filename)}
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                  <Slot slot="message-renderer" threadId={id} message={raw} />
+                  <div className="row message-actions">
                     <IconButton
-                      label={t("Edit and rewind", "编辑并回退")}
-                      onClick={act(async () => {
-                        const edit = prompt(
-                          "Replace this turn and rewind later messages",
-                          text,
-                        );
-                        if (edit) {
-                          await result(
-                            api.POST("/api/v1/threads/{id}/edit-message", {
+                      label={t("Copy", "复制")}
+                      onClick={act(() => navigator.clipboard.writeText(text))}
+                    >
+                      <CopyIcon />
+                    </IconButton>
+                    {role === "user" && point?.editable && (
+                      <IconButton
+                        label={t("Edit and rewind", "编辑并回退")}
+                        onClick={act(async () => {
+                          const edit = prompt(
+                            "Replace this turn and rewind later messages",
+                            text,
+                          );
+                          if (edit) {
+                            await result(
+                              api.POST("/api/v1/threads/{id}/edit-message", {
+                                params: idPath(id),
+                                body: {
+                                  head: branch.data!.head,
+                                  turn_key: point.turn_key,
+                                  parts: [
+                                    edit,
+                                    ...files.map((file) => ({
+                                      attachment_id: String(file.attachment_id),
+                                    })),
+                                  ],
+                                },
+                              }),
+                            );
+                            await refresh("display", "thread");
+                          }
+                        })}
+                      >
+                        <PencilSimpleIcon />
+                      </IconButton>
+                    )}
+                    {point?.forkable && (
+                      <IconButton
+                        label={t("Fork", "分支对话")}
+                        onClick={act(async () => {
+                          const fork = await result(
+                            api.POST("/api/v1/threads/{id}/fork", {
                               params: idPath(id),
                               body: {
                                 head: branch.data!.head,
-                                turn_key: point.turn_key,
-                                parts: [
-                                  edit,
-                                  ...files.map((file) => ({
-                                    attachment_id: String(file.attachment_id),
-                                  })),
-                                ],
+                                from_cut_id: point.from_cut_id,
                               },
                             }),
                           );
-                          await refresh("display", "thread");
-                        }
-                      })}
-                    >
-                      <PencilSimpleIcon />
-                    </IconButton>
-                  )}
-                  {point?.forkable && (
-                    <IconButton
-                      label={t("Fork", "分支对话")}
-                      onClick={act(async () => {
-                        const fork = await result(
-                          api.POST("/api/v1/threads/{id}/fork", {
-                            params: idPath(id),
-                            body: {
-                              head: branch.data!.head,
-                              from_cut_id: point.from_cut_id,
-                            },
-                          }),
-                        );
-                        nav(`/threads/${fork.thread_id}`);
-                        await refresh("threads");
-                      })}
-                    >
-                      <GitBranchIcon />
-                    </IconButton>
-                  )}
+                          nav(`/threads/${fork.thread_id}`);
+                          await refresh("threads");
+                        })}
+                      >
+                        <GitBranchIcon />
+                      </IconButton>
+                    )}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            },
+          )}
           {r.items?.some((item) => object(object(item).data).event) && (
             <details className="trace">
               <summary>{t("Run details", "运行详情")}</summary>
@@ -782,6 +965,20 @@ function History({ id }: { id: string }) {
 }
 function BotHistory() {
   const data = useData("bot:messages", () => api.GET("/api/v1/bot/messages"));
+  const newest = data.data?.messages[0]?.message_id;
+  useEffect(() => {
+    if (!data.data) return;
+    const mark = () => {
+      if (!document.hidden)
+        void act(async () => {
+          await result(api.POST("/api/v1/bot/read"));
+          await refresh("summary");
+        })();
+    };
+    mark();
+    document.addEventListener("visibilitychange", mark);
+    return () => document.removeEventListener("visibilitychange", mark);
+  }, [newest, !!data.data]);
   return (
     <State query={data}>
       {data.data?.messages
@@ -789,7 +986,13 @@ function BotHistory() {
         .reverse()
         .map((m) => (
           <div key={m.message_id} className={`message ${m.role}`}>
-            {m.text}
+            {m.role === "assistant" ? (
+              <Suspense fallback={m.text}>
+                <Prose text={m.text} complete />
+              </Suspense>
+            ) : (
+              m.text
+            )}
             {m.attachments?.map((a) => (
               <a
                 key={a.attachment_id}
@@ -911,8 +1114,8 @@ function Decisions({ id, focus }: { id: string; focus: Focus }) {
         request_id: String(item.request_id),
         decision,
         edited_arguments:
-          decision === "approve" && edited[String(item.request_id)]
-            ? JSON.parse(edited[String(item.request_id)])
+          decision === "approve"
+            ? editedArgs(item, edited[String(item.request_id)])
             : undefined,
         deny_reason: decision === "deny" ? reason || undefined : undefined,
       })),
@@ -941,7 +1144,9 @@ function Decisions({ id, focus }: { id: string; focus: Focus }) {
                   select(
                     choices.includes(s)
                       ? choices.filter((v) => v !== s)
-                      : [...choices, s].slice(-Number(q.max_selections ?? 1)),
+                      : q.max_selections == null
+                        ? [...choices, s]
+                        : [...choices, s].slice(-Number(q.max_selections)),
                   )
                 }
               >
@@ -977,10 +1182,17 @@ function Decisions({ id, focus }: { id: string; focus: Focus }) {
               <summary>
                 {String(r.target ?? r.tool_name ?? r.request_id)}
               </summary>
-              <pre>{JSON.stringify(r.kind, null, 2)}</pre>
+              <details>
+                <summary>Request details</summary>
+                <pre>{JSON.stringify(r.kind ?? r.target, null, 2)}</pre>
+              </details>
               <textarea
                 placeholder="Edit arguments (JSON)"
-                value={edited[String(r.request_id)] ?? ""}
+                aria-label="Edit arguments (JSON)"
+                disabled={
+                  r.override_allowed === false || approvalArgs(r) === undefined
+                }
+                value={edited[String(r.request_id)] ?? approvalArgs(r) ?? ""}
                 onChange={(e) =>
                   edit({ ...edited, [String(r.request_id)]: e.target.value })
                 }

@@ -35,8 +35,9 @@ fn encoding(headers: &HeaderMap, compressed: bool) -> Result<&'static str, Code>
             };
             let quality = parts.next().map_or(1.0, |q| {
                 q.trim()
-                    .strip_prefix("q=")
-                    .and_then(|s| s.parse::<f32>().ok())
+                    .split_once('=')
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("q"))
+                    .and_then(|(_, s)| s.parse::<f32>().ok())
                     .filter(|v| (0.0..=1.0).contains(v))
                     .unwrap_or(0.0)
             });
@@ -56,6 +57,17 @@ fn encoding(headers: &HeaderMap, compressed: bool) -> Result<&'static str, Code>
     } else {
         Err(Code::NOT_ACCEPTABLE)
     }
+}
+
+#[test]
+fn encoding_weights_ignore_parameter_case() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        "br;Q=0.7, gzip;q=0.4, identity;Q=0".parse().unwrap(),
+    );
+    assert_eq!(encoding(&headers, true), Ok("br"));
+    assert_eq!(encoding(&headers, false), Err(Code::NOT_ACCEPTABLE));
 }
 
 fn decode(input: &[u8], gzip: bool) -> io::Result<Vec<u8>> {

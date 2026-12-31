@@ -416,7 +416,12 @@ function MemoryScope({ scope }: { scope: string }) {
     files = useData(`memory:${scope}`, () =>
       api.GET("/api/v1/memory/{scope}/files", { params: { path } }),
     ),
-    [name, set] = useState(""),
+    [selected, set] = useState(""),
+    name =
+      selected ||
+      files.data?.find((f) => f.path === "MEMORY.md")?.path ||
+      files.data?.[0]?.path ||
+      "",
     [next, create] = useState("");
   return (
     <>
@@ -585,39 +590,87 @@ function Usage() {
           (row) =>
             row.totals.input_tokens != null || row.totals.output_tokens != null,
         ) ? (
-          <svg
-            className="chart"
-            role="img"
-            aria-label="Daily input and output tokens"
-            viewBox={`0 0 ${days * 12} 120`}
-          >
-            {rows.map((r, i) => {
-              const input = ((r.totals.input_tokens ?? 0) * 110) / max,
-                output = ((r.totals.output_tokens ?? 0) * 110) / max;
-              return (
-                <g key={r.day_utc}>
-                  <title>
-                    {r.day_utc}: {r.totals.input_tokens ?? "—"} /{" "}
-                    {r.totals.output_tokens ?? "—"}
-                  </title>
-                  <rect
-                    x={i * 12}
-                    y={115 - input}
-                    height={input}
-                    width="9"
-                    fill="var(--signal)"
+          <figure className="usage-figure">
+            <svg
+              className="chart"
+              role="img"
+              aria-label="Daily input and output tokens"
+            >
+              {[0, 0.5, 1].map((f) => (
+                <g key={f}>
+                  <line
+                    x1="52"
+                    x2="100%"
+                    y1={166 - f * 146}
+                    y2={166 - f * 146}
+                    stroke="var(--line)"
                   />
-                  <rect
-                    x={i * 12}
-                    y={115 - input - output}
-                    height={output}
-                    width="9"
-                    fill="var(--secondary)"
-                  />
+                  <text x="44" textAnchor="end" y={170 - f * 146}>
+                    {Intl.NumberFormat(undefined, {
+                      notation: "compact",
+                      maximumFractionDigits: 1,
+                    }).format(max * f)}
+                  </text>
                 </g>
-              );
-            })}
-          </svg>
+              ))}
+              <svg
+                x="52"
+                width="calc(100% - 52px)"
+                height="200"
+                className="chart-plot"
+              >
+                {rows.map((r, i) => {
+                  const input = ((r.totals.input_tokens ?? 0) * 146) / max,
+                    output = ((r.totals.output_tokens ?? 0) * 146) / max;
+                  const x = `${(100 * (i + 0.14)) / rows.length}%`,
+                    width = `${72 / rows.length}%`;
+                  return (
+                    <g key={r.day_utc}>
+                      <title>
+                        {r.day_utc}: {r.totals.input_tokens ?? "—"} /{" "}
+                        {r.totals.output_tokens ?? "—"}
+                      </title>
+                      <rect
+                        x={x}
+                        width={width}
+                        y={166 - input}
+                        height={input}
+                        fill="var(--signal)"
+                      />
+                      <rect
+                        x={x}
+                        width={width}
+                        y={166 - input - output}
+                        height={output}
+                        fill="var(--secondary)"
+                      />
+                      {(i === 0 ||
+                        i === rows.length - 1 ||
+                        i === Math.floor(rows.length / 2)) && (
+                        <text
+                          x={`${(100 * (i + 0.5)) / rows.length}%`}
+                          y="188"
+                          textAnchor={
+                            i === 0
+                              ? "start"
+                              : i === rows.length - 1
+                                ? "end"
+                                : "middle"
+                          }
+                        >
+                          {r.day_utc.slice(5)}
+                        </text>
+                      )}
+                    </g>
+                  );
+                })}
+              </svg>
+            </svg>
+            <figcaption>
+              <span>{t("Input", "输入")}</span>
+              <span>{t("Output", "输出")}</span>
+            </figcaption>
+          </figure>
         ) : (
           <p className="empty">{t("No measured usage.", "暂无用量记录。")}</p>
         )}

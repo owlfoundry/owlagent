@@ -438,6 +438,7 @@ async fn waiting_coordinator_keeps_goal_through_user_guidance_and_drain_then_ver
         config,
         Arc::new(ScriptedModel::from_steps([
             report,
+            text("Waiting for the Worker before verification."),
             text("The Worker is checking the evidence."),
             text("I recorded the owner's guidance."),
             text("I read the mailbox without advancing verification."),
@@ -455,9 +456,22 @@ async fn waiting_coordinator_keeps_goal_through_user_guidance_and_drain_then_ver
     ))
     .await;
     timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
+    response(server.post(&route, &json!({"parts":["End this Goal"],"mode":"goal"}))).await;
+    let waiting = status(&mut focus, "completed").await;
+    response(server.post(&format!("{route}/{waiting}/cancel"), &json!({}))).await;
+    assert_eq!(
+        api.thread(id).await.unwrap().goal.unwrap().status,
+        owlagent_protocol::GoalStatus::UnverifiedStop
+    );
     response(server.post(&route, &json!({"parts":["Verify evidence"],"mode":"goal"}))).await;
     status(&mut focus, "completed").await;
     assert_waiting_goal(&api, id).await;
+    let stale = server
+        .post(&format!("{route}/{waiting}/cancel"), &json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 409);
     let before = api.thread(id).await.unwrap();
     let compact = server
         .post(&format!("threads/{id}/compact"), &json!({}))

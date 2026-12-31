@@ -13,6 +13,8 @@ import type { Api } from "./transport/wire";
 import { IconButton, useLanguage } from "./ui";
 
 type Props = {
+  guest?: boolean;
+  registerUpload?: (attach: ((file: File) => Promise<void>) | null) => void;
   path: string;
   promote?: (id: string) => void;
   send: (room: DraftRoomClient) => Promise<void>;
@@ -111,6 +113,13 @@ export default function Editor(props: Props) {
         names.current.set(data.attachment_id, f.name);
       }
     });
+  const latestAttach = useRef(attach);
+  latestAttach.current = attach;
+  useEffect(() => {
+    if (ready && !pending)
+      props.registerUpload?.((file) => latestAttach.current(file));
+    return () => props.registerUpload?.(null);
+  }, [ready, pending, props.registerUpload]);
   const names = useRef(new Map<string, string>());
   const transferred = useRef(false);
   useEffect(() => {
@@ -157,10 +166,12 @@ export default function Editor(props: Props) {
         readOnly={locked}
         placeholder={
           ghost ||
-          t(
-            "Ask anything, @ for files, $ for skills",
-            "输入消息，@ 选择文件，$ 选择技能",
-          )
+          (props.guest
+            ? t("Ask anything", "输入消息")
+            : t(
+                "Ask anything, @ for files, $ for skills",
+                "输入消息，@ 选择文件，$ 选择技能",
+              ))
         }
         style={{
           minHeight: ghost

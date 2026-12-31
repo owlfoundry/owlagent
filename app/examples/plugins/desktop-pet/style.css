@@ -1,5 +1,7 @@
 button{font:inherit;color:inherit;background:none;border:none;border-radius:8px;cursor:pointer;padding:6px}
 button:hover{background:var(--hover)}
+.toolbar{display:flex;align-items:center;justify-content:space-between;gap:4px;border-top:1px solid var(--line);margin:6px 8px 0;padding-top:4px;font:12px system-ui;color:var(--secondary)}
+.toolbar button{min-height:var(--control);padding-inline:4px}
 @property --top{syntax:'<length>';inherits:false;initial-value:12px}
 @property --bottom{syntax:'<length>';inherits:false;initial-value:12px}
 @property --left{syntax:'<length>';inherits:false;initial-value:12px}

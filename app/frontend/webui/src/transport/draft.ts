@@ -117,6 +117,9 @@ export class DraftRoomClient extends Store<Snapshot> {
       phase: "Detached",
       prediction: "",
     });
+    this.listen();
+  }
+  private listen() {
     this.docs.forEach((doc, kind) =>
       doc.on("update", (delta: Uint8Array, origin: unknown) => {
         if (origin !== this) {
@@ -191,10 +194,19 @@ export class DraftRoomClient extends Store<Snapshot> {
           const f: Api["DraftFrame"] = JSON.parse(data);
           if (f.op === "hello") {
             if (this.id && f.draft_id !== this.id) {
-              this.error = "Draft changed. Copy unsent text and reopen.";
-              ws.close();
-              this.publish();
-              return;
+              if (this.uncommitted || this.text.length) {
+                this.error = "Draft changed. Copy unsent text and reopen.";
+                ws.close();
+                this.publish();
+                return;
+              }
+              // An empty replica can still contain tombstones and mode state.
+              this.destroy();
+              this.docs = [new Y.Doc(), new Y.Doc()];
+              this.text = this.docs[0].getText("text");
+              this.attachments = this.docs[0].getMap<string>("attachments");
+              this.options = this.docs[1].getMap("options");
+              this.listen();
             }
             this.id = f.draft_id;
             this.owner = f.docs.includes(1);

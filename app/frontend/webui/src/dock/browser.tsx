@@ -16,35 +16,52 @@ class BrowserViewerClient extends Store<View> {
     super({ status: "" });
   }
   connect(id: string) {
-    if (!id) return;
-    const ws = socket(`/api/v1/browsers/${enc(id)}/viewer/ws`);
-    this.ws = ws;
-    this.set({ status: "Connecting…" });
-    ws.onopen = () => this.set({ status: "Viewing" });
-    ws.onclose = () => {
-      if (ws === this.ws) this.set({ status: "Disconnected" });
-    };
-    let image = "";
-    ws.onmessage = (e) => {
-      if (ws !== this.ws) return;
-      const state = this.read();
-      if (e.data instanceof Blob) {
+    if (!id) {
+      this.set({ status: "" });
+      return;
+    }
+    let retry = 0,
+      delay = 500,
+      image = "";
+    const open = () => {
+      const ws = socket(`/api/v1/browsers/${enc(id)}/viewer/ws`);
+      this.ws = ws;
+      this.set({ status: "Connecting…" });
+      ws.onopen = () => {
+        if (this.ws === ws) this.set({ status: "Viewing" });
+      };
+      ws.onclose = () => {
+        if (ws !== this.ws) return;
         URL.revokeObjectURL(image);
-        image = URL.createObjectURL(new Blob([e.data], { type: "image/jpeg" }));
-        this.set({ ...state, image });
-        return;
-      }
-      const f = JSON.parse(e.data);
-      if (f.type === "control")
-        this.set({
-          ...state,
-          epoch: f.epoch,
-          status: f.epoch != null ? "In control · 5 min lease" : "Viewing",
-        });
-      if (f.type === "state")
-        this.set({ ...state, tabs: f.tabs, target: f.target });
-      if (f.type === "error") this.set({ ...state, status: f.code });
+        this.set({ status: "Disconnected · reconnecting…" });
+        retry = window.setTimeout(open, delay);
+        delay = Math.min(delay * 2, 15000);
+      };
+      ws.onmessage = (e) => {
+        if (ws !== this.ws) return;
+        delay = 500;
+        const state = this.read();
+        if (e.data instanceof Blob) {
+          URL.revokeObjectURL(image);
+          image = URL.createObjectURL(
+            new Blob([e.data], { type: "image/jpeg" }),
+          );
+          this.set({ ...state, image });
+          return;
+        }
+        const f = JSON.parse(e.data);
+        if (f.type === "control")
+          this.set({
+            ...state,
+            epoch: f.epoch,
+            status: f.epoch != null ? "In control · 5 min lease" : "Viewing",
+          });
+        if (f.type === "state")
+          this.set({ ...state, tabs: f.tabs, target: f.target });
+        if (f.type === "error") this.set({ ...state, status: f.code });
+      };
     };
+    open();
     const timer = setInterval(() => {
       if (!document.hidden && this.read().epoch != null)
         this.send({ type: "renew" });
@@ -52,8 +69,10 @@ class BrowserViewerClient extends Store<View> {
     return () => {
       clearInterval(timer);
       URL.revokeObjectURL(image);
+      clearTimeout(retry);
+      const ws = this.ws;
       this.ws = undefined;
-      ws.close();
+      ws?.close();
     };
   }
   send(message: object) {

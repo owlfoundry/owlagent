@@ -42,13 +42,15 @@ export default function GuestApp({
       return;
     }
     const login = async () => {
-      if (initialKey)
+      if (initialKey) {
+        cache.clear();
         await result(
           guestTransport.POST("/api/v1/guest/{share_id}/session", {
             params: scope,
             body: { key: initialKey },
           }),
         );
+      }
       set(true);
     };
     void login().catch(() => fail("Share unavailable"));
@@ -189,7 +191,6 @@ function GuestChat({
   replicas: Map<string, DraftRoomClient>;
 }) {
   const [display, set] = useState<Api["GuestDisplay"]>(),
-    [title, name] = useState(""),
     [run, active] = useState("");
   const path = { share_id, id };
   useEffect(() => {
@@ -203,7 +204,6 @@ function GuestChat({
         const f = JSON.parse(e.data);
         if (f.display) {
           set(f.display);
-          name(f.thread.title ?? "");
         }
       };
       ws.onclose = () => {
@@ -236,7 +236,6 @@ function GuestChat({
     <Suspense>
       <div className="timeline">
         <div className="reading">
-          <h2>{title}</h2>
           {display?.runs
             .slice()
             .reverse()
@@ -248,7 +247,7 @@ function GuestChat({
                   </small>
                 ) : (
                   <div className={`message ${i.role}`} key={i.ordinal}>
-                    <Prose text={i.text} />
+                    <Prose text={i.text} complete={i.role === "assistant"} />
                     {i.attachments?.map((a) => (
                       <a
                         key={a.attachment_id}
@@ -267,6 +266,7 @@ function GuestChat({
         <div className="reading bottom">
           <Editor
             path={`${base}/ws/drafts/${enc(id)}`}
+            guest
             onClose={check}
             replicas={replicas}
             upload={async (file) =>

@@ -545,6 +545,7 @@ impl Service {
         let thread = self
             .client
             .create(&CreateThread {
+                config_patch: None,
                 thread_id: None,
                 consume_draft_scope: None,
                 title: None,

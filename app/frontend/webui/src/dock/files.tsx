@@ -1,20 +1,36 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { FolderIcon, FileIcon, ArrowLeftIcon } from "@phosphor-icons/react";
-import { api, notice, quote, refresh, useData } from "../transport/owner";
+import {
+  api,
+  attachment,
+  notice,
+  quote,
+  refresh,
+  useData,
+  useWorkspace,
+} from "../transport/owner";
 import { csrf, result } from "../transport/wire";
 import type { Api } from "../transport/wire";
 import { Action, IconButton, State, useLanguage } from "../ui";
-export default function Files({ git }: { git: boolean }) {
-  const [stack, go] = useState<string[]>([]),
-    [path, select] = useState(""),
+export default function Files({ id, git }: { id: string; git: boolean }) {
+  const { root, roots } = useWorkspace(id);
+  const [location, go] = useState<string[]>(),
+    [selection, select] = useState<string>(),
+    [hidden, showHidden] = useState(false),
+    stack = location ?? (!git && root ? [root] : []),
+    path = selection ?? (git ? (root ?? "") : ""),
     [offset, more] = useState(0),
     t = useLanguage();
   const folder = stack.at(-1);
-  const list = useData(`host:${folder}:${offset}`, () =>
-    api.GET("/api/v1/host/files", {
-      params: { query: { path: folder, offset, limit: 100 } },
-    }),
+  const children = useData(
+    `host:${folder}:${offset}`,
+    () =>
+      api.GET("/api/v1/host/files", {
+        params: { query: { path: folder, offset, limit: 100 } },
+      }),
+    !!folder,
   );
+  const list = folder ? children : roots;
   function visit(next: string[]) {
     go(next);
     select("");
@@ -44,29 +60,36 @@ export default function Files({ git }: { git: boolean }) {
             <ArrowLeftIcon />
           </IconButton>
         )}
-        <span className="truncate" title={folder}>
+        <span className="grow truncate" title={folder}>
           {folder || t("Shared roots", "共享根目录")}
         </span>
+        {folder && (
+          <button aria-pressed={hidden} onClick={() => showHidden(!hidden)}>
+            {hidden ? "Hide .git" : "Show .git"}
+          </button>
+        )}
       </div>
       <State query={list}>
         <nav className="tree">
-          {list.data?.entries.map((e) => (
-            <button
-              key={e.path}
-              title={e.path}
-              aria-pressed={e.path === path}
-              onClick={() =>
-                e.kind === "directory"
-                  ? visit([...stack, e.path])
-                  : select(e.path)
-              }
-            >
-              {e.kind === "directory" ? <FolderIcon /> : <FileIcon />}
-              <span className="truncate">
-                {e.path.split(/[/\\]/).pop() || e.path}
-              </span>
-            </button>
-          ))}
+          {list.data?.entries
+            .filter((e) => hidden || !e.path.match(/(?:^|[\\/])\.git$/))
+            .map((e) => (
+              <button
+                key={e.path}
+                title={e.path}
+                aria-pressed={e.path === path}
+                onClick={() =>
+                  e.kind === "directory"
+                    ? visit([...stack, e.path])
+                    : select(e.path)
+                }
+              >
+                {e.kind === "directory" ? <FolderIcon /> : <FileIcon />}
+                <span className="truncate">
+                  {e.path.split(/[/\\]/).pop() || e.path}
+                </span>
+              </button>
+            ))}
           {!list.data?.entries.length && (
             <small>{t("No shared files", "没有共享文件")}</small>
           )}
@@ -253,6 +276,7 @@ function LightweightCodeEditor({
 }
 function Annotator({ src }: { src: string }) {
   const t = useLanguage(),
+    attach = useSyncExternalStore(attachment.subscribe, attachment.read),
     canvas = useRef<HTMLCanvasElement>(null),
     [color, choose] = useState("#e24b40"),
     [reset, clear] = useState(0);
@@ -316,19 +340,41 @@ function Annotator({ src }: { src: string }) {
         >
           {t("Export PNG", "导出 PNG")}
         </button>
+        <Action
+          disabled={!attach}
+          run={async () => {
+            const data = await new Promise<Blob | null>((resolve) =>
+              canvas.current!.toBlob(resolve, "image/png"),
+            );
+            if (!attach || attachment.read() !== attach || !data)
+              throw Error("Draft unavailable");
+            await attach(
+              new File([data], "annotated.png", { type: "image/png" }),
+            );
+          }}
+        >
+          {t("Add to chat", "添加到对话")}
+        </Action>
       </div>
     </>
   );
 }
 function Changes({ root }: { root: string }) {
   const [axis, choose] = useState<Api["GitDiffAxis"]>("unstaged"),
-    [path, set] = useState(""),
+    [selection, set] = useState(""),
     [base, from] = useState(""),
     [msg, type] = useState(""),
     t = useLanguage();
   const status = useData(`git:status:${root}`, () =>
     api.GET("/api/v1/host/git/status", { params: { query: { root } } }),
   );
+  const changes = status.data?.changes.filter(({ flags }) =>
+    axis === "untracked"
+      ? flags === "??"
+      : axis !== "committed" &&
+        ![".", "?"].includes(flags[axis === "staged" ? 0 : 1]),
+  );
+  const path = changes?.some((c) => c.path === selection) ? selection : "";
   const diff = useData(
     `git:diff:${root}:${axis}:${path}:${base}`,
     () =>
@@ -397,7 +443,7 @@ function Changes({ root }: { root: string }) {
         />
       ) : (
         <nav>
-          {status.data?.changes.map((c) => (
+          {changes?.map((c) => (
             <button
               key={c.path}
               aria-pressed={path === c.path}
@@ -442,9 +488,11 @@ function Changes({ root }: { root: string }) {
           <Action run={() => mutate(axis === "staged" ? "unstage" : "stage")}>
             {axis === "staged" ? t("Unstage", "取消暂存") : t("Stage", "暂存")}
           </Action>
-          <Action run={() => mutate("discard")}>
-            {t("Discard", "放弃更改")}
-          </Action>
+          {axis === "unstaged" && (
+            <Action run={() => mutate("discard")}>
+              {t("Discard", "放弃更改")}
+            </Action>
+          )}
         </div>
       )}
       {axis === "staged" && (
