@@ -40,7 +40,7 @@ use super::{
     bindings::{
         AdmissionState, GateExpectation, GenerationGate, LiveRun, check_running, interrupted,
     },
-    driver::{RunDriver, StepEnd},
+    driver::RunDriver,
     generation::{GenerationPurpose, usage_limit, valuation},
 };
 use crate::capability::{MessageProjection, RequestView, StepDraft};
@@ -62,6 +62,42 @@ use crate::{
 };
 
 const OVERLAY: &str = "overlay_set";
+
+fn validate_manual_image(
+    policy: &crate::capability::media::MediaProjection,
+    mime: &str,
+    size: usize,
+) -> Result<(), SafeFailure> {
+    use crate::capability::media::MediaKind;
+    if policy.profile.image.support == Some(owlagent_model::Support::No)
+        || policy
+            .profile
+            .image
+            .mime_types
+            .as_ref()
+            .is_some_and(|types| !types.contains(mime))
+        || policy
+            .content
+            .accepted_media
+            .as_ref()
+            .is_some_and(|kinds| !kinds.contains(&MediaKind::Image))
+    {
+        return Err(live_error("realtime_input_media_unsupported"));
+    }
+    if policy.content.max_media_items == Some(0)
+        || policy
+            .content
+            .max_binary_bytes
+            .is_some_and(|limit| size > limit)
+        || policy
+            .images
+            .as_ref()
+            .is_some_and(|images| images.max_images == 0 || size > images.max_encoded_bytes)
+    {
+        return Err(live_error("realtime_input_media_limit"));
+    }
+    Ok(())
+}
 
 pub(crate) fn seed_history(
     messages: &[Message],
@@ -390,6 +426,11 @@ impl LiveHandle {
         let connection = self.connection().await?;
         if !connection.run.model_authorized() {
             return Err(live_error("generation_route_denied"));
+        }
+        if let (Some(policy), RealtimeInput::Image { mime, bytes }) =
+            (&connection.run.media_projection, &input)
+        {
+            validate_manual_image(policy, mime, bytes.len())?;
         }
         connection.handle.send(input).await
     }
@@ -845,6 +886,15 @@ impl RunDriver {
         cancel: CancellationToken,
         first: &mut LiveHooks,
     ) -> Result<Option<(RealtimeSession, LiveDeclaration, VecDeque<String>)>, SafeFailure> {
+        if entered
+            .live()
+            .chain
+            .layers
+            .iter()
+            .any(|layer| layer.hooks.requires_driver_actions())
+        {
+            return Err(live_error("realtime_driver_action_unsupported"));
+        }
         // Enter the first step before preparing its socket declaration. The actual manual
         // response prepares again within that step and must match the declared wire surface.
         enter_live_step(self, entered, first).await?;
@@ -869,6 +919,26 @@ impl RunDriver {
         let messages = &projected.as_ref().unwrap_or(&self.history).messages;
         config.history = seed_history(messages, start.initial_input.as_ref());
         let initial_text = Self::initial_text(messages, start.initial_input.as_ref());
+        let files = self.memory.files.clone();
+        let memory = if let Some(files) = &files {
+            let projection = tokio::select! {
+                biased;
+                () = start.control.closing.cancelled() => return Ok(None),
+                failure = interrupted(&self.cancellation, self.deadline) => return Err(failure),
+                projection = files.project_context() => projection,
+            };
+            let mut delivered = std::collections::BTreeSet::new();
+            for (index, _, text) in projection.blocks() {
+                config.history.push(RealtimeHistoryTurn {
+                    role: RealtimeHistoryRole::User,
+                    text: text.to_owned(),
+                });
+                delivered.insert(index);
+            }
+            Some((projection, delivered))
+        } else {
+            None
+        };
         config.history_cursor = Some(start.history.clone());
         let control = start.control.clone();
         config.transport_reset = Some(Arc::new(move |reset| {
@@ -883,6 +953,9 @@ impl RunDriver {
             failure = interrupted(&self.cancellation, self.deadline) => return Err(failure),
             result = start.model.connect(config, admission, cancel) => result?,
         };
+        if let Some((projection, delivered)) = memory {
+            projection.confirm_live_opening(&delivered);
+        }
         Ok(Some((session, declared, initial_text)))
     }
 
@@ -910,14 +983,6 @@ impl RunDriver {
         start: &LiveStart,
     ) -> Result<(Arc<PreparedSurface>, LiveDeclaration), SafeFailure> {
         let chain = entered.live().chain.clone();
-        if chain.driver_actions
-            && chain
-                .layers
-                .iter()
-                .any(|layer| layer.hooks.requires_driver_actions())
-        {
-            return Err(live_error("realtime_driver_action_unsupported"));
-        }
         let declaration = chain
             .around(
                 StepDraft {
@@ -1651,7 +1716,6 @@ impl RunDriver {
             return Ok(());
         }
         if !response.parts.is_empty() {
-            self.memory.accept(&response.id);
             self.observe_accepted_calls(&response, &active.surface)
                 .await;
             self.append_accepted_response(response, &batch);
@@ -1671,14 +1735,9 @@ impl RunDriver {
                 &active.surface,
                 &candidate.parts,
                 None,
-                &call_fences,
+                Some(&call_fences),
             );
-            if matches!(
-                Box::pin(drive_io(session, handle, control, settle)).await?,
-                StepEnd::Suspended
-            ) {
-                return Err(live_error("realtime_deferred_unavailable"));
-            }
+            Box::pin(drive_io(session, handle, control, settle)).await?;
         }
         if active.current.fence.is_cancelled() {
             return Ok(());

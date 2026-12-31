@@ -29,7 +29,6 @@ use super::*;
 pub(super) struct Runtime {
     opened: AtomicUsize,
     closed: Arc<AtomicUsize>,
-    did_close: Arc<Notify>,
     late: Arc<Mutex<Option<CodeActCallbacks>>>,
     reached: Arc<Notify>,
     release: Arc<Notify>,
@@ -37,7 +36,6 @@ pub(super) struct Runtime {
 
 struct Session {
     closed: Arc<AtomicUsize>,
-    did_close: Arc<Notify>,
     late: Arc<Mutex<Option<CodeActCallbacks>>>,
     reached: Arc<Notify>,
     release: Arc<Notify>,
@@ -98,7 +96,6 @@ impl CodeActRuntime for Runtime {
         self.opened.fetch_add(1, Ordering::SeqCst);
         Ok(Arc::new(Session {
             closed: self.closed.clone(),
-            did_close: self.did_close.clone(),
             late: self.late.clone(),
             reached: self.reached.clone(),
             release: self.release.clone(),
@@ -198,7 +195,6 @@ impl CodeActSession for Session {
 
     fn close(&self) -> BoxFuture<'static, ()> {
         self.closed.fetch_add(1, Ordering::SeqCst);
-        self.did_close.notify_one();
         Box::pin(std::future::ready(()))
     }
 }
@@ -858,13 +854,7 @@ async fn programs_use_bound_file_bytes_and_reject_oversize_source_before_creatin
     let args = json!({"path":"valid","alias":"work","inputs":{"value":1}});
     let invalid = json!({"path":"large","alias":"work"});
     let host = TestHost::new(model([
-        vec![
-            call(0, "run_program", false),
-            close(0, &args),
-            call(1, "run_program", false),
-            close(1, &args),
-            finish(FinishReason::ToolRequest),
-        ],
+        argument_turn("run_program", &args),
         argument_turn("run_program", &args),
         argument_turn("run_program", &invalid),
         text("finished"),
@@ -911,43 +901,37 @@ async fn programs_use_bound_file_bytes_and_reject_oversize_source_before_creatin
     );
     let running = tokio::spawn(agent.run(input()).host(bindings).stream().collect());
     tokio::time::timeout(Duration::from_secs(2), async {
-        while runtime.opened.load(Ordering::SeqCst) < 2 {
-            tokio::task::yield_now().await;
-        }
+        runtime.reached.notified().await;
     })
     .await
     .unwrap();
-    // Both executions are waiting in their own session. Replacing the named file cannot
-    // replace the source already authorized, read and bound to either one.
+    // Replacing the named file cannot replace the source already read into the session.
     std::fs::write(root.path().join("valid"), r#"[{"op":"fail"}]"#).unwrap();
     replace.store(true, Ordering::SeqCst);
-    runtime.release.notify_waiters();
+    runtime.release.notify_one();
     let result = tokio::time::timeout(Duration::from_secs(2), running)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     let replies = reply_group(&result, 0);
-    assert_eq!(replies.len(), 2);
-    for reply in &replies {
-        let RequestPart::ToolReturn(reply) = reply else {
-            panic!("program reply")
-        };
-        assert_eq!(reply.disposition, CallDisposition::Returned);
-        assert!(
-            matches!(&reply.content[..], [Content::Structured { value, .. }] if value == &json!({"value":1}))
-        );
-    }
+    let [RequestPart::ToolReturn(reply)] = replies.as_slice() else {
+        panic!("expected one program reply")
+    };
+    assert_eq!(reply.disposition, CallDisposition::Returned);
+    assert!(
+        matches!(&reply.content[..], [Content::Structured { value, .. }] if value == &json!({"value":1}))
+    );
     assert!(!replace.load(Ordering::SeqCst));
-    // Replacement during the read-authority callback happens after pin. The third
+    // Replacement during the read-authority callback happens after pin. The second
     // invocation therefore reads the original lease's failing program, not the replacement.
     for (index, code) in [(1, "codeact_script_failed"), (2, "environment_limit")] {
         assert!(
             matches!(disposition(&reply_group(&result, index)[0]), CallDisposition::Failed(error) if error.code == code)
         );
     }
-    assert_eq!(runtime.opened.load(Ordering::SeqCst), 3);
-    assert_eq!(runtime.closed.load(Ordering::SeqCst), 3);
+    assert_eq!(runtime.opened.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.closed.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -1382,7 +1366,7 @@ async fn caught_nested_driver_and_required_failures_still_stop_the_run() {
 }
 
 #[tokio::test]
-async fn submitted_output_survives_a_sibling_wait_and_validates_once_on_restore() {
+async fn mixed_graph_runner_is_rejected_before_approval_restore_and_can_run_alone_afterwards() {
     use super::deferred::{approving, fresh, head, overrides, request, successor};
     use owlagent_harness::checkpoint::CheckpointCandidate;
 
@@ -1393,13 +1377,16 @@ async fn submitted_output_survives_a_sibling_wait_and_validates_once_on_restore(
     waiting.version = "fixture".into();
     let mut args = inline(&json!([{"op":"submit","value":"checkpoint answer"}]));
     args["allow_final_output"] = Value::Bool(true);
-    let host = TestHost::new(model([vec![
-        call(0, "run_code", false),
-        close(0, &args),
-        call(1, "wait_for_host", false),
-        close(1, &json!({})),
-        finish(FinishReason::ToolRequest),
-    ]]))
+    let host = TestHost::new(model([
+        vec![
+            call(0, "run_code", false),
+            close(0, &args),
+            call(1, "wait_for_host", false),
+            close(1, &json!({})),
+            finish(FinishReason::ToolRequest),
+        ],
+        argument_turn("run_code", &args),
+    ]))
     .with_execution(Arc::new(TestExecution::default()), false);
     let runtime = Arc::new(Runtime::default());
     let agent = builder()
@@ -1416,7 +1403,7 @@ async fn submitted_output_survives_a_sibling_wait_and_validates_once_on_restore(
         .unwrap();
     assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
     assert_eq!(validations.load(Ordering::SeqCst), 0);
-    assert_eq!(runtime.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.opened.load(Ordering::SeqCst), 0);
     let bytes = serde_json::to_vec(head(&host, &issued).as_ref()).unwrap();
     let cut = Arc::new(serde_json::from_slice::<CheckpointCandidate>(&bytes).unwrap());
     let restored = agent
@@ -1429,7 +1416,12 @@ async fn submitted_output_survives_a_sibling_wait_and_validates_once_on_restore(
     assert_eq!(validations.load(Ordering::SeqCst), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(runtime.opened.load(Ordering::SeqCst), 1);
-    assert_eq!(reply_group(&restored, 0).len(), 2);
+    let replies = reply_group(&restored, 0);
+    assert_eq!(replies.len(), 2);
+    assert!(
+        matches!(disposition(&replies[0]), CallDisposition::Failed(error) if error.code == "codeact_requires_sole_call")
+    );
+    assert_eq!(disposition(&replies[1]), &CallDisposition::Returned);
 }
 
 #[tokio::test]
@@ -1565,7 +1557,7 @@ impl EnvironmentSource for ProgramReadiness {
 }
 
 #[tokio::test(start_paused = true)]
-async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
+async fn outer_review_approval_and_readiness_happen_after_the_previous_graph_runner() {
     use owlagent_harness::tools::{ModelToolReviewer, ToolPermissions};
     use owlagent_model::testing::StepBarrier;
 
@@ -1603,16 +1595,13 @@ async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
             ))
             .build()
             .unwrap();
-        let mut turns = vec![vec![
-            call(0, "run_code", false),
-            close(
-                0,
+        let mut turns = vec![
+            argument_turn(
+                "run_code",
                 &inline(&json!([{"op":"wait"},{"op":"call","name":"child"}])),
             ),
-            call(1, "run_program", false),
-            close(1, &json!({"path":"script","alias":"work"})),
-            finish(FinishReason::ToolRequest),
-        ]];
+            argument_turn("run_program", &json!({"path":"script","alias":"work"})),
+        ];
         let (mut review, pause) = StepBarrier::pair();
         if mode == PermissionMode::Review {
             turns.push(vec![Step::Pause(pause)]);
@@ -1639,15 +1628,14 @@ async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
         let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(agent.run(input()).host(bindings), async {
                 runtime.reached.notified().await;
-                if mode != PermissionMode::Review {
-                    preparing.notified().await;
-                }
                 runtime.release.notify_one();
                 tokio::time::timeout(Duration::from_secs(1), called.notified())
                     .await
                     .unwrap();
                 if mode == PermissionMode::Review {
                     review.arrived().await.unwrap();
+                } else {
+                    preparing.notified().await;
                 }
             },)
         })
@@ -1655,10 +1643,12 @@ async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
         .unwrap();
         let result = result.unwrap();
         assert_eq!(result.output.as_deref(), Some("done"));
-        let group = reply_group(&result, 0);
-        assert_eq!(disposition(&group[0]), &CallDisposition::Returned);
+        assert_eq!(
+            disposition(&reply_group(&result, 0)[0]),
+            &CallDisposition::Returned
+        );
         assert!(
-            matches!(disposition(&group[1]), CallDisposition::Failed(error) if error.code == "run_deadline_elapsed")
+            matches!(disposition(&reply_group(&result, 1)[0]), CallDisposition::Failed(error) if error.code == "run_deadline_elapsed")
         );
         assert_eq!(runtime.opened.load(Ordering::SeqCst), 1);
     }
@@ -1794,99 +1784,66 @@ async fn nested_admission_at_the_scope_deadline_does_not_fail_the_run() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
-async fn a_deferred_batch_preserves_submitted_output_at_an_intermediate_effect_cut() {
-    use super::deferred::{
-        approving, exact_intent, fresh, original_reply, overrides, record_original, request,
-        roundtrip, successor,
-    };
-    use owlagent_harness::testing::GateFault;
-
-    let validations = Arc::new(AtomicUsize::new(0));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut waiting = ToolDeclaration::new("wait_for_host", json!({"type":"object"}));
-    waiting.permission = PermissionMode::Ask;
-    waiting.version = "fixture".into();
+#[tokio::test(start_paused = true)]
+async fn graph_runner_sibling_budget_failure_drains_foreground_lease() {
+    let finished = Arc::new(AtomicBool::new(false));
+    let mut first = ToolDeclaration::new("first", json!({"type":"object"}));
+    first.ordering = OrderingPolicy::Independent;
     let agent = builder()
-        .output(counted_output(validations.clone()))
-        .tool(counting_tool(waiting, &calls, true))
-        .capability_arc(Arc::new(CodeActCapability::new([
-            CodeActRunner::Inline,
-            CodeActRunner::Program,
-        ])))
+        .capability(CodeActCapability::new([CodeActRunner::Inline]))
+        .tool(Tool::raw_standalone(
+            first,
+            Ok,
+            None,
+            {
+                let finished = finished.clone();
+                move |_: Value, _| {
+                    let finished = finished.clone();
+                    Box::pin(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        finished.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }
+            },
+            |()| Ok(Vec::new()),
+        ))
         .build()
         .unwrap();
-    let mut args = inline(&json!([{"op":"submit","value":"effect-cut answer"}]));
-    args["allow_final_output"] = Value::Bool(true);
-    let execution = Arc::new(TestExecution::default());
     let host = TestHost::new(model([vec![
-        call(0, "run_code", false),
-        close(0, &args),
-        call(1, "wait_for_host", false),
-        close(1, &json!({})),
-        call(2, "run_program", false),
-        close(2, &json!({"path":"program"})),
+        call(0, "first", false),
+        close(0, &json!({})),
+        call(1, "run_code", false),
+        close(1, &inline(&json!([]))),
         finish(FinishReason::ToolRequest),
     ]]))
-    .with_execution(execution.clone(), false);
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("program"), "[]").unwrap();
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let mount = ProgramReadiness::mount(&directory, entered.clone(), Some(release.clone()));
-    let (bindings, _) = fresh(&host).bind_mounts(MountCatalog::new([mount], Some("work")).unwrap());
+    .with_execution(Arc::new(TestExecution::default()), false);
     let runtime = Arc::new(Runtime::default());
-    let coordinate = async {
-        entered.notified().await;
-        runtime.did_close.notified().await;
-        execution.fault_gate(GateFault::Pause);
-        release.notify_one();
-        execution.wait_for_gate().await;
-        let cut = roundtrip(host.checkpoints().retained().last().unwrap());
-        let intent = exact_intent(&cut);
-        assert_eq!(intent.effect.method, "run_program");
-        assert_eq!(validations.load(Ordering::SeqCst), 0);
-        record_original(
-            &execution,
-            &intent,
-            original_reply(&intent, CallDisposition::Returned),
-        )
-        .await;
-        let (bindings, _) = successor(&host, &cut)
-            .bind_mounts(MountCatalog::new([local_mount(&directory)], Some("work")).unwrap());
-        let restored = agent
-            .resume(request(&cut, |_| approving()))
-            .overrides(overrides())
-            .host(bindings.with_codeact_runtime(runtime.clone()))
-            .await
-            .unwrap();
-        assert_eq!(
-            restored.output.as_deref(),
-            Some("effect-cut answer"),
-            "{:?}",
-            restored.outcome.disposition()
-        );
-        assert_eq!(validations.load(Ordering::SeqCst), 1);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(runtime.opened.load(Ordering::SeqCst), 1);
-        assert_eq!(reply_group(&restored, 0).len(), 3);
-    };
-    let issuing = Box::pin(
-        agent
-            .run(input())
-            .overrides(overrides())
-            .host(bindings.with_codeact_runtime(runtime.clone())),
+    let mut overrides = RunOverrides::default();
+    overrides.limits.budget.tool_calls = Some(1);
+    let result = agent
+        .run(input())
+        .overrides(overrides)
+        .host(host.bindings().0.with_codeact_runtime(runtime.clone()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "tool_call_limit")
     );
-    tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::select! {
-            issued = issuing => panic!("issuer finished early: {:?}", issued.unwrap().outcome.disposition()),
-            () = Box::pin(coordinate) => (),
-        }
-    }).await.unwrap();
+    assert!(finished.load(Ordering::SeqCst));
+    assert_eq!(
+        result.execution_obligations,
+        [] as [owlagent_harness::tools::ExecutionObligation; 0]
+    );
+    assert_eq!(runtime.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        disposition(&reply_group(&result, 0)[0]),
+        &CallDisposition::Returned
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
+async fn graph_runner_with_siblings_fails_before_review_or_inline_session_creation() {
     use owlagent_harness::tools::{ModelToolReviewer, ToolPermissions};
 
     let runtime = Arc::new(Runtime::default());
@@ -1903,7 +1860,6 @@ async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
             close(2, &json!({})),
             finish(FinishReason::ToolRequest),
         ],
-        text(r#"{"risk":"low","reason":"approved fixture"}"#),
         text("done"),
     ]);
     let host =
@@ -1931,8 +1887,6 @@ async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
         .0
         .with_model_reviewer(ModelToolReviewer::default())
         .with_codeact_runtime(runtime.clone());
-    // Only the third call releases the first feed. The competing restart must settle
-    // before that release, without entering a second reviewer or opening a session.
     let result = tokio::time::timeout(
         Duration::from_secs(1),
         Box::pin(agent.run(input()).host(bindings)),
@@ -1942,13 +1896,14 @@ async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
     .unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
     let group = reply_group(&result, 0);
-    assert_eq!(disposition(&group[0]), &CallDisposition::Returned);
-    assert!(
-        matches!(disposition(&group[1]), CallDisposition::Failed(error) if error.code == "codeact_busy")
-    );
+    for runner in &group[..2] {
+        assert!(
+            matches!(disposition(runner), CallDisposition::Failed(error) if error.code == "codeact_requires_sole_call")
+        );
+    }
     assert_eq!(disposition(&group[2]), &CallDisposition::Returned);
-    assert_eq!(model.received().len(), 3);
-    assert_eq!(runtime.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(model.received().len(), 2);
+    assert_eq!(runtime.opened.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(start_paused = true)]

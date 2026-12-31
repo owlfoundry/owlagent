@@ -344,6 +344,15 @@ resolved Run-local `process-*` reference alongside the selected alias and native
 provider-native handle stays inside the pinned execution. The local executable and ACP session
 `cwd` remain Host-local paths.
 
+Collect operator toolset guidance from the prepared Host surface, including grouped routes.
+Deduplicate shared instructions and include ToolSearch guidance once when controls are present.
+External MCP server instructions do not contribute. Browser guidance names operations, not a
+particular direct or grouped spelling.
+
+A Host tool dispatch can attach a one-shot delivery acknowledgment to its projected result.
+The carrier runs it only after writing that exact response successfully, never on cancellation,
+write failure or replacement by a projection-limit error.
+
 The Host tool bridge snapshots discovery metadata for setup and idle use. During a prompt,
 `tools/list` reflects its prepared catalog. `tools/call` requires an admitted root prompt,
 resolves the exact prepared target and applies current argument, policy, permission and effect

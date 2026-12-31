@@ -263,6 +263,10 @@ provider cache shape under [Models, providers, and output](04-models-providers-a
 | Skills               | Bounded catalog, selected reads, and retained guidance/reread identity |
 | Invocation input     | Authored user or authenticated Host input with semantic origin         |
 
+`ContextBlock` defaults to `BeforeInput`. An `Epilogue` block follows all parts in the trailing
+model request. Both positions preserve projection sidecar indices and cache-ephemeral marking;
+neither position changes the block's trust or persists it as canonical history.
+
 Resolve trusted placements in declared authority order and use composition order for peers.
 Reject incompatible claims to an exclusive position. Keep historical messages and tool groups
 in causal order. Retrieved text, tools, skills and summaries stay data at their assigned position.

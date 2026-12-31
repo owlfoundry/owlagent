@@ -50,6 +50,8 @@ impl Processes {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            #[cfg(unix)]
+            command.process_group(0);
             check_effect(&cancel, authorized)?;
             let mut child = command.spawn().map_err(|_| EnvironmentError::Io)?;
             let process = Arc::new(Process::new(child.stdin.take()));
@@ -75,13 +77,16 @@ impl Processes {
         };
         let observation = process.observe(Some((0, 0, RESULT_PAGE)))?;
         if ready || observation.settled {
-            if !observation.child_reaped {
-                // Keep unresolved native cleanup visible to the execution's closer.
+            if observation.exit.is_none() {
+                // There is no native exit to report; leave cleanup with the execution's closer.
                 return Err(EnvironmentError::UnknownEffect);
             }
-            self.0.lock().expect("process index").remove(&id);
+            let cleanup_failed = observation.process_tree_cleanup == ProcessTreeCleanup::Failed;
+            if !cleanup_failed {
+                self.0.lock().expect("process index").remove(&id);
+            }
             Ok(ProcessResult {
-                process: None,
+                process: cleanup_failed.then_some(id),
                 observation: Some(observation),
                 accepted: true,
             })
@@ -164,14 +169,17 @@ impl Processes {
                 None
             }
             ProcessOperation::Release => {
-                {
-                    let mut processes = self.0.lock().expect("process index");
-                    check_effect(&cancel, authorized)?;
-                    processes.remove(&request.process);
-                }
+                check_effect(&cancel, authorized)?;
                 process.stop.cancel();
                 process.settled().await;
                 let observation = process.observe(None)?;
+                if observation.process_tree_cleanup == ProcessTreeCleanup::Failed {
+                    return Err(EnvironmentError::Cleanup);
+                }
+                self.0
+                    .lock()
+                    .expect("process index")
+                    .remove(&request.process);
                 if !observation.child_reaped {
                     return Err(EnvironmentError::Cleanup);
                 }
@@ -196,7 +204,8 @@ impl Processes {
         let mut complete = true;
         for process in owned.into_values() {
             process.settled().await;
-            complete &= process.state.lock().expect("process state").child_reaped;
+            let state = process.state.lock().expect("process state");
+            complete &= state.child_reaped && state.cleanup != ProcessTreeCleanup::Failed;
         }
         if complete {
             Ok(())
@@ -231,6 +240,7 @@ struct State {
     stdin_open: bool,
     exit: Option<NativeExit>,
     child_reaped: bool,
+    cleanup: ProcessTreeCleanup,
     settled: bool,
 }
 
@@ -242,6 +252,7 @@ impl State {
             stdin_open: true,
             exit: None,
             child_reaped: false,
+            cleanup: ProcessTreeCleanup::Unknown,
             settled: false,
         }
     }
@@ -315,7 +326,9 @@ impl Process {
         self.change(|state| {
             state.stdin_open = false;
             state.child_reaped = exit.is_some();
-            state.exit = exit;
+            if exit.is_some() {
+                state.exit = exit;
+            }
         });
     }
 
@@ -341,11 +354,7 @@ impl Process {
             stdin_open: state.stdin_open,
             settled: state.settled,
             child_reaped: state.child_reaped,
-            process_tree_cleanup: if state.child_reaped {
-                ProcessTreeCleanup::Unverified
-            } else {
-                ProcessTreeCleanup::Unknown
-            },
+            process_tree_cleanup: state.cleanup,
         })
     }
 
@@ -363,14 +372,7 @@ async fn supervise(mut child: Child, process: Arc<Process>, cancellation: Cancel
     let stderr = child.stderr.take().expect("piped stderr");
     let out = tokio::spawn(pump(process.clone(), stdout, true));
     let err = tokio::spawn(pump(process.clone(), stderr, false));
-    let status = tokio::select! {
-        result = child.wait() => result,
-        () = process.stop.cancelled() => stop(&mut child).await,
-        () = cancellation.cancelled() => stop(&mut child).await,
-    };
-    process.exited.cancel();
-    process.stdin.lock().await.take();
-    process.publish_exit(status.ok().map(exit));
+    supervise_child(child, &process, cancellation).await;
     let deadline = tokio::time::Instant::now() + DRAIN_BUDGET;
     tokio::join!(
         drain(&process, deadline, out, true),
@@ -379,10 +381,202 @@ async fn supervise(mut child: Child, process: Arc<Process>, cancellation: Cancel
     process.change(|state| state.settled = true);
 }
 
-async fn stop(child: &mut Child) -> std::io::Result<ExitStatus> {
-    // Only this task owns the Child. Always wait, even if kill raced a natural exit.
-    let _ = child.kill().await;
-    child.wait().await
+async fn record_exit(process: &Process, status: Option<ExitStatus>) {
+    process.exited.cancel();
+    process.stdin.lock().await.take();
+    process.publish_exit(status.map(exit));
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "espidf",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "vita",
+    ))
+))]
+use group::supervise_child;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "espidf",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "vita",
+    ))
+))]
+mod group {
+    use super::{
+        CancellationToken, Child, DRAIN_BUDGET, NativeExit, Process, ProcessTreeCleanup,
+        record_exit,
+    };
+    use rustix::{
+        io::{Errno, Result},
+        process::{
+            Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group,
+            test_kill_process_group, waitid,
+        },
+    };
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    const POLL: Duration = Duration::from_millis(20);
+    // Linux can report a group containing just its zombie leader as present until reaping it.
+    // Keep this grace short; a stream reaching EOF doesn't prove that the group is empty.
+    const TERM_GRACE: Duration = Duration::from_millis(250);
+
+    pub(super) async fn supervise_child(
+        mut child: Child,
+        process: &Process,
+        cancellation: CancellationToken,
+    ) {
+        let pgid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw)
+            .expect("spawned POSIX process group");
+        let observed = tokio::select! {
+            result = observe_root_exit(pgid) => result.map(Some),
+            () = process.stop.cancelled() => Ok(None),
+            () = cancellation.cancelled() => Ok(None),
+        };
+        if let Ok(Some(status)) = &observed {
+            process.exited.cancel();
+            process.stdin.lock().await.take();
+            publish_observed_exit(process, status);
+        }
+        let signaled = observed.is_ok() && stop_group(pgid).await.is_ok();
+        // Child::wait and Child::try_wait reap; never send a group signal after this point.
+        let status = timeout(DRAIN_BUDGET * 3, child.wait())
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        let reaped = status.is_some();
+        record_exit(process, status).await;
+        let cleanup = if signaled
+            && reaped
+            && matches!(
+                timeout(DRAIN_BUDGET, observe_group_exit(pgid)).await,
+                Ok(Ok(()))
+            ) {
+            ProcessTreeCleanup::Verified
+        } else {
+            ProcessTreeCleanup::Failed
+        };
+        process.change(|state| state.cleanup = cleanup);
+    }
+
+    pub(super) fn root_status(pgid: Pid) -> Result<Option<WaitIdStatus>> {
+        loop {
+            match waitid(
+                WaitId::Pid(pgid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            ) {
+                Err(Errno::INTR) => (),
+                result => return result,
+            }
+        }
+    }
+
+    async fn observe_root_exit(pgid: Pid) -> Result<WaitIdStatus> {
+        loop {
+            if let Some(status) = root_status(pgid)? {
+                return Ok(status);
+            }
+            sleep(POLL).await;
+        }
+    }
+
+    fn publish_observed_exit(process: &Process, status: &WaitIdStatus) {
+        // Rustix does not expose the exit code and signal on these targets; use wait() there.
+        #[cfg(not(any(target_os = "emscripten", target_os = "fuchsia", target_os = "netbsd")))]
+        let exit = Some(NativeExit {
+            success: status.exit_status() == Some(0),
+            code: status.exit_status(),
+            signal: status.terminating_signal(),
+            signal_name: None,
+            phase: None,
+            termination_reason: None,
+        });
+        #[cfg(any(target_os = "emscripten", target_os = "fuchsia", target_os = "netbsd"))]
+        let exit = {
+            let _ = status;
+            None
+        };
+        process.change(|state| {
+            state.stdin_open = false;
+            state.exit = exit;
+        });
+    }
+
+    pub(super) async fn stop_group(pgid: Pid) -> Result<()> {
+        for signal in [Signal::TERM, Signal::KILL] {
+            // Check that we still own a live or waitable leader before each destructive signal.
+            // In particular, ECHILD precludes sending a signal to this numeric group ID.
+            root_status(pgid)?;
+            match kill_process_group(pgid, signal) {
+                Ok(()) => (),
+                Err(Errno::SRCH) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+            if signal == Signal::TERM
+                && let Ok(result) = timeout(TERM_GRACE, observe_group_exit(pgid)).await
+            {
+                return result;
+            }
+        }
+        Ok(())
+    }
+
+    async fn observe_group_exit(pgid: Pid) -> Result<()> {
+        loop {
+            match test_kill_process_group(pgid) {
+                Ok(()) => sleep(POLL).await,
+                Err(Errno::SRCH) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(any(
+    not(unix),
+    target_os = "cygwin",
+    target_os = "espidf",
+    target_os = "horizon",
+    target_os = "openbsd",
+    target_os = "redox",
+    target_os = "vita",
+))]
+async fn supervise_child(mut child: Child, process: &Process, cancellation: CancellationToken) {
+    let status = tokio::select! {
+        result = child.wait() => Some(result),
+        () = process.stop.cancelled() => None,
+        () = cancellation.cancelled() => None,
+    };
+    let status = match status {
+        Some(status) => status.ok(),
+        None => {
+            let _ = child.start_kill();
+            tokio::time::timeout(DRAIN_BUDGET * 3, child.wait())
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+        }
+    };
+    let cleanup = if status.is_some() {
+        ProcessTreeCleanup::Unverified
+    } else {
+        ProcessTreeCleanup::Failed
+    };
+    record_exit(process, status).await;
+    process.change(|state| state.cleanup = cleanup);
 }
 
 fn exit(status: ExitStatus) -> NativeExit {
@@ -538,9 +732,9 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct UnreapedLocal(super::super::LocalEnvironmentSource, Arc<Process>);
+    struct ProcessFixtureSource(super::super::LocalEnvironmentSource, Arc<Process>);
 
-    impl EnvironmentSource for UnreapedLocal {
+    impl EnvironmentSource for ProcessFixtureSource {
         fn descriptor(&self) -> EnvironmentDescriptor {
             self.0.descriptor()
         }
@@ -562,14 +756,14 @@ mod tests {
         }
     }
 
-    impl EnvironmentConnector for UnreapedLocal {
+    impl EnvironmentConnector for ProcessFixtureSource {
         fn open(
             self: Box<Self>,
             _: CancellationToken,
         ) -> BoxFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
             Box::pin(async move {
                 let index = BTreeMap::from([("unreaped".into(), self.1.clone())]);
-                Ok(Box::new(UnreapedExecution {
+                Ok(Box::new(ProcessFixtureExecution {
                     descriptor: self.0.descriptor(),
                     processes: Processes(Mutex::new(index)),
                     child: self.1,
@@ -578,13 +772,13 @@ mod tests {
         }
     }
 
-    struct UnreapedExecution {
+    struct ProcessFixtureExecution {
         descriptor: EnvironmentDescriptor,
         processes: Processes,
         child: Arc<Process>,
     }
 
-    impl EnvironmentExecution for UnreapedExecution {
+    impl EnvironmentExecution for ProcessFixtureExecution {
         fn descriptor(&self) -> EnvironmentDescriptor {
             self.descriptor.clone()
         }
@@ -614,8 +808,8 @@ mod tests {
         }
     }
 
-    fn unreaped_mount(native: &str, child: Arc<Process>) -> EnvironmentMount {
-        let source = Arc::new(UnreapedLocal(
+    fn process_fixture_mount(native: &str, child: Arc<Process>) -> EnvironmentMount {
+        let source = Arc::new(ProcessFixtureSource(
             super::super::LocalEnvironmentSource::new(native, native, Some(native_shell()))
                 .unwrap(),
             child,
@@ -641,7 +835,7 @@ mod tests {
         let child = Arc::new(Process::new(None));
         child.publish_exit(None);
         child.change(|state| state.settled = true);
-        let mount = unreaped_mount(root.path().to_str().unwrap(), child);
+        let mount = process_fixture_mount(root.path().to_str().unwrap(), child);
         for explicit in [true, false] {
             let (owner, _) = MountCatalog::new([mount.clone()], None).unwrap().bind();
             owner.stage(&BTreeMap::new()).unwrap();
@@ -696,7 +890,7 @@ mod tests {
         let child = Arc::new(Process::new(None));
         child.publish_exit(None);
         child.change(|state| state.settled = !retained);
-        let mount = unreaped_mount(root.path().to_str().unwrap(), child.clone());
+        let mount = process_fixture_mount(root.path().to_str().unwrap(), child.clone());
         let model =
             Arc::new(TestModel::new().call_tools(CallTools::Selected(vec!["shell_exec".into()])));
         let execution = Arc::new(TestExecution::default());
@@ -790,7 +984,11 @@ mod tests {
         assert!(finished.child_reaped && finished.settled);
         assert_eq!(
             finished.process_tree_cleanup,
-            ProcessTreeCleanup::Unverified
+            if cfg!(unix) {
+                ProcessTreeCleanup::Verified
+            } else {
+                ProcessTreeCleanup::Unverified
+            }
         );
         let killed = start(&processes).await;
         wait_output(&processes, &killed, "ORIGINAL_READY", true).await;
@@ -824,6 +1022,239 @@ mod tests {
                 .await,
             Err(EnvironmentError::Stale)
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn group_signals_finish_while_leader_is_still_waitable() {
+        use rustix::{
+            io::Errno,
+            process::{Pid, Signal, test_kill_process_group},
+        };
+        use std::os::unix::process::ExitStatusExt as _;
+        use tokio::io::AsyncBufReadExt as _;
+
+        let mut root = Command::new("/bin/sh")
+            .args(["-c", "read input; exit 23"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let id = i32::try_from(root.id().unwrap()).unwrap();
+        let pgid = Pid::from_raw(id).unwrap();
+        let mut member = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+            .process_group(id)
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::io::BufReader::new(member.stdout.take().unwrap()).read_line(&mut ready),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        drop(root.stdin.take());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while group::root_status(pgid).unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        group::stop_group(pgid).await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), member.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+        assert_eq!(
+            group::root_status(pgid).unwrap().unwrap().exit_status(),
+            Some(23)
+        );
+        assert_eq!(test_kill_process_group(pgid), Ok(()));
+        assert_eq!(root.wait().await.unwrap().code(), Some(23));
+        assert_eq!(test_kill_process_group(pgid), Err(Errno::SRCH));
+        assert_eq!(group::stop_group(pgid).await, Err(Errno::CHILD));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn posix_group_escalation_preserves_root_result_even_when_cleanup_cannot_be_verified() {
+        use std::os::unix::process::ExitStatusExt;
+        use tokio::io::AsyncBufReadExt as _;
+
+        for reap_in_window in [true, false] {
+            let shell = native_shell();
+            let mut root = Command::new(shell.executable)
+                .args(shell.argv)
+                .arg("always")
+                .process_group(0)
+                .kill_on_drop(true)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Keep the second group member parented by the test so its reap time is deterministic
+            // even on hosts whose PID 1 does not reap orphaned children promptly.
+            let pgid = i32::try_from(root.id().unwrap()).unwrap();
+            let mut member = Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+                .process_group(pgid)
+                .kill_on_drop(true)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::io::BufReader::new(member.stdout.take().unwrap()).read_line(&mut ready),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(ready.trim(), "ready");
+            let mut input = root.stdin.take().unwrap();
+            input.write_all(b"root data\n").await.unwrap();
+            drop(input);
+            let process = Arc::new(Process::new(None));
+            let supervise = supervise(root, process.clone(), CancellationToken::new());
+            let status = if reap_in_window {
+                let ((), status) = tokio::join!(supervise, member.wait());
+                status
+            } else {
+                supervise.await;
+                member.wait().await
+            }
+            .unwrap();
+            assert_eq!(
+                status.signal(),
+                Some(rustix::process::Signal::KILL.as_raw())
+            );
+            let observation = process.observe(Some((0, 0, RESULT_PAGE))).unwrap();
+            assert!(observation.exit.unwrap().success);
+            assert!(observation.stdout.unwrap().text.contains("ORIGINAL_EOF"));
+            assert!(
+                observation
+                    .stderr
+                    .unwrap()
+                    .text
+                    .contains("ORIGINAL_INPUT:root data")
+            );
+            assert_eq!(
+                observation.process_tree_cleanup,
+                if reap_in_window {
+                    ProcessTreeCleanup::Verified
+                } else {
+                    ProcessTreeCleanup::Failed
+                }
+            );
+            let processes = Processes(Mutex::new(BTreeMap::from([(
+                "fixture".into(),
+                process.clone(),
+            )])));
+            if reap_in_window {
+                assert!(processes.close().await.is_ok());
+            } else {
+                let released = processes
+                    .control(
+                        ProcessControl {
+                            process: "fixture".into(),
+                            operation: ProcessOperation::Release,
+                        },
+                        CancellationToken::new(),
+                        &|| true,
+                    )
+                    .await;
+                assert!(matches!(released, Err(EnvironmentError::Cleanup)));
+                assert_eq!(processes.close().await, Err(EnvironmentError::Cleanup));
+                assert_retained_root_observation(process).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_reports_observed_exit_and_output_even_when_root_reaping_fails() {
+        let process = Arc::new(Process::new(None));
+        process.change(|state| {
+            // Model the root exit observed with WNOWAIT before a failed reap.
+            state.exit = Some(NativeExit {
+                success: true,
+                code: Some(0),
+                signal: None,
+                signal_name: None,
+                phase: None,
+                termination_reason: None,
+            });
+            state.stdout.append(b"ORIGINAL_EOF\n");
+            state.stderr.append(b"ORIGINAL_INPUT:root data\n");
+            state.stdout.close(true);
+            state.stderr.close(true);
+        });
+        process.publish_exit(None);
+        process.change(|state| {
+            state.cleanup = ProcessTreeCleanup::Failed;
+            state.settled = true;
+        });
+        assert!(!process.observe(None).unwrap().child_reaped);
+        assert_retained_root_observation(process).await;
+    }
+
+    async fn assert_retained_root_observation(process: Arc<Process>) {
+        let root = tempfile::tempdir().unwrap();
+        let mount = process_fixture_mount(root.path().to_str().unwrap(), process);
+        let (owner, _) = MountCatalog::new([mount], None).unwrap().bind();
+        owner.stage(&BTreeMap::new()).unwrap();
+        owner.activate();
+        let view = owner.view();
+        let selector = Selector::default();
+        let token = CancellationToken::new();
+        let routes = view
+            .routes(&[(Action::Shell, selector.clone())], false)
+            .unwrap();
+        view.ready(Action::Shell, &selector, &routes[0], &token, false)
+            .await
+            .unwrap();
+        let shell = EnvironmentCall::decode(Action::Shell, &json!({"command":"fixture"}))
+            .unwrap()
+            .review(view.clone())
+            .unwrap();
+        let reply = shell
+            .pin(true)
+            .unwrap()
+            .run(CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(reply["process_id"].is_null());
+        let observation = &reply["observation"];
+        assert_eq!(observation["exit"]["success"], true);
+        assert_eq!(observation["process_tree_cleanup"], "failed");
+        assert!(
+            observation["stdout"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ORIGINAL_EOF")
+        );
+        assert!(
+            observation["stderr"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ORIGINAL_INPUT:root data")
+        );
+        owner.freeze();
+        assert!(
+            owner
+                .close(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+                .contains(&EnvironmentError::Cleanup)
+        );
     }
 
     #[tokio::test]
@@ -867,7 +1298,8 @@ mod tests {
         assert_eq!(page.text, "tail");
         assert!(page.observation_closed && page.eof);
         assert!(!late.stderr.unwrap().observation_closed);
-        assert_eq!(late.process_tree_cleanup, ProcessTreeCleanup::Unverified);
+        // This fixture publishes exit and stream facts without running tree cleanup.
+        assert_eq!(late.process_tree_cleanup, ProcessTreeCleanup::Unknown);
         // A deadline races with an already-published EOF; its cleanup does not revoke EOF.
         let finishing = tokio::spawn(std::future::pending());
         drain(&process, tokio::time::Instant::now(), finishing, true).await;

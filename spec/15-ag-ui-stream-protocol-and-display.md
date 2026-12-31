@@ -579,6 +579,10 @@ tool call ID. An envelope for another server or a direct call
 to a third-party tool keeps its native identity and does not project wrapped arguments. This
 correlation supplies no tool execution authority.
 
+`extract_host_tool_receipt` recognizes only a canonical `tool_execution_receipt` or the exact
+single-text Host MCP representation. Callers establish Host provenance before using it; ordinary
+peer-native results and error results remain unchanged.
+
 `owlagent-stream-protocol/realtime` maps speech updates into `owlagent.realtime.transcript`
 with `{message_id, role, text, final}`. Each update replaces the corrected text snapshot for
 that message. Raw audio travels separately on the Host's media channel.

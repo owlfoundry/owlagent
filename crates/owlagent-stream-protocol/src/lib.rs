@@ -11,11 +11,13 @@ pub mod extension;
 pub mod fragment;
 pub mod observer;
 pub mod processor;
+mod receipt;
 mod transaction;
 pub mod wire;
 
 pub use observer::{AguiObservationError, AguiObserver};
 pub use processor::AguiEventProcessor;
+pub use receipt::{HostToolReceipt, extract_host_tool_receipt};
 
 /// Namespace reserved for OwlAgent-specific AG-UI `CUSTOM` event names.
 pub const CUSTOM_EVENT_PREFIX: &str = "owlagent.";

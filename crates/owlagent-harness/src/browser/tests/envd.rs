@@ -37,7 +37,13 @@ const LIMIT: Duration = Duration::from_secs(5);
 type Socket = WebSocketStream<DuplexStream>;
 
 async fn request(peer: &mut Socket, method: &str) -> Value {
-    let wire = peer.next().await.unwrap().unwrap().into_text().unwrap();
+    let wire = loop {
+        match peer.next().await.unwrap().unwrap() {
+            Message::Text(text) => break text,
+            Message::Ping(bytes) => peer.send(Message::Pong(bytes)).await.unwrap(),
+            other => panic!("expected a control frame, got {other:?}"),
+        }
+    };
     let wire: Value = serde_json::from_str(&wire).unwrap();
     assert_eq!(wire["method"], method);
     wire
@@ -158,6 +164,7 @@ async fn command(
             deadline: Instant::now() + LIMIT,
             cancel: &CancellationToken::new(),
             dialog: None,
+            lost: None,
             late: None,
             admission: Box::new(move |write| {
                 if admit() {

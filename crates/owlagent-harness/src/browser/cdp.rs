@@ -57,6 +57,8 @@ struct Key(Option<Arc<str>>, u64);
 struct Pending {
     reply: oneshot::Sender<ResultValue>,
     late: Option<LateReply>,
+    abandoned: bool,
+    drain_reply: bool,
 }
 
 pub(super) struct CdpClient {
@@ -125,8 +127,8 @@ impl CdpClient {
                     break;
                 }
             }
-            on_retire();
             retired.cancel();
+            on_retire();
             if let Some(client) = weak.upgrade() {
                 let pending =
                     std::mem::take(&mut *client.pending.lock().expect("pending CDP lock"));
@@ -139,12 +141,16 @@ impl CdpClient {
 
     fn reply(&self, key: &Key, result: ResultValue) {
         let pending = self.pending.lock().expect("pending CDP lock").remove(key);
-        if let Some(Pending { reply, late }) = pending {
+        if let Some(Pending { reply, late, .. }) = pending {
             if let Some(late) = late {
                 late(&result);
             }
             let _ = reply.send(result);
         }
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.is_cancelled()
     }
 
     pub fn retire(&self) {
@@ -163,6 +169,7 @@ impl CdpClient {
             deadline,
             cancel,
             dialog,
+            lost,
             admission,
             late,
         } = command;
@@ -194,14 +201,26 @@ impl CdpClient {
         {
             let mut pending = self.pending.lock().expect("pending CDP lock");
             if pending.len() >= 256 {
-                self.retire();
-                return Err(rejected());
+                if let Some(oldest) = pending
+                    .iter()
+                    .filter_map(|(key, entry)| {
+                        (entry.abandoned && !entry.drain_reply).then_some(key)
+                    })
+                    .min_by_key(|key| key.1)
+                    .cloned()
+                {
+                    pending.remove(&oldest);
+                } else {
+                    return Err(BrowserError::refused("browser_cdp_pending_limit"));
+                }
             }
             pending.insert(
                 key.clone(),
                 Pending {
                     reply: reply_tx,
                     late,
+                    abandoned: false,
+                    drain_reply: method == "Target.createTarget" || method.starts_with("Input."),
                 },
             );
         }
@@ -216,6 +235,7 @@ impl CdpClient {
             let cancel = cancel.clone();
             let retired = self.retired.clone();
             let dialog = dialog.cloned();
+            let lost = lost.cloned();
             let pending = self.pending.clone();
             move |commit| {
                 let check = || {
@@ -225,6 +245,8 @@ impl CdpClient {
                         Err(cancelled())
                     } else if Instant::now() >= deadline {
                         Err(timeout())
+                    } else if lost.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                        Err(BrowserError::refused("tab_unavailable"))
                     } else if dialog.as_ref().is_some_and(CancellationToken::is_cancelled) {
                         Err(BrowserError::refused("browser_dialog_pending"))
                     } else {
@@ -258,7 +280,9 @@ impl CdpClient {
         tokio::select! {
             biased;
             () = self.retired.cancelled() => return Err(pending_guard.interrupt("browser_disconnected")),
-            () = cancel.cancelled() => return Err(pending_guard.interrupt_write("browser_cancelled")),
+            () = cancel.cancelled() => return Err(pending_guard.interrupt("browser_cancelled")),
+            () = cancelled_if(lost) => return Err(pending_guard.interrupt("tab_unavailable")),
+            () = cancelled_if(dialog) => return Err(pending_guard.interrupt("browser_dialog_pending")),
             result = timeout_at(deadline, write) => match result {
                 Ok(Ok(())) => {},
                 Ok(Err(error)) => {
@@ -268,23 +292,25 @@ impl CdpClient {
                     }
                     return Err(error);
                 }
-                Err(_) => return Err(pending_guard.interrupt_write("browser_deadline")),
+                Err(_) => return Err(pending_guard.interrupt("browser_deadline")),
             }
         }
-        let dialog_cancelled = async {
-            match dialog {
-                Some(token) => token.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             biased;
             result = &mut reply_rx => result.unwrap_or_else(|_| Err(pending_guard.interrupt("browser_disconnected"))),
-            () = dialog_cancelled => Err(pending_guard.interrupt("browser_dialog_pending")),
+            () = cancelled_if(lost) => Err(pending_guard.interrupt("tab_unavailable")),
+            () = cancelled_if(dialog) => Err(pending_guard.interrupt("browser_dialog_pending")),
             () = self.retired.cancelled() => Err(pending_guard.interrupt("browser_disconnected")),
             () = cancel.cancelled() => Err(pending_guard.interrupt("browser_cancelled")),
             () = tokio::time::sleep_until(deadline) => Err(pending_guard.interrupt("browser_deadline")),
         }
+    }
+}
+
+async fn cancelled_if(token: Option<&CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -304,21 +330,23 @@ impl PendingGuard<'_> {
     fn interrupt(&self, reason: &'static str) -> BrowserError {
         let mut pending = self.owner.pending.lock().expect("pending CDP lock");
         if self.sent.load(Ordering::Acquire) {
-            BrowserError::unknown(reason)
+            if let Some(entry) = pending.get_mut(&self.key) {
+                entry.abandoned = true;
+                if entry.late.is_none() {
+                    pending.remove(&self.key);
+                }
+            }
+            if reason == "browser_dialog_pending" {
+                BrowserError::dispatched(reason)
+            } else {
+                BrowserError::unknown(reason)
+            }
         } else {
             let unsent = pending.remove(&self.key);
             drop(pending);
             drop(unsent);
             BrowserError::refused(reason)
         }
-    }
-
-    fn interrupt_write(&self, reason: &'static str) -> BrowserError {
-        let error = self.interrupt(reason);
-        if error.dispatch == super::Dispatch::Unknown {
-            self.owner.retire();
-        }
-        error
     }
 }
 
@@ -335,6 +363,7 @@ pub(super) struct Command<'a> {
     pub deadline: Instant,
     pub cancel: &'a CancellationToken,
     pub dialog: Option<&'a CancellationToken>,
+    pub lost: Option<&'a CancellationToken>,
     pub admission: Admission,
     pub late: Option<LateReply>,
 }

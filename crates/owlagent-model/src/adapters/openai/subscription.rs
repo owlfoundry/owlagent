@@ -3,12 +3,37 @@ use crate::{DispatchRequest, PreparedModelRequest, projection::projection_failur
 use owlagent_core::{RunId, SafeFailure, ThreadId};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::Value;
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Mutex,
+};
 
-type Turns = Mutex<HashMap<(RunId, ThreadId), HeaderValue>>;
+const MAX_TURN_STATES: usize = 512;
+type TurnKey = (RunId, ThreadId);
+
+#[derive(Default)]
+pub(in crate::adapters) struct Turns {
+    headers: HashMap<TurnKey, HeaderValue>,
+    order: VecDeque<TurnKey>,
+}
+
+impl Turns {
+    fn remember(&mut self, key: TurnKey, value: HeaderValue) {
+        if self.headers.contains_key(&key) {
+            return;
+        }
+        if self.headers.len() == MAX_TURN_STATES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.headers.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.headers.insert(key, value);
+    }
+}
 pub(in crate::adapters) enum Plan {
     ChatGpt,
-    Codex(Turns),
+    Codex(Mutex<Turns>),
 }
 impl Plan {
     pub(super) fn lower(
@@ -74,6 +99,7 @@ impl Plan {
         if let Some(value) = turns
             .lock()
             .expect("turn state")
+            .headers
             .get(&(request.binding.run.clone(), thread.clone()))
         {
             headers.insert("x-codex-turn-state", value.clone());
@@ -90,8 +116,28 @@ impl Plan {
             turns
                 .lock()
                 .expect("turn state")
-                .entry((request.binding.run.clone(), thread.clone()))
-                .or_insert(value);
+                .remember((request.binding.run.clone(), thread.clone()), value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_turn_state_preserves_first_value_and_evicts_oldest() {
+        let key = |n: usize| (RunId::new(n.to_string()), ThreadId::new("thread"));
+        let mut turns = Turns::default();
+        for n in 0..MAX_TURN_STATES {
+            turns.remember(key(n), HeaderValue::from_static("first"));
+        }
+        turns.remember(key(0), HeaderValue::from_static("duplicate"));
+        assert_eq!(turns.headers[&key(0)], "first");
+        turns.remember(key(MAX_TURN_STATES), HeaderValue::from_static("new"));
+        assert_eq!(turns.headers.len(), MAX_TURN_STATES);
+        assert_eq!(turns.order.len(), MAX_TURN_STATES);
+        assert!(!turns.headers.contains_key(&key(0)));
+        assert_eq!(turns.headers[&key(1)], "first");
     }
 }

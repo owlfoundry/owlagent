@@ -42,7 +42,8 @@ const MAX_WINDOW_BATCHES: usize = 16;
 const EXPAND_QUEUE_DELAY: Duration = Duration::from_millis(20);
 const SHRINK_QUEUE_DELAY: Duration = Duration::from_millis(35);
 const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
-const PONG_TIMEOUT: Duration = Duration::from_secs(20);
+const PING_INTERVAL: Duration = Duration::from_secs(20);
+const PONG_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct InFlightPing {
     nonce: [u8; 8],
@@ -87,6 +88,7 @@ struct WsBackpressure {
     data_waiting_for_window: bool,
     sequence: u64,
     min_rtt: Option<MinRtt>,
+    next_keepalive: Instant,
 }
 
 impl Default for WsBackpressure {
@@ -99,6 +101,7 @@ impl Default for WsBackpressure {
             data_waiting_for_window: false,
             sequence: 0,
             min_rtt: None,
+            next_keepalive: Instant::now() + PING_INTERVAL,
         }
     }
 }
@@ -119,7 +122,15 @@ impl WsBackpressure {
     }
 
     fn next_ping(&mut self) -> Option<Bytes> {
-        (self.batch_bytes >= DATA_BATCH_BYTES).then(|| self.ping())
+        (self.batch_bytes >= DATA_BATCH_BYTES
+            || self
+                .keepalive_deadline()
+                .is_some_and(|at| Instant::now() >= at))
+        .then(|| self.ping())
+    }
+
+    fn keepalive_deadline(&self) -> Option<Instant> {
+        self.in_flight.is_empty().then_some(self.next_keepalive)
     }
 
     fn ping(&mut self) -> Bytes {
@@ -128,6 +139,7 @@ impl WsBackpressure {
     }
 
     fn sent_ping(&mut self, nonce: [u8; 8], now: Instant) {
+        self.next_keepalive = now + PING_INTERVAL;
         let data_bytes = std::mem::take(&mut self.batch_bytes);
         self.inflight_data_bytes += data_bytes;
         self.in_flight.push_back(InFlightPing {
@@ -754,12 +766,14 @@ impl Framed {
             let write = async {
                 loop {
                     let changed = write_state.changed.notified();
-                    let packet = {
+                    let (packet, keepalive) = {
                         let mut state = write_state.state.lock().expect("EIP pump state");
                         if state.failed {
                             return Err::<(), _>(TransportError::Disconnected);
                         }
-                        state.next()
+                        let packet = state.next();
+                        let keepalive = state.backpressure.as_ref().and_then(WsBackpressure::keepalive_deadline);
+                        (packet, keepalive)
                     };
                     match packet {
                         Some(Outgoing::Control(ControlPacket {
@@ -798,7 +812,12 @@ impl Framed {
                                 .write_unfenced(&mut writer, packet, config.deadline, websocket)
                                 .await?;
                         }
-                        None => changed.await,
+                        None => tokio::select! {
+                            () = changed => (),
+                            () = async {
+                                if let Some(at) = keepalive { time::sleep_until(at).await; } else { pending().await }
+                            } => (),
+                        },
                     }
                 }
             };
@@ -1245,6 +1264,24 @@ mod tests {
         backpressure.sent_ping(nonce, now);
         backpressure.flushed_ping(nonce, now);
         nonce
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_ping_uses_the_same_pong_deadline_as_data_fences() {
+        let mut pressure = WsBackpressure::default();
+        assert!(pressure.next_ping().is_none());
+        time::advance(Duration::from_secs(20)).await;
+        let nonce = pressure.next_ping().unwrap()[..].try_into().unwrap();
+        let sent = Instant::now();
+        pressure.sent_ping(nonce, sent);
+        pressure.flushed_ping(nonce, sent);
+        assert_eq!(pressure.deadline(), Some(sent + Duration::from_secs(60)));
+        assert!(pressure.keepalive_deadline().is_none());
+        time::advance(Duration::from_secs(40)).await;
+        assert!(pressure.next_ping().is_none());
+        pressure.acknowledge(&nonce, Instant::now());
+        assert!(pressure.deadline().is_none());
+        assert!(pressure.next_ping().is_some());
     }
 
     #[test]

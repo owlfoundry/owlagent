@@ -301,6 +301,12 @@ pub trait ToolExecutionRuntime: Send + Sync {
         &'a self,
         control: &'a ExecutionControl,
     ) -> BoxFuture<'a, Result<Foreground, SafeFailure>>;
+    /// Record that the trusted Host carrier wrote this execution's result successfully.
+    /// Call only after delivery; an execution ID alone does not grant result access.
+    fn acknowledge_delivery(&self, _execution_id: &str) -> BoxFuture<'_, Result<(), SafeFailure>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Seal admission once, then drain or transfer resources. Not a per-Run lifecycle hook.
     fn close(&self, deadline: Instant) -> BoxFuture<'_, CloseStatus>;
 }

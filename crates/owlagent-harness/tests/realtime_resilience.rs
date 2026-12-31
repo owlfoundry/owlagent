@@ -138,6 +138,260 @@ async fn gemini_live_compacts_a_long_turn_downgrades_and_seeds_a_successor() {
     }).await.unwrap();
 }
 
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one checkpoint lineage across Graph, Live and Graph"
+)]
+async fn live_opening_replaces_interrupted_graph_file_memory_projection() {
+    use owlagent_core::{
+        BytesValue, Content, ErrorKind, InputId, InputKey, InputSource, SafeFailure,
+    };
+    use owlagent_harness::{
+        RunInput,
+        capability::{
+            MemoryAccess,
+            file_memory::{FileMemoryCapability, FileMemoryMount, FileMemoryMounts},
+        },
+        checkpoint::{BoundaryKind, CheckpointCandidate},
+        run::{ModelRecoveryPolicy, RunDisposition},
+        testing::{CutFault, TestExecution},
+    };
+    use owlagent_model::{PartValue, realtime::RealtimeModel as _};
+    use owlagent_storage::{
+        memory::file::{
+            ExpectedFile, FileDependencies, FileMemoryStore, FileMutation, FileMutationOutcome,
+            MutationOrigin,
+        },
+        reference::InMemoryFileStore,
+        state::StateBlobStore,
+    };
+
+    timeout(
+        DEADLINE,
+        Box::pin(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (live_host, realtime) = gemini(&listener);
+            let live_host = live_host.with_execution(Arc::new(TestExecution::default()), true);
+            let model = Arc::new(
+                ScriptedModel::from_steps([
+                    vec![Step::Emit(ProviderEvent::Interrupted(SafeFailure {
+                        kind: ErrorKind::ModelOrTransport,
+                        code: "fixture_interruption".into(),
+                        message: "Graph transport interrupted after receiving context.".into(),
+                        correlation: None,
+                        retry_hint: None,
+                        effect: None,
+                    }))],
+                    vec![
+                        Step::Emit(ProviderEvent::PartStart {
+                            id: 1,
+                            kind: PartKind::Text,
+                        }),
+                        Step::Emit(ProviderEvent::PartEnd {
+                            id: 1,
+                            value: Some(PartValue::Text("done".into())),
+                        }),
+                        Step::Emit(ProviderEvent::Finished {
+                            reason: FinishReason::Stop,
+                            safe_detail: None,
+                        }),
+                    ],
+                ])
+                .with_profile(realtime.profile().clone()),
+            );
+            let graph_host = live_host.clone().with_model(model.clone());
+            let store = Arc::new(InMemoryFileStore::default());
+            let write = |expected, text: &'static str| async {
+                let FileMutationOutcome::Applied {
+                    entry: Some(entry), ..
+                } = store
+                    .mutate(
+                        MutationOrigin {
+                            conversation: "fixture",
+                            operation: text,
+                        },
+                        &FileDependencies::new(),
+                        FileMutation::Write {
+                            path: "a.md".into(),
+                            expected,
+                            text: text.into(),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("file write failed");
+                };
+                entry.version
+            };
+            let v1 = write(ExpectedFile::Absent, "graph-memory-v1").await;
+            let capabilities = Arc::new(FileMemoryCapability::default());
+            let owner = capabilities.owner().clone();
+            let mount = || {
+                FileMemoryMounts(vec![FileMemoryMount {
+                    name: "notes".into(),
+                    cursor_key: "fixture".into(),
+                    access: MemoryAccess::ReadWrite,
+                    always_load: vec!["a.md".into()],
+                    store: store.clone(),
+                }])
+            };
+            let agent = AgentBuilder::new("file-memory-graph-live-graph")
+                .unpriced()
+                .capability_arc(capabilities)
+                .output_text()
+                .build()
+                .unwrap();
+            let memory = async |cut: &CheckpointCandidate| -> Value {
+                let namespace = cut.state().capabilities.get(&owner).unwrap();
+                match &namespace.payload {
+                    BytesValue::Inline(bytes) => serde_json::from_slice(bytes).unwrap(),
+                    BytesValue::Ref(reference) => {
+                        let bytes = graph_host
+                            .checkpoints()
+                            .blobs()
+                            .load(reference)
+                            .await
+                            .unwrap();
+                        serde_json::from_slice(&bytes).unwrap()
+                    }
+                }
+            };
+            graph_host
+                .checkpoints()
+                .fault_next(BoundaryKind::Terminal, CutFault::Decline);
+            let interrupted = Box::pin(
+                agent
+                    .run(RunInput {
+                        key: InputKey {
+                            source: InputSource::new("memory"),
+                            input_id: InputId::new("graph"),
+                        },
+                        content: vec![Content::Text("Start Graph".into())],
+                    })
+                    .host(
+                        graph_host
+                            .checkpoint_bindings()
+                            .0
+                            .with_erased_capability_input(owner.clone(), mount()),
+                    ),
+            )
+            .await
+            .unwrap();
+            let diagnostic = interrupted.checkpoint.latest_candidate().unwrap();
+            let cut = graph_host
+                .checkpoints()
+                .head(&diagnostic.state().history.scope)
+                .unwrap();
+            assert_eq!(
+                cut.kind(),
+                BoundaryKind::Interrupted,
+                "{:?}",
+                interrupted.outcome.disposition()
+            );
+            let frozen = memory(&cut).await;
+            assert!(
+                frozen["input"]["blocks"]
+                    .to_string()
+                    .contains("graph-memory-v1"),
+                "{frozen}; requests={}, disposition={:?}",
+                model.received().len(),
+                interrupted.outcome.disposition()
+            );
+            let v2 = write(ExpectedFile::Version(v1), "live-memory-v2").await;
+            let recovery = || ModelRecoveryPolicy {
+                verify_effects: Some(Arc::new(|_, evidence| {
+                    assert_eq!(
+                        evidence.native_effects,
+                        [] as [owlagent_model::NativeEffectEvidence; 0]
+                    );
+                    Box::pin(std::future::ready(Ok(())))
+                })),
+                ..Default::default()
+            };
+
+            let (disconnect, hold) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = setup(&listener).await;
+                let seed = receive(&mut socket).await.to_string();
+                assert!(
+                    seed.contains("live-memory-v2") && !seed.contains("graph-memory-v1"),
+                    "{seed}"
+                );
+                hold.await.unwrap();
+                socket.close(None).await.unwrap();
+            });
+            let live = agent
+                .resume_live(RestoreRequest::new(cut.clone()), realtime)
+                .host(
+                    live_host
+                        .successor_bindings(&cut)
+                        .unwrap()
+                        .0
+                        .with_erased_capability_input(owner.clone(), mount())
+                        .with_model_recovery(recovery()),
+                );
+            let handle = live.handle();
+            let driver = tokio::spawn(live.collect());
+            if let Err(error) = handle.ready().await {
+                let result = driver.await.unwrap().unwrap();
+                panic!(
+                    "{error:?}; Live disposition: {:?}",
+                    result.outcome.disposition()
+                );
+            }
+            disconnect.send(()).unwrap();
+            server.await.unwrap();
+            handle.close();
+            let live = driver.await.unwrap().unwrap();
+            let cut = live.checkpoint.latest_candidate().unwrap();
+            let opening = memory(&cut).await;
+            let guard = json!({"version":v2});
+            assert!(
+                opening["input"].is_null() && opening["next_input"].is_null(),
+                "{opening}"
+            );
+            assert_eq!(opening["guards"]["notes"]["active"]["a.md"], guard);
+            assert!(opening["cursors"]["notes"].is_string());
+
+            let mut restore = RestoreRequest::new(cut.clone());
+            restore.input = Some(RunInput {
+                key: InputKey {
+                    source: InputSource::new("memory"),
+                    input_id: InputId::new("graph-again"),
+                },
+                content: vec![Content::Text("Continue Graph".into())],
+            });
+            let restored = Box::pin(
+                agent.resume(restore).host(
+                    graph_host
+                        .successor_bindings(&cut)
+                        .unwrap()
+                        .0
+                        .with_erased_capability_input(owner.clone(), mount())
+                        .with_model_recovery(recovery()),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
+            let requests = model.received();
+            assert_eq!(requests.len(), 2);
+            assert!(
+                !serde_json::to_string(requests[1].0.history())
+                    .unwrap()
+                    .contains("graph-memory-v1")
+            );
+            let restored = memory(&restored.checkpoint.latest_candidate().unwrap()).await;
+            assert_eq!(restored["cursors"], opening["cursors"]);
+            assert_eq!(restored["guards"]["notes"]["active"]["a.md"], guard);
+        }),
+    )
+    .await
+    .unwrap();
+}
+
 fn gemini(listener: &TcpListener) -> (TestHost, Arc<GoogleRealtime>) {
     let mut profile = fixture_profile();
     profile.route.model_id = "gemini-live-fixture".into();
@@ -328,18 +582,39 @@ async fn gemini_settles_multiple_batches_inside_one_projected_live_turn() {
 
 #[tokio::test]
 async fn live_rejects_driver_actions_before_opening_the_socket() {
-    use owlagent_harness::{capability::builtin::DetectLoopsCapability, run::RunDisposition};
+    use owlagent_harness::{capability::builtin::HandoffCapability, run::RunDisposition};
+    struct HistoryMustNotRun(CapabilityId);
+    impl Capability for HistoryMustNotRun {
+        fn id(&self) -> &CapabilityId {
+            &self.0
+        }
+        fn bind(
+            self: Arc<Self>,
+            _: owlagent_harness::run::BindContext<'_>,
+        ) -> Result<Binding, owlagent_core::SafeFailure> {
+            Ok(Binding::default().with_hooks(self))
+        }
+    }
+    impl BoundCapability for HistoryMustNotRun {
+        fn process_history<'a>(
+            &'a self,
+            _: owlagent_harness::capability::RunView<'a>,
+        ) -> HookFuture<'a, Option<owlagent_harness::capability::HistoryPatch>> {
+            panic!("a graph-only run must be rejected before history processing");
+        }
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (host, realtime) = gemini(&listener);
     let agent = AgentBuilder::new("unsupported-action")
         .unpriced()
         .default_dependencies(|| ())
-        .capability(DetectLoopsCapability::default())
+        .capability(HistoryMustNotRun(CapabilityId::new("history-guard")))
+        .capability(HandoffCapability::default())
         .build()
         .unwrap();
     let session = agent
         .live("input", realtime)
-        .host(host.checkpoint_bindings().0);
+        .host(host.checkpoint_bindings().0.with_driver_actions(false));
     tokio::select! {
         _ = listener.accept() => panic!("connected before checking driver actions"),
         result = timeout(DEADLINE, session.collect()) => {
@@ -713,4 +988,178 @@ async fn live_chat_span_records_first_public_chunk_and_final_usage() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn live_refuses_unapproved_dispatch_and_checks_manual_media_without_closing() {
+    use owlagent_harness::{
+        capability::media::{ContentFilter, MediaProfileOverride, MediaProjection, MediaSupport},
+        run::RunDisposition,
+        testing::TestExecution,
+        tools::{PermissionMode, ToolPermissions},
+    };
+    use owlagent_model::realtime::RealtimeInput;
+    timeout(DEADLINE, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (host, realtime) = gemini(&listener);
+        let (seen, observed) = oneshot::channel();
+        let mut server = tokio::spawn(async move {
+            let (mut socket, _) = setup(&listener).await;
+            assert!(receive(&mut socket).await["realtimeInput"]["activityStart"].is_object());
+            assert_eq!(receive(&mut socket).await["realtimeInput"]["text"], "initial");
+            assert!(receive(&mut socket).await["realtimeInput"]["activityEnd"].is_object());
+            send(&mut socket, json!({"toolCall":{"functionCalls":[{"id":"permission","name":"guarded","args":{}}]}})).await;
+            let reply = receive(&mut socket).await;
+            let result = &reply["toolResponse"]["functionResponses"][0];
+            assert_eq!(result["id"], "permission");
+            assert!(result["response"].to_string().contains("realtime_deferred_unavailable"), "{reply}");
+            seen.send(()).unwrap();
+            let _ = socket.next().await;
+        });
+        let agent = AgentBuilder::new("live-approval-and-media")
+            .unpriced().default_dependencies(|| ())
+            .tool_no_args("guarded", "Requires approval", || async { panic!("unapproved tool executed"); #[allow(unreachable_code)] "not executed" })
+            .tool_permissions(ToolPermissions { default: PermissionMode::Ask, ..ToolPermissions::default() })
+            .build().unwrap();
+        let host = host.with_execution(Arc::new(TestExecution::default()), true);
+        let live = agent.live("initial", realtime).host(host.checkpoint_bindings().0.with_media_projection(MediaProjection {
+            profile: MediaProfileOverride { image: MediaSupport { support: Some(Support::Yes), mime_types: Some(["image/jpeg".to_owned()].into()) }, ..MediaProfileOverride::default() },
+            content: ContentFilter { max_binary_bytes: Some(4), ..ContentFilter::default() },
+            ..MediaProjection::default()
+        }));
+        let handle = live.handle();
+        let mut run = tokio::spawn(live.collect());
+        if let Err(error) = handle.ready().await {
+            panic!("Live did not open: {error:?}; outcome: {:?}", run.await.unwrap().unwrap().outcome.disposition());
+        }
+        for (mime, bytes, code) in [
+            ("image/png", bytes::Bytes::from_static(b"abcd"), "realtime_input_media_unsupported"),
+            ("image/jpeg", bytes::Bytes::from_static(b"abcde"), "realtime_input_media_limit"),
+        ] {
+            assert_eq!(handle.send(RealtimeInput::Image { mime: mime.into(), bytes }).await.unwrap_err().code, code);
+        }
+        handle.create_response().await.unwrap();
+        tokio::select! {
+            result = observed => result.unwrap(),
+            result = &mut run => panic!("Live ended before sending a tool result: {:?}", result.unwrap().unwrap().outcome.disposition()),
+            result = &mut server => panic!("peer ended before receiving a tool result: {result:?}"),
+        }
+        handle.close();
+        assert!(matches!(run.await.unwrap().unwrap().outcome.disposition(), RunDisposition::Completed));
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[cfg(feature = "codeact")]
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise both sides of the runner barrier over one Live session"
+)]
+async fn live_runner_drains_earlier_calls_before_dispatching_later_calls() {
+    use owlagent_core::{BoxFuture, Content};
+    use owlagent_harness::{
+        capability::codeact::{
+            CodeActCapability, CodeActFault, CodeActLimits, CodeActRequest, CodeActRunner,
+            CodeActRuntime, CodeActSession,
+        },
+        run::RunDisposition,
+        testing::TestExecution,
+        tools::{OrderingPolicy, Tool, ToolDeclaration},
+    };
+    use tokio::sync::{Notify, mpsc};
+
+    #[derive(Clone)]
+    struct Runner {
+        arrived: mpsc::UnboundedSender<&'static str>,
+        release: Arc<Notify>,
+    }
+    impl CodeActRuntime for Runner {
+        fn supports(&self, _: CodeActLimits) -> bool {
+            true
+        }
+        fn open(&self, _: CodeActLimits) -> Result<Arc<dyn CodeActSession>, CodeActFault> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+    impl CodeActSession for Runner {
+        fn evaluate(&self, _: CodeActRequest) -> BoxFuture<'static, Result<Value, CodeActFault>> {
+            let runner = self.clone();
+            Box::pin(async move {
+                runner.arrived.send("runner").unwrap();
+                runner.release.notified().await;
+                Ok(json!("runner ended"))
+            })
+        }
+        fn close(&self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    timeout(DEADLINE, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (host, realtime) = gemini(&listener);
+        let host = host.with_execution(Arc::new(TestExecution::default()), true);
+        let (arrived, mut events) = mpsc::unbounded_channel();
+        let (first_release, runner_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let independent = |name: &'static str, release: Option<Arc<Notify>>| {
+            let mut declaration = ToolDeclaration::new(name, json!({"type":"object"}));
+            declaration.ordering = OrderingPolicy::Independent;
+            let arrived = arrived.clone();
+            Tool::raw_standalone(declaration, Ok, None, move |_: Value, _| {
+                let (arrived, release) = (arrived.clone(), release.clone());
+                Box::pin(async move {
+                    arrived.send(name).unwrap();
+                    if let Some(release) = release { release.notified().await; }
+                    Ok(name)
+                })
+            }, |name| Ok(vec![Content::Text(name.into())]))
+        };
+        let agent = AgentBuilder::new("live-codeact-barrier").unpriced().default_dependencies(|| ())
+            .tool(independent("first", Some(first_release.clone())))
+            .tool(independent("last", None))
+            .capability(CodeActCapability::new([CodeActRunner::Inline]))
+            .build().unwrap();
+        let live = agent.live("initial", realtime).host(host.checkpoint_bindings().0.with_codeact_runtime(Arc::new(Runner {
+            arrived: arrived.clone(),
+            release: runner_release.clone(),
+        })));
+        let handle = live.handle();
+        let mut run = tokio::spawn(live.collect());
+        let peer = async {
+            let (mut socket, setup) = setup(&listener).await;
+            assert!(setup.to_string().contains("run_code"));
+            manual_turn(&mut socket, "initial").await;
+            send(&mut socket, json!({"toolCall":{"functionCalls":[
+                {"id":"first","name":"first","args":{}},
+                {"id":"runner","name":"run_code","args":{"code":"pass"}},
+                {"id":"last","name":"last","args":{}}
+            ]}})).await;
+            assert_eq!(events.recv().await, Some("first"));
+            assert!(timeout(Duration::from_millis(20), events.recv()).await.is_err());
+            first_release.notify_one();
+            assert_eq!(events.recv().await, Some("runner"));
+            assert!(timeout(Duration::from_millis(20), events.recv()).await.is_err());
+            runner_release.notify_one();
+            assert_eq!(events.recv().await, Some("last"));
+            for (id, value) in [("first", "first"), ("runner", "runner ended"), ("last", "last")] {
+                let reply = receive(&mut socket).await;
+                let result = &reply["toolResponse"]["functionResponses"][0];
+                assert_eq!(result["id"], id);
+                assert!(result["response"].to_string().contains(value), "{reply}");
+            }
+            socket
+        };
+        let start = async {
+            handle.ready().await.unwrap();
+            handle.create_response().await.unwrap();
+        };
+        let mut socket = tokio::select! {
+            (socket, ()) = async { tokio::join!(peer, start) } => socket,
+            result = &mut run => panic!("Live closed before the barrier settled: {:?}", result.unwrap().unwrap().outcome.disposition()),
+        };
+        handle.close();
+        assert!(matches!(run.await.unwrap().unwrap().outcome.disposition(), RunDisposition::Completed));
+        let _ = socket.next().await;
+    }).await.unwrap();
 }

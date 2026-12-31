@@ -36,7 +36,7 @@ const PROTOCOL: &str = "a13n.cdp.v1";
 const TOKEN_HEADER: &str = "x-a13n-tunnel-token";
 const CHUNK: usize = 262_143;
 const MAX_MESSAGE: usize = 32 * 1024 * 1024;
-const PONG: Duration = Duration::from_secs(20);
+const PONG: Duration = Duration::from_secs(60);
 const WRITE: Duration = Duration::from_secs(10);
 const MESSAGE: Duration = Duration::from_secs(30);
 

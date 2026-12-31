@@ -741,7 +741,7 @@ impl RunDriver {
                             &call,
                             args,
                             occurrence.clone(),
-                            true,
+                            pipeline::CallSite::Inline,
                             #[cfg(feature = "otel")]
                             tool.as_ref(),
                         )

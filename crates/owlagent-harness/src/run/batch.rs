@@ -22,7 +22,7 @@ use super::{
     bindings::{LiveRun, check_running, interrupted},
     driver::{ChildPump, RunDriver, StepEnd},
     execution::{returned, slot_reply},
-    pipeline::{PreparedCall, json_arguments},
+    pipeline::{CallSite, PreparedCall, json_arguments},
 };
 use crate::{
     composition::{OutputCandidate, OutputIssue},
@@ -66,6 +66,7 @@ pub(super) struct FunctionState {
     stopped: Option<SafeFailure>,
     policy_stop: Option<SafeFailure>,
     deferred_fence: bool,
+    realtime: bool,
 }
 
 #[cfg(feature = "codeact")]
@@ -155,13 +156,17 @@ impl<F: Future> BatchUntil<F> {
 }
 
 impl RunDriver {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep dispatch ordering, call fences and settlement in the same loop"
+    )]
     pub(super) async fn settle_batch(
         &mut self,
         run: &mut EnteredRun,
         surface: &Arc<PreparedSurface>,
         parts: &[ResponsePart],
         blocked: Option<SafeFailure>,
-        #[cfg(feature = "realtime")] call_fences: &[owlagent_model::CancellationToken],
+        #[cfg(feature = "realtime")] call_fences: Option<&[owlagent_model::CancellationToken]>,
     ) -> Result<StepEnd, SafeFailure> {
         let live = &run.live().clone();
         let mut functions = Vec::new();
@@ -175,14 +180,23 @@ impl RunDriver {
         }
         functions.sort_unstable_by_key(|call| call.key.ordinal);
         outputs.sort_unstable_by_key(|call| call.key.ordinal);
+        #[cfg(not(feature = "realtime"))]
+        let realtime = false;
+        #[cfg(feature = "realtime")]
+        let realtime = call_fences.is_some();
         let mut state = FunctionState {
             stopped: blocked,
+            realtime,
             ..Default::default()
         };
+        #[cfg(feature = "codeact")]
+        let graph_siblings = !realtime && functions.len() + outputs.len() > 1;
         let mut deferred_wait = None;
         for call in functions {
             #[cfg(feature = "realtime")]
-            if let Some(token) = call_fences.get(call.key.ordinal as usize) {
+            if let Some(token) =
+                call_fences.and_then(|tokens| tokens.get(call.key.ordinal as usize))
+            {
                 if token.is_cancelled() {
                     self.settle_reply(skipped(&call.key))?;
                     continue;
@@ -211,7 +225,26 @@ impl RunDriver {
             }
             let control = surface.control(&call.tool_name);
             let route = surface.direct(&call.tool_name);
-            let boundary = surface.is_gate(&call.tool_name)
+            #[cfg(feature = "codeact")]
+            let runner =
+                route.is_some_and(|target| target.candidate.tool.codeact_runner().is_some());
+            #[cfg(not(feature = "codeact"))]
+            let runner = false;
+            #[cfg(feature = "codeact")]
+            if runner && graph_siblings {
+                if let Err(error) = self.reserve_tool_calls(live, 1) {
+                    state.stop(error);
+                    self.settle_reply(skipped(&call.key))?;
+                    continue;
+                }
+                self.settle_reply(super::pipeline::failed(
+                    &call.key,
+                    "codeact_requires_sole_call",
+                ))?;
+                continue;
+            }
+            let boundary = (realtime && runner)
+                || surface.is_gate(&call.tool_name)
                 || control.is_some()
                 || route.is_some_and(|target| {
                     matches!(
@@ -577,6 +610,7 @@ impl RunDriver {
         }
         // Review borrows the driver but does not use the correction budget or save cuts.
         let live = run.live();
+        let site = CallSite::batch(state.realtime);
         let mut corrections = std::mem::take(&mut self.tool_corrections);
         let prepared = pump(
             self.child_pump(),
@@ -593,7 +627,7 @@ impl RunDriver {
                             call,
                             args,
                             super::pipeline::occurrence(&call.key, forwarded),
-                            false,
+                            site,
                             #[cfg(feature = "otel")]
                             tool.as_ref(),
                         )

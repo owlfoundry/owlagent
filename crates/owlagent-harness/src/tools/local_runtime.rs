@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -19,6 +19,7 @@ use owlagent_core::{
 use owlagent_model::CancellationToken;
 use owlagent_storage::state::{PinId, StateBlobStore};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -192,6 +193,20 @@ struct Record {
     terminal_at: Option<OffsetDateTime>,
     reply: Option<Arc<CallReply>>,
     release: Option<Release>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    delivery_acknowledged: bool,
+    #[serde(skip)]
+    serialized: SerializedRecord,
+}
+
+#[derive(Default)]
+struct SerializedRecord(OnceLock<Box<RawValue>>);
+
+impl Clone for SerializedRecord {
+    fn clone(&self) -> Self {
+        // Copy-on-write mutations never clone retained output bytes just to invalidate them.
+        Self::default()
+    }
 }
 
 impl Record {
@@ -214,8 +229,27 @@ impl Record {
             external,
             terminal_at: None,
             reply: None,
+            delivery_acknowledged: false,
+            serialized: SerializedRecord::default(),
         }
     }
+
+    fn edit(shared: &mut Arc<Self>) -> &mut Self {
+        let record = Arc::make_mut(shared);
+        record.serialized.0.take();
+        record
+    }
+
+    fn encoded(&self) -> Result<&RawValue, serde_json::Error> {
+        if self.serialized.0.get().is_none() {
+            let _ = self
+                .serialized
+                .0
+                .set(serde_json::value::to_raw_value(self)?);
+        }
+        Ok(self.serialized.0.get().expect("cached encoding"))
+    }
+
     fn matches(&self, admission: &AdmissionRequest) -> bool {
         self.principal == admission.origin.principal
             && self.origin_run == admission.origin.run_id
@@ -255,7 +289,26 @@ impl Record {
 #[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
     version: u8,
-    records: BTreeMap<ExecutionId, Record>,
+    records: BTreeMap<ExecutionId, Arc<Record>>,
+}
+
+impl Snapshot {
+    fn encode(&self) -> Result<Vec<u8>, serde_json::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            version: u8,
+            records: BTreeMap<&'a ExecutionId, &'a RawValue>,
+        }
+        let records = self
+            .records
+            .iter()
+            .map(|(id, record)| Ok((id, record.encoded()?)))
+            .collect::<Result<_, serde_json::Error>>()?;
+        serde_json::to_vec(&Wire {
+            version: self.version,
+            records,
+        })
+    }
 }
 
 struct Owner {
@@ -343,7 +396,7 @@ impl LocalToolExecutionRuntime {
         let mut repaired = actor.records.clone();
         for record in repaired.records.values_mut() {
             if pending(record.status) && record.external.is_none() {
-                record.finish(ExecutionStatus::Lost, None);
+                Record::edit(record).finish(ExecutionStatus::Lost, None);
             }
         }
         actor.reap(&mut repaired);
@@ -498,7 +551,7 @@ impl LocalToolExecutionRuntime {
 
 impl Actor {
     async fn publish(&mut self, snapshot: Snapshot) -> Result<(), SafeFailure> {
-        let data = serde_json::to_vec(&snapshot).map_err(|_| unavailable())?;
+        let data = snapshot.encode().map_err(|_| unavailable())?;
         self.store.save(Bytes::from(data)).await?;
         self.records = snapshot;
         self.external_contracts.retain(|id, _| {
@@ -523,7 +576,7 @@ impl Actor {
                     .as_ref()
                     .is_some_and(|external| now >= external.expires_at)
             {
-                record.finish(ExecutionStatus::Expired, None);
+                Record::edit(record).finish(ExecutionStatus::Expired, None);
                 changed = true;
             }
             if let Some(ended) = record.terminal_at {
@@ -540,7 +593,7 @@ impl Actor {
             if index < over
                 || Duration::try_from(now - ended).is_ok_and(|age| age >= self.limits.terminal_ttl)
             {
-                let original = snapshot.records.get_mut(&id).expect("indexed record");
+                let original = Record::edit(snapshot.records.get_mut(&id).expect("indexed record"));
                 original.status = ExecutionStatus::Expired;
                 original.reply = None;
                 expired.push((ended, id));
@@ -571,11 +624,7 @@ impl Actor {
         reply: Option<Arc<CallReply>>,
     ) -> Result<(), SafeFailure> {
         let mut updated = self.records.clone();
-        updated
-            .records
-            .get_mut(id)
-            .ok_or_else(unavailable)?
-            .finish(status, reply);
+        Record::edit(updated.records.get_mut(id).ok_or_else(unavailable)?).finish(status, reply);
         self.reap(&mut updated);
         self.publish(updated).await
     }
@@ -589,6 +638,7 @@ impl Actor {
             .records
             .get(&control.execution)
             .filter(|record| record.allows(&control.caller, &*self.authorize, action))
+            .map(Arc::as_ref)
             .ok_or_else(unavailable)
     }
 
@@ -619,11 +669,14 @@ impl Actor {
             .records
             .values()
             .find(|record| &record.key == key)
+            .map(Arc::as_ref)
     }
 
     async fn insert(&mut self, record: Record) -> Result<(), SafeFailure> {
         let mut updated = self.records.clone();
-        updated.records.insert(record.execution.clone(), record);
+        updated
+            .records
+            .insert(record.execution.clone(), Arc::new(record));
         self.reap(&mut updated);
         self.publish(updated).await
     }
@@ -904,13 +957,37 @@ impl ToolExecutionRuntime for LocalToolExecutionRuntime {
                     };
                     let result = record.foreground(&release);
                     let mut updated = actor.records.clone();
-                    updated
-                        .records
-                        .get_mut(&control.execution)
-                        .expect("authorized record")
-                        .release = Some(release);
+                    Record::edit(
+                        updated
+                            .records
+                            .get_mut(&control.execution)
+                            .expect("authorized record"),
+                    )
+                    .release = Some(release);
                     actor.publish(updated).await?;
                     Ok(result)
+                })
+            })
+            .await?
+        })
+    }
+
+    fn acknowledge_delivery(&self, execution_id: &str) -> BoxFuture<'_, Result<(), SafeFailure>> {
+        let id = ExecutionId::new(execution_id);
+        Box::pin(async move {
+            self.call(move |actor| {
+                Box::pin(async move {
+                    let record = actor.records.records.get(&id).ok_or_else(unavailable)?;
+                    if record.delivery_acknowledged {
+                        return Ok(());
+                    }
+                    if record.reply.is_none() {
+                        return Err(unavailable());
+                    }
+                    let mut updated = actor.records.clone();
+                    Record::edit(updated.records.get_mut(&id).expect("known record"))
+                        .delivery_acknowledged = true;
+                    actor.publish(updated).await
                 })
             })
             .await?
@@ -1039,7 +1116,7 @@ async fn run_owned(
                 if actor.finish(&execution, status, reply).await.is_err() {
                     // The worker is gone. Keep the admitted key fenced, including after restart.
                     if let Some(record) = actor.records.records.get_mut(&execution) {
-                        record.finish(ExecutionStatus::Lost, None);
+                        Record::edit(record).finish(ExecutionStatus::Lost, None);
                     }
                 }
                 actor.owners.remove(&execution);

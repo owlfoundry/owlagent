@@ -71,8 +71,25 @@ pub struct InstructionBlock {
     pub retention: ContextRetention,
 }
 
-/// Data is inserted after correlated replies, before fresh input. Placement orders
-/// contributions without granting instruction authority.
+/// Placement of transient context in the final model request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ContextPosition {
+    /// After correlated replies and before fresh input.
+    #[default]
+    BeforeInput,
+    /// After all existing parts of the trailing request.
+    Epilogue,
+}
+
+type RenderedData = (
+    ContextGroup,
+    String,
+    String,
+    ContextRetention,
+    ContextPosition,
+);
+
+/// Transient data with no instruction authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextBlock {
     pub(crate) volatile_binding: Option<String>,
@@ -80,6 +97,7 @@ pub struct ContextBlock {
     pub key: String,
     pub kind: ContextGroup,
     pub placement: i32,
+    pub position: ContextPosition,
     pub retention: ContextRetention,
     pub content: String,
 }
@@ -97,6 +115,7 @@ impl ContextBlock {
             volatile_binding: None,
             kind,
             placement: 0,
+            position: ContextPosition::default(),
             content: content.into(),
             retention,
         }
@@ -114,18 +133,25 @@ impl ContextBlock {
         let content = format!("{version}:\n{text}");
         Self::new(version, kind, content, retention)
     }
+    #[must_use]
+    pub fn with_position(mut self, position: ContextPosition) -> Self {
+        self.position = position;
+        self
+    }
+
     pub(super) fn owned_by(mut self, owner: &crate::capability::CapabilityId) -> Self {
         // Bind the projection sidecar to the owner, without modifying model-visible text.
         self.key = serde_json::json!([owner.as_str(), self.key]).to_string();
         self
     }
 
-    fn render(&self) -> (ContextGroup, String, String, ContextRetention) {
+    fn render(&self) -> RenderedData {
         (
             self.kind,
             self.key.clone(),
             self.content.clone(),
             self.retention,
+            self.position,
         )
     }
 }
@@ -309,7 +335,7 @@ impl Snapshot {
         let eviction = entries
             .iter()
             .map(|(_, entry)| entry.retention)
-            .chain(rendered.iter().map(|(_, _, _, retention)| *retention));
+            .chain(rendered.iter().map(|(_, _, _, retention, _)| *retention));
         let mut eviction: Vec<_> = eviction
             .enumerate()
             .filter_map(|(i, retention)| {
@@ -459,18 +485,28 @@ fn omissions(keep: &[bool]) -> BTreeSet<usize> {
 
 fn source_digest(
     entries: &[(InstructionAuthority, InstructionBlock)],
-    data: &[(ContextGroup, String, String, ContextRetention)],
+    data: &[RenderedData],
 ) -> Result<String, SafeFailure> {
     let instructions: Vec<_> = entries
         .iter()
         .map(|(source, entry)| (source, &entry.stable_id, entry.placement, entry.retention))
         .collect();
+    let epilogue: Vec<_> = data
+        .iter()
+        .enumerate()
+        .filter_map(|(index, data)| (data.4 == ContextPosition::Epilogue).then_some(index))
+        .collect();
     let data: Vec<_> = data
         .iter()
-        .map(|(group, version, _, retention)| (format!("{group:?}"), version, retention))
+        .map(|(group, version, _, retention, _)| (format!("{group:?}"), version, retention))
         .collect();
-    let encoded = serde_json::to_vec(&(instructions, data))
-        .map_err(|_| invalid("suspended_context_invalid"))?;
+    // Preserve the recovery digest of snapshots created before the epilogue existed.
+    let encoded = if epilogue.is_empty() {
+        serde_json::to_vec(&(instructions, data))
+    } else {
+        serde_json::to_vec(&(instructions, data, epilogue))
+    }
+    .map_err(|_| invalid("suspended_context_invalid"))?;
     Ok(hex::encode(Sha256::digest(encoded)))
 }
 
@@ -540,7 +576,7 @@ fn validate_roles(active: &[&InstructionBlock], profile: &ModelProfile) -> Resul
 
 fn insert_data(
     history: &mut CanonicalHistory,
-    data: &[(ContextGroup, String, String, ContextRetention)],
+    data: &[RenderedData],
     keep: &[bool],
     sidecar: &mut Sidecar,
 ) {
@@ -564,28 +600,37 @@ fn insert_data(
             )
         })
         .count();
-    let context = data
-        .iter()
-        .zip(keep)
-        .filter_map(|((group, version, text, _), keep)| keep.then_some((group, version, text)))
-        .enumerate()
-        .map(|(offset, (group, version, text))| {
-            sidecar.insert((message_index, index + offset), (*group, version.clone()));
-            RequestPart::Continuation {
-                source: ContinuationSource::Transformation,
-                reason: "request_context".into(),
-                context: vec![Content::Text(text.clone())],
-                annotations: if *group == ContextGroup::RuntimeState {
-                    BTreeMap::from([(
-                        "owlagent.cache_ephemeral".into(),
-                        serde_json::Value::Bool(true),
-                    )])
-                } else {
-                    BTreeMap::new()
-                },
-            }
-        });
-    request.parts.splice(index..index, context);
+    for position in [ContextPosition::BeforeInput, ContextPosition::Epilogue] {
+        let index = if position == ContextPosition::BeforeInput {
+            index
+        } else {
+            request.parts.len()
+        };
+        let context = data
+            .iter()
+            .zip(keep)
+            .filter_map(|((group, version, text, _, placement), keep)| {
+                (*keep && *placement == position).then_some((group, version, text))
+            })
+            .enumerate()
+            .map(|(offset, (group, version, text))| {
+                sidecar.insert((message_index, index + offset), (*group, version.clone()));
+                RequestPart::Continuation {
+                    source: ContinuationSource::Transformation,
+                    reason: "request_context".into(),
+                    context: vec![Content::Text(text.clone())],
+                    annotations: if *group == ContextGroup::RuntimeState {
+                        BTreeMap::from([(
+                            "owlagent.cache_ephemeral".into(),
+                            serde_json::Value::Bool(true),
+                        )])
+                    } else {
+                        BTreeMap::new()
+                    },
+                }
+            });
+        request.parts.splice(index..index, context);
+    }
 }
 
 fn fits(
@@ -711,4 +756,64 @@ fn responses_emits(instruction: &TransientInstruction) -> bool {
             .content
             .iter()
             .all(|part| matches!(part, Content::Text(text) if text.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owlagent_core::{HistoryScope, InputId, InputKey, InputSource, LineageId, ThreadId};
+
+    #[test]
+    fn context_epilogue_follows_input_with_correct_sidecar_and_cache_tag() {
+        let mut history = CanonicalHistory {
+            scope: HistoryScope {
+                thread_id: ThreadId::new("thread"),
+                lineage_id: LineageId::new("lineage"),
+            },
+            messages: vec![Message::Request(ModelRequest {
+                parts: vec![RequestPart::UserInput {
+                    input: InputKey {
+                        source: InputSource::new("test"),
+                        input_id: InputId::new("one"),
+                    },
+                    content: vec![Content::Text("input".into())],
+                    annotations: BTreeMap::new(),
+                }],
+                annotations: BTreeMap::new(),
+            })],
+        };
+        let block = |logical_id, kind| {
+            ContextBlock::new(logical_id, kind, logical_id, ContextRetention::Required)
+        };
+        let rendered = [
+            block("trailing", ContextGroup::RuntimeState)
+                .with_position(ContextPosition::Epilogue)
+                .render(),
+            block("leading", ContextGroup::EnvironmentContext).render(),
+        ];
+        let mut sidecar = Sidecar::new();
+        insert_data(&mut history, &rendered, &[true, true], &mut sidecar);
+        let [Message::Request(request)] = history.messages.as_slice() else {
+            panic!("expected request")
+        };
+        let [
+            RequestPart::Continuation {
+                context: before, ..
+            },
+            RequestPart::UserInput { .. },
+            RequestPart::Continuation {
+                context: after,
+                annotations,
+                ..
+            },
+        ] = request.parts.as_slice()
+        else {
+            panic!("expected leading context, input, epilogue");
+        };
+        assert!(matches!(before.as_slice(), [Content::Text(text)] if text.contains("leading")));
+        assert!(matches!(after.as_slice(), [Content::Text(text)] if text.contains("trailing")));
+        assert_eq!(sidecar[&(0, 0)].0, ContextGroup::EnvironmentContext);
+        assert_eq!(sidecar[&(0, 2)].0, ContextGroup::RuntimeState);
+        assert_eq!(annotations["owlagent.cache_ephemeral"], true);
+    }
 }

@@ -326,17 +326,25 @@ impl UploadLeases {
                 () = revoked.cancelled() => (),
                 () = tokio::time::sleep_until(expires) => (),
             }
-            loop {
-                let Some(leases) = owner.upgrade() else { break };
+            // The Host retains the underlying lease authority after this bounded effort.
+            let mut backoff = Duration::from_secs(1);
+            for attempt in 0..6 {
+                let Some(leases) = owner.upgrade() else {
+                    return;
+                };
                 if leases.release(id).await.is_ok() {
-                    break;
+                    return;
                 }
                 drop(leases);
+                if attempt == 5 {
+                    break;
+                }
                 tokio::select! {
                     biased;
-                    () = released.cancelled() => break,
-                    () = tokio::time::sleep(Duration::from_secs(30)) => (),
+                    () = released.cancelled() => return,
+                    () = tokio::time::sleep(backoff) => (),
                 }
+                backoff *= 2;
             }
         });
         id
@@ -417,5 +425,41 @@ impl UploadLeases {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_upload_release_retries_with_bounded_exponential_backoff() {
+        let leases = Arc::new(UploadLeases::default());
+        let (sent, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let start = Instant::now();
+        let id = leases.retain(StagedUpload {
+            lease_id: "fixture".into(),
+            browser_host_paths: vec![],
+            expires: start,
+            current: Arc::new(|| true),
+            release: Arc::new(move || {
+                sent.send(Instant::now()).unwrap();
+                Box::pin(async { Err(BrowserError::refused("fixture")) })
+            }),
+        });
+        for delay in [0, 1, 3, 7, 15, 31] {
+            let attempt = tokio::time::timeout(Duration::from_secs(20), attempts.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((attempt - start).as_secs(), delay);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(300), attempts.recv())
+                .await
+                .is_err()
+        );
+        assert!(leases.release(id).await.is_err());
+        assert!(attempts.try_recv().is_ok());
     }
 }

@@ -47,8 +47,9 @@ pub use event::{
 };
 pub use prediction::{SettledTextPrefix, TextReplayBindings, TextReplayResult};
 pub use projection::{
-    CaptureRequestContext, ContextBlock, ContextBudget, ContextContribution, ContextRetention,
-    EstimateRequestTokens, InstructionBlock, InstructionPlacement, RequestContext,
+    CaptureRequestContext, ContextBlock, ContextBudget, ContextContribution, ContextPosition,
+    ContextRetention, EstimateRequestTokens, InstructionBlock, InstructionPlacement,
+    RequestContext,
 };
 pub use recovery::{
     ModelContinuation, ModelContinuationFactory, ModelRecoveryContext, ModelRecoveryPolicy,

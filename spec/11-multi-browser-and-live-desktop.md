@@ -121,6 +121,20 @@ only owned targets.
   reaches dispatch. Different bindings on independent pages may progress concurrently. A change
   of reference owner on a shared page expires the prior owner's page observations.
 
+### Connection recovery
+
+A caller-local cancellation or deadline ends that call, not the shared transport. On disconnect,
+`BrowserRuntime::replace_connection` accepts a fresh Host-authorized transport for the same
+browser. It enumerates exact live targets before reopening admission, preserves ownership and
+selections only for survivors, and advances the reference epoch. If the selected tab is lost,
+the Run must explicitly select or create a tab before acting again. A replacement never claims
+foreign tabs or replays a command. It preserves a human-control pause until normal handback.
+A sent input release awaits its correlated acknowledgment; the browser never replays it.
+If old input cleanup remains uncertain, reads can observe the page but mutations stay fenced
+until the Host resolves input and confirms the exact target during human control. A preflight
+disconnect is `not_dispatched`; a disconnect during attach after `Target.createTarget` is
+`unknown` and the newly created tab remains cleanup-owned.
+
 ### Lifetime and cleanup
 
 Run exit revokes that Run's handles and releases its borrows. It leaves a longer-lived Host
@@ -129,9 +143,11 @@ also drains operations on its owned pages, reconciles late creations and closes 
 The cleanup owner retains failed work for an authorized retry. A cancelled or preempted tab
 creation still records a late-created target for cleanup.
 
-Disconnect retires affected scopes and invalidates selections and observations. In-flight
-commands with uncertain delivery keep that uncertainty. The connection owner closes the client;
-process lifetime follows the original provisioning contract.
+A transport disconnect invalidates the old connection's observations and fences new dispatch
+until recovery. Surviving scopes can resume with a verified replacement connection. Explicit
+runtime retirement ends those scopes and invalidates their selections. In-flight commands with
+uncertain delivery keep that uncertainty. The connection owner closes the client; process
+lifetime follows the original provisioning contract.
 
 An [inline child](08-delegation-and-external-acp.md) gets browser access by explicit delegation
 only. Give it a separate `BrowserScope` and reference owner. Sharing a runtime preserves existing
@@ -147,8 +163,9 @@ spelling in a way that makes an old handle resolve to another entity. Advancing 
 replacing the runtime or entering a new model attempt invalidates prior attempt handles.
 
 A missing, expired or cross-binding handle returns `dispatch: "not_dispatched"` and
-`verification: "unverified"` with `reference_unavailable`, `tab_unavailable` or
-`screenshot_unavailable`. This miss consumes no tool retry and preserves unrelated references.
+`verification: "unverified"`. A prior-epoch handle returns `reference_unavailable`; unresolved
+current-epoch tabs and screenshots can report their type-specific reason. This miss consumes no
+tool retry and preserves unrelated references.
 
 | Tool                 | Operation                                                                 |
 | -------------------- | ------------------------------------------------------------------------- |
@@ -166,10 +183,25 @@ A missing, expired or cross-binding handle returns `dispatch: "not_dispatched"` 
 | `browser_resize`     | Resize a native Chromium window and return the measured CSS viewport      |
 
 Observation includes roles, names, states, redacted values and CSS viewport dimensions. Mask
-passwords. Rendered reads preserve actionable handles and return continuation offsets. Navigation
-reports dispatch, load verification and final URL and title separately. Resize requests use
+passwords; escape line separators in observation fields. An observation includes at most
+24,000 characters of text and at least one row when rows exist. A hidden native file input can
+appear once as an upload-only handle; other hidden controls are not added. A pending dialog
+gets a bounded single-line summary; dialog inspection returns full details. Both apply the same
+local approval and identity recheck for the exact dialog before disclosing its contents. Rendered
+reads preserve actionable handles and return continuation offsets. Navigation defaults to 25 seconds
+and reports dispatch, load verification and final URL and title separately. Navigation and wait
+report `verification: "timed_out"` if the total deadline expires during setup or observation. Resize requests use
 320–3840 by 320–2160 CSS pixels without device emulation; report `ok`, `clamped`, `cannot_fit`
 or `unsupported`.
+
+Pointer actions reject inert, disabled and ARIA-disabled controls before dispatch. They sample
+visible rectangles, including through open shadow roots, and retry an occluded target or frame
+once after centering it. Persistent occlusion returns a bounded blocker description. Native date
+and time fill validates a detached round trip before setting the connected control. Check supports
+native and ARIA checkable controls, and cannot uncheck a checked native radio. Select rejects
+inert controls and disabled options, including options in disabled groups. Fill, check and select
+report verified readback only on a connected control; scroll reports measured offsets and movement
+when available.
 
 ### Invalidation and dispatch
 
@@ -202,13 +234,14 @@ node survived. Require fresh observation and review for a changed or unverifiabl
 `browser_cdp` fixes the session envelope and validates the method and payload against the
 reviewed page-command profile. Eligible domains are `Accessibility`, `Animation`, `CSS`, `DOM`,
 `DOMDebugger`, `DOMSnapshot`, `Debugger`, `Emulation`, `Input`, `Log`, `Network`, `Overlay`,
-`Page`, `Performance` and `Runtime`. A new method or payload variant needs explicit admission.
+`Page`, `Performance` and `Runtime`. Script and raw protocol tools return `{"ok":true,"value":…}`
+or `{"ok":false,"dispatch":…, "error":…}`. An undefined script value is JSON `null`.
 
 Reject target, session or endpoint overrides, `DOM.setFileInputFiles`, `DOM.getFileInfo`,
 `Page.setDownloadBehavior`, `Page.disable` and `Runtime.disable`. Admit `Input.dispatchDragEvent`
 only with validated drag data containing no files or file-bearing alternatives. Raw commands
-cannot supply local paths to bypass the file policy. A dialog opened by a command interrupts
-it after dispatch. While a dialog is pending the only programming exception is an authorized
+cannot supply local paths to bypass the file policy. A dialog interrupting a command after send
+reports `dispatch: "dispatched"` and `dialog_pending: true`, not permission to replay it. While a dialog is pending the only programming exception is an authorized
 `Page.handleJavaScriptDialog` for that dialog.
 
 A correlated `-32601` or `-32602` rejects that command before native dispatch. Other CDP error
@@ -320,7 +353,9 @@ Input is little-endian mono PCM16 at 24 kHz for OpenAI and 16 or 24 kHz for Gemi
 The socket declaration supports role-free instructions and authorized direct function tools.
 Only `EnvironmentContext` data is eligible; the Harness derives mount aliases from scoped grants,
 not from contributed text. Other `ContextBlock` kinds, provider-native tools and between-turn
-driver actions are incompatible. `ModelSettingsPatch` supports `max_output_tokens` on both
+driver actions are incompatible. Graph-only capabilities, including Handoff, fail before Live
+history processing regardless of the graph driver-actions setting. Manual image frames must meet
+the bound media policy before send; desktop frames still use `offer_frame`. `ModelSettingsPatch` supports `max_output_tokens` on both
 routes (1–4096 on OpenAI), and `temperature` from 0 through 2 only on Gemini Live. The
 profile's output ceiling still applies. Reject other explicit request settings.
 
@@ -353,6 +388,11 @@ Live rounds span socket callbacks. `StepStarted` and `StepFinished` bracket a ro
 its declaration and manual response preparation. Bound toolsets and context use the same
 read-only step view as ordinary requests. Live overlays are transient: they neither trigger
 first-input memory recall nor consume between-step actions for an ordinary primary decision.
+Bound FileMemory freezes the opening projection before connection and commits its cursor and
+dependencies only after the socket opens. First-seen paths get immediate guards; rereads do not
+refresh an existing guard during that Live session. Unresolved approvals produce a native failed
+tool result, without suspending the session. A Live CodeAct runner is a sequential dispatch
+barrier; graph responses require a runner to be a sole tool call.
 
 ### Frame and anchor
 

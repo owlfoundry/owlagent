@@ -174,15 +174,16 @@ over every queued EIP frame and is flushed before selecting another control or b
 An in-progress frame remains atomic.
 
 The Host sends an eight-byte sequence Ping after each batch of at least 64 KiB of outbound binary
-frames, or earlier when the next frame cannot fit. The writer budgets outstanding binary bytes in
+frames, or earlier when the next frame cannot fit. With no outstanding Ping, it sends an idle
+keepalive after 20 seconds without a Ping. The writer budgets outstanding binary bytes in
 64 KiB units; a frame larger than the current window can go only by itself. Pong, cancellation,
 keepalive, and other control frames remain eligible when binary sends pause. A matching Pong
 acknowledges its Ping and all older ones on the same carrier. Any matching Pong can seed or lower
 the minimum RTT. Only a Ping sent without older Pings outstanding can raise the baseline after
 10 seconds. When the window is full and the latest matching Pong's RTT exceeds the baseline by
 less than 20 ms, grow by one batch. When the difference exceeds 35 ms, halve the window. The
-window starts at two batches and stays between one and sixteen. Close the carrier if the oldest outstanding Ping remains
-unacknowledged for 20 seconds after its flush completes. This carrier-level window applies only
+window starts at two batches and stays between one and sixteen. Close the carrier if the oldest
+outstanding Ping remains unacknowledged for 60 seconds after its flush completes. This carrier-level window applies only
 to WebSocket; EIPD transfer credit still applies independently.
 
 ### EIPD transfer profile
@@ -381,7 +382,7 @@ launches managed processes and implements `disconnect` versus `stop`.
    unmatched or late sockets. Reconcile a lost lifecycle reply with `browser.describe` before
    any new action. The client delivers complete ordered CDP messages from an accepted tunnel;
    a failed message closes the tunnel without replay. Each write is bounded to 10 seconds,
-   each logical message to 30 seconds, and the Envd heartbeat expects a Pong within 20 seconds.
+   each logical message to 30 seconds, and the Envd heartbeat expects a Pong within 60 seconds.
 
 Tunnel loss alone leaves the EIP carrier and Sessions usable. Loss or revocation of the owning
 EIP attachment tears down its browser tunnel and detaches affected EIP Sessions under their

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -30,6 +30,7 @@ pub(super) struct Pages {
     targets: BTreeMap<Arc<str>, Arc<Page>>,
     sessions: BTreeMap<Arc<str>, Arc<Page>>,
     destroyed: BTreeMap<Arc<str>, Option<Uuid>>,
+    destruction_order: VecDeque<Arc<str>>,
     downloads: BTreeMap<Uuid, Downloads>,
 }
 
@@ -104,6 +105,7 @@ pub(super) struct InputCleanup {
     pub params: Value,
     pub session: Arc<str>,
     pub frame: Option<FrameTarget>,
+    pub sent: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -312,6 +314,10 @@ impl Page {
     pub fn invalidate(&self) {
         self.state.lock().expect("browser page lock").observations += 1;
     }
+    pub fn destroyed_signal(&self) -> CancellationToken {
+        self.destroyed.clone()
+    }
+
     pub fn dialog_signal(&self) -> CancellationToken {
         self.state
             .lock()
@@ -416,6 +422,17 @@ impl Page {
             .uncertain_input
             .clone()
     }
+    pub(super) fn confirm_input_release(&self, sent: &Arc<AtomicBool>) {
+        let mut state = self.state.lock().expect("browser page lock");
+        if state
+            .uncertain_input
+            .as_ref()
+            .is_some_and(|data| Arc::ptr_eq(&data.sent, sent))
+        {
+            state.uncertain_input = None;
+        }
+    }
+
     pub fn hold_input(&self, release: Option<InputCleanup>) {
         self.state
             .lock()
@@ -711,10 +728,57 @@ fn field(value: &Value, key: &str) -> Option<Arc<str>> {
 }
 
 impl Pages {
+    pub fn confirm_input_reconciled(&self, target_id: &str) -> Result<(), BrowserError> {
+        let page = self
+            .targets
+            .get(target_id)
+            .filter(|page| page.live())
+            .ok_or_else(|| BrowserError::refused("tab_unavailable"))?;
+        page.hold_input(None);
+        Ok(())
+    }
+
+    pub fn reconcile(&mut self, target_infos: &[Value]) {
+        let surviving = target_infos
+            .iter()
+            .filter_map(|target| {
+                (target["type"] == "page")
+                    .then(|| target["targetId"].as_str())
+                    .flatten()
+            })
+            .collect::<BTreeSet<_>>();
+        self.sessions.clear();
+        self.targets.retain(|id, page| {
+            let mut state = page.state.lock().expect("browser page lock");
+            if !surviving.contains(id.as_ref()) {
+                state.dead = true;
+                page.destroyed.cancel();
+                return false;
+            }
+            state.session = None;
+            state.frames.clear();
+            state.main_frame = None;
+            state.enabled_sessions.clear();
+            state.dialog = None;
+            state.dialog_signal = CancellationToken::new();
+            state.revision += 1;
+            state.visual_revision += 1;
+            true
+        });
+        // Existing ownership survives by target ID. Discovery does not grant new ownership.
+        for info in target_infos {
+            if info["targetId"]
+                .as_str()
+                .is_some_and(|id| self.targets.contains_key(id))
+            {
+                self.ingest_target(info);
+            }
+        }
+    }
+
     pub fn over_limit(&self, session: Option<&str>) -> bool {
         self.targets.len() > 4096
             || self.sessions.len() > 4096
-            || self.destroyed.len() > 4096
             || session
                 .and_then(|id| self.sessions.get(id))
                 .is_some_and(|page| {
@@ -793,6 +857,10 @@ impl Pages {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep ordered CDP state folding in one dispatcher"
+    )]
     pub fn event(&mut self, session: Option<&str>, method: &str, args: &Value) {
         match method {
             "Page.downloadWillBegin" | "Browser.downloadWillBegin" => {
@@ -818,12 +886,19 @@ impl Pages {
                     let owner = self.targets.remove(&target).and_then(|page| {
                         let mut state = page.state.lock().expect("browser page lock");
                         state.dead = true;
-                        state.dialog_signal.cancel();
                         page.destroyed.cancel();
                         self.sessions.retain(|_, found| !Arc::ptr_eq(&page, found));
                         state.cleanup_owner
                     });
-                    self.destroyed.entry(target).or_insert(owner);
+                    if !self.destroyed.contains_key(&target) {
+                        if self.destruction_order.len() == 4096
+                            && let Some(oldest) = self.destruction_order.pop_front()
+                        {
+                            self.destroyed.remove(&oldest);
+                        }
+                        self.destruction_order.push_back(target.clone());
+                        self.destroyed.insert(target, owner);
+                    }
                 }
             }
             "Target.targetCrashed" => {
@@ -909,7 +984,9 @@ impl Pages {
             self.targets.values().find_map(owner)
         };
         let Some(owner) = owner else { return };
-        let bucket = self.downloads.entry(owner).or_default();
+        let Some(bucket) = self.downloads.get_mut(&owner) else {
+            return;
+        };
         if bucket.records.contains_key(&id) {
             return;
         }
@@ -1084,7 +1161,68 @@ pub struct BrowserScopeSnapshot {
     pub access: TabAccess,
 }
 
-pub(super) type Selection = Mutex<Option<Arc<Page>>>;
+#[derive(Clone, Default)]
+pub(super) enum SelectedPage {
+    #[default]
+    Unselected,
+    Selected(Arc<Page>),
+    Invalidated,
+}
+
+impl SelectedPage {
+    pub(super) const fn page(&self) -> Option<&Arc<Page>> {
+        match self {
+            Self::Selected(page) => Some(page),
+            Self::Unselected | Self::Invalidated => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Selection(Mutex<SelectedPage>);
+
+impl Selection {
+    pub(super) fn snapshot(&self) -> SelectedPage {
+        let snapshot = self.0.lock().expect("selection lock").clone();
+        if let SelectedPage::Selected(page) = &snapshot
+            && !page.live()
+        {
+            self.invalidate(page);
+            return self.0.lock().expect("selection lock").clone();
+        }
+        snapshot
+    }
+
+    pub(super) fn is(&self, page: &Arc<Page>) -> bool {
+        self.0
+            .lock()
+            .expect("selection lock")
+            .page()
+            .is_some_and(|current| Arc::ptr_eq(current, page))
+    }
+
+    pub(super) fn set(&self, page: Arc<Page>) -> Option<Arc<Page>> {
+        let prior = std::mem::replace(
+            &mut *self.0.lock().expect("selection lock"),
+            SelectedPage::Selected(page),
+        );
+        if let SelectedPage::Selected(page) = prior {
+            Some(page)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn invalidate(&self, page: &Arc<Page>) {
+        let mut selection = self.0.lock().expect("selection lock");
+        if selection
+            .page()
+            .is_some_and(|current| Arc::ptr_eq(current, page))
+        {
+            *selection = SelectedPage::Invalidated;
+        }
+    }
+}
 
 /// A Host lifetime. Dropping a Run's catalog only drops its borrow of this scope.
 pub struct BrowserScope {
@@ -1121,12 +1259,22 @@ impl ScopeActivity {
 
 impl BrowserScope {
     #[must_use]
+    /// # Panics
+    /// Panics if the runtime page index is poisoned.
     pub fn new(
         runtime: Arc<BrowserRuntime>,
         access: TabAccess,
         existing_targets: Vec<String>,
     ) -> Arc<Self> {
         let closed = CancellationToken::new();
+        let id = Uuid::new_v4();
+        runtime
+            .pages
+            .lock()
+            .expect("browser pages lock")
+            .downloads
+            .entry(id)
+            .or_default();
         Arc::new(Self {
             runtime,
             access,
@@ -1134,7 +1282,7 @@ impl BrowserScope {
             claims: existing_targets,
             delegated: None,
             selection: Mutex::default(),
-            id: Uuid::new_v4(),
+            id,
             activity: ScopeActivity::new(closed.clone(), None),
             closed,
             closing: tokio::sync::Mutex::new(()),
@@ -1154,10 +1302,9 @@ impl BrowserScope {
             .lock()
             .expect("browser scope selection lock")
             .upgrade();
-        let selected =
-            selection.and_then(|selection| selection.lock().expect("selection lock").clone());
+        let selected = selection.and_then(|selection| selection.snapshot().page().cloned());
         let selected_target_id = selected
-            .filter(|page| self.visible(page))
+            .filter(|page| !self.runtime.retired.is_cancelled() && self.visible(page))
             .map(|page| page.id.to_string());
         let owned_target_ids = self
             .runtime
@@ -1185,12 +1332,23 @@ impl BrowserScope {
     /// Borrow only the specified parent-visible targets under a new reference
     /// owner. Existing tabs keep their cleanup owner; new tabs belong to this scope.
     #[must_use]
+    ///
+    /// # Panics
+    /// Panics if the runtime page index is poisoned.
     pub fn delegate(self: &Arc<Self>, targets: BTreeSet<String>) -> Arc<Self> {
         let closed = self.closed.child_token();
+        let id = Uuid::new_v4();
+        self.runtime
+            .pages
+            .lock()
+            .expect("browser pages lock")
+            .downloads
+            .entry(id)
+            .or_default();
         Arc::new(Self {
             runtime: self.runtime.clone(),
             access: TabAccess::Owned,
-            id: Uuid::new_v4(),
+            id,
             claims: Vec::new(),
             claimed: AtomicBool::new(true),
             delegated: Some((self.clone(), targets)),
@@ -1288,9 +1446,9 @@ impl BrowserScope {
     }
 
     async fn discover(&self, call: &DispatchScope) -> Result<(), BrowserError> {
-        self.runtime
-            .discovery
-            .get_or_try_init(|| async {
+        super::tools::bounded(
+            call,
+            self.runtime.discovery.get_or_try_init(|| async {
                 call.command(
                     "Target.setDiscoverTargets",
                     json!({"discover":true,"filter":[{"type":"page"}]}),
@@ -1298,9 +1456,10 @@ impl BrowserScope {
                 )
                 .await?;
                 Ok(())
-            })
-            .await
-            .copied()
+            }),
+        )
+        .await?
+        .copied()
     }
 
     async fn list_targets(
@@ -1387,9 +1546,13 @@ impl BrowserScope {
         url: &str,
     ) -> Result<Arc<Page>, BrowserError> {
         if self.claimed.load(Ordering::Acquire) {
-            self.discover(call).await?;
+            self.discover(call)
+                .await
+                .map_err(super::tools::tab_preflight)?;
         } else {
-            self.refresh(call).await?;
+            self.refresh(call)
+                .await
+                .map_err(super::tools::tab_preflight)?;
         }
         let owner = self.id;
         let pages = Arc::downgrade(&self.runtime.pages);
@@ -1615,5 +1778,59 @@ impl BrowserScope {
                 .remove(&self.id);
         }
         result
+    }
+}
+
+impl Drop for BrowserScope {
+    fn drop(&mut self) {
+        self.runtime
+            .pages
+            .lock()
+            .expect("browser pages lock")
+            .downloads
+            .remove(&self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::WebSocketBrowserSource;
+
+    #[test]
+    fn destruction_tombstones_keep_only_recent_targets() {
+        let mut pages = Pages::default();
+        for target in 0..=4096 {
+            let id = target.to_string();
+            pages.event(None, "Target.targetDestroyed", &json!({"targetId": id}));
+        }
+        assert_eq!(pages.destroyed.len(), 4096);
+        assert!(!pages.destroyed.contains_key("0"));
+        assert!(pages.destroyed.contains_key("1"));
+        pages.event(
+            None,
+            "Target.targetCreated",
+            &json!({"targetInfo":{"targetId":"4096","type":"page"}}),
+        );
+        assert!(!pages.targets.contains_key("4096"));
+        pages.event(
+            None,
+            "Target.targetCreated",
+            &json!({"targetInfo":{"targetId":"fresh","type":"page"}}),
+        );
+        assert!(pages.targets.contains_key("fresh"));
+    }
+
+    #[test]
+    fn dropping_scope_reclaims_only_its_download_bucket() {
+        let runtime = BrowserRuntime::new(Arc::new(WebSocketBrowserSource::new("ws://unused")));
+        let first = BrowserScope::new(runtime.clone(), TabAccess::Owned, vec![]);
+        let second = BrowserScope::new(runtime.clone(), TabAccess::Owned, vec![]);
+        let id = first.id;
+        assert!(runtime.pages.lock().unwrap().downloads.contains_key(&id));
+        drop(first);
+        let pages = runtime.pages.lock().unwrap();
+        assert!(!pages.downloads.contains_key(&id));
+        assert!(pages.downloads.contains_key(&second.id));
     }
 }

@@ -339,6 +339,16 @@ semantic signal is displayed as reported even when the provider has no platform 
 If capture spills to a Run-owned file, that file can expire independently of a retained result; a
 stored path does not itself retain bytes.
 
+On POSIX, Direct Local spawns each command in its own process group. Where it can observe
+root exit without reaping, it retains the root's identity through TERM and, after a bounded
+grace period, KILL if the group is still present. After reaping the root it only checks for
+group disappearance; it never sends another destructive signal to that group ID. Cleanup is
+`verified` only when the root identity was retained through signaling and the group check
+reports `ESRCH`. An unconfirmed group, including `EPERM`, yields `failed` and causes native
+release or close to report a cleanup error. The root exit and available output remain independent
+observations. Platforms without this group supervision can report `unverified` after reaping
+the root.
+
 ### Discovery, observation, and control
 
 - Discovery lists a bounded set only where the selected mount explicitly supports and authorizes

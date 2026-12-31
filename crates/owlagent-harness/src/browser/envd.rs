@@ -2,6 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
 use owlagent_envd_client::tunnel::{BrowserMode, BrowserSlot, BrowserState, Tunnel};
+use tokio_util::sync::CancellationToken;
 
 use super::{BrowserError, BrowserSource, CDP_BYTES, CdpSendPermit, CdpTransport};
 
@@ -90,18 +91,27 @@ impl EnvdBrowserSource {
 
 impl BrowserSource for EnvdBrowserSource {
     fn ensure_ready(&self) -> BoxFuture<'_, Result<Arc<dyn CdpTransport>, BrowserError>> {
+        self.ensure_ready_with_cancel(CancellationToken::new())
+    }
+
+    fn ensure_ready_with_cancel(
+        &self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Arc<dyn CdpTransport>, BrowserError>> {
         Box::pin(async move {
-            let state = self
-                .browser
-                .describe()
-                .await
-                .map_err(|_| acquisition_failed())?;
+            let state = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(disconnected()),
+                state = self.browser.describe() => state.map_err(|_| acquisition_failed())?,
+            };
             let tunnel = match &self.acquisition {
                 Acquisition::Fresh(mode, key) => {
-                    let prepared =
-                        tokio::time::timeout(PREPARATION_TIMEOUT, self.prepare(state, *mode))
-                            .await
-                            .map_err(|_| BrowserError::refused("browser_preparation_timeout"))??;
+                    let prepared = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(disconnected()),
+                        prepared = tokio::time::timeout(PREPARATION_TIMEOUT, self.prepare(state, *mode)) =>
+                            prepared.map_err(|_| BrowserError::refused("browser_preparation_timeout"))??,
+                    };
                     match key {
                         Some(key) => self.browser.open_resumable(&prepared, key).await,
                         None => self.browser.open(&prepared).await,

@@ -42,12 +42,12 @@ pub use owlagent_harness::{
     },
     run::{
         BindContext, CheckpointBinding, CompactionBinding, CompactionOperator, CompactionTarget,
-        ContextBlock, ContextBudget, ContextContribution, ContextRecoveryOptions, ContextRetention,
-        EmbeddedHost, EnvironmentSkillSource, InstructionBlock, InstructionPlacement,
-        IntoOutputError, ManualCompaction, ModelRecoveryPolicy, ModelSettingsPatch,
-        OmittedMediaKind, PublicResultPart, RequestContext, RunAuthority, RunBindings, RunBuilder,
-        RunDisposition, RunIdentity, RunLimits, RunOverrides, RunResultView, RunUse,
-        SettledTextPrefix, StepFacts, TextReplayBindings, TextReplayResult,
+        ContextBlock, ContextBudget, ContextContribution, ContextPosition, ContextRecoveryOptions,
+        ContextRetention, EmbeddedHost, EnvironmentSkillSource, InstructionBlock,
+        InstructionPlacement, IntoOutputError, ManualCompaction, ModelRecoveryPolicy,
+        ModelSettingsPatch, OmittedMediaKind, PublicResultPart, RequestContext, RunAuthority,
+        RunBindings, RunBuilder, RunDisposition, RunIdentity, RunLimits, RunOverrides,
+        RunResultView, RunUse, SettledTextPrefix, StepFacts, TextReplayBindings, TextReplayResult,
     },
     subagents::{
         ExecutionInfo, ExecutionPage, Info, Query, SubagentOperator, SubagentWaitMode, WaitRequest,
@@ -107,10 +107,11 @@ pub use owlagent_harness::{
         ExecutionAction, ExecutionAuthorizer, ExecutionRecordHead, ExecutionRecordPointer,
         ExecutionRecordStore, ExternalContractResolver, InMemoryExecutionRecordStore,
         IntoToolOutput, Inventory, Json, LocalExecutionLimits, LocalExecutionSummary,
-        LocalToolExecutionRuntime, ModelToolReviewer, ReviewRequest, TargetHandle, Tool,
-        ToolAdapter, ToolCallContext, ToolDeclaration, ToolExecutionCapability,
+        LocalToolExecutionRuntime, ModelToolReviewer, PermissionMode, ReviewRequest, TargetHandle,
+        Tool, ToolAdapter, ToolCallContext, ToolDeclaration, ToolExecutionCapability,
         ToolExecutionRuntime, ToolGroup, ToolPresentation, ToolReviewer, ToolSource, ToolTransport,
         Toolset, ToolsetLayer, ValidatedInvocation,
+        collect_host_toolset_instructions_from_declarations,
     },
 };
 
