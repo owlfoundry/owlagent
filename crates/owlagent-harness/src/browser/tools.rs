@@ -1622,7 +1622,7 @@ async fn tabs(
     let scope = &call.scope;
     match string(args, "action") {
         "list" => {
-            let pages = scope.refresh(call).await.map_err(tab_preflight)?;
+            let pages = scope.refresh(call).await?;
             let offset = index(args, "offset", 0).min(pages.len());
             let end = offset
                 .saturating_add(index(args, "limit", 100).min(200))
@@ -3317,19 +3317,22 @@ async fn reconcile_input(
                 let sent = data.sent.clone();
                 move |commit| {
                     let result = commit();
-                    sent.store(!matches!(&result, Err(error) if error.dispatch == Dispatch::NotDispatched), Ordering::Release);
+                    sent.store(
+                        !matches!(&result, Err(error) if error.dispatch == Dispatch::NotDispatched),
+                        Ordering::Release,
+                    );
                     result
                 }
             })),
             late: Some(Box::new({
                 let page = Arc::downgrade(page);
                 move |result| {
-                    if let Some(page) = page.upgrade() {
-                        if result.is_ok() {
-                            page.confirm_input_release(&data.sent);
-                        } else if matches!(result, Err(error) if error.dispatch == Dispatch::NotDispatched) {
-                            data.sent.store(false, Ordering::Release);
-                        }
+                    // A protocol rejection is still a reply to a sent command. Keep the
+                    // input fence without allowing Observe to replay the release.
+                    if result.is_ok()
+                        && let Some(page) = page.upgrade()
+                    {
+                        page.confirm_input_release(&data.sent);
                     }
                 }
             })),

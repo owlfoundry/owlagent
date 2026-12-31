@@ -627,6 +627,46 @@ async fn tab_creation_reports_disconnection_at_its_own_dispatch_boundary() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn tab_listing_preserves_the_dispatch_of_its_enumeration() {
+    for (disconnect, dispatch, reason) in [
+        (true, Dispatch::Unknown, "browser_disconnected"),
+        (false, Dispatch::Dispatched, "browser_cdp_command_failed"),
+    ] {
+        let (transport, mut commands, wire) = carrier(None);
+        let source = Source::new(transport);
+        source.ready.notify_one();
+        let scope = BrowserScope::new(BrowserRuntime::new(source), TabAccess::Global, vec![]);
+        let run = BrowserRun::new(Arc::new(fixture_catalog(&scope)), "list".into());
+        let list = run.execute(
+            BrowserTool::Tabs,
+            json!({"action":"list"}),
+            CancellationToken::new(),
+            None,
+            CallPolicy::default(),
+        );
+        let fault = async {
+            let discovery = next_command(&mut commands, "Target.setDiscoverTargets").await;
+            acknowledge(&wire, &discovery, json!({})).await;
+            let enumerate = next_command(&mut commands, "Target.getTargets").await;
+            if disconnect {
+                drop(wire);
+            } else {
+                wire.send(json!({"id":enumerate["id"],"error":{"code":-32603}}).to_string())
+                    .await
+                    .unwrap();
+            }
+        };
+        let (output, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(list, fault) })
+                .await
+                .unwrap();
+        assert_eq!(output.dispatch, dispatch, "{}", output.value);
+        assert_eq!(output.failure_reason(), Some(reason));
+        assert_eq!(output.value["dispatch"], json!(dispatch));
+    }
+}
+
 fn page_targets(ids: &[&str]) -> Value {
     json!({"targetInfos": ids.iter().map(|id| json!({"type":"page","targetId":id})).collect::<Vec<_>>()})
 }
@@ -2897,6 +2937,61 @@ async fn late_release_acknowledgement_clears_the_input_fence_without_replay() {
         assert!(dispatches.try_recv().is_err());
     }).await.unwrap();
     fixture.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_input_release_is_not_replayed_on_observe() {
+    for (action, release, code) in [
+        (json!({"kind":"press","key":"Enter"}), "keyUp", -32601),
+        (
+            json!({"kind":"click","target":{"kind":"locator","role":"button","name":"Choose file"}}),
+            "mouseReleased",
+            -32602,
+        ),
+    ] {
+        let (transport, commands, wire) = carrier(None);
+        let source = Source::new(transport);
+        source.ready.notify_one();
+        let runtime = BrowserRuntime::new(source);
+        let scope = BrowserScope::new(runtime.clone(), TabAccess::Global, vec![]);
+        let run = BrowserRun::new(Arc::new(fixture_catalog(&scope)), "rejected-release".into());
+        let (sent, mut input) = mpsc::channel(1);
+        let fixture = tokio::spawn(upload_responder(commands, wire.clone(), sent));
+        let execute = |tool, args| {
+            run.execute(
+                tool,
+                args,
+                CancellationToken::new(),
+                None,
+                CallPolicy::default(),
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let fault = async {
+                let press = input.recv().await.unwrap();
+                acknowledge(&wire, &press, json!({})).await;
+                let command = input.recv().await.unwrap();
+                assert_eq!(command["params"]["type"], release);
+                wire.send(json!({"id":command["id"],"sessionId":command["sessionId"],"error":{"code":code}}).to_string()).await.unwrap();
+            };
+            let (act, ()) = tokio::join!(execute(BrowserTool::Act, json!({"action":action})), fault);
+            assert_eq!(act.failure_reason(), Some("browser_input_cleanup_incomplete"));
+            for _ in 0..2 {
+                let observed = execute(BrowserTool::Observe, json!({})).await;
+                assert!(observed.value["elements"].is_array(), "{}", observed.value);
+                assert!(input.try_recv().is_err());
+            }
+            let fenced = execute(BrowserTool::Cdp, json!({"method":"Runtime.enable"})).await;
+            assert_eq!(fenced.failure_reason(), Some("browser_input_cleanup_required"));
+            runtime.takeover().await.unwrap();
+            runtime.confirm_input_reconciled("target").unwrap();
+            runtime.handback().unwrap();
+            let allowed = execute(BrowserTool::Cdp, json!({"method":"Runtime.enable"})).await;
+            assert_eq!(allowed.value["ok"], true, "{}", allowed.value);
+            assert!(input.try_recv().is_err());
+        }).await.unwrap();
+        fixture.abort();
+    }
 }
 
 #[tokio::test]

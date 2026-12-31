@@ -77,8 +77,8 @@ impl Processes {
         };
         let observation = process.observe(Some((0, 0, RESULT_PAGE)))?;
         if ready || observation.settled {
-            if !observation.child_reaped {
-                // Keep unresolved native cleanup visible to the execution's closer.
+            if observation.exit.is_none() {
+                // There is no native exit to report; leave cleanup with the execution's closer.
                 return Err(EnvironmentError::UnknownEffect);
             }
             let cleanup_failed = observation.process_tree_cleanup == ProcessTreeCleanup::Failed;
@@ -1180,7 +1180,33 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shell_reports_observed_exit_and_output_even_when_root_reaping_fails() {
+        let process = Arc::new(Process::new(None));
+        process.change(|state| {
+            // Model the root exit observed with WNOWAIT before a failed reap.
+            state.exit = Some(NativeExit {
+                success: true,
+                code: Some(0),
+                signal: None,
+                signal_name: None,
+                phase: None,
+                termination_reason: None,
+            });
+            state.stdout.append(b"ORIGINAL_EOF\n");
+            state.stderr.append(b"ORIGINAL_INPUT:root data\n");
+            state.stdout.close(true);
+            state.stderr.close(true);
+        });
+        process.publish_exit(None);
+        process.change(|state| {
+            state.cleanup = ProcessTreeCleanup::Failed;
+            state.settled = true;
+        });
+        assert!(!process.observe(None).unwrap().child_reaped);
+        assert_retained_root_observation(process).await;
+    }
+
     async fn assert_retained_root_observation(process: Arc<Process>) {
         let root = tempfile::tempdir().unwrap();
         let mount = process_fixture_mount(root.path().to_str().unwrap(), process);
@@ -1272,14 +1298,8 @@ mod tests {
         assert_eq!(page.text, "tail");
         assert!(page.observation_closed && page.eof);
         assert!(!late.stderr.unwrap().observation_closed);
-        assert_eq!(
-            late.process_tree_cleanup,
-            if cfg!(unix) {
-                ProcessTreeCleanup::Unknown
-            } else {
-                ProcessTreeCleanup::Unverified
-            }
-        );
+        // This fixture publishes exit and stream facts without running tree cleanup.
+        assert_eq!(late.process_tree_cleanup, ProcessTreeCleanup::Unknown);
         // A deadline races with an already-published EOF; its cleanup does not revoke EOF.
         let finishing = tokio::spawn(std::future::pending());
         drain(&process, tokio::time::Instant::now(), finishing, true).await;
