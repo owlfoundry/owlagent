@@ -505,7 +505,6 @@ pub(super) async fn retry(
         .read(move |db| {
             threads::require_root(db, &key)?;
             let thread = threads::find(db, &key)?;
-            require(!db.query_row("SELECT EXISTS(SELECT 1 FROM thread_pending_prompt WHERE thread_id=?1 AND execution_id=?2)", rusqlite::params![key, old], |r| r.get::<_, bool>(0))?, Code::CONFLICT)?;
             require(
                 thread.retryable_run_id.as_deref() == Some(&old),
                 Code::CONFLICT,

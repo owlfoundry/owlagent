@@ -21,7 +21,7 @@ struct Attempt {
     binding: CallbackBinding,
     nonce: String,
     expires: Instant,
-    response: oneshot::Sender<String>,
+    response: oneshot::Sender<Result<String>>,
 }
 
 pub(super) fn redirect(app: &Shared, headers: &HeaderMap) -> Result<Url, Code> {
@@ -69,7 +69,7 @@ impl Attempts {
         &self,
         binding: CallbackBinding,
         expires: Instant,
-    ) -> Result<(HeaderValue, oneshot::Receiver<String>)> {
+    ) -> Result<(HeaderValue, oneshot::Receiver<Result<String>>)> {
         let nonce = random()?;
         let name = format!("owl_mcp_{}", binding.state);
         let cookie = cookie(
@@ -122,9 +122,9 @@ impl Attempts {
             return None;
         }
         let full = format!("{}?{query}", attempt.binding.redirect);
-        let code = attempt.binding.code(&full).ok()?;
+        let response = attempt.binding.response(&full).ok()?;
         let attempt = attempts.remove(state.as_ref())?;
-        attempt.response.send(code).ok()?;
+        let _ = attempt.response.send(response.into_code());
         Some(cookie(
             &name,
             "",

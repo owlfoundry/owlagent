@@ -316,7 +316,13 @@ pub enum RunMode {
 #[serde(untagged)]
 pub enum PromptPart {
     Text(String),
-    Attachment { attachment_id: String },
+    Attachment {
+        attachment_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

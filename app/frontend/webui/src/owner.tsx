@@ -1079,12 +1079,21 @@ function Commands({
       );
       go(`/threads/${fork.thread_id}`);
     }
-    if (cmd === "retry" && thread.retryable_run_id)
-      await result(
-        api.POST("/api/v1/threads/{id}/runs/{run_id}/retry", {
-          params: { path: { id, run_id: thread.retryable_run_id } },
-        }),
-      );
+    if (cmd === "retry") {
+      if (thread.pending_prompt?.can_retry)
+        await result(
+          api.POST("/api/v1/threads/{id}/pending-prompt/retry", {
+            params,
+            body: { retry_of: thread.pending_prompt.execution_id },
+          }),
+        );
+      else if (!thread.pending_prompt && thread.retryable_run_id)
+        await result(
+          api.POST("/api/v1/threads/{id}/runs/{run_id}/retry", {
+            params: { path: { id, run_id: thread.retryable_run_id } },
+          }),
+        );
+    }
     if (cmd === "read" || cmd === "unread")
       await result(
         api.POST(

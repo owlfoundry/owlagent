@@ -107,3 +107,32 @@ test("terminal refetch and disconnect both discard the live tail", async () => {
     queries.clear();
   }
 });
+
+
+test("settings invalidations refresh capabilities and active MCP login status", () => {
+  const realtime = new RealtimeStore();
+  const stop = realtime.connect();
+  const socket = Socket.current;
+  try {
+    socket.onopen();
+    const keys = [
+      "accounts", "selectors", "controls:thread", "config", "projects",
+      "themes", "plugins", "mcp", "mcp-login:fixture", "thread:unrelated",
+    ];
+    for (const [kind, expected] of [
+      ["account", ["accounts", "selectors", "controls:thread"]],
+      ["config", ["selectors", "controls:thread", "config", "projects", "themes", "plugins", "mcp", "mcp-login:fixture"]],
+      ["mcp", ["selectors", "mcp", "mcp-login:fixture"]],
+    ]) {
+      for (const key of keys) queries.setQueryData([key], { ready: true });
+      socket.frame({ op: "summary.invalidation", channel: "global", kind });
+      assert.deepEqual(
+        keys.filter((key) => queries.getQueryState([key]).isInvalidated),
+        expected,
+      );
+    }
+  } finally {
+    stop();
+    queries.clear();
+  }
+});

@@ -130,6 +130,7 @@ button.primary:hover:not(:disabled) {
   opacity: 0.9;
 }
 button.danger,
+[role="menuitem"].danger,
 [role="alert"] {
   color: var(--danger);
 }
@@ -1140,10 +1141,10 @@ iframe {
   .sidebar {
     width: 220px;
   }
-  .shell:has(.dock) .sidebar {
+  .shell:has(.dock:not([hidden])) .sidebar {
     display: none;
   }
-  .shell:has(.dock) .reveal {
+  .shell:has(.dock:not([hidden])) .reveal {
     display: inline-flex;
   }
 }
@@ -1210,7 +1211,7 @@ iframe {
     display: none;
   }
   .drawer .sidebar,
-  .drawer:has(.dock) .sidebar {
+  .drawer:has(.dock:not([hidden])) .sidebar {
     position: fixed;
     inset: 0 auto 0 0;
     display: flex;

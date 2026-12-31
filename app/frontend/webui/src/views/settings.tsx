@@ -11,7 +11,7 @@ import {
   usePlugins,
   useSelectors,
 } from "../transport/owner";
-import { enc, idPath, object, result } from "../transport/wire";
+import { enc, HttpError, idPath, object, result } from "../transport/wire";
 import type { Api } from "../transport/wire";
 import { Action, locale, State, useLanguage } from "../ui";
 import { groups, sections } from "../sections";
@@ -1097,11 +1097,37 @@ function Connections() {
       api.GET("/api/v1/content-plugins"),
     ),
     [repo, type] = useState(""),
-    [consent, setConsent] = useState<{ server: string; url: string }>();
+    [consent, setConsent] = useState<{
+      server: string;
+      session: string;
+      url: string;
+    }>();
+  const servers = mcp.data,
+    session = consent?.session ?? "",
+    login = useData(
+      `mcp-login:${session}`,
+      () =>
+        api.GET("/api/v1/auth/login/sessions/{id}", {
+          params: idPath(session),
+        }),
+      !!session,
+    );
+  useEffect(() => {
+    if (!consent) return;
+    const expired =
+      login.error instanceof HttpError && login.error.status === 404;
+    if (
+      expired ||
+      (login.data && login.data.status !== "pending") ||
+      (servers &&
+        !servers.some((s) => s.id === consent.server && s.oauth === "login_required"))
+    )
+      setConsent(undefined);
+  }, [consent, login.data, login.error, servers]);
   return (
     <>
       <h3>{t("MCP servers", "MCP 服务器")}</h3>
-      {mcp.data?.map((s) => (
+      {servers?.map((s) => (
         <div className="setting" key={s.id}>
           {s.name || s.id} · {s.health}
           {s.oauth === "login_required" && (
@@ -1116,6 +1142,7 @@ function Connections() {
                 if (challenge.authorization_url)
                   setConsent({
                     server: s.id,
+                    session: challenge.session_id,
                     url: challenge.authorization_url,
                   });
               }}
@@ -1135,6 +1162,9 @@ function Connections() {
                   api.DELETE("/api/v1/mcp/{id}/oauth", {
                     params: idPath(s.id),
                   }),
+                );
+                setConsent((current) =>
+                  current?.server === s.id ? undefined : current,
                 );
                 await refresh("mcp");
               }}

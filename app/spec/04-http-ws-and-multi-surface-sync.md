@@ -128,7 +128,7 @@ The combined and finalize requests accept optional `draft_before`, `draft_select
 
 ## Pending prompt recovery
 
-Owner Thread detail and `focus.snapshot.thread` expose `pending_prompt` only while accepted WebUI input is missing from selected history. Thread summaries and agent-facing queries omit it. Prompt share detail can show the same authored input without Retry; View shares never receive it. A foreign live execution appears as `unknown`.
+Owner Thread detail and `focus.snapshot.thread` expose `pending_prompt` while accepted WebUI input is missing from selected history or has not been fully projected into the conversation view. Thread summaries and agent-facing queries omit it. Prompt share detail can show the same authored input without Retry; View shares never receive it. A foreign live execution appears as `unknown`.
 
 `POST /api/v1/threads/{id}/pending-prompt/retry` accepts only `retry_of` and an optional fresh `source_id` (`input_` followed by 32 lowercase hex digits). It replays the retained authored parts, mode and exact skills without reading or consuming the shared draft. Stale, competing, and unsafe retries return `409`. Restoring a draft is a separate action and does not submit it.
 

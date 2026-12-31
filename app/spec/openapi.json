@@ -14770,6 +14770,18 @@
             "properties": {
               "attachment_id": {
                 "type": "string"
+              },
+              "media_type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             }
           }

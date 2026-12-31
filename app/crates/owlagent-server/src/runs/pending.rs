@@ -50,6 +50,14 @@ impl Payload {
                         .ok_or_else(|| fail(Code::BAD_REQUEST))?;
                     Ok(PromptPart::Attachment {
                         attachment_id: id.into(),
+                        name: part["name"]
+                            .as_str()
+                            .filter(|name| crate::threads::valid_attachment_filename(name))
+                            .map(str::to_owned),
+                        media_type: part["media_type"]
+                            .as_str()
+                            .filter(|mime| crate::threads::valid_attachment_media_type(mime))
+                            .map(str::to_owned),
                     })
                 }
             })
@@ -206,6 +214,7 @@ pub(crate) fn projected(db: &Connection, run: &str, input: Option<(&str, usize)>
             AND json_extract(payload_json,'$.source_id')=?2",
             params![run, source, count],
         )?;
+        reconcile(db, run)?;
     }
     Ok(())
 }
@@ -240,19 +249,17 @@ pub(crate) fn select_native(
             }
             _ => None,
         }).unwrap_or(0);
-    if count == input.expected_indices.len() {
-        db.execute(
-            "DELETE FROM thread_pending_prompt WHERE execution_id=?",
-            [run],
-        )?;
-    } else {
-        db.execute(
-            "UPDATE thread_pending_prompt SET continuation_id=?2, frozen_parts=?3,
-            partial=partial OR ?4 WHERE execution_id=?1",
-            params![run, cut, count, deferred || count > 0],
-        )?;
-    }
-    Ok(())
+    db.execute(
+        "UPDATE thread_pending_prompt SET continuation_id=?2, frozen_parts=?3,
+        partial=partial OR ?4 WHERE execution_id=?1",
+        params![
+            run,
+            cut,
+            count,
+            deferred || (count > 0 && count != input.expected_indices.len())
+        ],
+    )?;
+    reconcile(db, run)
 }
 
 pub(crate) fn select_acp(db: &Connection, run: &str, input: &str, count: usize) -> Result<()> {
@@ -272,4 +279,19 @@ pub(super) fn reconcile(db: &Connection, run: &str) -> Result<()> {
 
 pub(super) fn authored(parts: &[PromptPart]) -> Result<Vec<Value>> {
     Ok(serde_json::from_value(serde_json::to_value(parts)?)?)
+}
+
+#[test]
+fn retained_raw_attachments_replay_their_validated_send_metadata() {
+    let part = serde_json::json!({"attachment_id":"att_fixture","name":"plot.png","media_type":"image/png"});
+    let invalid = serde_json::json!({"attachment_id":"att_staged","name":"invalid\nname","media_type":"not a MIME type"});
+    let input: super::request::AuthoredInput =
+        serde_json::from_value(serde_json::json!({"parts":[part, invalid]})).unwrap();
+    let payload = Payload::capture(&input, "input_fixture".into(), false).unwrap();
+    let saved: Payload = serde_json::from_str(&serde_json::to_string(&payload).unwrap()).unwrap();
+    let replay = authored(&saved.parts).unwrap();
+    assert_eq!(
+        replay,
+        [part, serde_json::json!({"attachment_id":"att_staged"})]
+    );
 }

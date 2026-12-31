@@ -300,6 +300,18 @@ export class RealtimeStore extends Store<{
               if (meta.title) notice.set(String(meta.title));
             } else if (frame.kind === "schedule") void refresh("schedules");
             else if (frame.kind === "mcp") void refresh("mcp", "selectors");
+            else if (frame.kind === "account")
+              void refresh("accounts", "selectors", "controls");
+            else if (frame.kind === "config")
+              void refresh(
+                "config",
+                "selectors",
+                "controls",
+                "projects",
+                "themes",
+                "plugins",
+                "mcp",
+              );
             else void refresh("thread", "runs", "bot", "work", "links");
             break;
           }

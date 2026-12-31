@@ -72,10 +72,10 @@ async fn seed_pending(app: &crate::http::Shared, id: &str, parts: &[&str]) {
     let instance = app.status.instance_id.clone();
     app.db.write(move |db| {
         db.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,history_revision,
-            composition_digest,status,started_at,ended_at,prompt_source_id,safe_failure_json)
+            composition_digest,status,started_at,ended_at,prompt_source_id,safe_failure_json,input_json)
             SELECT ?1,thread_id,?3,writer_epoch,history_revision,'fixture','failed','2026-12-01',
-            '2026-12-01',?4,'{\"code\":\"setup\"}' FROM threads WHERE thread_id=?2",
-            rusqlite::params![EXEC,id,instance,SOURCE])?;
+            '2026-12-01',?4,'{\"code\":\"setup\"}',?5 FROM threads WHERE thread_id=?2",
+            rusqlite::params![EXEC,id,instance,SOURCE,json!({"parts":payload["parts"]}).to_string()])?;
         db.execute("INSERT INTO thread_pending_prompt(thread_id,execution_id,continuation_id,payload_json)
             SELECT thread_id,?2,selected_cut_id,?3 FROM threads WHERE thread_id=?1",
             rusqlite::params![id,EXEC,payload.to_string()])?;
@@ -107,7 +107,18 @@ async fn pending_prompt_is_scoped_and_strict_retry_consumes_only_the_saved_input
     let expected = &focus["thread"]["pending_prompt"];
     assert_eq!(expected["can_retry"], true);
     assert_eq!(expected["parts"][0], text);
-    assert_eq!(expected, &data(server.get(&detail)).await["pending_prompt"]);
+    let thread = data(server.get(&detail)).await;
+    assert_eq!(expected, &thread["pending_prompt"]);
+    assert!(thread["retryable_run_id"].is_null());
+    assert_eq!(
+        server
+            .post(&format!("{detail}/runs/{EXEC}/retry"), &json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
     assert!(
         !data(server.get("threads"))
             .await
@@ -168,6 +179,96 @@ async fn pending_prompt_is_scoped_and_strict_retry_consumes_only_the_saved_input
             .is_none()
     );
     drop(socket);
+    drop(app);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn native_pending_prompt_survives_a_failed_initial_display_projection() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("owlagent.yaml"), "auto_chat_title: false\n").unwrap();
+    let (server, app) = Server::inspected_with(dir.path(), |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(Arc::new(ScriptedModel::from_steps([done()])));
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    app.db
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER fail_display_projection BEFORE INSERT ON display_runs
+            BEGIN SELECT RAISE(ABORT, 'fixture display write failure'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut editor = Editor::open(&server, &format!("thread:{id}")).await;
+    let prompt = "an authored input still recoverable without display";
+    let draft = editor.append(prompt).await;
+    drop(editor);
+    let detail = format!("threads/{id}");
+    let run = data(server.post(
+        &format!("{detail}/runs"),
+        &json!({"parts":[prompt], "draft":draft}),
+    ))
+    .await;
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+    let counts = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let run_id = run_id.clone();
+            let counts = app
+                .db
+                .read(move |db| {
+                    db.query_row(
+                        "SELECT status,latest_cut_id,
+                    EXISTS(SELECT 1 FROM display_runs d WHERE d.run_id=r.run_id),
+                    (SELECT frozen_parts FROM thread_pending_prompt p WHERE p.execution_id=r.run_id)
+                    FROM runs r WHERE r.run_id=?1",
+                        [&run_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<String>>(1)?,
+                                row.get::<_, bool>(2)?,
+                                row.get::<_, Option<u32>>(3)?,
+                            ))
+                        },
+                    )
+                    .map_err(Into::into)
+                })
+                .await
+                .unwrap();
+            if counts.0 == "completed" {
+                break counts;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(counts.1.is_some());
+    assert!(!counts.2);
+    assert_eq!(counts.3, Some(1));
+    let thread = data(server.get(&detail)).await;
+    assert_eq!(thread["pending_prompt"]["parts"], json!([prompt]));
+    assert_eq!(thread["pending_prompt"]["can_retry"], false);
+    assert_eq!(
+        server
+            .post(
+                &format!("{detail}/pending-prompt/retry"),
+                &json!({"retry_of":run_id})
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
     drop(app);
     server.stop().await;
 }
@@ -234,7 +335,7 @@ async fn oauth_callback_binds_cookie_origin_issuer_and_single_use_without_echoin
             .contains("Max-Age=0")
     );
     assert!(!response.text().await.unwrap().contains(code));
-    assert_eq!(received.await.unwrap(), code);
+    assert_eq!(received.await.unwrap().unwrap(), code);
     assert_eq!(request.send().await.unwrap().status(), 400);
 
     let (expired, _) = crate::mcp::callback_fixture(&app, origin, "expired", Instant::now());
@@ -250,6 +351,70 @@ async fn oauth_callback_binds_cookie_origin_issuer_and_single_use_without_echoin
             .status(),
         400
     );
+    drop(app);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn verified_browser_oauth_denial_clears_attempt_and_settles_immediately() {
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = Server::inspected(dir.path()).await;
+    let origin = &server.file.url;
+    let callback = format!("{origin}/oauth/mcp/callback");
+    let issuer = "https://issuer.invalid/tenant";
+    let (denial_cookie, denial) = crate::mcp::callback_fixture(
+        &app,
+        origin,
+        "denied",
+        Instant::now() + Duration::from_secs(60),
+    );
+    let denial_cookie = denial_cookie.to_str().unwrap().split(';').next().unwrap();
+    let rejected = server
+        .client
+        .get(&callback)
+        .query(&[
+            ("state", "denied"),
+            ("error", "access_denied"),
+            ("error_description", "private provider detail"),
+            ("iss", issuer),
+        ])
+        .header("Cookie", denial_cookie);
+    // A correctly-shaped rejection with the wrong issuer cannot spend the attempt.
+    let forged = server
+        .client
+        .get(&callback)
+        .query(&[
+            ("state", "denied"),
+            ("error", "access_denied"),
+            ("iss", "https://other.invalid"),
+        ])
+        .header("Cookie", denial_cookie);
+    assert_eq!(forged.send().await.unwrap().status(), 400);
+    let response = rejected.try_clone().unwrap().send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    assert!(
+        !response
+            .text()
+            .await
+            .unwrap()
+            .contains("private provider detail")
+    );
+    let error = tokio::time::timeout(Duration::from_secs(2), denial)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("access_denied"));
+    assert_eq!(rejected.send().await.unwrap().status(), 400);
     drop(app);
     server.stop().await;
 }

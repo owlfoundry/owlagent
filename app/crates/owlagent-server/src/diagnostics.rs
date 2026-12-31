@@ -86,13 +86,17 @@ async fn size(path: &Path) -> Option<u64> {
 }
 
 fn process(uptime_seconds: u64) -> ProcessDiagnostics {
-    let mut process = ProcessDiagnostics {
+    let process = ProcessDiagnostics {
         pid: std::process::id(),
         uptime_seconds,
         ..Default::default()
     };
     #[cfg(target_os = "linux")]
-    linux::sample(Path::new("/proc/self"), &mut process);
+    let process = {
+        let mut process = process;
+        linux::sample(Path::new("/proc/self"), &mut process);
+        process
+    };
     process
 }
 

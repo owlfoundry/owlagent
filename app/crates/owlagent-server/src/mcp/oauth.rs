@@ -61,7 +61,7 @@ pub(crate) fn callback_fixture(
     origin: &str,
     state: &str,
     expires: tokio::time::Instant,
-) -> (axum::http::HeaderValue, oneshot::Receiver<String>) {
+) -> (axum::http::HeaderValue, oneshot::Receiver<Result<String>>) {
     app.mcp
         .oauth
         .browser
@@ -424,8 +424,28 @@ impl Pending {
     }
 }
 
+enum CallbackResponse {
+    Code(String),
+    Denied,
+    Rejected,
+}
+
+impl CallbackResponse {
+    fn into_code(self) -> Result<String> {
+        match self {
+            Self::Code(code) => Ok(code),
+            Self::Denied => anyhow::bail!("MCP OAuth authorization rejected: access_denied"),
+            Self::Rejected => anyhow::bail!("MCP OAuth authorization rejected"),
+        }
+    }
+}
+
 impl CallbackBinding {
     fn code(&self, raw: &str) -> Result<String> {
+        self.response(raw)?.into_code()
+    }
+
+    fn response(&self, raw: &str) -> Result<CallbackResponse> {
         ensure!(raw.len() <= 8192, "Invalid MCP OAuth callback");
         let mut next = Url::parse(raw)?;
         let mut params = BTreeMap::new();
@@ -449,13 +469,21 @@ impl CallbackBinding {
                 .map_or(!self.require_issuer, |issuer| issuer == &self.issuer),
             "MCP OAuth callback issuer mismatch"
         );
-        ensure!(
-            !params.contains_key("error"),
-            "MCP OAuth authorization rejected"
-        );
+        if let Some(error) = params.remove("error") {
+            ensure!(
+                !error.is_empty() && !params.contains_key("code"),
+                "Invalid MCP OAuth failure response"
+            );
+            return Ok(if error == "access_denied" {
+                CallbackResponse::Denied
+            } else {
+                CallbackResponse::Rejected
+            });
+        }
         params
             .remove("code")
             .filter(|s| !s.is_empty())
+            .map(CallbackResponse::Code)
             .context("Missing MCP OAuth code")
     }
 }
@@ -565,7 +593,7 @@ pub(super) async fn start(
         let binding = pending.callback.clone();
         let callback = async {
             if let Some(response) = web_response {
-                Ok(response.await?)
+                response.await?
             } else if let Some(listener) = listen {
                 tokio::select! {
                     text = ticket.paste => binding.code(&text?),

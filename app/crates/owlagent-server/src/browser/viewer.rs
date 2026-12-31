@@ -78,21 +78,47 @@ impl Slot {
         note: Option<String>,
         expected: Option<u64>,
     ) -> Result<()> {
-        let mut view = self.viewer.clone().lock_owned().await;
+        let view = self.viewer.clone().lock_owned().await;
         require(
             expected.is_none_or(|epoch| epoch == view.epoch),
             Code::CONFLICT,
         )?;
         match action {
-            BrowserAction::Takeover => {
-                if self.runtime.control_state() != ControlState::Human {
-                    change(&self.runtime, action).await?;
-                    view.epoch = self.next_control_epoch();
-                }
-                Ok(())
-            }
+            BrowserAction::Takeover => self.take_control(app, view, None).await.map(drop),
             BrowserAction::Handback => self.release(app, view, note).await.1,
         }
+    }
+
+    async fn take_control(
+        self: &Arc<Self>,
+        app: &Shared,
+        mut view: OwnedMutexGuard<View>,
+        writer_id: Option<Uuid>,
+    ) -> Result<OwnedMutexGuard<View>> {
+        let slot = self.clone();
+        app.tasks
+            .spawn(async move {
+                let transitioned = slot.runtime.control_state() != ControlState::Human;
+                if transitioned {
+                    change(&slot.runtime, BrowserAction::Takeover).await?;
+                }
+                if transitioned || (writer_id.is_some() && view.writer.is_none()) {
+                    view.epoch = slot.next_control_epoch();
+                }
+                if let Some(owner) = writer_id {
+                    view.writer
+                        .get_or_insert_with(|| Writer {
+                            owner,
+                            ends: Instant::now() + LEASE,
+                            keys: BTreeMap::new(),
+                            mouse: None,
+                        })
+                        .ends = Instant::now() + LEASE;
+                }
+                Ok(view)
+            })
+            .await
+            .expect("browser takeover task")
     }
 
     async fn release(
@@ -114,6 +140,10 @@ impl Slot {
     }
 
     async fn release_owned(&self, view: &mut View, note: Option<String>) -> Result<()> {
+        require(
+            self.runtime.control_state() == ControlState::Human,
+            Code::CONFLICT,
+        )?;
         let writer = view.writer.take();
         if writer.is_some() {
             view.released.send_replace(());
@@ -137,10 +167,12 @@ impl Slot {
                 failed = true;
             }
         }
-        view.epoch = self.next_control_epoch();
         *self.note.lock().unwrap() = note;
         let result = change(&self.runtime, BrowserAction::Handback).await;
         *self.note.lock().unwrap() = None;
+        if result.is_ok() || failed {
+            view.epoch = self.next_control_epoch();
+        }
         if failed {
             Err(fail(Code::CONFLICT))
         } else {
@@ -440,20 +472,7 @@ async fn input_action(
             view.writer.as_ref().is_none_or(|owner| owner.owner == id),
             Code::CONFLICT,
         )?;
-        if slot.runtime.control_state() != ControlState::Human {
-            change(&slot.runtime, BrowserAction::Takeover).await?;
-        }
-        if view.writer.is_none() {
-            view.epoch = slot.next_control_epoch();
-            view.writer = Some(Writer {
-                owner: id,
-                ends: Instant::now() + LEASE,
-                keys: BTreeMap::new(),
-                mouse: None,
-            });
-        } else if let Some(writer) = &mut view.writer {
-            writer.ends = Instant::now() + LEASE;
-        }
+        view = slot.take_control(app, view, Some(id)).await?;
         app.hub.invalidate("browser", key);
         return Ok(view.state(id, json!({"type":"control"})));
     }
@@ -688,6 +707,53 @@ mod tests {
         fn close(&self) -> BoxFuture<'_, ()> {
             Box::pin(async {})
         }
+    }
+
+    #[tokio::test]
+    async fn accepted_takeover_outlives_the_caller_and_rejected_handback_preserves_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, app) = crate::tests::Server::inspected(dir.path()).await;
+        let source = Source::new(
+            Arc::new(|| Box::pin(async { Err(crate::browser::shared::disconnected()) })),
+            CancellationToken::new(),
+        );
+        let slot = Slot::new("fixture".into(), source);
+        let epoch = slot.viewer.lock().await.epoch;
+        assert!(
+            slot.control(&app, BrowserAction::Handback, None, Some(epoch))
+                .await
+                .is_err()
+        );
+        assert_eq!(slot.viewer.lock().await.epoch, epoch);
+        assert_eq!(
+            slot.control_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+            epoch
+        );
+
+        // This single-thread runtime cannot poll the owned task before the
+        // original caller drops its future at the admission boundary.
+        let mut caller = Box::pin(slot.control(&app, BrowserAction::Takeover, None, Some(epoch)));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(caller.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(caller);
+        let view = timeout(Duration::from_secs(2), slot.viewer.lock())
+            .await
+            .unwrap();
+        assert_ne!(view.epoch, epoch);
+        assert_eq!(slot.runtime.control_state(), ControlState::Human);
+        drop(view);
+        assert!(
+            slot.control(&app, BrowserAction::Handback, None, Some(epoch))
+                .await
+                .is_err()
+        );
+        assert_eq!(slot.runtime.control_state(), ControlState::Human);
+        drop(app);
+        server.stop().await;
     }
 
     #[tokio::test]

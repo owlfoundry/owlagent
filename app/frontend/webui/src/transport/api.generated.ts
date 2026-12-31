@@ -4609,6 +4609,8 @@ export interface components {
         };
         PromptPart: string | {
             attachment_id: string;
+            media_type?: string | null;
+            name?: string | null;
         };
         ProviderSummary: {
             id: string;
