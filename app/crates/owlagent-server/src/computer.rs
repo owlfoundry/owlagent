@@ -687,7 +687,7 @@ async fn serve(app: &Shared, socket: &mut WebSocket) -> Result<()> {
         .with_execution_guards(ordering, effect_gate)
         .with_tool_execution_runtime(app.executions.clone())
         .with_generation_admission(Arc::new(crate::native_usage::Admission {
-            db: app.db.clone(), tasks: app.tasks.clone(), writer: run.clone(), cancel: cancel.clone(),
+            db: app.db.clone(), tasks: app.tasks.clone(), writer: run.clone(), cancel: cancel.clone(), goal_offer: None,
         }))
         .with_usage_delta_reporter(Arc::new(crate::native_usage::UsageReporter(app.db.clone())));
         if let Some(reference) = &computer.compaction_model {

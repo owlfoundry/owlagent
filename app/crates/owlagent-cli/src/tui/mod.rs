@@ -265,7 +265,7 @@ async fn event_loop(
     let mut reconnecting = ws.reconnecting();
     let mut jobs = JoinSet::<Result<Action>>::new();
     let (side_send, mut side_receive) = tokio::sync::mpsc::channel(32);
-    let mut side_job: Option<(String, tokio::task::AbortHandle)> = None;
+    let mut side_job: Option<(u64, String, tokio::task::AbortHandle)> = None;
     let mut refresh = None;
     let mut dirty = false;
     let mut expires = Instant::now();
@@ -298,6 +298,7 @@ async fn event_loop(
         }
         app.draft_ready = draft.ready();
         app.draft_dirty = draft.dirty() || !staged.is_empty() || moving_to.is_some();
+        app.draft_mode = Some(draft.mode());
         app.prediction = draft.prediction();
         if app.editable()
             && draft.socket.is_none()
@@ -628,22 +629,43 @@ async fn event_loop(
                     copy(&text)?;
                     app.toast = Some(notice.into());
                 }
-                Effect::CancelSide(id) => {
-                    if let Some((request_id, job)) = side_job.take() {
+                Effect::CancelSide(id, identity) => {
+                    if let Some((request, request_id, job)) = side_job.take() {
+                        let result = if let Some((side_id, turn_id)) = identity {
+                            client
+                                .cancel_side_turn(
+                                    &id,
+                                    owlagent_protocol::SideCancel {
+                                        side_id: Some(side_id),
+                                        turn_id,
+                                    },
+                                )
+                                .await
+                        } else {
+                            client.cancel_side_request(&id, request_id).await
+                        };
                         job.abort();
-                        // The daemon fences this cancellation to the POST that
-                        // owns the pane, even across other attached clients.
-                        if let Err(error) = client.cancel_side_request(&id, request_id).await {
-                            app.toast = Some(error.to_string());
-                        }
+                        let event = match result {
+                            Ok(()) => SideEvent::Cancelled,
+                            Err(error) => SideEvent::Failed {
+                                message: error.to_string(),
+                            },
+                        };
+                        let _ = app.reduce(Action::Side(request, event));
                     }
                 }
-                Effect::Side(id, request, question) => {
+                Effect::DraftMode(mode) => {
+                    if let Err(error) = draft.stage_mode(mode).await {
+                        app.toast = Some(error.to_string());
+                    }
+                }
+                Effect::Side(id, request, question, side_id) => {
                     let client = client.clone();
                     let send = side_send.clone();
                     let request_id = uuid::Uuid::new_v4().to_string();
                     let prompt = owlagent_protocol::SidePrompt {
                         question,
+                        side_id,
                         request_id: Some(request_id.clone()),
                         acp_ancestry: None,
                     };
@@ -658,7 +680,7 @@ async fn event_loop(
                         }
                         Ok(Action::Tick)
                     });
-                    side_job = Some((request_id, job));
+                    side_job = Some((request, request_id, job));
                 }
                 Effect::Webui if app.remote => app.toast = Some("Local daemon only".into()),
                 _ => {
@@ -964,6 +986,47 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
             let run = client.retry_run(&id, &old).await?;
             Action::Sent(id, Some(run))
         }
+        Effect::EditGoal(id, edit) => {
+            let result = client.edit_goal(&id, &edit).await?;
+            if let Some(code) = result.code {
+                let latest = result.goal.map_or_else(String::new, |goal| {
+                    format!("\n\nRevision {}: {}", goal.revision, goal.objective)
+                });
+                Action::GoalEditConflict(
+                    generation,
+                    format!("{code}{latest}\n\nYour draft:\n{}", edit.objective),
+                )
+            } else {
+                Action::Toast(
+                    if result.notified {
+                        "Goal saved and Coordinator notified"
+                    } else {
+                        "Goal saved"
+                    }
+                    .into(),
+                )
+            }
+        }
+        Effect::CancelGoal(thread) => {
+            let continuation = if let Some(cut) = thread.selected_cut_id {
+                cut
+            } else {
+                let display = client.display(&thread.thread_id, None).await?;
+                let latest = client.thread(&thread.thread_id).await?;
+                anyhow::ensure!(
+                    latest.writer_epoch == thread.writer_epoch && latest.selected_cut_id.is_none(),
+                    "Goal continuation changed"
+                );
+                display
+                    .runs
+                    .into_iter()
+                    .next()
+                    .context("No waiting Goal continuation")?
+                    .run_id
+            };
+            client.cancel_goal(&thread.thread_id, continuation).await?;
+            Action::Toast("Goal ended without verification".into())
+        }
         Effect::Webui => open_webui(&client).await?,
         Effect::Inspect(kind, thread_id) => {
             inspect(&client, generation, kind, thread_id.as_deref()).await?
@@ -984,7 +1047,8 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
         | Effect::Refresh
         | Effect::Focus(_)
         | Effect::Side(..)
-        | Effect::CancelSide(_) => {
+        | Effect::CancelSide(..)
+        | Effect::DraftMode(_) => {
             unreachable!()
         }
     })
@@ -993,6 +1057,10 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
 async fn inspect(client: &Client, generation: u64, kind: &str, id: Option<&str>) -> Result<Action> {
     let thread = || id.context("Open a Thread first");
     let (title, value) = match kind {
+        "goal" => (
+            "Goal · /goal edit <objective> · /goal quiet <objective> · /goal cancel",
+            serde_json::json!(client.thread(thread()?).await?.goal),
+        ),
         "notes" => ("Thread work notes", client.work(thread()?).await?),
         "executions" => (
             "Pending executions for this Thread (up to 50)",
@@ -1053,7 +1121,7 @@ async fn side_turn(
     tokio::pin!(stream);
     while let Some(event) = stream.next().await {
         let event = event?;
-        let finished = !matches!(event, SideEvent::Text { .. });
+        let finished = !matches!(event, SideEvent::Text { .. } | SideEvent::Admission(_));
         send.send((request, event)).await?;
         if finished {
             return Ok(());

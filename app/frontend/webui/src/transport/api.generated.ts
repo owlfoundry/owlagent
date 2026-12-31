@@ -2500,6 +2500,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/threads/{id}/cancel-goal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["cancel_goal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/threads/{id}/clear-context": {
         parameters: {
             query?: never;
@@ -2674,6 +2690,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/threads/{id}/goal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["edit_goal"];
         trace?: never;
     };
     "/api/v1/threads/{id}/inbox": {
@@ -3278,6 +3310,9 @@ export interface components {
         Callback: {
             url: string;
         };
+        CancelGoal: {
+            expected_continuation_id: string;
+        };
         CancelRun: {
             successor?: null | components["schemas"]["Run"];
         };
@@ -3618,6 +3653,13 @@ export interface components {
             draft_id: string;
             scope_key: string;
         };
+        EditGoal: {
+            expected_goal_id: string;
+            /** Format: int64 */
+            expected_revision?: number | null;
+            notify?: boolean | null;
+            objective: string;
+        };
         EditMessage: components["schemas"]["StartRun"] & {
             expected_active_run_id?: string | null;
             head: components["schemas"]["HeadFence"];
@@ -3795,17 +3837,32 @@ export interface components {
             revision: string;
             root: string;
         };
+        GoalEditResult: {
+            code?: string | null;
+            goal?: null | components["schemas"]["GoalView"];
+            notified: boolean;
+        };
         /** @enum {string} */
         GoalStatus: "running" | "waiting" | "verified" | "blocked" | "unverified_stop";
         GoalView: {
+            /** Format: int64 */
+            delivered_revision?: number | null;
+            diff_baseline?: string | null;
+            goal_id?: string | null;
+            /** Format: int64 */
+            input_tokens?: number;
             /** Format: int32 */
             iteration: number;
             /** Format: int32 */
             max_iterations: number;
             needs_restore_audit: boolean;
             objective: string;
+            /** Format: int64 */
+            output_tokens?: number;
             /** @description First Run of a Goal whose verification rounds are owned by an ACP prompt. */
             prompt_run_id?: string | null;
+            /** Format: int64 */
+            revision?: number;
             status: components["schemas"]["GoalStatus"];
         };
         GuestAccess: {
@@ -4631,13 +4688,19 @@ export interface components {
             /** @enum {string} */
             kind: "once";
         };
+        ScheduleRunPage: {
+            items: components["schemas"]["ScheduleOccurrence"][];
+            next_cursor?: string | null;
+        };
         ScheduleTarget: {
             /** @enum {string} */
             mode: "thread";
             thread_id: string;
         } | {
+            agent_id?: string | null;
             /** @enum {string} */
             mode: "new_thread";
+            model_id?: string | null;
             project_id?: string | null;
         };
         ScheduleUpdate: {
@@ -4692,10 +4755,20 @@ export interface components {
             expected_instance_id: string;
             planned_restart?: boolean;
         };
-        SideCancel: {
-            request_id: string;
+        SideAdmission: {
+            accepted: boolean;
+            forked_continuation_id?: string | null;
+            side_id: string;
+            turn_id?: string | null;
         };
-        SideEvent: {
+        SideCancel: {
+            side_id?: string | null;
+            turn_id: string;
+        };
+        SideEvent: (components["schemas"]["SideAdmission"] & {
+            /** @enum {string} */
+            kind: "admission";
+        }) | {
             delta: string;
             /** @enum {string} */
             kind: "text";
@@ -4712,8 +4785,9 @@ export interface components {
         };
         SidePrompt: {
             acp_ancestry?: string[] | null;
-            question: string;
+            question?: string;
             request_id?: string | null;
+            side_id?: string | null;
         };
         SkillInfo: {
             description: string;
@@ -4873,6 +4947,7 @@ export interface components {
             retryable_run_id?: string | null;
             role?: components["schemas"]["ThreadRole"];
             selected_cut_id?: string | null;
+            side_available?: boolean;
             starred?: boolean;
             thread_id: string;
             title?: string | null;
@@ -9665,7 +9740,10 @@ export interface operations {
     };
     occurrences: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
             header?: never;
             path: {
                 id: string;
@@ -9679,8 +9757,14 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ScheduleOccurrence"][];
+                    "application/json": components["schemas"]["ScheduleRunPage"];
                 };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             403: {
                 headers: {
@@ -10767,6 +10851,37 @@ export interface operations {
             };
         };
     };
+    cancel_goal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CancelGoal"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalView"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     clear_context: {
         parameters: {
             query?: never;
@@ -11140,6 +11255,45 @@ export interface operations {
                 content?: never;
             };
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    edit_goal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EditGoal"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalEditResult"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoalEditResult"];
+                };
+            };
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

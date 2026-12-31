@@ -30,7 +30,7 @@ impl SidePeer {
         snapshot: &Config,
         thread: &Thread,
         cancel: &CancellationToken,
-        allow_fork: bool,
+        fork_run: Option<&str>,
         ancestry: &[String],
     ) -> Result<(Self, bool)> {
         let plan = Plan::prepare_scoped(app, snapshot, thread, None, None, ancestry).await?;
@@ -38,8 +38,10 @@ impl SidePeer {
             deadline: Instant::now() + Duration::from_secs(45),
             cancel: cancel.clone(),
         };
-        let candidate = if allow_fork {
-            Candidate::select(app, thread, &plan.key.configuration, &plan.generation).await?
+        let candidate = if let Some(run) = fork_run {
+            Candidate::select(app, thread, &plan.key.configuration, &plan.generation)
+                .await?
+                .filter(|candidate| candidate.is_run(run))
         } else {
             None
         };

@@ -6,9 +6,9 @@ use super::{
 use anyhow::Result;
 use crossterm::event::{KeyCode as Key, KeyEvent, KeyModifiers as Mod};
 use owlagent_protocol::{
-    AcpOptionValue, AgentRuntime, Decision, DisplayCursor, DisplayWindow, Frame, InteractionAction,
-    InteractionResponse, McpPreview, McpServer, McpTrust, Position, Prediction, Run, Selectors,
-    SideEvent, Thread, ThreadKind,
+    AcpOptionValue, AgentRuntime, Decision, DisplayCursor, DisplayWindow, EditGoal, Frame,
+    GoalStatus, InteractionAction, InteractionResponse, McpPreview, McpServer, McpTrust, Position,
+    Prediction, Run, RunMode, Selectors, SideEvent, Thread, ThreadKind,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -115,6 +115,7 @@ pub struct AppState {
     pub local: Option<Composer>,
     pub draft_ready: bool,
     pub draft_dirty: bool,
+    pub draft_mode: Option<RunMode>,
     pub prediction: Option<Prediction>,
     dismissed_prediction: Option<String>,
 }
@@ -135,6 +136,11 @@ pub struct SidePane {
     pub question: String,
     pub answer: String,
     pub status: Option<String>,
+    pub visible: bool,
+    pub composer: Composer,
+    pub history: Vec<(String, String)>,
+    side_id: Option<String>,
+    turn_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -189,6 +195,7 @@ pub enum Action {
     Rejected(String, String),
     Toast(String),
     Inspected(u64, String, String),
+    GoalEditConflict(u64, String),
     Attachment(super::draft::RoomKey, Vec<u8>),
     AttachmentUploaded(
         super::draft::RoomKey,
@@ -233,8 +240,11 @@ pub enum Effect {
     Cancel(Run),
     Decide(Run, Decision),
     Respond(String, String, InteractionResponse),
-    Side(String, u64, String),
-    CancelSide(String),
+    Side(String, u64, String, Option<String>),
+    CancelSide(String, Option<(String, String)>),
+    DraftMode(RunMode),
+    EditGoal(String, EditGoal),
+    CancelGoal(Thread),
     Retry(String, String),
 }
 impl AppState {
@@ -309,7 +319,9 @@ impl AppState {
                     || self.local.is_some()
                     || self.inspection.is_some() => {}
             Action::Paste(text) => {
-                if let Some(p) = self.picker.as_mut().filter(|p| !p.inline) {
+                if let Some(side) = self.side.as_mut().filter(|pane| pane.visible) {
+                    side.composer.paste(&text);
+                } else if let Some(p) = self.picker.as_mut().filter(|p| !p.inline) {
                     p.search(format!("{}{}", p.query, text.trim()));
                 } else if self.view.question().is_some() {
                     if self.view.question_text
@@ -365,6 +377,14 @@ impl AppState {
                     scroll: 0,
                 });
             }
+            Action::GoalEditConflict(g, text) if g == self.generation => {
+                self.inspection = Some(Inspection {
+                    title: "Goal edit conflict".into(),
+                    text,
+                    scroll: 0,
+                });
+                effects.push(Effect::Refresh);
+            }
             Action::Attachment(_, bytes) => effects.push(Effect::StageAttachment(bytes)),
             Action::AttachmentUploaded(_, key, result) => {
                 effects.push(Effect::ResolveAttachment(key, result));
@@ -372,6 +392,10 @@ impl AppState {
             Action::Side(request, event) => {
                 if let Some(pane) = self.side.as_mut().filter(|pane| pane.request == request) {
                     match event {
+                        SideEvent::Admission(receipt) => {
+                            pane.side_id = Some(receipt.side_id);
+                            pane.turn_id = receipt.turn_id;
+                        }
                         SideEvent::Text { delta } => {
                             let room = 128_000usize.saturating_sub(pane.answer.len());
                             pane.answer.push_str(
@@ -556,6 +580,10 @@ impl AppState {
             self.cache.entry(id.into()).or_default()
         }
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one dispatch for summary and focused frames"
+    )]
     fn frame(&mut self, frame: Frame, out: &mut Vec<Effect>) -> Result<()> {
         match frame {
             Frame::SummaryOpen { .. } => {
@@ -576,8 +604,11 @@ impl AppState {
                 if Some(thread.thread_id.as_str()) != self.id() {
                     return Ok(());
                 }
-                self.view
-                    .status(active_run, pending_approvals, pending_interactions);
+                self.view.status(
+                    active_run.map(|run| *run),
+                    pending_approvals,
+                    pending_interactions,
+                );
                 self.generation += 1;
                 self.view.context_revision = 0;
                 self.view.log.loading = Some(vec![]);
@@ -784,30 +815,110 @@ impl AppState {
         }
     }
     fn dismiss_side(&mut self, out: &mut Vec<Effect>) {
-        if self.side.take().is_some_and(|pane| pane.status.is_none())
+        if let Some(pane) = self.side.take().filter(|pane| pane.status.is_none())
             && let Some(id) = self.id()
         {
-            out.push(Effect::CancelSide(id.to_owned()));
+            out.push(Effect::CancelSide(
+                id.to_owned(),
+                pane.side_id.zip(pane.turn_id),
+            ));
         }
     }
 
-    fn side_key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) -> bool {
-        let ctrl = key.modifiers.contains(Mod::CONTROL);
-        if self.picker.is_none()
-            && let Some(pane) = &self.side
+    fn ask_side(&mut self, question: &str, fresh: bool, out: &mut Vec<Effect>) {
+        let Some(thread) = self.current.as_ref().filter(|thread| thread.side_available) else {
+            self.toast = Some("Side chat is unavailable on this Thread".into());
+            return;
+        };
+        let id = thread.thread_id.clone();
+        if !fresh
+            && question.is_empty()
+            && let Some(pane) = &mut self.side
         {
-            if key.code == Key::Esc {
-                self.dismiss_side(out);
-                return true;
+            pane.visible = true;
+            return;
+        }
+        if self.side.as_ref().is_some_and(|pane| pane.status.is_none()) {
+            self.toast = Some("Stop the active side turn first".into());
+            return;
+        }
+        self.next_side += 1;
+        let mut pane = self
+            .side
+            .take()
+            .filter(|_| !fresh)
+            .unwrap_or_else(|| SidePane {
+                request: 0,
+                question: String::new(),
+                answer: String::new(),
+                status: None,
+                visible: true,
+                composer: Composer::default(),
+                history: vec![],
+                side_id: None,
+                turn_id: None,
+            });
+        if !pane.question.is_empty() {
+            pane.history.push((
+                std::mem::take(&mut pane.question),
+                std::mem::take(&mut pane.answer),
+            ));
+            if pane.history.len() > 12 {
+                pane.history.remove(0);
             }
-            if ctrl && key.code == Key::Char('y') {
+        }
+        pane.request = self.next_side;
+        pane.question = question.into();
+        pane.status = None;
+        pane.turn_id = None;
+        pane.visible = true;
+        out.push(Effect::Side(
+            id,
+            pane.request,
+            pane.question.clone(),
+            pane.side_id.clone(),
+        ));
+        self.side = Some(pane);
+    }
+
+    fn side_key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) -> bool {
+        if self.picker.is_some()
+            || (key.code == Key::Char('k') && key.modifiers.contains(Mod::CONTROL))
+        {
+            return false;
+        }
+        let Some(pane) = self.side.as_mut().filter(|pane| pane.visible) else {
+            return false;
+        };
+        let ctrl = key.modifiers.contains(Mod::CONTROL);
+        match key.code {
+            Key::Esc => pane.visible = false,
+            Key::Char('c') if ctrl && pane.status.is_none() => {
+                let side = pane.side_id.clone().zip(pane.turn_id.clone());
+                if let Some(id) = self.id() {
+                    out.push(Effect::CancelSide(id.into(), side));
+                }
+            }
+            Key::Char('y') if ctrl => {
                 if !pane.answer.is_empty() {
                     out.push(Effect::Copy(pane.answer.clone(), "Copied side reply"));
                 }
-                return true;
             }
+            Key::Enter if key.modifiers.is_empty() && pane.status.is_some() => {
+                let text = pane.composer.take();
+                let text = text.trim();
+                if let Some(question) = text
+                    .strip_prefix("/new")
+                    .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+                {
+                    self.ask_side(question.trim(), true, out);
+                } else if !text.is_empty() {
+                    self.ask_side(text, false, out);
+                }
+            }
+            _ => pane.composer.edit(key),
         }
-        false
+        true
     }
 
     fn mcp_review_key(&mut self, key: KeyEvent, out: &mut Vec<Effect>) -> bool {
@@ -1186,6 +1297,13 @@ impl AppState {
         }
         let (command, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let argument = argument.trim();
+        let ongoing_goal = self.current.as_ref().and_then(|thread| {
+            thread
+                .goal
+                .as_ref()
+                .filter(|goal| matches!(goal.status, GoalStatus::Running | GoalStatus::Waiting))
+                .map(|_| thread.thread_id.clone())
+        });
         match (command, argument) {
             ("/mouse", "on" | "off") => out.push(Effect::Mouse(argument == "on")),
             ("/attach", path) if !path.is_empty() => out.push(Effect::Attach(path.to_owned())),
@@ -1220,20 +1338,47 @@ impl AppState {
                     out.push(Effect::ModelControls(thread.clone(), axis, value.into()));
                 }
             }
-            ("/btw", question) if !question.is_empty() => {
-                let Some(id) = self.id().map(str::to_owned) else {
-                    self.toast = Some("Open a Thread before asking a side question".into());
-                    return;
-                };
-                self.dismiss_side(out);
-                self.next_side += 1;
-                self.side = Some(SidePane {
-                    request: self.next_side,
-                    question: question.into(),
-                    answer: String::new(),
-                    status: None,
-                });
-                out.push(Effect::Side(id, self.next_side, question.into()));
+            ("/btw", question) => self.ask_side(question, !question.is_empty(), out),
+            ("/goal", "") => match ongoing_goal {
+                Some(id) => out.push(Effect::Inspect("goal", Some(id))),
+                None => out.push(Effect::DraftMode(RunMode::Goal)),
+            },
+            ("/worktree", "") if ongoing_goal.is_some() => {
+                self.toast = Some("Worktree mode is unavailable during an active Goal".into());
+            }
+            ("/worktree", "") => out.push(Effect::DraftMode(RunMode::Worktree)),
+            ("/normal", "") => out.push(Effect::DraftMode(RunMode::Normal)),
+            ("/goal", "inspect") => out.push(Effect::Inspect("goal", self.id().map(str::to_owned))),
+            ("/goal", "cancel") => {
+                if let Some(thread) = self.current.as_ref().filter(|thread| {
+                    thread
+                        .goal
+                        .as_ref()
+                        .is_some_and(|goal| goal.status == GoalStatus::Waiting)
+                }) {
+                    out.push(Effect::CancelGoal(thread.clone()));
+                } else {
+                    self.toast = Some("No waiting Goal to end".into());
+                }
+            }
+            ("/goal", text) if text.starts_with("edit ") || text.starts_with("quiet ") => {
+                if let Some(thread) = &self.current
+                    && let Some(goal) = &thread.goal
+                    && let Some(id) = &goal.goal_id
+                {
+                    let (verb, objective) = text.split_once(' ').expect("Goal edit with objective");
+                    out.push(Effect::EditGoal(
+                        thread.thread_id.clone(),
+                        EditGoal {
+                            expected_goal_id: id.clone(),
+                            expected_revision: Some(goal.revision),
+                            notify: Some(verb == "edit"),
+                            objective: objective.trim().into(),
+                        },
+                    ));
+                } else {
+                    self.toast = Some("No editable Goal".into());
+                }
             }
             _ => self.toast = Some("Unknown local command or missing argument".into()),
         }
@@ -1436,6 +1581,9 @@ impl AppState {
                     "quit" => out.push(Effect::Quit),
                     "webui" => out.push(Effect::Webui),
                     "new" => self.switch(None, out),
+                    "goal" | "worktree" | "normal" | "btw" => {
+                        self.execute_local(&format!("/{id}"), out);
+                    }
                     "threads" => self.open(Kind::Threads, false, out),
                     "projects" => self.open(Kind::Projects, false, out),
                     "model" => {
@@ -1447,7 +1595,7 @@ impl AppState {
                     }
                     "agent" => self.open(Kind::Agents, false, out),
                     "mcp" => self.open(Kind::Mcp, false, out),
-                    "btw" | "attach" | "mouse" | "compact" | "thinking" | "fast" | "pro" => {
+                    "attach" | "mouse" | "compact" | "thinking" | "fast" | "pro" => {
                         self.begin_local('/');
                         self.local.as_mut().unwrap().insert(&format!("{id} "));
                     }

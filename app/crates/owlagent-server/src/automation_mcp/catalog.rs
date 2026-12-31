@@ -95,7 +95,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         tool(
             "list_threads",
             "Search visible root Threads and Coordinator workers.",
-            json!({"query":optional,"cursor":optional,"limit":paging,"project_id":optional,"include_archived":{"type":"boolean","default":false}}),
+            json!({"query":optional,"cursor":optional,"limit":paging,"project_id":optional,"projectless":{"type":"boolean","default":false},"coordinator_thread_id":optional,"active_only":{"type":"boolean"},"include_archived":{"type":"boolean","default":false}}),
             &[],
             false,
         ),
@@ -109,7 +109,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         tool(
             "create_thread",
             "Create a Thread; optionally start its first Run. A model selection applies only to that Run.",
-            json!({"prompt":optional,"title":optional,"agent_id":optional,"project_id":optional,"model_id":optional}),
+            json!({"prompt":optional,"task":optional,"title":optional,"agent_id":optional,"project_id":{"type":["string","null"],"minLength":1,"maxLength":128},"model_id":optional,"coordinator":{"type":"boolean"}}),
             &[],
             false,
         ),
@@ -235,7 +235,9 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
                 "get_occurrence",
                 "mark_read",
             ],
-            json!({"schedule_id":string,"occurrence_id":string}),
+            json!({"schedule_id":string,"occurrence_id":string,
+                "limit":{"type":"integer","minimum":1,"maximum":100,"default":20,"description":"Occurrence page size."},
+                "cursor":{"type":"string","description":"The next_cursor from the previous occurrence page."}}),
         ),
         action(
             "manage_bot",
@@ -550,7 +552,7 @@ async fn operations(mcp: &Mcp, name: &str, a: &Value) -> Result<Value, Code> {
             (
                 verb,
                 path,
-                query(a, &["before", "limit", "version"]),
+                query(a, &["before", "cursor", "limit", "version"]),
                 has_body.then(|| input(a, &["schedule_id", "occurrence_id"])),
             )
         }

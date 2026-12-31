@@ -1342,3 +1342,226 @@ async fn assert_guest_cannot_queue_to_privileged_acp(server: &Server, thread: &s
             .contains("guest_cannot_steer_privileged_run")
     );
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "observe both response deliveries in the same lineage"
+)]
+async fn hosted_result_delivery_is_owned_by_each_response_and_keeps_lineage() {
+    use owlagent::{
+        ExecutionId, HistoryScope, LineageId, RunId, RunIdentity, ThreadId, ToolExecutionRuntime,
+        harness::tools::ExecutionControl,
+    };
+    use tokio_util::sync::CancellationToken;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = super::Server::inspected(dir.path()).await;
+    let root = super::data(server.post("threads", &json!({}))).await;
+    let id = root["thread_id"].as_str().unwrap();
+    let store = super::coordination::db(dir.path());
+    store.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at) SELECT 'acp-host-origin',thread_id,'test',writer_epoch,'fixture','running','now' FROM threads WHERE thread_id=?",[id]).unwrap();
+    let lineage: String = store
+        .query_row(
+            "SELECT lineage_id FROM threads WHERE thread_id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let identity = RunIdentity {
+        history: HistoryScope {
+            thread_id: ThreadId::new(id),
+            lineage_id: LineageId::new(lineage),
+        },
+        run_id: RunId::new("acp-host-origin"),
+        principal: "owner".into(),
+    };
+    let invoke = || {
+        crate::executions_hosted::invoke(
+            &app,
+            identity.clone(),
+            "run_code".to_owned(),
+            CancellationToken::new(),
+            Some(std::time::Duration::from_millis(1)),
+            Box::new(|cancel| {
+                Box::pin(async move {
+                    tokio::select! {
+                        () = cancel.cancelled() => Err(owlagent::harness::subagents::acp::CallbackError::Denied),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(100)) => Ok(json!({"value":"computed"})),
+                    }
+                })
+            }),
+        )
+    };
+    let lost = invoke().await.unwrap();
+    let written = invoke().await.unwrap();
+    let execution = |response: &owlagent::harness::subagents::acp::bridge::DispatchOutcome| {
+        response.value["structuredContent"]["data"]["execution_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let lost_id = execution(&lost);
+    let written_id = execution(&written);
+    assert_ne!(lost_id, written_id);
+    drop(lost);
+    written.on_written.unwrap()();
+    let control = ExecutionControl {
+        caller: identity.clone(),
+        execution: ExecutionId::new(&written_id),
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    assert_eq!(
+        app.executions.wait(&control, until).await.unwrap(),
+        owlagent::harness::tools::ExecutionStatus::Succeeded
+    );
+    let another = ExecutionControl {
+        caller: RunIdentity {
+            history: HistoryScope {
+                lineage_id: LineageId::new("another"),
+                ..identity.history
+            },
+            ..identity
+        },
+        execution: control.execution.clone(),
+    };
+    assert!(app.executions.result(&another).await.is_err());
+    let state = |key: &str| {
+        store
+            .query_row(
+                "SELECT handed_off,result_delivered FROM acp_host_executions WHERE execution_id=?",
+                [key],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(state(&lost_id), (false, false));
+    assert_eq!(state(&written_id), (true, false));
+    let (value, ready) = crate::executions_hosted::control(
+        &app,
+        &control.caller,
+        "tool_execution_result",
+        &json!({"execution_id":written_id}),
+    )
+    .await
+    .unwrap();
+    assert!(ready);
+    let outcome = crate::executions_hosted::with_result_ack(&app, written_id.clone(), value);
+    assert_eq!(state(&written_id), (true, false));
+    outcome.on_written.unwrap()();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !state(&written_id).1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    store
+        .execute(
+            "UPDATE runs SET status='failed',ended_at='now' WHERE instance_id='test'",
+            [],
+        )
+        .unwrap();
+    drop(store);
+    drop(app);
+    server.stop().await;
+}
+
+#[test]
+fn large_acp_host_outputs_fit_the_carrier_with_explicit_truncation() {
+    let forty = "a".repeat(40 * 1024);
+    let wire = crate::acp_bridge::reply(json!({"value":forty}));
+    let returned: serde_json::Value =
+        serde_json::from_str(wire["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(returned["value"], forty);
+    let wire = crate::acp_bridge::reply(json!({"value":"\\\"🌿".repeat(40 * 1024)}));
+    let returned: serde_json::Value =
+        serde_json::from_str(wire["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(returned["truncated"], true);
+    assert!(wire.to_string().len() < 64 * 1024);
+}
+
+#[tokio::test]
+async fn acp_side_clear_drops_old_head_and_goal_delivery_requires_peer_evidence() {
+    use futures_util::StreamExt as _;
+    use owlagent_protocol::{SideEvent, SidePrompt};
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("peer.sh");
+    fs::write(&script, r#"
+while IFS= read -r line; do
+  id=${line#*'"id":'}; id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*'Reject this Goal'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Prompt rejected before execution"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*'Cancel this Goal at the peer'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Old evidence"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *) exit 17 ;;
+  esac
+done
+"#).unwrap();
+    fs::write(dir.path().join("owlagent.yaml"), json!({
+        "pricing":{"auto_refresh":false}, "auto_chat_title":false,
+        "defaults":{"agent":"peer"}, "agents":{"peer":{"runtime":"acp","command":"/bin/sh","args":[script]}}
+    }).to_string()).unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let api = super::AppClient::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(id).await;
+    let route = format!("threads/{id}/runs");
+    let main = data(server.post(&route, &json!({"parts":["Seed evidence"]}))).await;
+    segment(&mut focus, "completed").await;
+    let side = async || {
+        let stream = api
+            .side_stream(
+                id,
+                SidePrompt {
+                    question: String::new(),
+                    side_id: None,
+                    request_id: None,
+                    acp_ancestry: None,
+                },
+            )
+            .await
+            .unwrap();
+        tokio::pin!(stream);
+        let Some(Ok(SideEvent::Admission(receipt))) = stream.next().await else {
+            panic!("missing side admission")
+        };
+        assert!(matches!(stream.next().await, Some(Ok(SideEvent::Done))));
+        receipt.forked_continuation_id
+    };
+    assert_eq!(side().await.as_deref(), main["run_id"].as_str());
+    let before = api.thread(id).await.unwrap();
+    let cleared = api.clear_context(&before).await.unwrap();
+    assert_eq!(cleared.history_revision, before.history_revision + 1);
+    assert!(side().await.is_none());
+    data(server.post(&route, &json!({"parts":["Reject this Goal"],"mode":"goal"}))).await;
+    segment(&mut focus, "failed").await;
+    let goal = api.thread(id).await.unwrap().goal.unwrap();
+    assert_eq!(goal.revision, 1);
+    assert_eq!(goal.delivered_revision, None);
+    drop(focus);
+
+    let peer_cancelled = data(server.post("threads", &json!({}))).await;
+    let id = peer_cancelled["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(id).await;
+    data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Cancel this Goal at the peer"],"mode":"goal"}),
+    ))
+    .await;
+    segment(&mut focus, "cancelled").await;
+    let goal = api.thread(id).await.unwrap().goal.unwrap();
+    assert_eq!(goal.delivered_revision, Some(1));
+    drop(focus);
+    server.stop().await;
+}

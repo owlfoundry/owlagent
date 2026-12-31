@@ -56,6 +56,10 @@ fn recover_steering(tx: &rusqlite::Transaction<'_>, cas: &Cas) -> Result<()> {
 
 /// Recover only the selected, armed writer. A crash between reservation and
 /// claim restores the original approval; no competing feedback is synthesized.
+#[expect(
+    clippy::too_many_lines,
+    reason = "reconcile the recovery fences in one startup transaction"
+)]
 pub async fn recover(app: &Shared) -> Result<()> {
     let cas = app.db.cas.clone();
     let soft_limit = i64::from(
@@ -82,6 +86,7 @@ pub async fn recover(app: &Shared) -> Result<()> {
         for id in compacted {
             crate::drafts::clear_prediction(tx, format!("thread:{id}"))?;
         }
+        crate::goal::restore_goal_boundaries(tx)?;
         tx.execute(
             "UPDATE runs SET status='failed', ended_at=?, pending_approvals_json=NULL,
              safe_failure_json=json_object('code','daemon_restarted'),approval_soft_deadline=NULL,approval_hard_deadline=NULL,

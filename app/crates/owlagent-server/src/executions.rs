@@ -437,3 +437,65 @@ pub fn retain(
     }
     Ok(())
 }
+
+pub(crate) fn receipt(id: &str, tool: &str, status: &str) -> Value {
+    json!({"type":"tool_execution_receipt","header":"Host tool handed off",
+        "tool_name":tool,"execution_id":id,"status":status,
+        "message":"The call continues in the background. Use tool_execution_result to retrieve its output."})
+}
+
+/// Queue an idle wake only while the originating lineage can still consume the result.
+pub(crate) fn notification(
+    db: &rusqlite::Connection,
+    scope: &HistoryScope,
+    run: &str,
+    id: &str,
+    tool: &str,
+    status: &str,
+) -> Result<bool> {
+    let text = format!("Tool notification · {tool} · execution_id={id} · {status}");
+    let meta = json!({"a13n.steering-source":"tool_execution","execution_ids":[id]}).to_string();
+    Ok(db.execute("INSERT OR IGNORE INTO thread_mailbox(message_id,to_thread_id,from_run_id,kind,body,meta_json,created_at,delivery_key,recipient_lineage_id)
+        SELECT ?1,t.thread_id,?2,'tool_execution',?3,?4,?5,?6,t.lineage_id FROM ordinary_visible_roots t
+        WHERE t.thread_id=?7 AND t.lineage_id=?8 AND t.archived=0",
+        params![new_id("message"),run,text,meta,crate::now()?,format!("tool-execution:{id}"),scope.thread_id.as_str(),scope.lineage_id.as_str()])? == 1)
+}
+
+/// Watch an already published Native handoff. The SDK retains and settles the invocation.
+pub(crate) fn watch_completion(
+    app: &Shared,
+    caller: RunIdentity,
+    receipt: owlagent::stream_protocol::HostToolReceipt,
+) {
+    use owlagent::harness::tools::ExecutionStatus;
+    let app = app.clone();
+    app.tasks.clone().spawn(async move {
+        let ctrl = ExecutionControl {
+            caller,
+            execution: ExecutionId::new(receipt.execution_id.clone()),
+        };
+        let status = loop {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_mins(10);
+            match tokio::select! {
+                () = app.stop.cancelled() => return,
+                status = ToolExecutionRuntime::wait(app.executions.as_ref(), &ctrl, deadline) => status,
+            } {
+                Ok(ExecutionStatus::Running | ExecutionStatus::Queued) => (),
+                Ok(ExecutionStatus::Succeeded) => break "succeeded",
+                Ok(ExecutionStatus::Failed) => break "failed",
+                Ok(ExecutionStatus::Cancelled) => break "cancelled",
+                Ok(ExecutionStatus::Lost) => break "lost",
+                _ => return,
+            }
+        };
+        let scope = ctrl.caller.history;
+        let thread = scope.thread_id.as_str().to_owned();
+        let published = app.db.write(move |db| {
+            notification(db, &scope, ctrl.caller.run_id.as_str(), &receipt.execution_id, &receipt.tool_name, status)
+        }).await.unwrap_or(false);
+        if published {
+            app.hub.invalidate("thread", &thread);
+            crate::thread_bus::ThreadBus::schedule(&app, thread);
+        }
+    });
+}

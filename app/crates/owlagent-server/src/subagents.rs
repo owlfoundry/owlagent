@@ -745,6 +745,7 @@ impl Operator {
                 config_version: 1,
                 created_at: timestamp.clone(),
                 archived: false,
+                side_available: false,
                 starred: false,
                 pinned: false,
                 pinned_at: None,

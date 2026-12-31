@@ -325,9 +325,13 @@ function ScheduleForm({ close }: { close: () => void }) {
   );
 }
 function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
+  const [cursors, setCursors] = useState<string[]>([]);
+  const cursor = cursors.at(-1);
   const params = idPath(s.schedule_id),
-    list = useData(`schedules:${s.schedule_id}`, () =>
-      api.GET("/api/v1/schedules/{id}/occurrences", { params }),
+    list = useData(`schedules:${s.schedule_id}:${cursor ?? "first"}`, () =>
+      api.GET("/api/v1/schedules/{id}/occurrences", {
+        params: { ...params, query: { cursor, limit: 30 } },
+      }),
     );
   return (
     <>
@@ -368,7 +372,7 @@ function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
           Delete
         </Action>
       </div>
-      {list.data?.map((o) => (
+      {list.data?.items.map((o) => (
         <div key={o.occurrence_id}>
           {new Date(o.scheduled_at * 1000).toLocaleString()} ·{" "}
           {o.thread_id ? (
@@ -378,6 +382,24 @@ function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
           )}
         </div>
       ))}
+      {list.error && <p role="alert">{String(list.error)}</p>}
+      <div className="row">
+        <button
+          disabled={!cursor}
+          onClick={() => setCursors((pages) => pages.slice(0, -1))}
+        >
+          Newer runs
+        </button>
+        <button
+          disabled={!list.data?.next_cursor}
+          onClick={() => {
+            const next = list.data?.next_cursor;
+            if (next) setCursors((pages) => [...pages, next]);
+          }}
+        >
+          Older runs
+        </button>
+      </div>
     </>
   );
 }

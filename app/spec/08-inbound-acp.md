@@ -18,6 +18,12 @@ Permissions and negotiated elicitations use daemon fences. Native permission dec
 
 `/status`, `/clear`, `/goal` and `/btw` use the daemon's Thread, context, Goal and side-chat operations. Goal mode applies to the next regular prompt and returns the connection to normal. The prompt owns every verification iteration and its interactions on the same Focus connection. Each advance names the exact completed predecessor and the daemon applies its normal Goal rules. The prompt settles at Goal completion or cancellation; unattended mode refuses interactions in every iteration. If the connection is lost, the daemon cancels the live iteration or stops the Goal at its completed head. Side answers do not enter the root history. Where notices are negotiated, pending mailbox results generate a notice and await the next user prompt rather than starting an unowned Run.
 
+## Outbound ACP Host tools
+
+The outbound peer receives permission-checked `owlagent-host` tools and guidance for the captured Run policy. Auto mode makes the four retained execution controls available. Eligible Host callbacks can return a canonical receipt after the foreground wait and continue after the peer prompt ends. The carrier acknowledges each request's receipt or result only after its own response is written; repeating a peer call ID does not acknowledge a different request.
+
+Steering and prompt exit revoke prior-generation approval and interaction offers. A retained Host execution or an independently supervised MCP task keeps its own lifetime. On an idle completion wake the prompt receives `a13n.steering-source: tool_execution` and `execution_ids` metadata; the displayed activity is separate from user authorship. When `tools.enable_codeact` is configured, `run_code` and `run_program` share the [Thread CodeAct store](05-codeact-monty-worker.md).
+
 ## Outbound ACP accounting and File Memory
 
 The daemon admits File Memory view, grep, create, edit, append, move and delete through the outbound peer's tool boundary. It uses the SDK detached File Memory session to build declarations and check file observations. A write is accepted only for the current Run writer and ACP session. An anchored receipt prevents an uncertain write from being replayed. Fresh sessions, runtime switches and compaction invalidate the previous memory cursors.

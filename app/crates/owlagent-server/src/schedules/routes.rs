@@ -1,14 +1,16 @@
 use super::{
-    Code, FIELDS, OCC_FIELDS, Schedule, ScheduleInput, ScheduleOccurrence, Shared, changed, claim,
-    dispatch, find, next, occurrence, occurrence_row, params, put, row, threads, timestamp,
+    Code, FIELDS, Schedule, ScheduleInput, ScheduleOccurrence, Shared, changed, claim, dispatch,
+    find, next, occurrence, occurrence_page, params, put, row, threads, timestamp,
 };
 use crate::http::ApiResult;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     routing::{get, post},
 };
-use owlagent_protocol::automation::{SchedulePreview, ScheduleUpdate};
+use owlagent_protocol::automation::{
+    SchedulePreview, ScheduleRunPage, ScheduleRunQuery, ScheduleUpdate,
+};
 
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
@@ -99,11 +101,13 @@ async fn run_now(
 async fn occurrences(
     State(app): State<Shared>,
     Path(id): Path<String>,
-) -> ApiResult<Json<Vec<ScheduleOccurrence>>> {
-    Ok(Json(app.db.read(move|db| {
-        find(db,&id)?;
-        Ok(db.prepare(&format!("SELECT {OCC_FIELDS} FROM schedule_runs WHERE schedule_id=? ORDER BY created_at DESC,occurrence_id DESC LIMIT 500"))?.query_map([id],occurrence_row)?.collect::<rusqlite::Result<_>>()?)
-    }).await?))
+    Query(query): Query<ScheduleRunQuery>,
+) -> ApiResult<Json<ScheduleRunPage>> {
+    Ok(Json(
+        app.db
+            .read(move |db| occurrence_page(db, &id, &query))
+            .await?,
+    ))
 }
 
 async fn get_occurrence(

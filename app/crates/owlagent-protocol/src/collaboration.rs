@@ -72,10 +72,51 @@ pub struct GoalView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_run_id: Option<String>,
     pub objective: String,
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    #[serde(default = "first_revision")]
+    pub revision: u64,
+    #[serde(default)]
+    pub delivered_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_baseline: Option<String>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
     pub iteration: u32,
     pub max_iterations: u32,
     pub status: GoalStatus,
     pub needs_restore_audit: bool,
+}
+
+fn first_revision() -> u64 {
+    1
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct EditGoal {
+    pub expected_goal_id: String,
+    pub expected_revision: Option<u64>,
+    pub objective: String,
+    pub notify: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct GoalEditResult {
+    pub goal: Option<GoalView>,
+    pub code: Option<String>,
+    pub notified: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CancelGoal {
+    pub expected_continuation_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,7 +327,9 @@ pub struct MailboxDelivery {
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SidePrompt {
+    #[serde(default)]
     pub question: String,
+    pub side_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     pub acp_ancestry: Option<Vec<String>>,
@@ -295,13 +338,24 @@ pub struct SidePrompt {
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SideCancel {
-    pub request_id: String,
+    pub side_id: Option<String>,
+    pub turn_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SideAdmission {
+    pub side_id: String,
+    pub turn_id: Option<String>,
+    pub forked_continuation_id: Option<String>,
+    pub accepted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SideEvent {
+    Admission(SideAdmission),
     Text { delta: String },
     Done,
     Cancelled,

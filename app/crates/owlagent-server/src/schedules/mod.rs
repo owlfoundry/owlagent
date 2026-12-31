@@ -1,7 +1,9 @@
 //! Durable occurrence claims and the daemon's event-driven schedule driver.
 mod capability;
 mod cron;
-pub(crate) use capability::ScheduleCapability;
+pub(crate) use capability::{
+    Caller, ScheduleCapability, eligible, execute as tool_call, specs as tool_specs,
+};
 mod routes;
 pub(crate) use routes::routes;
 
@@ -11,9 +13,13 @@ use crate::{
 };
 use anyhow::Result;
 use axum::http::StatusCode as Code;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use owlagent_protocol::{
     CreateThread, Run, Steer, SteerMode, SteeringOutcome, SteeringReceipt,
-    automation::{Schedule, ScheduleInput, ScheduleOccurrence, ScheduleRule, ScheduleTarget},
+    automation::{
+        Schedule, ScheduleInput, ScheduleOccurrence, ScheduleRule, ScheduleRunPage,
+        ScheduleRunQuery, ScheduleTarget,
+    },
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::time::Duration;
@@ -29,7 +35,7 @@ pub(crate) struct Origin {
     pub name: String,
 }
 
-const FIELDS: &str = "schedule_id,version,name,prompt,target_mode,target_thread_id,target_project_id,rule_json,enabled,expires_at,max_runs,max_lateness_seconds,next_at,run_count,created_by_thread_id,paused_reason";
+const FIELDS: &str = "schedule_id,version,name,prompt,target_mode,target_thread_id,target_project_id,rule_json,enabled,expires_at,max_runs,max_lateness_seconds,next_at,run_count,created_by_thread_id,paused_reason,target_agent_id,target_model_id";
 const OCC_FIELDS: &str =
     "occurrence_id,schedule_id,scheduled_at,status,outcome,thread_id,run_id,unread";
 const SCHEDULE_LIMIT: u32 = 50;
@@ -45,6 +51,8 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Schedule> {
     } else {
         ScheduleTarget::NewThread {
             project_id: r.get(6)?,
+            agent_id: r.get(16)?,
+            model_id: r.get(17)?,
         }
     };
     Ok(Schedule {
@@ -100,6 +108,40 @@ fn occurrence(db: &Connection, id: &str, occ: &str) -> Result<ScheduleOccurrence
     .ok_or_else(|| fail(Code::NOT_FOUND))
 }
 
+fn occurrence_page(db: &Connection, id: &str, query: &ScheduleRunQuery) -> Result<ScheduleRunPage> {
+    find(db, id)?;
+    let limit = query.limit.unwrap_or(20);
+    require((1..=100).contains(&limit), Code::BAD_REQUEST)?;
+    let (before, occurrence) = query
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            require(cursor.len() <= 180, Code::BAD_REQUEST)?;
+            let bytes = URL_SAFE_NO_PAD
+                .decode(cursor)
+                .map_err(|_| fail(Code::BAD_REQUEST))?;
+            let (schedule, time, occurrence): (String, i64, String) =
+                serde_json::from_slice(&bytes).map_err(|_| fail(Code::BAD_REQUEST))?;
+            require(schedule == id, Code::BAD_REQUEST)?;
+            Ok::<_, anyhow::Error>((time, occurrence))
+        })
+        .transpose()?
+        .unzip();
+    let mut items = db.prepare_cached(&format!("SELECT {OCC_FIELDS} FROM schedule_runs WHERE schedule_id=?1
+        AND (?2 IS NULL OR (scheduled_at,occurrence_id)<(?2,?3)) ORDER BY scheduled_at DESC,occurrence_id DESC LIMIT ?4"))?
+        .query_map(params![id,before,occurrence,limit+1],occurrence_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let next_cursor = if items.len() > limit as usize {
+        items.pop();
+        items.last().map(|item| {
+            URL_SAFE_NO_PAD
+                .encode(serde_json::json!([id, item.scheduled_at, item.occurrence_id]).to_string())
+        })
+    } else {
+        None
+    };
+    Ok(ScheduleRunPage { items, next_cursor })
+}
+
 fn next(rule: &ScheduleRule, after: i64) -> Result<Option<i64>> {
     require(
         jiff::Timestamp::from_second(after).is_ok(),
@@ -133,6 +175,10 @@ fn write_limits(db: &Connection, id: &str, target: Option<&str>) -> Result<()> {
     require(total < SCHEDULE_LIMIT && attached < 10, Code::CONFLICT)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep schedule target authority, versions and write limits in one transaction"
+)]
 async fn put(
     app: &Shared,
     id: String,
@@ -146,13 +192,6 @@ async fn put(
             && input.max_runs != Some(0),
         Code::UNPROCESSABLE_ENTITY,
     )?;
-    require(
-        creator.is_none()
-            || !matches!(input.rule, ScheduleRule::Interval { .. })
-            || input.max_runs.is_some()
-            || input.expires_at.is_some(),
-        Code::UNPROCESSABLE_ENTITY,
-    )?;
     let now = timestamp();
     let next_at = next(&input.rule, now)?;
     require(
@@ -164,48 +203,92 @@ async fn put(
         ScheduleRule::Interval { .. } => "interval",
         ScheduleRule::Once { .. } => "once",
     };
-    let (mode, target, project) = match &input.target {
-        ScheduleTarget::Thread { thread_id } => ("thread", Some(thread_id.clone()), None),
-        ScheduleTarget::NewThread { project_id } => ("new_thread", None, project_id.clone()),
+    let (mode, target, project, agent, model) = match &input.target {
+        ScheduleTarget::Thread { thread_id } => {
+            ("thread", Some(thread_id.as_str()), None, None, None)
+        }
+        ScheduleTarget::NewThread {
+            project_id,
+            agent_id,
+            model_id,
+        } => (
+            "new_thread",
+            None,
+            project_id.as_deref(),
+            agent_id.as_deref(),
+            model_id.as_deref(),
+        ),
     };
-    require(
-        project
-            .as_ref()
-            .is_none_or(|id| app.config.borrow().resolved.root.projects.contains_key(id)),
-        Code::NOT_FOUND,
-    )?;
+    let config = app.config.borrow().clone();
+    let root = &config.resolved.root;
+    let project_config = project
+        .map(|id| root.projects.get(id).ok_or_else(|| fail(Code::NOT_FOUND)))
+        .transpose()?;
+    if mode == "new_thread" {
+        let agent = agent
+            .or_else(|| project_config.and_then(|p| p.agent.as_deref()))
+            .unwrap_or(&root.defaults.agent);
+        let runtime = root
+            .agents
+            .get(agent)
+            .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?
+            .runtime();
+        require(
+            model.is_none_or(|id| {
+                runtime == owlagent_protocol::AgentRuntime::Native && root.route(id).is_ok()
+            }),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
+    }
+    let (target, project, agent, model) = (
+        target.map(str::to_owned),
+        project.map(str::to_owned),
+        agent.map(str::to_owned),
+        model.map(str::to_owned),
+    );
     let state = app.clone();
     let notify = app.clone();
     app.db.publish(move |tx| {
-        if let Some(caller) = &creator {
-            let thread = caller.authorize(tx)?;
-            require(target.as_ref().map_or(project == thread.project_id, |id| id == &thread.thread_id), Code::FORBIDDEN)?;
+        if let Some(caller) = &creator { caller.authorize(tx)?; }
+        let prior = version.map(|_| find(tx, &id)).transpose()?;
+        if let Some(prior) = &prior {
+            if Some(prior.version) != version {
+                return Err(crate::http::ApiError(Code::CONFLICT, Some("schedule_version_conflict")).into());
+            }
+            if matches!(prior.schedule.target, ScheduleTarget::Thread {..}) != (mode == "thread") {
+                return Err(crate::http::ApiError(Code::CONFLICT, Some("schedule_target_mode_immutable")).into());
+            }
         }
-        let creator = creator.as_ref().map(|caller| caller.thread.as_str());
+        if creator.is_some() && matches!(input.rule, ScheduleRule::Interval { .. })
+            && input.max_runs.is_none() && input.expires_at.is_none()
+            && (input.enabled || prior.as_ref().is_none_or(|p| p.schedule.rule != input.rule)) {
+            return Err(fail(Code::UNPROCESSABLE_ENTITY));
+        }
+        let actor = creator.as_ref().map(|caller| caller.thread.as_str());
         if let Some(thread) = &target {
             if thread == crate::bot::ID {
                 require(state.config.borrow().resolved.root.webui.bot.enabled && threads::find(tx, thread).is_ok(), Code::NOT_FOUND)?;
+            } else if creator.is_some() {
+                require(eligible(tx, thread)?, Code::FORBIDDEN)?;
             } else {
                 threads::require_root(tx,thread)?;
                 require(!input.enabled || !threads::find(tx,thread)?.archived, Code::CONFLICT)?;
             }
         }
         let rule = serde_json::to_string(&input.rule)?;
-        if let Some(version) = version {
-            let prior = find(tx,&id)?;
+        if let Some(prior) = prior {
             if input.enabled { write_limits(tx,&id,target.as_deref().or(prior.created_by_thread_id.as_deref()))?; }
-            require(prior.version == version && creator.is_none_or(|c| prior.created_by_thread_id.as_deref() == Some(c)), Code::CONFLICT)?;
             require(!input.enabled || input.max_runs.is_none_or(|n| n > prior.run_count), Code::CONFLICT)?;
             tx.execute("UPDATE schedules SET name=?2,prompt=?3,target_mode=?4,target_thread_id=?5,target_project_id=?6,
                 rule_kind=?7,rule_json=?8,enabled=?9,next_at=?10,expires_at=?11,max_runs=?12,max_lateness_seconds=?13,
-                version=version+1,paused_reason=NULL,updated_at=?14 WHERE schedule_id=?1",
-                params![id,input.name,input.prompt,mode,target,project,kind,rule,input.enabled,next_at,input.expires_at,input.max_runs,input.max_lateness_seconds,now])?;
+                version=version+1,paused_reason=NULL,updated_at=?14,target_agent_id=?15,target_model_id=?16 WHERE schedule_id=?1",
+                params![id,input.name,input.prompt,mode,target,project,kind,rule,input.enabled,next_at,input.expires_at,input.max_runs,input.max_lateness_seconds,now,agent,model])?;
         } else {
-            if input.enabled { write_limits(tx,&id,target.as_deref().or(creator))?; }
+            if input.enabled { write_limits(tx,&id,target.as_deref().or(actor))?; }
             tx.execute("INSERT INTO schedules(schedule_id,name,prompt,target_mode,target_thread_id,target_project_id,
-                rule_kind,rule_json,enabled,next_at,expires_at,max_runs,max_lateness_seconds,created_at,updated_at,created_by_thread_id)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?15)",
-                params![id,input.name,input.prompt,mode,target,project,kind,rule,input.enabled,next_at,input.expires_at,input.max_runs,input.max_lateness_seconds,now,creator])?;
+                rule_kind,rule_json,enabled,next_at,expires_at,max_runs,max_lateness_seconds,created_at,updated_at,created_by_thread_id,target_agent_id,target_model_id)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?15,?16,?17)",
+                params![id,input.name,input.prompt,mode,target,project,kind,rule,input.enabled,next_at,input.expires_at,input.max_runs,input.max_lateness_seconds,now,actor,agent,model])?;
         }
         find(tx,&id)
     }, move |schedule| changed(&notify,&schedule.schedule_id)).await
@@ -334,19 +417,27 @@ async fn dispatch_run(
 ) -> Result<()> {
     let id = match target {
         ScheduleTarget::Thread { thread_id } => thread_id,
-        ScheduleTarget::NewThread { project_id } => {
+        ScheduleTarget::NewThread {
+            project_id,
+            agent_id,
+            model_id,
+        } => {
             threads::create_root_origin(
                 app,
                 CreateThread {
                     title: Some(origin.name.clone()),
                     project_id,
+                    config_patch: Some(owlagent_protocol::InitialConfig {
+                        default_model_id: model_id,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 None,
                 None,
                 Some(origin.clone()),
-                None,
-                true,
+                agent_id,
+                threads::RootProject::Explicit,
             )
             .await?
             .0

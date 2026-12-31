@@ -1,12 +1,15 @@
 //! Disposable side turns; no Run admission, checkpoint publisher, or Host tools.
+mod prefix;
+
+pub(crate) use prefix::Capture;
+
 use crate::{
     acp, checkpoint,
     config::Config,
     display,
     http::{ApiResult, Shared, fail, require},
-    runs, threads,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -15,16 +18,11 @@ use axum::{
     routing::post,
 };
 use futures_util::{StreamExt, stream::Stream};
-use owlagent::{
-    Agent, Content, HistoryScope, LineageId, RunAuthority, RunBindings, RunEvent, RunId,
-    RunIdentity, RunInput, RunResultView, ThreadId,
-    core::{Message, RequestPart, ResponsePart},
-    harness::run::RunObservation,
-};
-use owlagent_protocol::{AgentRuntime, SideCancel, SideEvent, SidePrompt, Thread};
+use owlagent_protocol::{AgentRuntime, SideAdmission, SideCancel, SideEvent, SidePrompt, Thread};
+use rusqlite::OptionalExtension;
 use serde_json::json;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     fmt::Write as _,
     sync::{Arc, Mutex},
@@ -38,6 +36,7 @@ use uuid::Uuid;
 const IDLE: Duration = Duration::from_mins(30);
 const HISTORY_BYTES: usize = 16_384;
 const SIDE_TURNS: usize = 12;
+const MAX_REQUEST_IDS: usize = 1024;
 pub const SIDE_BOUNDARY: &str = "You are answering a private side question. Use saved conversation only as background. Answer briefly. Do not perform actions, use tools, modify files or continue the main task.";
 
 #[derive(Default)]
@@ -53,21 +52,35 @@ struct StateData {
 
 struct Active {
     token: Arc<CancellationToken>,
+    turn_id: Uuid,
     request_id: Option<Uuid>,
 }
 
+#[derive(Clone)]
+struct Boundary {
+    thread: Thread,
+    snapshot: Arc<Config>,
+    continuation: Option<String>,
+    context: String,
+    native: Option<prefix::Prefix>,
+}
+
 struct Session {
+    side_id: Uuid,
+    boundary: Arc<Boundary>,
     revision: u64,
     config_version: i64,
-    generation: Option<String>,
     acp_ancestry: Option<Vec<String>>,
     last: Instant,
     turns: Vec<(String, String)>,
+    request_ids: HashSet<Uuid>,
     peer: Option<acp::SidePeer>,
     active: Option<Active>,
 }
 
 struct Admission {
+    receipt: SideAdmission,
+    boundary: Arc<Boundary>,
     turns: Vec<(String, String)>,
     peer: Option<acp::SidePeer>,
     token: Arc<CancellationToken>,
@@ -89,58 +102,93 @@ impl SideSessionManager {
     fn begin(
         &self,
         thread: &Thread,
-        snapshot: &Config,
+        boundary: Option<Arc<Boundary>>,
         stop: &CancellationToken,
-        request_id: Option<Uuid>,
-        ancestry: Option<&[String]>,
-    ) -> Result<Admission> {
+        request: &SidePrompt,
+    ) -> Result<(SideAdmission, Option<Admission>, Option<Session>)> {
         let mut state = self.0.lock().unwrap();
         require(!stop.is_cancelled(), Code::SERVICE_UNAVAILABLE)?;
         let key = &thread.thread_id;
-        if let Some(request) = request_id {
-            require(
-                !state
+        let request_id = request
+            .request_id
+            .as_deref()
+            .map(side_request_id)
+            .transpose()?;
+        require(
+            !request_id.is_some_and(|request_id| {
+                state
                     .cancelled
                     .iter()
-                    .any(|(id, cancelled)| id == key && *cancelled == request),
-                Code::CONFLICT,
-            )?;
-        }
-        let sessions = &mut state.sessions;
+                    .any(|(id, cancelled)| id == key && *cancelled == request_id)
+            }),
+            Code::CONFLICT,
+        )?;
         let now = Instant::now();
-        sessions.retain(|_, session| {
-            session.active.is_some() || now.duration_since(session.last) < IDLE
-        });
-        let current = sessions.get(key);
-        require(current.is_none_or(|s| s.active.is_none()), Code::CONFLICT)?;
-        if current.is_some_and(|s| {
-            s.revision != thread.history_revision
-                || s.config_version != thread.config_version
-                || s.generation != snapshot.status.generation
-                || s.acp_ancestry.as_deref() != ancestry
-        }) {
-            sessions.remove(key);
+        let current = state.sessions.get(key);
+        if current.is_some_and(|s| s.active.is_some()) {
+            return Err(crate::http::ApiError(Code::CONFLICT, Some("side_turn_conflict")).into());
         }
-        let session = sessions.entry(key.clone()).or_insert_with(|| Session {
-            revision: thread.history_revision,
-            config_version: thread.config_version,
-            generation: snapshot.status.generation.clone(),
-            acp_ancestry: ancestry.map(<[String]>::to_vec),
-            last: now,
-            turns: vec![],
-            peer: None,
-            active: None,
+        let mut displaced = None;
+        if let Some(boundary) = boundary {
+            let session = Session {
+                side_id: Uuid::new_v4(),
+                boundary,
+                revision: thread.history_revision,
+                config_version: thread.config_version,
+                acp_ancestry: request.acp_ancestry.clone(),
+                last: now,
+                turns: vec![],
+                request_ids: HashSet::new(),
+                peer: None,
+                active: None,
+            };
+            displaced = state.sessions.insert(key.clone(), session);
+        }
+        let session = state
+            .sessions
+            .get_mut(key)
+            .filter(|session| {
+                now.duration_since(session.last) < IDLE
+                    && session.revision == thread.history_revision
+                    && session.config_version == thread.config_version
+                    && session.acp_ancestry == request.acp_ancestry
+            })
+            .ok_or_else(|| fail(Code::NOT_FOUND))?;
+        if let Some(side) = request.side_id.as_deref() {
+            require(session.side_id == side_request_id(side)?, Code::CONFLICT)?;
+        }
+        if let Some(request_id) = request_id {
+            require(!session.request_ids.contains(&request_id), Code::CONFLICT)?;
+            require(
+                session.request_ids.len() < MAX_REQUEST_IDS,
+                Code::TOO_MANY_REQUESTS,
+            )?;
+            session.request_ids.insert(request_id);
+        }
+        let turn = (!request.question.trim().is_empty()).then(Uuid::new_v4);
+        let receipt = SideAdmission {
+            side_id: session.side_id.to_string(),
+            turn_id: turn.map(|turn| turn.to_string()),
+            forked_continuation_id: session.boundary.continuation.clone(),
+            accepted: true,
+        };
+        session.last = now;
+        let admission = turn.map(|turn| {
+            let token = Arc::new(stop.child_token());
+            session.active = Some(Active {
+                token: token.clone(),
+                turn_id: turn,
+                request_id,
+            });
+            Admission {
+                receipt: receipt.clone(),
+                boundary: session.boundary.clone(),
+                turns: session.turns.clone(),
+                peer: session.peer.take(),
+                token,
+            }
         });
-        let cancel = Arc::new(stop.child_token());
-        session.active = Some(Active {
-            token: cancel.clone(),
-            request_id,
-        });
-        Ok(Admission {
-            turns: session.turns.clone(),
-            peer: session.peer.take(),
-            token: cancel,
-        })
+        Ok((receipt, admission, displaced))
     }
 
     fn finish(
@@ -167,21 +215,24 @@ impl SideSessionManager {
         Some(session.last)
     }
 
-    fn cancel(&self, id: &str, request_id: Option<Uuid>) -> Option<Instant> {
+    fn cancel(&self, id: &str, side: Option<Uuid>, turn: Uuid) -> Option<Instant> {
         let mut state = self.0.lock().unwrap();
-        if let Some(request) = request_id {
+        if side.is_none() {
             if state.cancelled.len() == 256 {
                 state.cancelled.pop_front();
             }
-            state.cancelled.push_back((id.to_owned(), request));
+            state.cancelled.push_back((id.to_owned(), turn));
         }
         let entry = state.sessions.get_mut(id)?;
-        if request_id.is_some() && entry.active.as_ref()?.request_id != request_id {
+        let active = entry.active.as_ref()?;
+        let matches = match side {
+            Some(side) => side == entry.side_id && turn == active.turn_id,
+            None => active.request_id == Some(turn),
+        };
+        if !matches {
             return None;
         }
         entry.active.take()?.token.cancel();
-        // Release admission before returning 204. The old task still owns its
-        // peer cleanup, but its token can no longer finish a replacement turn.
         entry.last = Instant::now();
         Some(entry.last)
     }
@@ -198,21 +249,16 @@ impl SideSessionManager {
         }
     }
 
-    fn remove(&self, id: &str) {
+    fn take_expired(&self, id: &str, last: Instant) -> Option<Session> {
         let mut state = self.0.lock().unwrap();
-        if let Some(active) = state.sessions.remove(id).and_then(|entry| entry.active) {
-            active.token.cancel();
-        }
-    }
-
-    fn expire(&self, id: &str, last: Instant) {
-        let mut state = self.0.lock().unwrap();
-        let sessions = &mut state.sessions;
-        if sessions
+        if state
+            .sessions
             .get(id)
             .is_some_and(|s| s.active.is_none() && s.last == last)
         {
-            sessions.remove(id);
+            state.sessions.remove(id)
+        } else {
+            None
         }
     }
 }
@@ -229,71 +275,91 @@ async fn ask(
     Json(prompt): Json<SidePrompt>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     require(
-        !prompt.question.trim().is_empty() && prompt.question.len() <= 8192,
+        prompt.question.len() <= 8192
+            && (prompt.side_id.is_none() || !prompt.question.trim().is_empty()),
         Code::BAD_REQUEST,
     )?;
-    let request = prompt
-        .request_id
-        .as_deref()
-        .map(side_request_id)
-        .transpose()?;
-    let admission = app.thread_bus.lock(&id).await;
-    require(!app.thread_bus.closing(&id), Code::CONFLICT)?;
-    let key = id.clone();
-    let thread = app
-        .db
-        .read(move |db| {
-            threads::require_root(db, &key)?;
-            threads::find(db, &key)
+    let load = || {
+        let key = id.clone();
+        app.db.read(move |db| {
+            let thread = crate::thread_bus::ordinary_root(db, &key)?;
+            require(thread.side_available, Code::NOT_FOUND)?;
+            Ok(thread)
         })
-        .await?;
+    };
+    let thread = load().await?;
     if let Some(ancestry) = &prompt.acp_ancestry {
-        require(
-            thread.role == owlagent_protocol::ThreadRole::Ordinary && !thread.archived,
-            Code::NOT_FOUND,
-        )?;
         crate::acp_scope::environment(
             thread.config.agent_runtime == AgentRuntime::Acp,
             &thread.config.environment_profile_id,
         )?;
         let _ = crate::acp_scope::peer_chain(&app.root, ancestry)?;
     }
-    let snapshot = app.config.borrow().clone();
-    let Admission { turns, peer, token } = app.side.begin(
-        &thread,
-        &snapshot,
-        &app.stop,
-        request,
-        prompt.acp_ancestry.as_deref(),
-    )?;
+    let boundary = if prompt.side_id.is_none() {
+        if app
+            .side
+            .0
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&id)
+            .is_some_and(|side| side.active.is_some())
+        {
+            return Err(crate::http::ApiError(
+                Code::CONFLICT,
+                Some("side_turn_conflict"),
+            ));
+        }
+        Some(Arc::new(pin(&app, &thread).await?))
+    } else {
+        None
+    };
+    let gate = app.thread_bus.lock(&id).await;
+    require(!app.thread_bus.closing(&id), Code::CONFLICT)?;
+    let current = load().await?;
+    if boundary.is_some() {
+        require(
+            current.selected_cut_id == thread.selected_cut_id
+                && current.writer_epoch == thread.writer_epoch
+                && current.history_revision == thread.history_revision
+                && current.config_version == thread.config_version,
+            Code::CONFLICT,
+        )?;
+    }
+    let thread = current;
+    let (receipt, admission, displaced) = app.side.begin(&thread, boundary, &app.stop, &prompt)?;
     let activity = app.thread_bus.activity(&id);
-    drop(admission);
+    drop(gate);
     let (send, receive) = mpsc::channel(32);
     let state = app.clone();
     app.tasks.spawn(async move {
         let _activity = activity;
+        let _ = send.send(SideEvent::Admission(receipt)).await;
+        if let Some(peer) = displaced.and_then(|side|side.peer) { peer.close(&state).await; }
+        let Some(Admission {receipt,boundary,turns,peer,token}) = admission else {
+            let _ = send.send(SideEvent::Done).await;
+            let last = state.side.0.lock().unwrap().sessions.get(&id).map(|s|s.last);
+            if let Some(last) = last { schedule_expiry(&state,id,last); }
+            return;
+        };
         let mut peer = peer;
         let question = prompt.question;
         let answer = tokio::select! {
             biased;
             () = token.cancelled() => None,
             () = send.closed() => { token.cancel(); None },
-            result = drive(&state, &thread, &snapshot, &question, &turns, &mut peer, &token, &send, prompt.acp_ancestry.as_deref().unwrap_or_default()) => Some(result),
+            result = drive(&state,&boundary,&thread,&question,&turns,&mut peer,&token,&send,prompt.acp_ancestry.as_deref().unwrap_or_default()) => Some(result),
         };
-        let (event, turn) = match answer {
-            Some(Ok(answer)) => (SideEvent::Done, Some((question, answer))),
+        let (event,turn) = match answer {
+            Some(Ok(answer)) => (SideEvent::Done,Some((question,answer))),
             Some(Err(error)) => {
-                eprintln!("owlagent: side turn failed: {error}");
-                (SideEvent::Failed { message: "The side turn could not finish.".to_owned() }, None)
+                eprintln!("owlagent: side turn {} failed: {error}",receipt.side_id);
+                (SideEvent::Failed {message:"The side turn could not finish.".to_owned()},None)
             }
-            None => (SideEvent::Cancelled, None),
+            None => (SideEvent::Cancelled,None),
         };
-        if turn.is_none() && let Some(peer) = peer.take() {
-            peer.close(&state).await;
-        }
-        if let Some(last) = state.side.finish(&id, &token, turn, peer) {
-            schedule_expiry(&state, id, last);
-        }
+        if turn.is_none() && let Some(peer) = peer.take() { peer.close(&state).await; }
+        if let Some(last) = state.side.finish(&id,&token,turn,peer) { schedule_expiry(&state,id,last); }
         let _ = send.send(event).await;
     });
     Ok(Sse::new(ReceiverStream::new(receive).map(|event| {
@@ -308,7 +374,9 @@ fn schedule_expiry(app: &Shared, id: String, last: Instant) {
     app.tasks.spawn(async move {
         tokio::select! {
             () = expiry.stop.cancelled() => (),
-            () = tokio::time::sleep_until(last + IDLE) => expiry.side.expire(&id, last),
+            () = tokio::time::sleep_until(last + IDLE) => {
+                if let Some(peer) = expiry.side.take_expired(&id,last).and_then(|s|s.peer) { peer.close(&expiry).await; }
+            },
         }
     });
 }
@@ -320,19 +388,109 @@ fn side_request_id(value: &str) -> Result<Uuid> {
 async fn cancel(
     State(app): State<Shared>,
     Path(id): Path<String>,
-    body: Option<Json<SideCancel>>,
+    Json(body): Json<SideCancel>,
 ) -> ApiResult<Code> {
-    let request = body
-        .map(|Json(cancel)| side_request_id(&cancel.request_id))
-        .transpose()?;
-    if let Some(last) = app.side.cancel(&id, request) {
+    let side = body.side_id.as_deref().map(side_request_id).transpose()?;
+    let turn = side_request_id(&body.turn_id)?;
+    if let Some(last) = app.side.cancel(&id, side, turn) {
         schedule_expiry(&app, id, last);
     }
     Ok(Code::NO_CONTENT)
 }
 async fn drop_session(State(app): State<Shared>, Path(id): Path<String>) -> Code {
-    app.side.remove(&id);
+    app.side.cleanup(&app, &id).await;
     Code::NO_CONTENT
+}
+
+async fn pin(app: &Shared, thread: &Thread) -> Result<Boundary> {
+    let mut snapshot = app.config.borrow().clone();
+    let mut thread = thread.clone();
+    let mut controls = None;
+    let mut model = None;
+    let mut native = app
+        .runs
+        .side_capture(&thread.thread_id)
+        .and_then(|capture| capture.get());
+    let id = thread.thread_id.clone();
+    let cas = app.db.cas.clone();
+    let (continuation, context) = if thread.config.agent_runtime == AgentRuntime::Acp {
+        let history_revision = thread.history_revision;
+        let (continuation, runs) = app
+            .db
+            .read(move |db| {
+                let head = db
+                    .query_row(
+                        "SELECT run_id FROM runs WHERE thread_id=?1 AND history_revision=?2
+                AND ended_at IS NOT NULL ORDER BY writer_epoch DESC LIMIT 1",
+                        rusqlite::params![id, history_revision],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok((head, display::saved_runs(db, &cas, &id)?))
+            })
+            .await?;
+        let cache = app.display_cache.clone();
+        (
+            continuation,
+            tokio::task::spawn_blocking(move || display::saved_side_context(runs, &cache))
+                .await??,
+        )
+    } else {
+        let (lease, composition) = app.db.read(move |db| {
+            let lease = checkpoint::selected(db, &cas, &id)?;
+            let digest: Option<String> = db.query_row("SELECT r.composition_digest FROM runs r JOIN threads t USING(thread_id)
+                WHERE r.thread_id=?1 AND r.latest_cut_id=t.selected_cut_id ORDER BY r.writer_epoch DESC LIMIT 1", [&id], |r| r.get(0)).optional()?;
+            Ok((lease, digest.map(|digest| cas.lease(crate::cas::Kind::Composition, digest)).transpose()?))
+        }).await?;
+        if native.is_none()
+            && let Some(composition) = composition
+        {
+            let root = app.root.clone();
+            let (config, generation, pinned_model, pinned_controls) =
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let value: serde_json::Value = serde_json::from_slice(&composition.read()?)?;
+                    Ok((
+                        serde_json::from_value(value["config"].clone())?,
+                        crate::config::generation(
+                            &root,
+                            value["generation"]
+                                .as_str()
+                                .context("side composition generation")?,
+                        )?,
+                        value["model_id"].as_str().map(str::to_owned),
+                        serde_json::from_value(value["model_controls"].clone())?,
+                    ))
+                })
+                .await??;
+            thread.config = config;
+            snapshot = generation;
+            model = pinned_model;
+            controls = pinned_controls;
+        }
+        if native.is_none() {
+            let saved = if let Some(lease) = lease {
+                Some(tokio::task::spawn_blocking(move || checkpoint::load(lease)).await??)
+            } else {
+                None
+            };
+            native = Some(prefix::Prefix::cold(
+                app,
+                &snapshot,
+                &thread,
+                model.as_deref(),
+                controls.as_ref(),
+                saved.as_deref(),
+            )?);
+        }
+        (thread.selected_cut_id.clone(), String::new())
+    };
+    Ok(Boundary {
+        thread,
+        snapshot: snapshot.into(),
+        continuation,
+        context,
+        native,
+    })
 }
 
 #[expect(
@@ -341,8 +499,8 @@ async fn drop_session(State(app): State<Shared>, Path(id): Path<String>) -> Code
 )]
 async fn drive(
     app: &Shared,
-    thread: &Thread,
-    snapshot: &Config,
+    boundary: &Boundary,
+    current: &Thread,
     question: &str,
     turns: &[(String, String)],
     peer: &mut Option<acp::SidePeer>,
@@ -350,29 +508,12 @@ async fn drive(
     send: &mpsc::Sender<SideEvent>,
     ancestry: &[String],
 ) -> Result<String> {
+    let thread = &boundary.thread;
+    let snapshot = &boundary.snapshot;
     let mut context = if peer.is_some() {
         String::new()
     } else {
-        let id = thread.thread_id.clone();
-        let cas = app.db.cas.clone();
-        if thread.config.agent_runtime == AgentRuntime::Acp {
-            let runs = app
-                .db
-                .read(move |db| display::saved_runs(db, &cas, &id))
-                .await?;
-            let cache = app.display_cache.clone();
-            tokio::task::spawn_blocking(move || display::saved_side_context(runs, &cache)).await??
-        } else {
-            let lease = app
-                .db
-                .read(move |db| checkpoint::selected(db, &cas, &id))
-                .await?;
-            if let Some(lease) = lease {
-                tokio::task::spawn_blocking(move || native_snapshot(lease)).await??
-            } else {
-                String::new()
-            }
-        }
+        boundary.context.clone()
     };
     if peer.is_none() {
         for (q, a) in turns {
@@ -389,9 +530,18 @@ async fn drive(
     }
     if thread.config.agent_runtime == AgentRuntime::Acp {
         if peer.is_none() {
-            let (opened, forked) =
-                acp::SidePeer::open(app, snapshot, thread, token, turns.is_empty(), ancestry)
-                    .await?;
+            let (opened, forked) = acp::SidePeer::open(
+                app,
+                snapshot,
+                thread,
+                token,
+                boundary
+                    .continuation
+                    .as_deref()
+                    .filter(|_| turns.is_empty() && current.writer_epoch == thread.writer_epoch),
+                ancestry,
+            )
+            .await?;
             *peer = Some(opened);
             if forked {
                 context.clear();
@@ -406,152 +556,10 @@ async fn drive(
             .prompt(text, token, send)
             .await;
     }
-    native(app, thread, snapshot, &context, question, token, send).await
-}
-
-fn native_snapshot(lease: crate::cas::CasLease) -> Result<String> {
-    let cut = checkpoint::load(lease)?;
-    let mut lines = vec![];
-    let mut size = 0;
-    for msg in cut.state().history.messages.iter().rev() {
-        let (role, parts) = match msg {
-            Message::Request(request) => (
-                "user",
-                request
-                    .parts
-                    .iter()
-                    .filter_map(|part| match part {
-                        RequestPart::UserInput { content, .. } => Some(content.iter()),
-                        _ => None,
-                    })
-                    .flatten()
-                    .collect::<Vec<_>>(),
-            ),
-            Message::Response(response) => (
-                "assistant",
-                response
-                    .parts
-                    .iter()
-                    .filter_map(|part| match part {
-                        ResponsePart::Content(content @ Content::Text(_)) => Some(content),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-        };
-        if parts.is_empty() {
-            continue;
-        }
-        let text: String = parts
-            .iter()
-            .filter_map(|part| match part {
-                Content::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .flat_map(str::chars)
-            .take(4096)
-            .collect();
-        if text.is_empty() {
-            continue;
-        }
-        let entry = format!("{role}: {}\n", json!(text));
-        size += entry.len();
-        if size > HISTORY_BYTES {
-            break;
-        }
-        lines.push(entry);
-    }
-    lines.reverse();
-    Ok(lines.concat())
-}
-
-async fn native(
-    app: &Shared,
-    thread: &Thread,
-    snapshot: &Config,
-    context: &str,
-    question: &str,
-    cancel: &CancellationToken,
-    send: &mpsc::Sender<SideEvent>,
-) -> Result<String> {
-    let mut events = native_stream(app, thread, snapshot, context, question, cancel)?;
-    while let Some(event) = events.next().await {
-        match event {
-            RunEvent::Observation {
-                observation: RunObservation::ModelTextDelta { text, .. },
-                ..
-            } => {
-                send.send(SideEvent::Text { delta: text }).await?;
-            }
-            RunEvent::Result(event) => {
-                let RunResultView::Completed(reply) = event.result.view() else {
-                    anyhow::bail!("side generation did not complete");
-                };
-                let answer: String = reply
-                    .into_iter()
-                    .flat_map(|s| s.chars())
-                    .take(8192)
-                    .collect();
-                ensure!(!answer.is_empty(), "side generation returned no text");
-                return Ok(answer);
-            }
-            RunEvent::Observation { .. } => (),
-        }
-    }
-    Err(fail(Code::BAD_GATEWAY))
-}
-
-fn native_stream(
-    app: &Shared,
-    thread: &Thread,
-    snapshot: &Config,
-    context: &str,
-    question: &str,
-    cancel: &CancellationToken,
-) -> Result<owlagent::RunStream<String>> {
-    let root = &snapshot.resolved.root;
-    let model = thread
-        .config
-        .default_model_id
-        .as_deref()
-        .or_else(|| snapshot.default_model(&thread.config.agent_id, thread.project_id.as_deref()))
-        .or_else(|| app.credentials.fixture_model_id())
-        .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
-    let scope = HistoryScope {
-        thread_id: ThreadId::new(threads::new_id("side")),
-        lineage_id: LineageId::new(threads::new_id("lineage")),
-    };
-    let mut candidates = app
-        .credentials
-        .model(root, model, &ThreadId::new(&thread.thread_id))?
-        .into_iter();
-    let primary = candidates.next().context("no side model")?;
-    let settings = runs::model_settings(root, model, &primary);
-    let identity = RunIdentity {
-        history: scope,
-        run_id: RunId::new(threads::new_id("side")),
-        principal: "owner".into(),
-    };
-    let authority: Arc<RunAuthority> = Arc::new(|i, _| i.principal == "owner");
-    let network = root
-        .agents
-        .get(&thread.config.agent_id)
-        .and_then(|agent| agent.private_network_access);
-    let mut bindings = RunBindings::new(identity, primary, authority, cancel.clone())
-        .replace_host_configuration(owlagent::harness::run::HostConfiguration {
-            limits: crate::subagents::run_limits(None, network),
-            ..Default::default()
-        })
-        .with_driver_actions(false);
-    for candidate in candidates {
-        bindings = bindings.with_fallback_model(candidate);
-    }
-    let agent = Agent::builder("side")
-        .instructions(SIDE_BOUNDARY)
-        .model_settings(settings)
-        .build()?;
-    let input = RunInput::text(format!(
-        "<saved-conversation>\n{context}\n</saved-conversation>\nSide question: {question}"
-    ));
-    Ok(agent.run(input).host(bindings).stream())
+    boundary
+        .native
+        .as_ref()
+        .context("missing pinned Native Side Chat request")?
+        .answer(format!("{context}\nSide question: {question}"), token, send)
+        .await
 }

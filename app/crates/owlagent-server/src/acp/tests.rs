@@ -181,11 +181,14 @@ async fn barrier_flushes_only_the_frozen_observation_prefix() {
     let (_, peer) = PromptControls::new(app.stop.clone());
     let (_steer, offers) = Steer::channel(peer);
     {
+        let mut saw_prompt = false;
         let driver = observe(
             &app,
             &mut sink,
             observations,
             flushes,
+            mpsc::channel(1).1,
+            None,
             offers,
             THREAD.into(),
             RUN.into(),
@@ -195,6 +198,7 @@ async fn barrier_flushes_only_the_frozen_observation_prefix() {
             None,
             false,
             false,
+            &mut saw_prompt,
         );
         tokio::pin!(driver);
         assert!(poll!(&mut driver).is_pending());

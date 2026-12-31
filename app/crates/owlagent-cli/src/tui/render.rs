@@ -8,7 +8,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Stylize},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
@@ -230,7 +230,7 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) -> Viewport {
         }
     } else if let Some(picker) = &app.picker {
         overlay(frame, picker, body, divider, &mut map);
-    } else if let Some(pane) = &app.side {
+    } else if let Some(pane) = app.side.as_ref().filter(|pane| pane.visible) {
         side_pane(frame, body, pane);
     }
     map
@@ -248,34 +248,67 @@ fn side_pane(frame: &mut Frame<'_>, body: Rect, pane: &super::state::SidePane) {
         height,
     );
     frame.render_widget(Clear, area);
-    let status = pane.status.as_deref().unwrap_or("Running…");
-    let hint = if status.is_empty() {
-        "Esc close · Ctrl+Y copy".to_owned()
-    } else {
-        format!("{status} · Esc close · Ctrl+Y copy")
+    let hint = match pane.status.as_deref() {
+        None => "Running… · Ctrl+C stop · Esc hide".to_owned(),
+        Some("") => "Enter ask · /new [question] · Ctrl+Y copy · Esc hide".to_owned(),
+        Some(status) => format!("{status} · /new · Esc hide"),
     };
-    let question = clip(&pane.question, usize::from(width.saturating_sub(4)));
     let clean = |text: &str| {
         text.chars()
             .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
             .collect::<String>()
     };
-    let mut lines = vec![Line::from(clean(&question)).cyan(), Line::from("")];
-    lines.extend(
-        clean(&pane.answer)
-            .lines()
-            .map(|line| Line::raw(line.to_owned())),
-    );
+    let mut rows = Vec::new();
+    let columns = usize::from(width.saturating_sub(2));
+    for (question, answer) in pane
+        .history
+        .iter()
+        .map(|(q, a)| (q.as_str(), a.as_str()))
+        .chain(std::iter::once((
+            pane.question.as_str(),
+            pane.answer.as_str(),
+        )))
+    {
+        if question.is_empty() {
+            continue;
+        }
+        wrap(
+            &mut rows,
+            vec![clean(question).cyan()],
+            Span::raw(""),
+            columns,
+        );
+        for line in clean(answer).lines() {
+            wrap(
+                &mut rows,
+                vec![Span::raw(line.to_owned())],
+                Span::raw(""),
+                columns,
+            );
+        }
+        wrap(&mut rows, vec![Span::raw(" ")], Span::raw(""), columns);
+    }
+    let input_y = area.bottom().saturating_sub(2);
+    let visible = usize::from(height.saturating_sub(3));
+    let start = rows.len().saturating_sub(visible);
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" Side question ")
+        .title(" Side chat ")
         .title_bottom(Line::from(hint).dark_gray());
+    frame.render_widget(block, area);
+    for (index, item) in rows.into_iter().skip(start).enumerate() {
+        frame.render_widget(
+            item.line,
+            Rect::new(area.x + 1, area.y + 1 + n(index), width - 2, 1),
+        );
+    }
+    let (lines, (cx, cy)) = pane.composer.rows(columns.saturating_sub(2));
+    let text = lines.get(cy).map_or("", String::as_str);
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        area,
+        Line::from(vec!["> ".cyan(), Span::raw(clean(text))]),
+        Rect::new(area.x + 1, input_y, width - 2, 1),
     );
+    frame.set_cursor_position((area.x + 3 + n(cx).min(width.saturating_sub(5)), input_y));
 }
 
 fn sidebar(frame: &mut Frame<'_>, app: &AppState, area: Rect, map: &mut Viewport) {
@@ -707,6 +740,14 @@ fn footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         add(&format!("ctx {percent}%"));
     }
     add(app.env());
+    match app.draft_mode {
+        Some(owlagent_protocol::RunMode::Goal) => add("Goal mode"),
+        Some(owlagent_protocol::RunMode::Worktree) => add("Worktree mode"),
+        _ => (),
+    }
+    if let Some(goal) = app.current.as_ref().and_then(|thread| thread.goal.as_ref()) {
+        add(&format!("Goal {:?}", goal.status));
+    }
     if available >= 11 {
         detail.push_str(" · ");
         detail.push_str(&clip(&thread, available.saturating_sub(3)));

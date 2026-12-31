@@ -81,6 +81,10 @@ impl Candidate {
         )
     }
 
+    pub(crate) fn is_run(&self, run: &str) -> bool {
+        self.fence.run.as_deref() == Some(run)
+    }
+
     pub fn setup(&self, fallback_to_new: bool) -> SessionFork {
         SessionFork {
             source_session_id: self.fence.session.clone(),

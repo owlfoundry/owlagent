@@ -81,6 +81,24 @@ test("value projections and terminal markers keep data separate from prose", () 
   assert.equal(goalMarker(" [GOAL_BLOCKED] ").status, "BLOCKED");
   assert.equal(goalMarker("Mention [GOAL_VERIFIED]").status, undefined);
 });
+test("trusted Host receipts and completion are activity without changing peer tool output", () => {
+  const observation = (id, value) => ({
+    id: { kind: "observation", id },
+    data: { event: inline({ type: "CUSTOM", name: "owlagent.tool_execution", value }) },
+  });
+  const receipt = { type: "tool_execution_receipt", header: "Host tool handed off", tool_name: "run_code", execution_id: "exec-test", status: "running" };
+  const nativePeerTool = { id: { kind: "tool_call", id: "peer" }, data: { result: inline(receipt) } };
+  const groups = groupItems([
+    observation("handoff", receipt),
+    nativePeerTool,
+    observation("completion", { text: "Tool notification · run_code · execution_id=exec-test · succeeded" }),
+  ]);
+  assert.equal(groups[0].activity, "Host tool handed off · run_code · execution_id=exec-test · running");
+  assert.deepEqual(groups[1].steps, [nativePeerTool]);
+  assert.equal(groups[2].activity, "Tool notification · run_code · execution_id=exec-test · succeeded");
+  assert.ok(groups.every((group) => !("message" in group)));
+});
+
 test("approval edits preserve normalization and the override fence", () => {
   const request = {
     kind: { approval: { requested: { x: 1 }, normalized: { x: 2 } } },

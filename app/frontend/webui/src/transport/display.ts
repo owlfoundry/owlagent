@@ -77,8 +77,20 @@ export function mergeItems(run: LiveRun, live?: LiveRun) {
   for (const item of live.items) items.set(itemKey(item), item);
   return [...items.values()];
 }
+export function hostToolActivity(item: unknown): string | undefined {
+  const event = object(object(object(object(item).data).event).value);
+  if (event.type !== "CUSTOM" || event.name !== "owlagent.tool_execution")
+    return undefined;
+  const value = object(event.value);
+  if (value.type === "tool_execution_receipt") {
+    const { header, tool_name, execution_id, status } = value;
+    if ([header, tool_name, execution_id, status].every((part) => typeof part === "string"))
+      return `${header} · ${tool_name} · execution_id=${execution_id} · ${status}`;
+  }
+  return typeof value.text === "string" ? value.text : undefined;
+}
 export function groupItems(items: unknown[]) {
-  const groups: ({ message: unknown } | { steps: unknown[] })[] = [];
+  const groups: ({ message: unknown } | { steps: unknown[] } | { activity: string; key: string })[] = [];
   for (const raw of items) {
     const item = object(raw),
       kind = object(item.id).kind;
@@ -88,6 +100,10 @@ export function groupItems(items: unknown[]) {
       if (last && "steps" in last) last.steps.push(raw);
       else groups.push({ steps: [raw] });
     } else if (kind === "text_message") groups.push({ message: raw });
+    else if (kind === "observation") {
+      const activity = hostToolActivity(raw);
+      if (activity) groups.push({ activity, key: itemKey(raw) });
+    }
   }
   return groups;
 }

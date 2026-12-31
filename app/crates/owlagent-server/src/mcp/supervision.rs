@@ -8,8 +8,8 @@ use owlagent::{
         mcp::{McpSupervision, TaskAssociation, TaskRecord, TaskSettlement},
         tools::{
             AdmissionDecision, AdmissionRequest, AdmissionStatus, CloseStatus, ExecutionControl,
-            ExecutionLease, ExecutionStatus, ExternalAdmission, Foreground, OwnedInvocation,
-            RetainedResult,
+            ExecutionLease, ExecutionStatus, ExternalAdmission, Foreground, LocalExecutionSummary,
+            OwnedInvocation, RetainedResult,
         },
     },
 };
@@ -20,9 +20,24 @@ use std::{ops::Deref, sync::Arc, time::Instant};
 pub struct Runtime {
     local: LocalToolExecutionRuntime,
     journal: Arc<Journal>,
+    pub(crate) hosted: crate::executions_hosted::Owned,
 }
 
 impl Runtime {
+    pub async fn pending(
+        &self,
+        caller: &RunIdentity,
+        limit: usize,
+    ) -> Result<Vec<LocalExecutionSummary>, SafeFailure> {
+        let limit = limit.min(50);
+        let mut items =
+            crate::executions_hosted::Owned::pending(&self.journal.db, caller, limit).await?;
+        if items.len() < limit {
+            items.extend(self.local.pending(caller, limit - items.len()).await?);
+        }
+        Ok(items)
+    }
+
     pub async fn new(
         local: LocalToolExecutionRuntime,
         db: Db,
@@ -33,11 +48,15 @@ impl Runtime {
             // LocalToolExecutionRuntime reopens live invocations as Lost. It never lends a
             // replacement lease across daemon lifetimes, even when task metadata survives.
             tx.execute("UPDATE retained_executions SET status='lost',updated_at=? WHERE kind='mcp_task' AND status IN ('admitted','running')", [now()?])?;
+            tx.execute("UPDATE retained_executions SET status='lost',updated_at=? WHERE status='running'
+                AND execution_id IN (SELECT execution_id FROM acp_host_executions)", [now()?])?;
+            crate::executions_hosted::prune(tx)?;
             Ok(())
         }).await?;
         Ok(Self {
             local,
             journal: Arc::new(Journal { db, instance, hub }),
+            hosted: crate::executions_hosted::Owned::default(),
         })
     }
 }
@@ -142,6 +161,19 @@ impl ToolExecutionRuntime for Runtime {
         &'a self,
         control: &'a ExecutionControl,
     ) -> BoxFuture<'a, Result<ExecutionStatus, SafeFailure>> {
+        if control
+            .execution
+            .as_str()
+            .starts_with(crate::executions_hosted::PREFIX)
+        {
+            return Box::pin(async move {
+                Ok(
+                    crate::executions_hosted::Owned::record(&self.journal.db, control)
+                        .await?
+                        .status,
+                )
+            });
+        }
         self.local.inspect(control)
     }
     fn wait<'a>(
@@ -149,12 +181,52 @@ impl ToolExecutionRuntime for Runtime {
         control: &'a ExecutionControl,
         deadline: Instant,
     ) -> BoxFuture<'a, Result<ExecutionStatus, SafeFailure>> {
+        if control
+            .execution
+            .as_str()
+            .starts_with(crate::executions_hosted::PREFIX)
+        {
+            return Box::pin(self.hosted.wait(&self.journal.db, control, deadline.into()));
+        }
         self.local.wait(control, deadline)
     }
     fn result<'a>(
         &'a self,
         control: &'a ExecutionControl,
     ) -> BoxFuture<'a, Result<RetainedResult, SafeFailure>> {
+        if control
+            .execution
+            .as_str()
+            .starts_with(crate::executions_hosted::PREFIX)
+        {
+            return Box::pin(async move {
+                use owlagent::core::{
+                    CallDisposition, CallKey, CallReply, Content, ResponseId, ToolReturnPart,
+                };
+                let snapshot =
+                    crate::executions_hosted::Owned::record(&self.journal.db, control).await?;
+                Ok(if let Some(value) = snapshot.output {
+                    RetainedResult::Ready(Arc::new(CallReply::Return(ToolReturnPart {
+                        call: CallKey {
+                            response_id: ResponseId::new(control.execution.as_str()),
+                            ordinal: 0,
+                        },
+                        disposition: CallDisposition::Returned,
+                        content: vec![Content::Structured {
+                            role: "tool_result".into(),
+                            value,
+                        }],
+                        annotations: std::collections::BTreeMap::new(),
+                    })))
+                } else {
+                    match snapshot.status {
+                        ExecutionStatus::Running => RetainedResult::Pending(snapshot.status),
+                        ExecutionStatus::Expired => RetainedResult::Expired,
+                        _ => RetainedResult::Lost,
+                    }
+                })
+            });
+        }
         self.local.result(control)
     }
     fn cancel<'a>(
@@ -162,7 +234,15 @@ impl ToolExecutionRuntime for Runtime {
         control: &'a ExecutionControl,
     ) -> BoxFuture<'a, Result<ExecutionStatus, SafeFailure>> {
         Box::pin(async move {
-            let state = self.local.cancel(control).await?;
+            let state = if control
+                .execution
+                .as_str()
+                .starts_with(crate::executions_hosted::PREFIX)
+            {
+                self.hosted.cancel(&self.journal.db, control).await?
+            } else {
+                self.local.cancel(control).await?
+            };
             if matches!(state, ExecutionStatus::Running | ExecutionStatus::Queued) {
                 let id = control.execution.as_str().to_owned();
                 let thread = control.caller.history.thread_id.as_str().to_owned();
@@ -182,6 +262,22 @@ impl ToolExecutionRuntime for Runtime {
                 let _ = self.journal.db.write(move |db| Ok(db.execute("DELETE FROM retained_executions WHERE execution_id=? AND status='admitted'", [&id])?)).await;
             }
             Ok(result)
+        })
+    }
+    fn acknowledge_delivery(&self, execution_id: &str) -> BoxFuture<'_, Result<(), SafeFailure>> {
+        if !execution_id.starts_with(crate::executions_hosted::PREFIX) {
+            return self.local.acknowledge_delivery(execution_id);
+        }
+        let key = execution_id.to_owned();
+        Box::pin(async move {
+            self.journal.db.write(move |db| {
+                db.execute("UPDATE acp_host_executions SET result_delivered=1 WHERE execution_id=?1 AND result_json IS NOT NULL", [&key])?;
+                db.execute("DELETE FROM retained_executions WHERE execution_id=?1 AND EXISTS (
+                    SELECT 1 FROM acp_host_executions WHERE execution_id=?1 AND result_delivered=1 AND handed_off=0
+                )", [key])?;
+                Ok(())
+            }).await.map_err(|_| super::binding_denied())?;
+            Ok(())
         })
     }
     fn close(&self, deadline: Instant) -> BoxFuture<'_, CloseStatus> {

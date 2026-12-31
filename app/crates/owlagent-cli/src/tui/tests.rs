@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use unicode_width::UnicodeWidthStr;
 
 fn thread(id: &str, title: &str, project: &str) -> Thread {
-    serde_json::from_value(json!({"thread_id":id,"kind":"root","title":title,"project_id":project,"metadata_version":1,"config_version":1,"created_at":"now","config":{"agent_id":"default","default_model_id":"gpt-5.4","environment_profile_id":"local","browser_bindings":[]}})).unwrap()
+    serde_json::from_value(json!({"thread_id":id,"kind":"root","side_available":true,"title":title,"project_id":project,"metadata_version":1,"config_version":1,"created_at":"now","config":{"agent_id":"default","default_model_id":"gpt-5.4","environment_profile_id":"local","browser_bindings":[]}})).unwrap()
 }
 fn run(id: &str, status: &str) -> Run {
     Run {
@@ -181,7 +181,7 @@ fn rendered_viewports() {
         );
         app.index.unread_inbox = 3;
         let effects = local_command(&mut app, "/btw what changed?");
-        let [Effect::Side(_, request, _)] = effects.as_slice() else {
+        let [Effect::Side(_, request, _, _)] = effects.as_slice() else {
             panic!("expected side prompt")
         };
         app.reduce(Action::Side(*request, owlagent_protocol::SideEvent::Text {
@@ -200,7 +200,7 @@ fn rendered_viewports() {
                 && dock.contains("! 1")
         );
         app.reduce(ctrl('k')).unwrap();
-        assert!(draw(&mut app, "Command palette").contains("/model"));
+        assert!(draw(&mut app, "Command palette").contains("/goal"));
         app.reduce(Action::Key(Key::Esc.into())).unwrap();
         app.reduce(ctrl('t')).unwrap();
         assert!(draw(&mut app, "Thread switcher").contains("Switch thread"));
@@ -702,7 +702,7 @@ fn side_question_routes_separately_and_inbox_count_renders() {
     app.index.unread_inbox = 3;
     assert!(screen(&mut app, 110, 28).contains("Inbox 3"));
     let effects = local_command(&mut app, "/btw what changed?");
-    let [Effect::Side(thread, request, question)] = effects.as_slice() else {
+    let [Effect::Side(thread, request, question, None)] = effects.as_slice() else {
         panic!("expected one side request")
     };
     assert_eq!(thread, "one");
@@ -721,7 +721,7 @@ fn side_question_routes_separately_and_inbox_count_renders() {
     assert!(matches!(copied.as_slice(), [Effect::Copy(answer, _)] if answer == "Only the fixture"));
     app.reduce(Action::Key(KeyEvent::new(Key::Esc, Mod::NONE)))
         .unwrap();
-    assert!(app.side.is_none());
+    assert!(app.side.as_ref().is_some_and(|side| !side.visible));
     assert_eq!(app.view.composer.text(), "");
 }
 
@@ -729,16 +729,28 @@ fn side_question_routes_separately_and_inbox_count_renders() {
 fn side_dismissal_cancels_only_the_active_pane_and_respects_picker_priority() {
     let mut app = sample();
     let ask = |app: &mut AppState, question: &str| local_command(app, &format!("/btw {question}"));
-    assert!(matches!(
-        ask(&mut app, "first").as_slice(),
-        [Effect::Side(_, _, _)]
-    ));
+    let effects = ask(&mut app, "first");
+    let [Effect::Side(_, request, _, None)] = effects.as_slice() else {
+        panic!("expected side turn");
+    };
+    app.reduce(Action::Side(
+        *request,
+        owlagent_protocol::SideEvent::Admission(owlagent_protocol::SideAdmission {
+            accepted: true,
+            side_id: "side-one".into(),
+            turn_id: Some("turn-one".into()),
+            forked_continuation_id: None,
+        }),
+    ))
+    .unwrap();
     app.reduce(ctrl('k')).unwrap();
     assert!(app.picker.is_some());
     assert!(app.reduce(Action::Key(Key::Esc.into())).unwrap().is_empty());
     assert!(app.picker.is_none() && app.side.is_some());
-    assert!(matches!(ask(&mut app, "replacement").as_slice(),
-        [Effect::CancelSide(old), Effect::Side(new, _, _)] if old == "one" && new == "one"));
+    assert!(app.reduce(Action::Key(Key::Esc.into())).unwrap().is_empty());
+    assert!(ask(&mut app, "replacement").is_empty());
+    assert!(local_command(&mut app, "/btw").is_empty());
+    assert!(app.side.as_ref().is_some_and(|pane| pane.visible));
     let mut switch = vec![];
     let next = app
         .index
@@ -749,22 +761,27 @@ fn side_dismissal_cancels_only_the_active_pane_and_respects_picker_priority() {
         .clone();
     app.switch(Some(next), &mut switch);
     assert!(
-        matches!(switch.as_slice(), [Effect::CancelSide(old), Effect::Focus(Some(new))] if old == "one" && new == "two")
+        matches!(switch.as_slice(), [Effect::CancelSide(old, Some((side, turn))), Effect::Focus(Some(new))] if old == "one" && new == "two" && side == "side-one" && turn == "turn-one")
     );
     assert!(app.side.is_none());
-    assert!(matches!(
-        ask(&mut app, "third").as_slice(),
-        [Effect::Side(_, _, _)]
-    ));
-    assert!(
-        matches!(app.reduce(Action::Key(Key::Esc.into())).unwrap().as_slice(), [Effect::CancelSide(id)] if id == "two")
-    );
-    let effects = ask(&mut app, "finished");
-    let [Effect::Side(_, request, _)] = effects.as_slice() else {
-        panic!("expected side turn")
+    let effects = ask(&mut app, "third");
+    let [Effect::Side(_, request, _, None)] = effects.as_slice() else {
+        panic!("expected side turn");
     };
-    app.reduce(Action::Side(*request, owlagent_protocol::SideEvent::Done))
+    assert!(
+        matches!(app.reduce(ctrl('c')).unwrap().as_slice(), [Effect::CancelSide(id, None)] if id == "two")
+    );
+    app.reduce(Action::Side(
+        *request,
+        owlagent_protocol::SideEvent::Cancelled,
+    ))
+    .unwrap();
+    app.reduce(Action::Paste("/new replacement".into()))
         .unwrap();
+    let effects = app.reduce(Action::Key(Key::Enter.into())).unwrap();
+    assert!(
+        matches!(effects.as_slice(), [Effect::Side(_, _, question, None)] if question == "replacement")
+    );
     assert!(app.reduce(Action::Key(Key::Esc.into())).unwrap().is_empty());
 }
 
@@ -1020,4 +1037,32 @@ fn editor_pty_child() {
     drop(screen);
     assert_eq!(flags(), original);
     println!("editor-child-restored");
+}
+
+#[test]
+fn ongoing_goal_command_inspects_and_worktree_does_not_change_draft_mode() {
+    let mut app = sample();
+    assert!(matches!(
+        local_command(&mut app, "/goal").as_slice(),
+        [Effect::DraftMode(owlagent_protocol::RunMode::Goal)]
+    ));
+    app.current.as_mut().unwrap().goal = Some(
+        serde_json::from_value(json!({
+            "goal_id":"goal-1", "revision":1, "objective":"Review evidence", "status":"waiting",
+            "iteration":1, "max_iterations":5, "needs_restore_audit":false
+        }))
+        .unwrap(),
+    );
+    assert!(
+        matches!(local_command(&mut app, "/goal").as_slice(), [Effect::Inspect("goal", Some(id))] if id == "one")
+    );
+    assert!(local_command(&mut app, "/worktree").is_empty());
+    assert!(app.toast.as_deref().unwrap().contains("active Goal"));
+    let refresh = app
+        .reduce(Action::GoalEditConflict(
+            app.generation,
+            "Objective changed".into(),
+        ))
+        .unwrap();
+    assert!(matches!(refresh.as_slice(), [Effect::Refresh]));
 }

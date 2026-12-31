@@ -535,8 +535,13 @@ fn mailbox_offer(
     } else {
         thread_bus::message_block(&mailbox)
     };
+    let source = if mailbox.iter().any(|item| item.tool_activity().is_some()) {
+        "tool_execution"
+    } else {
+        "thread_bus"
+    };
     Offer {
-        prompt: Some(RunInput::keyed_text("thread_bus", new_id("input"), prompt)),
+        prompt: Some(RunInput::keyed_text(source, new_id("input"), prompt)),
         mailbox,
         automatic: true,
         carry_goal,

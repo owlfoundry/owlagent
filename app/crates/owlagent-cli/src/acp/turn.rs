@@ -804,6 +804,7 @@ impl Turn {
         let id = uuid::Uuid::new_v4().to_string();
         let prompt = SidePrompt {
             question,
+            side_id: None,
             request_id: Some(id.clone()),
             acp_ancestry: Some(self.ancestry.clone()),
         };
@@ -841,7 +842,7 @@ impl Turn {
                         result = update => result?,
                     }
                 }
-                SideEvent::Text { .. } => (),
+                SideEvent::Text { .. } | SideEvent::Admission(_) => (),
                 SideEvent::Done if !cancelling => return Ok(end()),
                 SideEvent::Done | SideEvent::Cancelled => return Ok(cancelled()),
                 SideEvent::Failed { .. } => return Err(Error(-32603, "Daemon side chat failed")),

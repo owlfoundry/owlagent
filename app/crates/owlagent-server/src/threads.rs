@@ -34,6 +34,8 @@ pub fn routes() -> Router<Shared> {
         )
         .route("/threads/{id}/metadata", patch(metadata))
         .route("/threads/{id}/workers", post(create_worker))
+        .route("/threads/{id}/goal", patch(crate::goal::edit))
+        .route("/threads/{id}/cancel-goal", post(crate::goal::cancel))
         .route("/threads/{id}/read", post(mark_read))
         .route("/threads/{id}/unread", post(mark_unread))
         .route("/threads/{id}/config", patch(config))
@@ -86,7 +88,9 @@ pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_v
     (SELECT json_object('link_count',count(*),
         'pull_request_count',count(status_snapshot_json),
         'open_pull_request_count',count(*) FILTER (WHERE json_extract(status_snapshot_json,'$.state') IN ('open','draft')))
-     FROM thread_links l WHERE l.thread_id=threads.thread_id)
+     FROM thread_links l WHERE l.thread_id=threads.thread_id),
+    threads.kind='root' AND NOT threads.archived AND threads.schedule_id IS NULL
+      AND threads.memory_scope IS NULL AND threads.parent_thread_id IS NULL
     FROM threads JOIN
     thread_configs USING(thread_id)";
 pub(crate) fn json_field<T: DeserializeOwned>(
@@ -155,6 +159,7 @@ fn sample_row(r: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
             config_version: r.get(4)?,
             created_at: r.get(5)?,
             archived: r.get(6)?,
+            side_available: r.get(42)?,
             starred: r.get(7)?,
             selected_cut_id: r.get(8)?,
             writer_epoch: r.get(9)?,
@@ -476,6 +481,8 @@ impl SpawnOwner {
 pub(crate) struct Spawn {
     pub owner: SpawnOwner,
     pub worker: bool,
+    pub independent_coordinator: bool,
+    pub explicit_project: bool,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub task: Option<String>,
@@ -503,6 +510,8 @@ async fn create_worker(
                 version: input.expected_metadata_version,
             },
             worker: true,
+            independent_coordinator: false,
+            explicit_project: false,
             agent: input.agent_id,
             model: input.model_id,
             task: input.prompt,
@@ -541,7 +550,13 @@ pub(crate) async fn create_root_authorized(
     spawn: Option<Spawn>,
     guest: Option<crate::sharing::GuestSession>,
 ) -> Result<(Thread, Option<String>)> {
-    create_root_origin(app, input, spawn, guest, None, None, false).await
+    create_root_origin(app, input, spawn, guest, None, None, RootProject::Default).await
+}
+
+pub(crate) enum RootProject {
+    Default,
+    Explicit,
+    Coordinator,
 }
 
 #[expect(
@@ -555,7 +570,7 @@ pub(crate) async fn create_root_origin(
     guest: Option<crate::sharing::GuestSession>,
     schedule: Option<crate::schedules::Origin>,
     agent_override: Option<String>,
-    explicit_project: bool,
+    project_mode: RootProject,
 ) -> Result<(Thread, Option<String>)> {
     let snapshot = app.config.borrow().clone();
     let initial = input.config_patch.unwrap_or_default();
@@ -582,16 +597,23 @@ pub(crate) async fn create_root_origin(
                                 owner
                             }
                         };
-                        require(
-                            owner.role == ThreadRole::Coordinator && !owner.archived,
-                            Code::FORBIDDEN,
-                        )?;
-                        Some(owner.project_id.ok_or_else(|| fail(Code::CONFLICT))?)
+                        require(!owner.archived && if spawn.worker {
+                            owner.role == ThreadRole::Coordinator
+                        } else {
+                            owner.role != ThreadRole::Worker
+                        }, Code::FORBIDDEN)?;
+                        if spawn.worker {
+                            Some(owner.project_id.ok_or_else(|| fail(Code::CONFLICT))?)
+                        } else if spawn.explicit_project {
+                            input.project_id
+                        } else {
+                            owner.project_id
+                        }
                     } else {
                         initial_project(
                             cfg,
                             input.project_id,
-                            explicit_project || input.workspace.is_some()
+                            !matches!(project_mode, RootProject::Default) || input.workspace.is_some()
                                 || input.consume_draft_scope.as_ref().is_some_and(|draft| draft.scope_key == "new:"),
                         )
                     };
@@ -603,6 +625,8 @@ pub(crate) async fn create_root_origin(
                             Code::FORBIDDEN,
                         )?;
                     }
+                    let independent_coordinator = matches!(project_mode, RootProject::Coordinator) || spawn.as_ref().is_some_and(|s| s.independent_coordinator);
+                    require(!independent_coordinator || project_id.is_some(), Code::BAD_REQUEST)?;
                     let project = project_id
                         .as_ref()
                         .map(|id| {
@@ -670,6 +694,8 @@ pub(crate) async fn create_root_origin(
                             now()?,
                             if owner.is_some() {
                                 "worker"
+                            } else if independent_coordinator {
+                                "coordinator"
                             } else {
                                 "ordinary"
                             },
@@ -1271,6 +1297,7 @@ async fn clear(
             crate::retention::retire_turn_cuts(tx, &id)?;
             let retired_schedules = crate::checkpoint::retire_selected_handoff(tx, &id)?;
             tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [&id])?;
+            tx.execute("DELETE FROM codeact_state WHERE thread_id=?", [&id])?;
             tx.execute(
                 "UPDATE threads
                  SET selected_cut_id=NULL, selected_checkpoint_digest=NULL,

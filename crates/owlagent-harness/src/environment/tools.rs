@@ -41,6 +41,7 @@ pub(crate) type ShellReviewProjection = dyn Fn(&str) -> Option<Value> + Send + S
 pub struct EnvironmentCapability {
     id: CapabilityId,
     shell_review: Option<Arc<ShellReviewProjection>>,
+    shell_release_after: Duration,
     #[cfg(feature = "codeact")]
     codeact: std::collections::BTreeSet<Action>,
 }
@@ -50,6 +51,7 @@ impl Default for EnvironmentCapability {
         Self {
             id: CapabilityId::new("environment"),
             shell_review: None,
+            shell_release_after: FOREGROUND_WAIT,
             #[cfg(feature = "codeact")]
             codeact: std::collections::BTreeSet::new(),
         }
@@ -62,6 +64,13 @@ impl EnvironmentCapability {
     #[must_use]
     pub fn with_codeact_actions(mut self, actions: impl IntoIterator<Item = Action>) -> Self {
         self.codeact = actions.into_iter().collect();
+        self
+    }
+
+    /// Overrides the foreground wait for runtime-owned Shell calls (default: two seconds).
+    #[must_use]
+    pub fn with_shell_release_after(mut self, wait: Duration) -> Self {
+        self.shell_release_after = wait.max(Duration::from_millis(1));
         self
     }
 
@@ -189,7 +198,7 @@ impl EnvironmentCapability {
             declaration.codeact = crate::capability::codeact::CodeActToolPolicy::Inline;
         }
         declaration.transferable = action == Action::Shell;
-        declaration.release_after = (action == Action::Shell).then_some(FOREGROUND_WAIT);
+        declaration.release_after = (action == Action::Shell).then_some(self.shell_release_after);
         declaration.ordering = match action {
             Action::Inspect
             | Action::Wait
@@ -2517,4 +2526,31 @@ fn content(value: &Value) -> std::result::Result<Vec<Content>, SafeFailure> {
         return Err(EnvironmentError::Limit.safe());
     }
     Ok(vec![Content::Text(text)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_release_after_only_overrides_shell_registration() {
+        let default = EnvironmentCapability::default();
+        let wait = |cap: &EnvironmentCapability, action| {
+            cap.register(action).erased.declaration.release_after
+        };
+        assert_eq!(wait(&default, Action::Shell), Some(FOREGROUND_WAIT));
+        let configured = default.with_shell_release_after(Duration::from_secs(60));
+        assert_eq!(
+            wait(&configured, Action::Shell),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(wait(&configured, Action::Inspect), None);
+        assert_eq!(
+            wait(
+                &configured.with_shell_release_after(Duration::ZERO),
+                Action::Shell
+            ),
+            Some(Duration::from_millis(1))
+        );
+    }
 }

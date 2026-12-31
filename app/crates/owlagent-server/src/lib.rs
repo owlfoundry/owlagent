@@ -32,6 +32,7 @@ mod display;
 mod drafts;
 mod envd;
 mod executions;
+mod executions_hosted;
 mod files;
 mod goal;
 mod host;

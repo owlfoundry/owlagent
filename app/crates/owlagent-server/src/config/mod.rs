@@ -595,6 +595,10 @@ pub(crate) fn valid_browser_bindings(root: &RootConfig, keys: &[String]) -> bool
     reason = "validate one typed configuration with all cross-resource references visible"
 )]
 fn validate(root: &RootConfig) -> Result<()> {
+    ensure!(
+        (1..=60).contains(&root.tools.execution.foreground_wait_seconds),
+        "tools.execution.foreground_wait_seconds must be between 1 and 60"
+    );
     validate_automation(root)?;
     for id in root
         .agents

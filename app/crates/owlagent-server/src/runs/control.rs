@@ -53,7 +53,7 @@ pub(crate) async fn cancel(
     ))
 }
 
-pub(super) async fn require_prompt_owner(
+pub(crate) async fn require_prompt_owner(
     app: &Shared,
     id: &str,
     run: &str,
@@ -90,7 +90,7 @@ pub(crate) async fn stop_for_delete(app: &Shared, id: &str, run: String) -> Resu
 
 // Caller holds the Thread gate and has verified the prompt owner, or has
 // established that its exact Focus lease ended.
-async fn cancel_exact(
+pub(crate) async fn cancel_exact(
     app: Shared,
     id: String,
     run: String,
@@ -307,6 +307,7 @@ async fn accept_steering(
     let LiveControl::Native {
         steering,
         text: steering_text,
+        ..
     } = live.control
     else {
         unreachable!("ACP commits its own receipt before projecting the accepted text");

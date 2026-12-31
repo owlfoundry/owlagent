@@ -209,7 +209,11 @@ impl Transcript {
                     continue;
                 }
                 match item.id.kind {
-                    ItemKind::Observation => (),
+                    ItemKind::Observation => {
+                        if let Some(text) = tool_activity(item) {
+                            wrap(&mut rows, vec![text.cyan()], "  ".into(), width);
+                        }
+                    }
                     ItemKind::TextMessage => {
                         let text = inline(item, "content").unwrap_or_default();
                         if text.is_empty() {
@@ -232,6 +236,22 @@ impl Transcript {
         }
         rows
     }
+}
+fn tool_activity(item: &Item) -> Option<String> {
+    let ItemValue::Json(event) = item.data.get("event")? else {
+        return None;
+    };
+    if event["type"] != "CUSTOM" || event["name"] != "owlagent.tool_execution" {
+        return None;
+    }
+    let value = &event["value"];
+    if let Some(receipt) = owlagent::stream_protocol::extract_host_tool_receipt(value) {
+        return Some(format!(
+            "{} · {} · execution_id={} · {}",
+            receipt.header, receipt.tool_name, receipt.execution_id, receipt.status
+        ));
+    }
+    value["text"].as_str().map(str::to_owned)
 }
 fn inline<'a>(item: &'a Item, key: &str) -> Option<&'a str> {
     match item.data.get(key) {

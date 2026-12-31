@@ -88,6 +88,31 @@ pub(super) struct Offer {
     pub(super) silent: Arc<std::sync::atomic::AtomicBool>,
     pub(super) goal: Option<owlagent_protocol::GoalView>,
 }
+
+impl Offer {
+    pub(super) async fn schedule_tools(&self, app: &Shared, thread: &str) -> Result<bool> {
+        if self.guest.is_some() || self.schedule.is_some() {
+            return Ok(false);
+        }
+        let previous = self
+            .approval
+            .as_ref()
+            .map(|approval| &approval.0)
+            .or(self.recovery.as_ref())
+            .or(self.goal_predecessor.as_ref())
+            .cloned();
+        if previous.is_none() && !self.interactive_schedule {
+            return Ok(false);
+        }
+        let thread = thread.to_owned();
+        app.db.read(move |db| {
+            if !crate::schedules::eligible(db,&thread)? { return Ok(false); }
+            if let Some(previous) = previous {
+                Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=?1 AND run_id=?2 AND schedule_authority='interactive' AND schedule_id IS NULL)",params![thread,previous],|r| r.get(0))?)
+            } else { Ok(true) }
+        }).await
+    }
+}
 pub(super) struct Prepared {
     pub(super) skills: crate::skills::Catalog,
     pub(super) acp_ancestry: Option<Vec<String>>,
@@ -101,11 +126,30 @@ pub(super) struct Prepared {
     pub(super) model_controls: Option<crate::model_controls::Resolved>,
     pub(super) approval: Option<(String, u64)>,
     pub(super) expected_composition: Option<String>,
+    execution: Option<crate::config::ToolExecutionSettings>,
     pub(super) closing: bool,
     pub(super) limits: Option<owlagent::harness::subagents::PlanLimits>,
     pub(super) rebind_bytes: Option<Vec<u8>>,
     pub(super) edit_target: Option<EditTarget>,
 }
+impl Prepared {
+    pub(super) fn execution(&self) -> crate::config::ToolExecutionSettings {
+        self.execution.unwrap_or_else(|| {
+            if self.expected_composition.is_some() {
+                crate::config::ToolExecutionSettings::legacy()
+            } else {
+                self.snapshot.resolved.root.tools.execution
+            }
+        })
+    }
+
+    pub(super) fn capture_execution(&self, composition: &mut Value) {
+        if self.expected_composition.is_none() || self.execution.is_some() {
+            composition["tools"] = json!({ "execution": self.execution() });
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "prepare an immutable writer offer in one database snapshot"
@@ -158,6 +202,7 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
             model_controls: None,
             approval: None,
             expected_composition: None,
+            execution: None,
             acp_ancestry: offer.acp_ancestry.clone(),
             workspace_roots: (!roots.is_empty()).then(|| roots.clone()),
             system_prompt_append: None,
@@ -277,6 +322,7 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
                 model_controls: None,
                 approval,
                 expected_composition,
+                execution: None,
                 acp_ancestry: None,
                 workspace_roots: None,
                 system_prompt_append: None,
@@ -293,6 +339,10 @@ pub(super) async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<P
             p.cut = cut.map(checkpoint::load).transpose()?;
             if let Some(lease) = composition {
                 let composition: Value = serde_json::from_slice(&lease.read()?)?;
+                p.execution = serde_json::from_value(composition["tools"]["execution"].clone())?;
+                if p.execution.is_none() && p.expected_composition.is_none() {
+                    p.execution = Some(crate::config::ToolExecutionSettings::legacy());
+                }
                 if reuses_controls {
                     p.model = composition["model_id"].as_str().map(str::to_owned);
                     p.model_controls =
@@ -412,6 +462,12 @@ const WORKTREE_PRESET: &str = "Work in an isolated linked Git worktree. Follow t
 async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     let mut prepared = prepare(&app, id.clone(), &offer).await?;
     if let Some(authored) = &offer.authored {
+        if offer.rewind.is_none() && authored.mode == Some(owlagent_protocol::RunMode::Goal) {
+            require(
+                !prepared.thread.goal.as_ref().is_some_and(goal::active),
+                Code::CONFLICT,
+            )?;
+        }
         if authored.mode == Some(owlagent_protocol::RunMode::Worktree) {
             require(offer.guest.is_none(), Code::FORBIDDEN)?;
             require(
@@ -465,8 +521,13 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
             }
         }
     }
-    let initial = offer.display.take().or_else(|| {
-        if offer.bot_input.is_some() {
+    let activities: Vec<_> = offer
+        .mailbox
+        .iter()
+        .filter_map(thread_bus::Pending::tool_activity)
+        .collect();
+    let mut initial = offer.display.take().or_else(|| {
+        if offer.bot_input.is_some() || (offer.automatic && !activities.is_empty()) {
             return None;
         }
         offer
@@ -475,6 +536,9 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
             .and_then(input_text)
             .map(crate::display::UserInput::from)
     });
+    if !activities.is_empty() {
+        initial.get_or_insert_default().tool_activities = activities;
+    }
     let excerpt = (!offer.automatic)
         .then(|| {
             initial
@@ -523,6 +587,7 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
         stream,
         composition,
         cancel,
+        side,
     } = bind(&app, &mut prepared, &mut offer).await?;
     let s = &prepared.selection;
     let run = s.writer_run.as_str().to_owned();
@@ -536,6 +601,7 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
         control: LiveControl::Native {
             steering: stream.steering(),
             text: projection.steering.clone(),
+            side,
         },
         cancel: cancel.clone(),
     };
@@ -707,6 +773,9 @@ async fn admit_acp(
     )
     .await?;
     plan.set_owner_tools(offer.guest.is_none());
+    plan.set_execution(offer.guest.is_none().then(|| prepared.execution()));
+    let schedule_tools = offer.schedule_tools(&app, &id).await?;
+    plan.set_schedule_tools(schedule_tools);
     let root = &prepared.snapshot.resolved.root;
     let sticky = crate::model_controls::resolve(root, &prepared.thread.config, None, None)?;
     let effective = match &prepared.model_controls {
@@ -730,6 +799,14 @@ async fn admit_acp(
         }
     }
     let mut content = acp::content(offer.prompt.take().ok_or_else(|| fail(Code::BAD_REQUEST))?)?;
+    for mut activity in offer
+        .mailbox
+        .iter()
+        .filter_map(thread_bus::Pending::tool_activity)
+    {
+        activity["type"] = json!("text");
+        content.push(activity);
+    }
     let mut guidance = prepared.skills.guidance(
         offer
             .authored
@@ -746,6 +823,10 @@ async fn admit_acp(
         guidance.push(WORKTREE_PRESET.to_owned());
     }
     let allow_silent = offer.automatic && offer.goal.is_none();
+    guidance.extend(plan.tool_guidance());
+    if schedule_tools {
+        guidance.push("Use manage_schedules to administer instance Schedules and inspect_schedule_runs to page through an eligible Schedule's occurrences.".to_owned());
+    }
     if let Some(guide) = collaboration::guidance(
         prepared.thread.role,
         prepared.thread.coordinator_thread_id.as_deref(),
@@ -765,21 +846,18 @@ async fn admit_acp(
     if inbox_reminder {
         guidance.push(collaboration::INBOX_REMINDER.to_owned());
     }
-    if let Some(goal) = &offer.goal {
-        guidance.push(goal::instruction(goal));
-    }
     if allow_silent {
         guidance.push("If there is nothing new to report on this automatic wake, reply with only [FINISH_SILENTLY].".to_owned());
     }
     if !guidance.is_empty() {
         content.insert(0, json!({"type":"text", "text":guidance.join("\n")}));
     }
-    let raw = serde_json::to_vec(
-        &json!({"runtime":"acp", "generation":prepared.snapshot.status.generation,
+    let mut composition = json!({"runtime":"acp", "generation":prepared.snapshot.status.generation,
         "config":prepared.thread.config,"project_id":prepared.thread.project_id,
         "workspace_roots_override":prepared.workspace_roots,"system_prompt_append":prepared.system_prompt_append,
-        "acp_ancestry":prepared.acp_ancestry,"model_controls":effective}),
-    )?;
+        "acp_ancestry":prepared.acp_ancestry,"model_controls":effective});
+    prepared.capture_execution(&mut composition);
+    let raw = serde_json::to_vec(&composition)?;
     plan.model_controls(sticky, effective);
     let cas = app.db.cas.clone();
     let composition =
@@ -813,6 +891,7 @@ async fn admit_acp(
         workspace,
         allow_silent,
         inbox_reminder,
+        goal_active: offer.goal.is_some(),
     };
     let live = Live {
         run: run.clone(),
@@ -1007,7 +1086,9 @@ async fn reserve(
                 if id == crate::bot::ID && (offer.schedule.is_some() || offer.bot_input.is_some()) {
                     crate::bot::require_dispatchable(&supervisor, tx)?;
                 }
-                let authority = if offer.schedule.is_some() {"scheduled"} else if let Some((authority,_))=&inherited { authority.as_str() } else if offer.interactive_schedule {"interactive"} else {"none"};
+                let authority = if offer.schedule.is_some() || inherited.as_ref().is_some_and(|(a,_)| a == "scheduled") {"scheduled"}
+                    else if offer.guest.is_none() && crate::schedules::eligible(tx,id)?
+                        && inherited.as_ref().map_or(offer.interactive_schedule, |(a,_)| a == "interactive") {"interactive"} else {"none"};
                 let schedule=offer.schedule.or_else(||inherited.as_ref().and_then(|(_,s)|s.clone()).map(|((schedule,occurrence),name)|crate::schedules::Origin { schedule,occurrence,name }));
                 let segment = reserve_segment(tx, id, approval, offer.recovery, &now, prepared.closing)?;
                 let current = threads::find(tx, id)?;

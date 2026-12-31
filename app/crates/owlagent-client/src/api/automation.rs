@@ -2,7 +2,8 @@ use super::{Client, Method, Result, Value, read, submit};
 use owlagent_protocol::automation::{
     BotInputReceipt, BotMessagePage, BotNote, BotSend, BotStatus, BotText, DictationRequest,
     DictationResponse, PushConfiguration, PushSubscriptionId, PushSubscriptionInput, Schedule,
-    ScheduleInput, ScheduleOccurrence, SchedulePreview, ScheduleUpdate,
+    ScheduleInput, ScheduleOccurrence, SchedulePreview, ScheduleRunPage, ScheduleRunQuery,
+    ScheduleUpdate,
 };
 
 #[allow(
@@ -35,8 +36,16 @@ impl Client {
     pub async fn run_schedule_now(&self, id: &str) -> Result<ScheduleOccurrence> {
         read(self.endpoint(Method::POST, &["schedules", id, "run"])?).await
     }
-    pub async fn schedule_occurrences(&self, id: &str) -> Result<Vec<ScheduleOccurrence>> {
-        read(self.endpoint(Method::GET, &["schedules", id, "occurrences"])?).await
+    pub async fn schedule_occurrences(
+        &self,
+        id: &str,
+        query: &ScheduleRunQuery,
+    ) -> Result<ScheduleRunPage> {
+        read(
+            self.endpoint(Method::GET, &["schedules", id, "occurrences"])?
+                .query(query),
+        )
+        .await
     }
     pub async fn schedule_occurrence(
         &self,

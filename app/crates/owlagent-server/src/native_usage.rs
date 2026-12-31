@@ -22,6 +22,7 @@ pub struct Admission {
     pub tasks: TaskTracker,
     pub writer: RunId,
     pub cancel: CancellationToken,
+    pub goal_offer: Option<crate::goal::PendingDelivery>,
 }
 
 impl GenerationAdmission for Admission {
@@ -48,6 +49,13 @@ impl GenerationAdmission for Admission {
             // reconciliation once its provider cancellation token is cancelled.
             let holds_budget = request.reason == NewGenerationReason::Compaction;
             let state = if holds_budget { "held" } else { "admitted" };
+            let offered = if !holds_budget && requested_run == run {
+                self.goal_offer
+                    .as_ref()
+                    .and_then(|pending| pending.lock().unwrap().take())
+            } else {
+                None
+            };
             let inserted = self.db.write(move |t| {
                 if cancel.is_cancelled() { return Ok(0); }
                 if requested_run != run && !t.query_row("SELECT EXISTS(SELECT 1 FROM inline_subagent_claims
@@ -55,7 +63,11 @@ impl GenerationAdmission for Admission {
                     return Ok(0);
                 }
                 t.execute("UPDATE runs SET dispatched=1 WHERE run_id=? AND ended_at IS NULL AND dispatched=0", [&run])?;
-                Ok(t.execute("INSERT INTO generation_admissions(call_id,run_id,binding_json,state) SELECT ?1,run_id,?3,?4 FROM runs WHERE run_id=?2 AND ended_at IS NULL", params![call_key, run, evidence, state])?)
+                let inserted = t.execute("INSERT INTO generation_admissions(call_id,run_id,binding_json,state) SELECT ?1,run_id,?3,?4 FROM runs WHERE run_id=?2 AND ended_at IS NULL", params![call_key, run, evidence, state])?;
+                if inserted == 1 && let Some(offered) = offered {
+                    crate::goal::record_delivery(t, &run, offered)?;
+                }
+                Ok(inserted)
             }).await.map_err(|_| failure())?;
             if inserted != 1 {
                 return Err(failure());

@@ -227,6 +227,7 @@ pub(super) struct Bound {
     pub(super) stream: RunStream<String>,
     pub(super) composition: CasLease,
     pub(super) cancel: CancellationToken,
+    pub(super) side: crate::side::Capture,
 }
 
 pub(super) struct Configured {
@@ -235,6 +236,7 @@ pub(super) struct Configured {
     pub(super) bindings: RunBindings<'static>,
     pub(super) composition: CasLease,
     pub(super) cancel: CancellationToken,
+    pub(super) side: crate::side::Capture,
 }
 
 pub(crate) fn permissions(agent: &crate::config::AgentConfig) -> ToolPermissions {
@@ -522,6 +524,7 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
         )?,
     };
     let mut composition = json!({"generation":generation,"config":conf,"project_id":p.thread.project_id,"model_id":model_id,"model_controls":controls});
+    p.capture_execution(&mut composition);
     if !mcp_config.is_empty() {
         composition["mcp"] = json!(mcp_config);
     }
@@ -589,33 +592,7 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
     } else {
         None
     };
-    let schedule_tools =
-        if (bot || p.thread.kind == owlagent_protocol::ThreadKind::Root) && offer.guest.is_none() {
-            let previous = offer
-                .approval
-                .as_ref()
-                .map(|approval| approval.0.as_str())
-                .or(offer.recovery.as_deref())
-                .or(offer.goal_predecessor.as_deref());
-            if offer.schedule.is_some() {
-                true
-            } else if let Some(previous) = previous {
-                let previous = previous.to_owned();
-                app.db
-                    .read(move |db| {
-                        Ok(db.query_row(
-                            "SELECT schedule_authority!='none' FROM runs WHERE run_id=?",
-                            [previous],
-                            |r| r.get::<_, bool>(0),
-                        )?)
-                    })
-                    .await?
-            } else {
-                offer.interactive_schedule
-            }
-        } else {
-            false
-        };
+    let schedule_tools = offer.schedule_tools(app, &p.thread.thread_id).await?;
     let mut models = select_models(app, p, model_id)?.into_iter();
     let binding = models
         .next()
@@ -677,10 +654,11 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
         .flatten()
         .filter_map(|entry| Some((entry.request_id.clone(), entry.edited_arguments.clone()?)))
         .collect();
+    let side = crate::side::Capture::default();
     let (mut bindings, cancel) = host(
         app,
         p,
-        binding,
+        side.wrap(binding),
         compatibility,
         effective_network,
         composition.digest(),
@@ -692,15 +670,20 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
         .map(ModelBinding::default_selector)
         .collect();
     for fallback in models {
-        bindings = bindings.with_fallback_model(fallback);
+        bindings = bindings.with_fallback_model(side.wrap(fallback));
     }
     let s = &p.selection;
+    let goal_offer = offer
+        .goal
+        .as_ref()
+        .map(|_| crate::goal::PendingDelivery::default());
     bindings = bindings
         .with_generation_admission(Arc::new(crate::native_usage::Admission {
             db: app.db.clone(),
             tasks: app.tasks.clone(),
             writer: s.writer_run.clone(),
             cancel: cancel.clone(),
+            goal_offer: goal_offer.clone(),
         }))
         .with_usage_delta_reporter(Arc::new(crate::native_usage::UsageReporter(app.db.clone())));
     if p.snapshot.resolved.root.input_prediction.enabled
@@ -747,7 +730,7 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
             }
         };
     }
-    if p.thread.kind == owlagent_protocol::ThreadKind::Root {
+    if p.thread.kind == owlagent_protocol::ThreadKind::Root && offer.guest.is_none() {
         builder = builder.capability(collaboration::ThreadCollaborationCapability::new(
             app.clone(),
             thread_bus::Source {
@@ -758,11 +741,22 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
                 kind: p.thread.kind,
                 role: p.thread.role,
                 inbox: patch.and_then(|p| p.inbox).unwrap_or(capabilities.inbox),
-                bot_reports: offer.guest.is_none(),
+                bot_reports: p.thread.role != owlagent_protocol::ThreadRole::Worker,
             },
             p.thread.coordinator_thread_id.as_deref(),
             offer.authored.is_some(),
         ));
+    }
+    if offer.guest.is_none() {
+        builder = crate::executions_hosted::bind_native(
+            builder,
+            app,
+            &RunIdentity {
+                history: s.scope.clone(),
+                run_id: s.writer_run.clone(),
+                principal: "owner".into(),
+            },
+        );
     }
     if schedule_tools {
         builder = crate::schedules::ScheduleCapability::bind(
@@ -772,8 +766,25 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
             s.writer_run.as_str(),
         );
     }
+    // Only the sandbox gives its Environment read access to the Thread's attachments.
+    let goal_files = mounts.is_some()
+        && p.thread.config.environment_profile_id == "sandbox"
+        && !matches!(
+            agent.tool_permissions.get("view"),
+            Some(crate::config::PermissionModeConfig::Deny)
+        );
     builder = builder.capability(collaboration::GoalCapability::new(
-        offer.goal.clone(),
+        goal_offer.map(|pending| {
+            (
+                app.clone(),
+                thread_bus::Source {
+                    thread: p.thread.thread_id.clone(),
+                    run: s.writer_run.as_str().to_owned(),
+                },
+                goal_files,
+                pending,
+            )
+        }),
         offer.automatic,
         offer.silent.clone(),
     ));
@@ -904,13 +915,15 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
     }
     bindings = bindings.with_request_context(context);
     let shell_review = &snapshot.resolved.root.security.shell_review;
+    let shell_wait = std::time::Duration::from_secs(p.execution().foreground_wait_seconds);
     let has_environment = mounts.is_some() || bot;
     let borrowed_mount = mounts
         .as_ref()
         .and_then(|catalog| catalog.mount_id("workspace"));
     if bot {
-        let mut environment =
-            EnvironmentCapability::default().with_codeact_actions(Action::ALL.iter().copied());
+        let mut environment = EnvironmentCapability::default()
+            .with_shell_release_after(shell_wait)
+            .with_codeact_actions(Action::ALL.iter().copied());
         if shell_review.enabled {
             environment =
                 environment.with_shell_review_projection(crate::native_review::projection);
@@ -926,8 +939,9 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
             builder =
                 builder.capability(owlagent::harness::environment::ComputerCapability::default());
         }
-        let mut environment =
-            EnvironmentCapability::default().with_codeact_actions(Action::ALL.iter().copied());
+        let mut environment = EnvironmentCapability::default()
+            .with_shell_release_after(shell_wait)
+            .with_codeact_actions(Action::ALL.iter().copied());
         if shell_review.enabled {
             environment =
                 environment.with_shell_review_projection(crate::native_review::projection);
@@ -954,17 +968,32 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
             )?);
         }
     }
-    if patch
-        .and_then(|patch| patch.codeact)
-        .unwrap_or(capabilities.codeact)
+    if root.tools.enable_codeact
+        && patch
+            .and_then(|patch| patch.codeact)
+            .unwrap_or(capabilities.codeact)
     {
         let runners = if has_environment {
             &[CodeActRunner::Inline, CodeActRunner::Program][..]
         } else {
             &[CodeActRunner::Inline][..]
         };
-        builder = builder.capability(CodeActCapability::new(runners.iter().copied()));
-        bindings = bindings.with_codeact_runtime(app.workers.clone());
+        let codeact = CodeActCapability::new(runners.iter().copied());
+        builder = builder.capability(
+            match p.execution().auto_wait().filter(|_| offer.guest.is_none()) {
+                Some(wait) => codeact.with_release_after(wait),
+                None => codeact,
+            },
+        );
+        bindings = bindings.with_codeact_runtime(if offer.guest.is_none() {
+            Arc::new(crate::codeact::ScopedRuntime {
+                runtime: app.workers.clone(),
+                db: app.db.clone(),
+                scope: s.scope.clone(),
+            })
+        } else {
+            app.workers.clone() as Arc<dyn owlagent::harness::capability::codeact::CodeActRuntime>
+        });
     }
     let mut permissions = permissions(agent);
     if shell_review.enabled && has_environment {
@@ -992,6 +1021,7 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
             },
             effective_network.unwrap_or_default(),
             offer.guest.is_none(),
+            p.execution().auto_wait(),
         )?;
         bindings = bindings.with_capability_input(&capability, input);
         builder = builder.capability(capability);
@@ -1054,6 +1084,7 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
         bindings,
         composition,
         cancel,
+        side,
     })
 }
 
@@ -1064,6 +1095,7 @@ pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> R
         bindings,
         composition,
         cancel,
+        side,
     } = configure(app, p, offer).await?;
     let opts = RunOverrides {
         deferred_tools: Some(true),
@@ -1087,6 +1119,7 @@ pub(super) async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> R
         stream,
         composition,
         cancel,
+        side,
     })
 }
 

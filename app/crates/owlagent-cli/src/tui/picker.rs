@@ -31,7 +31,13 @@ impl Kind {
 }
 pub const COMMANDS: &[(&str, &str)] = &[
     ("new", "New thread"),
-    ("btw", "Ask a side question"),
+    ("btw", "Open side chat or start a fresh side question"),
+    (
+        "goal",
+        "Stage Goal mode (/goal inspect, edit, quiet, cancel)",
+    ),
+    ("worktree", "Stage Worktree mode"),
+    ("normal", "Stage Normal mode"),
     ("retry", "Retry the last undispatched prompt"),
     ("read", "Mark the current thread read"),
     ("unread", "Mark the current thread unread"),
