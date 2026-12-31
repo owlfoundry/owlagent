@@ -616,6 +616,8 @@ header {
   padding: 12px;
 }
 .goal-bar {
+  width: 100%;
+  text-align: left;
   padding: 8px 12px;
   border-radius: 12px;
   background: var(--surface);
@@ -1048,6 +1050,10 @@ iframe {
 .chat-drawer h2 {
   margin: 0;
 }
+.chat-drawer label {
+  display: grid;
+  gap: 4px;
+}
 .chat-drawer textarea {
   display: block;
   width: 100%;
@@ -1402,7 +1408,7 @@ iframe {
 }
 
 .tool-activity {
-  color: var(--muted);
+  color: var(--secondary);
   font-size: 0.82rem;
   margin: 0.45rem 0;
   overflow-wrap: anywhere;

@@ -1805,6 +1805,12 @@ async fn interactive_schedule_tools_share_occurrence_pages_and_fence_the_writer(
     assert_eq!(http_first, tool_first);
     let next = tool_first["next_cursor"].as_str().unwrap();
     let second = data(server.get(&format!("{route}?limit=2&cursor={next}"))).await;
+    let mcp_page = async |args| tool(&server, "manage_schedule", args).await["data"].clone();
+    let mut mcp_args = json!({"action":"occurrences","schedule_id":sid,"limit":2});
+    let first_mcp = mcp_page(mcp_args.clone()).await;
+    assert_eq!(first_mcp, http_first);
+    mcp_args["cursor"] = first_mcp["next_cursor"].clone();
+    assert_eq!(mcp_page(mcp_args).await, second);
     assert_eq!(second["items"].as_array().unwrap().len(), 1);
     assert!(second["next_cursor"].is_null());
     for item in tool_first["items"].as_array().unwrap() {
@@ -1861,6 +1867,91 @@ async fn interactive_schedule_tools_share_occurrence_pages_and_fence_the_writer(
     store
         .execute(
             "UPDATE runs SET status='failed',ended_at='now' WHERE instance_id='test'",
+            [],
+        )
+        .unwrap();
+    drop(store);
+    drop(app);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn acp_schedule_pages_and_get_keep_a_full_large_prompt_reachable() {
+    use crate::schedules::{Caller, tool_call};
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = Server::inspected(dir.path()).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let prompt = format!("x{}λy", "\u{1}".repeat(65_532));
+    assert_eq!(prompt.len(), 64 * 1024);
+    let create = |name: &str, prompt: &str| {
+        server.post("schedules", &json!({"name":name,"prompt":prompt,"target":{"mode":"thread","thread_id":id},"rule":{"kind":"interval","seconds":3600}}))
+    };
+    let name = format!("{}Large prompt", "\t".repeat(64 * 1024));
+    let big = data(create(&name, &prompt)).await;
+    let small = data(create("Small prompt", "Only a short check")).await;
+    let store = super::coordination::db(dir.path());
+    store.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,schedule_authority) SELECT 'schedule-view',thread_id,'test',writer_epoch,'fixture','running','now','interactive' FROM threads WHERE thread_id=?", [id]).unwrap();
+    let caller = Caller {
+        thread: id.into(),
+        run: "schedule-view".into(),
+    };
+    let call = async |args| {
+        let value = tool_call(&app, caller.clone(), "manage_schedules", args)
+            .await
+            .unwrap();
+        let wire = crate::acp_bridge::reply(value.clone());
+        assert!(wire.to_string().len() < 60 * 1024);
+        let delivered: Value =
+            serde_json::from_str(wire["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(delivered, value);
+        delivered
+    };
+    let listed = call(json!({"action":"list"})).await;
+    let summaries = listed["schedules"].as_array().unwrap();
+    assert_eq!(summaries.len(), 2);
+    for schedule in [&big, &small] {
+        let summary = summaries
+            .iter()
+            .find(|row| row["schedule_id"] == schedule["schedule_id"])
+            .unwrap();
+        assert_eq!(summary["version"], schedule["version"]);
+        assert!(summary["prompt_preview"].as_str().unwrap().len() <= 256);
+    }
+    let first = call(json!({"action":"list","limit":1})).await;
+    let last = call(json!({"action":"list","limit":1,"cursor":first["next_cursor"]})).await;
+    assert_ne!(
+        first["schedules"][0]["schedule_id"],
+        last["schedules"][0]["schedule_id"]
+    );
+    assert!(last["next_cursor"].is_null());
+    let mut reconstructed = String::new();
+    loop {
+        let detail = call(json!({"action":"get","schedule_id":big["schedule_id"],"version":big["version"],"prompt_offset":reconstructed.len()})).await;
+        assert_eq!(detail["schedule"]["name"], "Large prompt");
+        assert_eq!(detail["prompt_offset"], reconstructed.len());
+        reconstructed.push_str(detail["schedule"]["prompt"].as_str().unwrap());
+        let Some(offset) = detail["next_prompt_offset"].as_u64() else {
+            break;
+        };
+        assert_eq!(offset, reconstructed.len() as u64);
+    }
+    assert_eq!(reconstructed, prompt);
+    for args in [
+        json!({"action":"get","schedule_id":big["schedule_id"],"version":2}),
+        json!({"action":"get","schedule_id":big["schedule_id"],"version":2.0}),
+        json!({"action":"get","schedule_id":big["schedule_id"],"version":big["version"],"prompt_offset":8192.0}),
+        json!({"action":"list","limit":1.0}),
+    ] {
+        assert!(
+            tool_call(&app, caller.clone(), "manage_schedules", args)
+                .await
+                .is_err()
+        );
+    }
+    store
+        .execute(
+            "UPDATE runs SET status='failed',ended_at='now' WHERE run_id='schedule-view'",
             [],
         )
         .unwrap();

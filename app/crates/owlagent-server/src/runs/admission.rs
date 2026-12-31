@@ -462,6 +462,12 @@ const WORKTREE_PRESET: &str = "Work in an isolated linked Git worktree. Follow t
 async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     let mut prepared = prepare(&app, id.clone(), &offer).await?;
     if let Some(authored) = &offer.authored {
+        if offer.rewind.is_none() && authored.mode == Some(owlagent_protocol::RunMode::Goal) {
+            require(
+                !prepared.thread.goal.as_ref().is_some_and(goal::active),
+                Code::CONFLICT,
+            )?;
+        }
         if authored.mode == Some(owlagent_protocol::RunMode::Worktree) {
             require(offer.guest.is_none(), Code::FORBIDDEN)?;
             require(

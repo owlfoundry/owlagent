@@ -761,7 +761,7 @@ fn side_dismissal_cancels_only_the_active_pane_and_respects_picker_priority() {
         .clone();
     app.switch(Some(next), &mut switch);
     assert!(
-        matches!(switch.as_slice(), [Effect::CancelSide(old, Some(side)), Effect::Focus(Some(new))] if old == "one" && new == "two" && side == "side-one")
+        matches!(switch.as_slice(), [Effect::CancelSide(old, Some((side, turn))), Effect::Focus(Some(new))] if old == "one" && new == "two" && side == "side-one" && turn == "turn-one")
     );
     assert!(app.side.is_none());
     let effects = ask(&mut app, "third");
@@ -1037,4 +1037,32 @@ fn editor_pty_child() {
     drop(screen);
     assert_eq!(flags(), original);
     println!("editor-child-restored");
+}
+
+#[test]
+fn ongoing_goal_command_inspects_and_worktree_does_not_change_draft_mode() {
+    let mut app = sample();
+    assert!(matches!(
+        local_command(&mut app, "/goal").as_slice(),
+        [Effect::DraftMode(owlagent_protocol::RunMode::Goal)]
+    ));
+    app.current.as_mut().unwrap().goal = Some(
+        serde_json::from_value(json!({
+            "goal_id":"goal-1", "revision":1, "objective":"Review evidence", "status":"waiting",
+            "iteration":1, "max_iterations":5, "needs_restore_audit":false
+        }))
+        .unwrap(),
+    );
+    assert!(
+        matches!(local_command(&mut app, "/goal").as_slice(), [Effect::Inspect("goal", Some(id))] if id == "one")
+    );
+    assert!(local_command(&mut app, "/worktree").is_empty());
+    assert!(app.toast.as_deref().unwrap().contains("active Goal"));
+    let refresh = app
+        .reduce(Action::GoalEditConflict(
+            app.generation,
+            "Objective changed".into(),
+        ))
+        .unwrap();
+    assert!(matches!(refresh.as_slice(), [Effect::Refresh]));
 }

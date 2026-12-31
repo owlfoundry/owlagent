@@ -310,13 +310,15 @@ impl Turn {
                     };
                     let host_server = (prompt_bridge.is_some() && peer.bridge.is_some())
                         .then(|| bridge::SERVER.to_owned());
-                    if self.goal_active
-                        && let Some(guidance) = crate::goal::offer(app, &thread, &run, true).await?
-                    {
+                    let goal_offer = if self.goal_active {
+                        crate::goal::offer(app, &thread, &run, true).await?
+                    } else {
+                        None
+                    };
+                    if let Some(guidance) = &goal_offer {
                         content.push(json!({"type":"text","text":guidance.text}));
-                        let run = run.clone();
-                        app.db.write(move |db| crate::goal::record_delivery(db, &run, guidance.offered)).await?;
                     }
+                    let mut observed_prompt = false;
                     let prompt = Prompt {
                         content,
                         timeout,
@@ -334,13 +336,14 @@ impl Turn {
                         Some(&self.broker),
                         self.steering,
                         thread,
-                        run,
+                        run.clone(),
                         session,
                         model,
                         projecting,
                         host_server,
                         self.allow_silent,
                         self.inbox_reminder,
+                        &mut observed_prompt,
                     );
                     let prompt = async {
                         let result = peer.client.prompt(prompt, self.controls).await;
@@ -349,6 +352,17 @@ impl Turn {
                     };
                     let (result, (stream, answer, marker, supports_compact, quiet)) =
                         tokio::join!(prompt, observe);
+                    // The SDK can synthesize Cancelled before dispatch if the local token is set.
+                    // Otherwise a successful reply or a prompt-bound observation proves delivery.
+                    if let Some(guidance) = goal_offer
+                        && (observed_prompt
+                            || result.as_ref().is_ok_and(|reason| {
+                                *reason != StopReason::Cancelled || !self.cancel.is_cancelled()
+                            }))
+                    {
+                        let run = run.clone();
+                        app.db.write(move |db| crate::goal::record_delivery(db, &run, guidance.offered)).await?;
+                    }
                     if let Some(supports_compact) = supports_compact {
                         peer.supports_compact = supports_compact;
                     }
@@ -584,6 +598,7 @@ async fn observe(
     host_server: Option<String>,
     allow_silent: bool,
     mut inbox_reminder: bool,
+    observed_prompt: &mut bool,
 ) -> (
     Option<(AcpRunStream, AssistantMessages)>,
     String,
@@ -709,6 +724,7 @@ async fn observe(
                 item = receive.recv(), if observing => item,
             };
             if let Some(item) = item {
+                *observed_prompt = true;
                 if let Some((mut text, mut buffered)) = prefix.take() {
                     if let Some(chunk) = root_text(&item, &session) {
                         text.push_str(chunk);
@@ -749,6 +765,7 @@ async fn observe(
             }
         };
         for item in ready {
+            *observed_prompt = true;
             if is_root(&item, &session) {
                 update_model(&mut model, &item.update);
                 let advertisement = record_session_update(

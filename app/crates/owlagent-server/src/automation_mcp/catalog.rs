@@ -235,7 +235,9 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
                 "get_occurrence",
                 "mark_read",
             ],
-            json!({"schedule_id":string,"occurrence_id":string}),
+            json!({"schedule_id":string,"occurrence_id":string,
+                "limit":{"type":"integer","minimum":1,"maximum":100,"default":20,"description":"Occurrence page size."},
+                "cursor":{"type":"string","description":"The next_cursor from the previous occurrence page."}}),
         ),
         action(
             "manage_bot",
@@ -550,7 +552,7 @@ async fn operations(mcp: &Mcp, name: &str, a: &Value) -> Result<Value, Code> {
             (
                 verb,
                 path,
-                query(a, &["before", "limit", "version"]),
+                query(a, &["before", "cursor", "limit", "version"]),
                 has_body.then(|| input(a, &["schedule_id", "occurrence_id"])),
             )
         }

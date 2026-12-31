@@ -107,8 +107,10 @@ export default function Editor(props: Props) {
     /^\/([\w-]*)(?:[ \t]+([^\n]*))?$/.exec(state.text);
   const suggestions =
     slash &&
-    !slash[2] &&
-    props.commands?.filter((item) => item.name.startsWith(slash[1]));
+    props.commands?.filter(
+      (item) =>
+        slash[2] ? item.args && item.name === slash[1] : item.name.startsWith(slash[1]),
+    );
   function choose(command: NonNullable<Props["commands"]>[number], arg = "") {
     room.edit("");
     command.run(room, arg);
@@ -197,7 +199,7 @@ export default function Editor(props: Props) {
               type="button"
               key={item.name}
               disabled={!ready || locked}
-              onClick={() => choose(item)}
+              onClick={() => choose(item, slash ? slash[2]?.trim() : undefined)}
             >
               /{item.name} · {item.label} <small>Harness</small>
             </button>

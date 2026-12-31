@@ -54,11 +54,13 @@ pub(crate) fn specs() -> [ToolSpec; 2] {
     [
         tool(
             "manage_schedules",
-            "List or manage instance schedules. Use self or an eligible root Thread ID as the target. Times are Unix seconds. Intervals need max_runs or expires_at; use enabled:false to pause with the current version.",
+            "List a compact page of instance schedules; pass next_cursor as cursor to continue. Use get to read one Schedule and its prompt. If next_prompt_offset is present, call get with that prompt_offset and the returned version. Use self or an eligible root Thread ID as the target. Times are Unix seconds. Intervals need max_runs or expires_at; use enabled:false to pause with the current version.",
             json!({
                 "type":"object","properties":{
-                    "action":{"enum":["list","create","update","delete"]},
+                    "action":{"enum":["list","get","create","update","delete"]},
                     "schedule_id":{"type":"string"},"version":{"type":"integer","minimum":1},
+                    "limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","maxLength":80},
+                    "prompt_offset":{"type":"integer","minimum":0,"description":"UTF-8 byte offset from the previous get response (requires version for a nonzero offset)."},
                     "expected_version":{"type":"integer","minimum":1},"enabled":{"type":"boolean"},
                     "schedule":{"type":"object","properties":{
                         "name":{"type":"string"},"prompt":{"type":"string"},"enabled":{"type":"boolean"},
@@ -67,7 +69,8 @@ pub(crate) fn specs() -> [ToolSpec; 2] {
                         "expires_at":{"type":["integer","null"]},"max_runs":{"type":["integer","null"],"minimum":1},"max_lateness_seconds":{"type":"integer","minimum":0}
                     },"required":["name","prompt","target","rule"],"additionalProperties":false}
                 },"required":["action"],"additionalProperties":false,
-                "allOf":[{"if":{"properties":{"action":{"const":"delete"}}},"then":{"required":["schedule_id","expected_version"]}},
+                "allOf":[{"if":{"properties":{"action":{"const":"get"}}},"then":{"required":["schedule_id"]}},
+                         {"if":{"properties":{"action":{"const":"delete"}}},"then":{"required":["schedule_id","expected_version"]}},
                          {"if":{"properties":{"action":{"const":"create"}}},"then":{"required":["schedule"]}},
                          {"if":{"properties":{"action":{"const":"update"}}},"then":{"required":["schedule_id","version"],"oneOf":[{"required":["schedule"]},{"required":["enabled"]}]}}]
             }),
@@ -141,13 +144,17 @@ pub(crate) async fn execute(
         )?);
     }
     match args["action"].as_str() {
-        Some("list") => {
-            let all = app.db.read(move |db| {
-                caller.authorize(db)?;
-                Ok(db.prepare_cached(&format!("SELECT {FIELDS} FROM schedules WHERE delete_requested_at IS NULL ORDER BY updated_at DESC,schedule_id DESC LIMIT 500"))?
-                    .query_map([],row)?.collect::<rusqlite::Result<Vec<Schedule>>>()?)
-            }).await?;
-            Ok(json!({"schedules":all}))
+        Some("list" | "get") => {
+            let id = (args["action"] == "get").then(require_id).transpose()?;
+            app.db
+                .read(move |db| {
+                    caller.authorize(db)?;
+                    match id {
+                        Some(id) => schedule_detail(find(db, &id)?, &args),
+                        None => schedule_page(db, &args),
+                    }
+                })
+                .await
         }
         Some("create" | "update") => {
             let current = caller.clone();
@@ -212,6 +219,79 @@ pub(crate) async fn execute(
         }
         _ => Err(fail(Code::BAD_REQUEST)),
     }
+}
+
+// Raw JSON can nearly double when embedded as an ACP text result. Leave room
+// for that projection and the response envelope under the 60 KiB bridge budget.
+const PAGE_BYTES: usize = 24 * 1024;
+
+fn number(args: &Value, key: &str) -> Result<Option<u64>> {
+    args.get(key)
+        .map(|value| value.as_u64().ok_or_else(|| fail(Code::BAD_REQUEST)))
+        .transpose()
+}
+
+fn schedule_page(db: &Connection, args: &Value) -> Result<Value> {
+    let limit = number(args, "limit")?.unwrap_or(20);
+    let cursor = args.get("cursor").map_or(Ok(""), |value| {
+        value.as_str().ok_or_else(|| fail(Code::BAD_REQUEST))
+    })?;
+    require(
+        (1..=50).contains(&limit) && cursor.len() <= 80,
+        Code::BAD_REQUEST,
+    )?;
+    let mut query = db.prepare_cached(&format!(
+        "SELECT {FIELDS} FROM schedules WHERE delete_requested_at IS NULL AND schedule_id>?1
+         ORDER BY schedule_id LIMIT ?2"
+    ))?;
+    let mut rows = query.query(params![cursor, limit + 1])?;
+    let mut summaries = Vec::new();
+    let mut last = None;
+    let mut next = None;
+    // Count brackets, separators, field names and the returned cursor as well as rows.
+    let mut bytes = 128;
+    while let Some(record) = rows.next()? {
+        let item = row(record)?;
+        let input = item.schedule;
+        let preview = &input.prompt[..input.prompt.floor_char_boundary(256)];
+        let summary = json!({"schedule_id":item.schedule_id,"name":input.name.trim(),"version":item.version,
+            "enabled":input.enabled,"rule":input.rule,"target":input.target,"next_run_at":item.next_at,
+            "prompt_preview":preview});
+        bytes += serde_json::to_vec(&summary)?.len() + 1;
+        if summaries.len() as u64 == limit || bytes > PAGE_BYTES {
+            require(last.is_some(), Code::UNPROCESSABLE_ENTITY)?;
+            next = last;
+            break;
+        }
+        last = Some(item.schedule_id);
+        summaries.push(summary);
+    }
+    Ok(json!({"schedules":summaries,"next_cursor":next}))
+}
+
+fn schedule_detail(mut item: Schedule, args: &Value) -> Result<Value> {
+    // Even the worst escaped 8 KiB of a prompt fits within the ACP text envelope.
+    const CHUNK_BYTES: usize = 8 * 1024;
+    let offset = usize::try_from(number(args, "prompt_offset")?.unwrap_or(0))
+        .map_err(|_| fail(Code::BAD_REQUEST))?;
+    let version = number(args, "version")?;
+    require(offset == 0 || version.is_some(), Code::BAD_REQUEST)?;
+    if version.is_some_and(|version| version != item.version) {
+        return Err(ApiError(Code::CONFLICT, Some("schedule_version_conflict")).into());
+    }
+    let prompt = &mut item.schedule.prompt;
+    require(prompt.is_char_boundary(offset), Code::BAD_REQUEST)?;
+    let end = prompt.floor_char_boundary(offset.saturating_add(CHUNK_BYTES));
+    let next = (end < prompt.len()).then_some(end);
+    prompt.truncate(end);
+    prompt.drain(..offset);
+    // The stored name may include padding outside its validated display text.
+    let name = std::mem::take(&mut item.schedule.name);
+    name.trim().clone_into(&mut item.schedule.name);
+    let mut response = serde_json::to_value(item)?;
+    response["prompt_offset"] = json!(offset);
+    response["next_prompt_offset"] = json!(next);
+    Ok(response)
 }
 
 impl ToolAdapter for ScheduleCapability {

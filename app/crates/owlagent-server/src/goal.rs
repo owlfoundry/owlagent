@@ -468,18 +468,16 @@ fn instruction(goal: &GoalView, path: Option<&std::path::Path>) -> String {
     } else {
         format!("Work toward this objective: {objective}")
     };
-    if undelivered_edit(goal)
+    if let Some(path) = path
+        && undelivered_edit(goal)
         && !goal.needs_restore_audit
         && let Some(baseline) = &goal.diff_baseline
         && let Some(delta) = delta(baseline, &goal.objective)
     {
         body = format!(
-            "<goal-updated revision=\"{}\">\n{delta}\n{}</goal-updated>",
+            "<goal-updated revision=\"{}\">\n{delta}\nFull objective: {}.\n</goal-updated>",
             goal.revision,
-            path.map_or_else(String::new, |p| format!(
-                "Full objective: {}.\n",
-                p.display()
-            ))
+            path.display(),
         );
     }
     format!(

@@ -1479,3 +1479,89 @@ fn large_acp_host_outputs_fit_the_carrier_with_explicit_truncation() {
     assert_eq!(returned["truncated"], true);
     assert!(wire.to_string().len() < 64 * 1024);
 }
+
+#[tokio::test]
+async fn acp_side_clear_drops_old_head_and_goal_delivery_requires_peer_evidence() {
+    use futures_util::StreamExt as _;
+    use owlagent_protocol::{SideEvent, SidePrompt};
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("peer.sh");
+    fs::write(&script, r#"
+while IFS= read -r line; do
+  id=${line#*'"id":'}; id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*'Reject this Goal'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Prompt rejected before execution"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*'Cancel this Goal at the peer'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Old evidence"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *) exit 17 ;;
+  esac
+done
+"#).unwrap();
+    fs::write(dir.path().join("owlagent.yaml"), json!({
+        "pricing":{"auto_refresh":false}, "auto_chat_title":false,
+        "defaults":{"agent":"peer"}, "agents":{"peer":{"runtime":"acp","command":"/bin/sh","args":[script]}}
+    }).to_string()).unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let api = super::AppClient::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(id).await;
+    let route = format!("threads/{id}/runs");
+    let main = data(server.post(&route, &json!({"parts":["Seed evidence"]}))).await;
+    segment(&mut focus, "completed").await;
+    let side = async || {
+        let stream = api
+            .side_stream(
+                id,
+                SidePrompt {
+                    question: String::new(),
+                    side_id: None,
+                    request_id: None,
+                    acp_ancestry: None,
+                },
+            )
+            .await
+            .unwrap();
+        tokio::pin!(stream);
+        let Some(Ok(SideEvent::Admission(receipt))) = stream.next().await else {
+            panic!("missing side admission")
+        };
+        assert!(matches!(stream.next().await, Some(Ok(SideEvent::Done))));
+        receipt.forked_continuation_id
+    };
+    assert_eq!(side().await.as_deref(), main["run_id"].as_str());
+    let before = api.thread(id).await.unwrap();
+    let cleared = api.clear_context(&before).await.unwrap();
+    assert_eq!(cleared.history_revision, before.history_revision + 1);
+    assert!(side().await.is_none());
+    data(server.post(&route, &json!({"parts":["Reject this Goal"],"mode":"goal"}))).await;
+    segment(&mut focus, "failed").await;
+    let goal = api.thread(id).await.unwrap().goal.unwrap();
+    assert_eq!(goal.revision, 1);
+    assert_eq!(goal.delivered_revision, None);
+    drop(focus);
+
+    let peer_cancelled = data(server.post("threads", &json!({}))).await;
+    let id = peer_cancelled["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(id).await;
+    data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Cancel this Goal at the peer"],"mode":"goal"}),
+    ))
+    .await;
+    segment(&mut focus, "cancelled").await;
+    let goal = api.thread(id).await.unwrap().goal.unwrap();
+    assert_eq!(goal.delivered_revision, Some(1));
+    drop(focus);
+    server.stop().await;
+}

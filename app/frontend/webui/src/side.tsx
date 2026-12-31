@@ -48,6 +48,11 @@ export function useSideConversation(id: string) {
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
 
+  const stopFirst = t(
+    "Stop the active side turn before asking a new question.",
+    "请先停止当前旁聊回复，再提问。",
+  );
+
   async function ask(question: string, sideId?: string) {
     if (request.current) return;
     const controller = new AbortController();
@@ -75,8 +80,18 @@ export function useSideConversation(id: string) {
         } satisfies Api["SidePrompt"]),
         signal: controller.signal,
       });
-      if (!response.ok || !response.body)
-        throw Error(`Side chat (${response.status})`);
+      if (!response.ok) {
+        const error = (await response.json().catch(() => null)) as {
+          code?: string;
+        } | null;
+        if (sideId && response.status === 404) setSide(undefined);
+        throw Error(
+          error?.code === "side_turn_conflict"
+            ? stopFirst
+            : error?.code || `Side chat (${response.status})`,
+        );
+      }
+      if (!response.body) throw Error(t("Side stream is empty", "旁聊连接为空"));
       for await (const event of sideEvents(response.body)) {
         switch (event.kind) {
           case "admission": {
@@ -116,7 +131,11 @@ export function useSideConversation(id: string) {
 
   function show(question?: string) {
     setOpen(true);
-    if (question || !side) void ask(question || "");
+    if (question) {
+      edit(question);
+      if (request.current) setError(stopFirst);
+      else void ask(question);
+    } else if (!side) void ask("");
   }
 
   async function stop() {

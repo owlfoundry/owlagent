@@ -1,5 +1,5 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, refresh } from "./transport/owner";
 import { idPath, result } from "./transport/wire";
 import type { Api } from "./transport/wire";
@@ -28,7 +28,14 @@ export default function GoalDrawer({
     (goal.status === "running" || goal.status === "waiting");
   const waiting = goal.status === "waiting" && !goal.prompt_run_id;
   const notify = waiting && thread.role === "coordinator";
-  const dirty = !!objective.trim() && objective !== baseline.objective;
+  const dirty = objective !== baseline.objective;
+  const canSave = dirty && !!objective.trim() && !conflict;
+  useEffect(() => {
+    if (!dirty && !conflict && (goal.revision ?? 1) > (baseline.revision ?? 1)) {
+      setBaseline(goal);
+      setObjective(goal.objective);
+    }
+  }, [baseline.revision, conflict, dirty, goal]);
   const save = async (notify: boolean) => {
     if (!baseline.goal_id) return;
     const update = await api.PATCH("/api/v1/threads/{id}/goal", {
@@ -153,12 +160,20 @@ export default function GoalDrawer({
             )}
             <span className="spacer" />
             {editable && (
-              <Action disabled={!dirty || !!conflict} run={() => save(false)}>
+              <Action
+                className={notify ? undefined : "primary"}
+                disabled={!canSave}
+                run={() => save(false)}
+              >
                 {t("Save", "保存")}
               </Action>
             )}
             {editable && notify && (
-              <Action disabled={!dirty || !!conflict} run={() => save(true)}>
+              <Action
+                className="primary"
+                disabled={!canSave}
+                run={() => save(true)}
+              >
                 {t("Save & notify", "保存并通知")}
               </Action>
             )}

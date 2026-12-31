@@ -629,14 +629,21 @@ async fn event_loop(
                     copy(&text)?;
                     app.toast = Some(notice.into());
                 }
-                Effect::CancelSide(id, side_id) => {
-                    if let Some((request, turn_id, job)) = side_job.take() {
-                        let result = client
-                            .cancel_side_turn(
-                                &id,
-                                owlagent_protocol::SideCancel { side_id, turn_id },
-                            )
-                            .await;
+                Effect::CancelSide(id, identity) => {
+                    if let Some((request, request_id, job)) = side_job.take() {
+                        let result = if let Some((side_id, turn_id)) = identity {
+                            client
+                                .cancel_side_turn(
+                                    &id,
+                                    owlagent_protocol::SideCancel {
+                                        side_id: Some(side_id),
+                                        turn_id,
+                                    },
+                                )
+                                .await
+                        } else {
+                            client.cancel_side_request(&id, request_id).await
+                        };
                         job.abort();
                         let event = match result {
                             Ok(()) => SideEvent::Cancelled,
@@ -985,9 +992,8 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
                 let latest = result.goal.map_or_else(String::new, |goal| {
                     format!("\n\nRevision {}: {}", goal.revision, goal.objective)
                 });
-                Action::Inspected(
+                Action::GoalEditConflict(
                     generation,
-                    "Goal edit conflict".into(),
                     format!("{code}{latest}\n\nYour draft:\n{}", edit.objective),
                 )
             } else {

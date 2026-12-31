@@ -391,6 +391,7 @@ export default function Chat({
             </button>
             {goalOpen && (
               <GoalDrawer
+                key={goal.goal_id ?? "legacy"}
                 thread={tr}
                 goal={goal}
                 close={() => setGoalOpen(false)}
@@ -423,13 +424,22 @@ export default function Chat({
               : [
                   {
                     name: "goal",
-                    label: t("Stage Goal mode", "切换到目标模式"),
-                    run: (room) => room.mode("goal"),
+                    label: ongoing
+                      ? t("Inspect the current Goal", "查看当前目标")
+                      : t("Stage Goal mode", "切换到目标模式"),
+                    run: (room) => {
+                      if (ongoing) setGoalOpen(true);
+                      else room.mode("goal");
+                    },
                   },
                   {
                     name: "worktree",
-                    label: t("Stage Worktree mode", "切换到工作树模式"),
-                    run: (room) => room.mode("worktree"),
+                    label: ongoing
+                      ? t("Unavailable during a Goal", "目标进行时不可用")
+                      : t("Stage Worktree mode", "切换到工作树模式"),
+                    run: (room) => {
+                      if (!ongoing) room.mode("worktree");
+                    },
                   },
                   {
                     name: "normal",
@@ -449,7 +459,12 @@ export default function Chat({
                     : []),
                 ]
           }
-          peerCommands={tr?.config?.agent_runtime === "acp"}
+          peerCommands={
+            tr?.config?.agent_runtime === "acp" ||
+            (!id &&
+              selectors.data?.agents.find((a) => a.id === initial.agent_id)
+                ?.runtime === "acp")
+          }
           stop={
             active
               ? () =>
@@ -489,6 +504,7 @@ export default function Chat({
               {!bot && (
                 <IconButton
                   label={t("Worktree", "工作树")}
+                  disabled={ongoing}
                   aria-pressed={room.read().mode === "worktree"}
                   onClick={() =>
                     room.mode(

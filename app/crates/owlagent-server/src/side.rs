@@ -22,7 +22,7 @@ use owlagent_protocol::{AgentRuntime, SideAdmission, SideCancel, SideEvent, Side
 use rusqlite::OptionalExtension;
 use serde_json::json;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     fmt::Write as _,
     sync::{Arc, Mutex},
@@ -36,6 +36,7 @@ use uuid::Uuid;
 const IDLE: Duration = Duration::from_mins(30);
 const HISTORY_BYTES: usize = 16_384;
 const SIDE_TURNS: usize = 12;
+const MAX_REQUEST_IDS: usize = 1024;
 pub const SIDE_BOUNDARY: &str = "You are answering a private side question. Use saved conversation only as background. Answer briefly. Do not perform actions, use tools, modify files or continue the main task.";
 
 #[derive(Default)]
@@ -52,6 +53,7 @@ struct StateData {
 struct Active {
     token: Arc<CancellationToken>,
     turn_id: Uuid,
+    request_id: Option<Uuid>,
 }
 
 #[derive(Clone)]
@@ -71,6 +73,7 @@ struct Session {
     acp_ancestry: Option<Vec<String>>,
     last: Instant,
     turns: Vec<(String, String)>,
+    request_ids: HashSet<Uuid>,
     peer: Option<acp::SidePeer>,
     active: Option<Active>,
 }
@@ -106,17 +109,18 @@ impl SideSessionManager {
         let mut state = self.0.lock().unwrap();
         require(!stop.is_cancelled(), Code::SERVICE_UNAVAILABLE)?;
         let key = &thread.thread_id;
-        let turn = request
+        let request_id = request
             .request_id
             .as_deref()
             .map(side_request_id)
-            .transpose()?
-            .unwrap_or_else(Uuid::new_v4);
+            .transpose()?;
         require(
-            !state
-                .cancelled
-                .iter()
-                .any(|(id, cancelled)| id == key && *cancelled == turn),
+            !request_id.is_some_and(|request_id| {
+                state
+                    .cancelled
+                    .iter()
+                    .any(|(id, cancelled)| id == key && *cancelled == request_id)
+            }),
             Code::CONFLICT,
         )?;
         let now = Instant::now();
@@ -134,6 +138,7 @@ impl SideSessionManager {
                 acp_ancestry: request.acp_ancestry.clone(),
                 last: now,
                 turns: vec![],
+                request_ids: HashSet::new(),
                 peer: None,
                 active: None,
             };
@@ -152,19 +157,28 @@ impl SideSessionManager {
         if let Some(side) = request.side_id.as_deref() {
             require(session.side_id == side_request_id(side)?, Code::CONFLICT)?;
         }
-        let start = !request.question.trim().is_empty();
+        if let Some(request_id) = request_id {
+            require(!session.request_ids.contains(&request_id), Code::CONFLICT)?;
+            require(
+                session.request_ids.len() < MAX_REQUEST_IDS,
+                Code::TOO_MANY_REQUESTS,
+            )?;
+            session.request_ids.insert(request_id);
+        }
+        let turn = (!request.question.trim().is_empty()).then(Uuid::new_v4);
         let receipt = SideAdmission {
             side_id: session.side_id.to_string(),
-            turn_id: start.then(|| turn.to_string()),
+            turn_id: turn.map(|turn| turn.to_string()),
             forked_continuation_id: session.boundary.continuation.clone(),
             accepted: true,
         };
         session.last = now;
-        let admission = start.then(|| {
+        let admission = turn.map(|turn| {
             let token = Arc::new(stop.child_token());
             session.active = Some(Active {
                 token: token.clone(),
                 turn_id: turn,
+                request_id,
             });
             Admission {
                 receipt: receipt.clone(),
@@ -203,13 +217,19 @@ impl SideSessionManager {
 
     fn cancel(&self, id: &str, side: Option<Uuid>, turn: Uuid) -> Option<Instant> {
         let mut state = self.0.lock().unwrap();
-        if state.cancelled.len() == 256 {
-            state.cancelled.pop_front();
+        if side.is_none() {
+            if state.cancelled.len() == 256 {
+                state.cancelled.pop_front();
+            }
+            state.cancelled.push_back((id.to_owned(), turn));
         }
-        state.cancelled.push_back((id.to_owned(), turn));
         let entry = state.sessions.get_mut(id)?;
-        if side.is_some_and(|side| side != entry.side_id) || entry.active.as_ref()?.turn_id != turn
-        {
+        let active = entry.active.as_ref()?;
+        let matches = match side {
+            Some(side) => side == entry.side_id && turn == active.turn_id,
+            None => active.request_id == Some(turn),
+        };
+        if !matches {
             return None;
         }
         entry.active.take()?.token.cancel();
@@ -394,10 +414,21 @@ async fn pin(app: &Shared, thread: &Thread) -> Result<Boundary> {
     let id = thread.thread_id.clone();
     let cas = app.db.cas.clone();
     let (continuation, context) = if thread.config.agent_runtime == AgentRuntime::Acp {
-        let (continuation,runs) = app.db.read(move |db| {
-            let head = db.query_row("SELECT run_id FROM runs WHERE thread_id=? AND ended_at IS NOT NULL ORDER BY writer_epoch DESC LIMIT 1", [&id],|r|r.get(0)).optional()?;
-            Ok((head,display::saved_runs(db,&cas,&id)?))
-        }).await?;
+        let history_revision = thread.history_revision;
+        let (continuation, runs) = app
+            .db
+            .read(move |db| {
+                let head = db
+                    .query_row(
+                        "SELECT run_id FROM runs WHERE thread_id=?1 AND history_revision=?2
+                AND ended_at IS NOT NULL ORDER BY writer_epoch DESC LIMIT 1",
+                        rusqlite::params![id, history_revision],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok((head, display::saved_runs(db, &cas, &id)?))
+            })
+            .await?;
         let cache = app.display_cache.clone();
         (
             continuation,
