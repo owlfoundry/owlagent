@@ -36,6 +36,7 @@ use uuid::Uuid;
 const IDLE: Duration = Duration::from_mins(30);
 const HISTORY_BYTES: usize = 16_384;
 const SIDE_TURNS: usize = 12;
+const IDLE_SESSIONS: usize = 32;
 const MAX_REQUEST_IDS: usize = 1024;
 pub const SIDE_BOUNDARY: &str = "You are answering a private side question. Use saved conversation only as background. Answer briefly. Do not perform actions, use tools, modify files or continue the main task.";
 
@@ -86,7 +87,52 @@ struct Admission {
     token: Arc<CancellationToken>,
 }
 
+impl StateData {
+    fn trim_idle(&mut self) -> Vec<acp::SidePeer> {
+        let mut idle: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.active.is_none())
+            .collect();
+        if idle.len() <= IDLE_SESSIONS {
+            return Vec::new();
+        }
+        idle.sort_unstable_by_key(|(_, session)| session.last);
+        let keys: Vec<_> = idle[..idle.len() - IDLE_SESSIONS]
+            .iter()
+            .map(|(id, _)| (*id).clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|id| self.sessions.remove(&id)?.peer)
+            .collect()
+    }
+}
+
 impl SideSessionManager {
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let state = self.0.lock().unwrap();
+        (
+            state.sessions.len(),
+            state
+                .sessions
+                .values()
+                .filter(|session| session.peer.is_some())
+                .count(),
+        )
+    }
+
+    pub(crate) async fn expire(&self, app: &Shared) {
+        let peers: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .sessions
+            .extract_if(|_, session| session.active.is_none() && session.last.elapsed() >= IDLE)
+            .filter_map(|(_, session)| session.peer)
+            .collect();
+        close_peers(app, peers).await;
+    }
+
     pub async fn shutdown(&self, app: &Shared) {
         let sessions = std::mem::take(&mut self.0.lock().unwrap().sessions);
         for session in sessions.into_values() {
@@ -105,7 +151,7 @@ impl SideSessionManager {
         boundary: Option<Arc<Boundary>>,
         stop: &CancellationToken,
         request: &SidePrompt,
-    ) -> Result<(SideAdmission, Option<Admission>, Option<Session>)> {
+    ) -> Result<(SideAdmission, Option<Admission>, Vec<acp::SidePeer>)> {
         let mut state = self.0.lock().unwrap();
         require(!stop.is_cancelled(), Code::SERVICE_UNAVAILABLE)?;
         let key = &thread.thread_id;
@@ -128,7 +174,7 @@ impl SideSessionManager {
         if current.is_some_and(|s| s.active.is_some()) {
             return Err(crate::http::ApiError(Code::CONFLICT, Some("side_turn_conflict")).into());
         }
-        let mut displaced = None;
+        let mut peers = Vec::new();
         if let Some(boundary) = boundary {
             let session = Session {
                 side_id: Uuid::new_v4(),
@@ -142,7 +188,12 @@ impl SideSessionManager {
                 peer: None,
                 active: None,
             };
-            displaced = state.sessions.insert(key.clone(), session);
+            peers.extend(
+                state
+                    .sessions
+                    .insert(key.clone(), session)
+                    .and_then(|session| session.peer),
+            );
         }
         let session = state
             .sessions
@@ -188,7 +239,8 @@ impl SideSessionManager {
                 token,
             }
         });
-        Ok((receipt, admission, displaced))
+        peers.extend(state.trim_idle());
+        Ok((receipt, admission, peers))
     }
 
     fn finish(
@@ -197,12 +249,16 @@ impl SideSessionManager {
         token: &Arc<CancellationToken>,
         turn: Option<(String, String)>,
         peer: Option<acp::SidePeer>,
-    ) -> Option<Instant> {
+    ) -> Vec<acp::SidePeer> {
         let mut state = self.0.lock().unwrap();
-        let session = state.sessions.get_mut(id)?;
-        if !Arc::ptr_eq(&session.active.as_ref()?.token, token) {
-            return None;
-        }
+        let Some(session) = state.sessions.get_mut(id).filter(|session| {
+            session
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.token, token))
+        }) else {
+            return peer.into_iter().collect();
+        };
         session.active = None;
         session.last = Instant::now();
         if let Some(turn) = turn {
@@ -212,10 +268,10 @@ impl SideSessionManager {
             }
         }
         session.peer = peer;
-        Some(session.last)
+        state.trim_idle()
     }
 
-    fn cancel(&self, id: &str, side: Option<Uuid>, turn: Uuid) -> Option<Instant> {
+    fn cancel(&self, id: &str, side: Option<Uuid>, turn: Uuid) -> Vec<acp::SidePeer> {
         let mut state = self.0.lock().unwrap();
         if side.is_none() {
             if state.cancelled.len() == 256 {
@@ -223,18 +279,22 @@ impl SideSessionManager {
             }
             state.cancelled.push_back((id.to_owned(), turn));
         }
-        let entry = state.sessions.get_mut(id)?;
-        let active = entry.active.as_ref()?;
+        let Some(entry) = state.sessions.get_mut(id) else {
+            return Vec::new();
+        };
+        let Some(active) = entry.active.as_ref() else {
+            return Vec::new();
+        };
         let matches = match side {
             Some(side) => side == entry.side_id && turn == active.turn_id,
             None => active.request_id == Some(turn),
         };
         if !matches {
-            return None;
+            return Vec::new();
         }
-        entry.active.take()?.token.cancel();
+        entry.active.take().unwrap().token.cancel();
         entry.last = Instant::now();
-        Some(entry.last)
+        state.trim_idle()
     }
 
     pub(crate) async fn cleanup(&self, app: &Shared, id: &str) {
@@ -248,19 +308,10 @@ impl SideSessionManager {
             }
         }
     }
+}
 
-    fn take_expired(&self, id: &str, last: Instant) -> Option<Session> {
-        let mut state = self.0.lock().unwrap();
-        if state
-            .sessions
-            .get(id)
-            .is_some_and(|s| s.active.is_none() && s.last == last)
-        {
-            state.sessions.remove(id)
-        } else {
-            None
-        }
-    }
+async fn close_peers(app: &Shared, peers: Vec<acp::SidePeer>) {
+    futures_util::future::join_all(peers.into_iter().map(|peer| peer.close(app))).await;
 }
 
 pub fn routes() -> Router<Shared> {
@@ -327,7 +378,7 @@ async fn ask(
         )?;
     }
     let thread = current;
-    let (receipt, admission, displaced) = app.side.begin(&thread, boundary, &app.stop, &prompt)?;
+    let (receipt, admission, peers) = app.side.begin(&thread, boundary, &app.stop, &prompt)?;
     let activity = app.thread_bus.activity(&id);
     drop(gate);
     let (send, receive) = mpsc::channel(32);
@@ -335,11 +386,9 @@ async fn ask(
     app.tasks.spawn(async move {
         let _activity = activity;
         let _ = send.send(SideEvent::Admission(receipt)).await;
-        if let Some(peer) = displaced.and_then(|side|side.peer) { peer.close(&state).await; }
+        close_peers(&state, peers).await;
         let Some(Admission {receipt,boundary,turns,peer,token}) = admission else {
             let _ = send.send(SideEvent::Done).await;
-            let last = state.side.0.lock().unwrap().sessions.get(&id).map(|s|s.last);
-            if let Some(last) = last { schedule_expiry(&state,id,last); }
             return;
         };
         let mut peer = peer;
@@ -359,7 +408,7 @@ async fn ask(
             None => (SideEvent::Cancelled,None),
         };
         if turn.is_none() && let Some(peer) = peer.take() { peer.close(&state).await; }
-        if let Some(last) = state.side.finish(&id,&token,turn,peer) { schedule_expiry(&state,id,last); }
+        close_peers(&state, state.side.finish(&id, &token, turn, peer)).await;
         let _ = send.send(event).await;
     });
     Ok(Sse::new(ReceiverStream::new(receive).map(|event| {
@@ -367,18 +416,6 @@ async fn ask(
             .json_data(event)
             .expect("serialize side event"))
     })))
-}
-
-fn schedule_expiry(app: &Shared, id: String, last: Instant) {
-    let expiry = app.clone();
-    app.tasks.spawn(async move {
-        tokio::select! {
-            () = expiry.stop.cancelled() => (),
-            () = tokio::time::sleep_until(last + IDLE) => {
-                if let Some(peer) = expiry.side.take_expired(&id,last).and_then(|s|s.peer) { peer.close(&expiry).await; }
-            },
-        }
-    });
 }
 
 fn side_request_id(value: &str) -> Result<Uuid> {
@@ -392,13 +429,20 @@ async fn cancel(
 ) -> ApiResult<Code> {
     let side = body.side_id.as_deref().map(side_request_id).transpose()?;
     let turn = side_request_id(&body.turn_id)?;
-    if let Some(last) = app.side.cancel(&id, side, turn) {
-        schedule_expiry(&app, id, last);
+    let peers = app.side.cancel(&id, side, turn);
+    if !peers.is_empty() {
+        let state = app.clone();
+        app.tasks
+            .spawn(async move { close_peers(&state, peers).await });
     }
     Ok(Code::NO_CONTENT)
 }
 async fn drop_session(State(app): State<Shared>, Path(id): Path<String>) -> Code {
-    app.side.cleanup(&app, &id).await;
+    let state = app.clone();
+    let _ = app
+        .tasks
+        .spawn(async move { state.side.cleanup(&state, &id).await })
+        .await;
     Code::NO_CONTENT
 }
 

@@ -294,6 +294,7 @@ async fn remove_owned(
                     state.hub.drafts.thread_deleted(draft);
                 }
                 for member in members {
+                    state.credentials.forget_thread(member);
                     state.auxiliary.cancel_before(member, u64::MAX);
                     state.auxiliary.cancel_title(member);
                     state.hub.focus(
@@ -730,6 +731,24 @@ async fn maintain(app: &Shared, collector: &mut gc::Collector, now: OffsetDateTi
         app.db.idle_maintenance()?;
     }
     Ok(())
+}
+
+pub(crate) async fn maintain_live(app: Shared) {
+    let mut timer = tokio::time::interval(Duration::from_mins(1));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = app.stop.cancelled() => break,
+            _ = timer.tick() => {
+                app.envd.prune_direct();
+                app.host.reap_terminals();
+                app.browsers.sweep(&app);
+                app.interactions.prune().await;
+                app.side.expire(&app).await;
+            }
+        }
+    }
 }
 
 pub(crate) async fn run(app: Shared) {

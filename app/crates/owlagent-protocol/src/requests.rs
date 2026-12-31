@@ -312,7 +312,14 @@ pub struct MessageAttachment {
 }
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BrowserTakeover {
+    pub expected_control_epoch: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct BrowserHandback {
+    pub expected_control_epoch: Option<u64>,
     #[cfg_attr(feature = "openapi", schema(max_length = 4096))]
     pub note: Option<String>,
 }

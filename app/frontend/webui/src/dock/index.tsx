@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   ListChecksIcon,
   FolderIcon,
@@ -18,6 +18,7 @@ import {
 import { enc, idPath, result } from "../transport/wire";
 import { Action, IconButton, State, useLanguage } from "../ui";
 import { Slot } from "../plugins/host";
+import type { MouseEvent } from "react";
 const Files = lazy(() => import("./files")),
   Terminal = lazy(() => import("./terminal")),
   BrowserViewer = lazy(() => import("./browser"));
@@ -44,8 +45,22 @@ export default function Dock({
         p.slots.includes("dock-panel"),
       ) ?? [],
     active = plugins[tab - 7];
+  const [visited, visit] = useState<number[]>([]);
+  useEffect(() => {
+    if (tab === 2 || tab === 3)
+      visit((current) => (current.includes(tab) ? current : [...current, tab]));
+  }, [tab]);
+  const middle = (event: MouseEvent) => {
+    if (event.button === 1) event.preventDefault();
+  };
+  const hideTab = (event: MouseEvent, selected: number) => {
+    if (event.button === 1 && selected === tab) {
+      event.preventDefault();
+      change(0);
+    }
+  };
   return (
-    <aside className="dock">
+    <aside className="dock" hidden={!tab}>
       <header className="row">
         <div className="row tabs">
           {tabs.map(([en, zh, Icon], i) => (
@@ -54,6 +69,8 @@ export default function Dock({
               label={t(en, zh)}
               aria-pressed={tab === i + 1}
               onClick={() => change(i + 1)}
+              onMouseDown={middle}
+              onAuxClick={(event) => hideTab(event, i + 1)}
             >
               <Icon />
             </IconButton>
@@ -63,6 +80,8 @@ export default function Dock({
               key={p.id}
               aria-pressed={p === active}
               onClick={() => change(i + 7)}
+              onMouseDown={middle}
+              onAuxClick={(event) => hideTab(event, i + 7)}
             >
               {p.name}
             </button>
@@ -79,7 +98,14 @@ export default function Dock({
             (tabs[tab - 1] && t(tabs[tab - 1][0], tabs[tab - 1][1]))}
         </h2>
         <Suspense fallback={<small>Loading…</small>}>
-          {active ? (
+          {[2, 3]
+            .filter((item) => tab === item || visited.includes(item))
+            .map((item) => (
+              <div key={`${id}:${item}`} hidden={tab !== item}>
+                <Files id={id} git={item === 3} />
+              </div>
+            ))}
+          {!tab ? null : active ? (
             <Slot slot="dock-panel" threadId={id} pluginId={active.id} />
           ) : !id && (tab === 1 || tab === 6) ? (
             <p className="quiet">
@@ -87,9 +113,7 @@ export default function Dock({
             </p>
           ) : tab === 1 ? (
             <Work id={id} />
-          ) : tab === 2 || tab === 3 ? (
-            <Files key={`${id}:${tab}`} id={id} git={tab === 3} />
-          ) : tab === 4 ? (
+          ) : tab === 2 || tab === 3 ? null : tab === 4 ? (
             <Terminal key={id} thread={id} />
           ) : tab === 5 ? (
             <BrowserViewer />

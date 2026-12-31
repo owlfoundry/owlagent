@@ -182,6 +182,8 @@ pub struct CredentialRegistry {
     pub(crate) accounts_changed: watch::Sender<()>,
     #[cfg(test)]
     pub fixture: Mutex<Option<Arc<dyn owlagent::Model>>>,
+    #[cfg(test)]
+    pub(crate) transcription_fixture: Mutex<Option<reqwest::Url>>,
 }
 fn connect(client: OAuthClient, provider: &str, a: Arc<Account>) -> Result<Subscription> {
     let s = a.scope();
@@ -205,9 +207,17 @@ fn account_id(provider: &str, set: &owlagent::model::oauth::CredentialScope) -> 
     hash(format!("{provider}\0{}\0{}", set.issuer, set.account).as_bytes())
 }
 impl CredentialRegistry {
+    pub(crate) fn forget_thread(&self, id: &str) {
+        self.scheduler.forget_thread(id);
+    }
+
     pub fn open(root: &FsPath) -> Result<Self> {
         Self::with_client(root, OAuthClient::new()?)
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validate and upgrade credential files before opening the registry"
+    )]
     pub(crate) fn with_client(root: &FsPath, client: OAuthClient) -> Result<Self> {
         let root = root.join("auth");
         files::private_dir(&root.join("oauth"))?;
@@ -308,6 +318,8 @@ impl CredentialRegistry {
             accounts_changed: watch::Sender::new(()),
             #[cfg(test)]
             fixture: Mutex::default(),
+            #[cfg(test)]
+            transcription_fixture: Mutex::default(),
         })
     }
     pub fn key(&self, key: &str) -> Result<String> {

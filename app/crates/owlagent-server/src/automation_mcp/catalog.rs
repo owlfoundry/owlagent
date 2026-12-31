@@ -598,11 +598,14 @@ async fn operations(mcp: &Mcp, name: &str, a: &Value) -> Result<Value, Code> {
             )
         }
         ("inspect_runtime", "browsers") => {
-            return Ok(success(crate::browser::inventory(&mcp.app)));
+            return Ok(success(json!(crate::browser::inventory(&mcp.app))));
         }
         ("inspect_runtime", "all") => {
             let mut all = Map::new();
-            all.insert("browsers".into(), crate::browser::inventory(&mcp.app));
+            all.insert(
+                "browsers".into(),
+                json!(crate::browser::inventory(&mcp.app)),
+            );
             for (key, path) in [
                 ("selectors", "/selectors"),
                 ("config", "/config/status"),

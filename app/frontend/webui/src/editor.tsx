@@ -1,14 +1,20 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
+import type { RestorePrompt } from "./pending-prompt";
 import {
   ArrowUpIcon,
   PaperclipIcon,
-  MicrophoneIcon,
   StopIcon,
   XIcon,
 } from "@phosphor-icons/react";
 import { DraftRoomClient, longPaste } from "./transport/draft";
-import { csrf, toBase64 } from "./transport/wire";
+import { csrf } from "./transport/wire";
+import { Mic, type Dictation } from "./dictation";
+import {
+  recovering,
+  recoveryEpoch,
+  retainDraft,
+} from "./transport/draft-recovery";
 import type { Api } from "./transport/wire";
 import { IconButton, useLanguage } from "./ui";
 
@@ -26,8 +32,10 @@ type Props = {
   replicas?: Map<string, DraftRoomClient>;
   onClose?: () => void;
   before?: ReactNode;
+  restoreRef?: RefObject<RestorePrompt | null>;
   actions?: (room: DraftRoomClient) => ReactNode;
-  dictate?: (wav: string) => Promise<string>;
+  dictate?: Dictation;
+  dictationTitle?: string;
   commands?: {
     name: string;
     label: string;
@@ -52,9 +60,6 @@ export async function uploadFile(path: string, file: File) {
   if (!res.ok) throw Error(`Upload failed (${res.status})`);
   return (await res.json()) as Api["Attachment"];
 }
-// In-memory only: no owner draft or options ever enter browser storage. A
-// returning room reconciles its unacknowledged operations by state vector.
-const recovering = new Map<string, DraftRoomClient>();
 export default function Editor(props: Props) {
   const replicas = props.replicas ?? recovering;
   const [room] = useState(
@@ -70,6 +75,7 @@ export default function Editor(props: Props) {
   const t = useLanguage(),
     state = useSyncExternalStore(room.subscribe, room.read);
   useEffect(() => {
+    const epoch = recoveryEpoch;
     replicas.delete(props.path);
     const close = room.connect(
       props.path,
@@ -78,7 +84,12 @@ export default function Editor(props: Props) {
     );
     return () => {
       close();
-      if (room.dirty && !room.read().error) replicas.set(props.path, room);
+      if (
+        room.dirty &&
+        !room.read().error &&
+        (props.replicas || epoch === recoveryEpoch)
+      )
+        retainDraft(replicas, props.path, room);
       else room.destroy();
     };
   }, [room, props.path, replicas]);
@@ -90,6 +101,30 @@ export default function Editor(props: Props) {
     empty = !state.text.trim() && !state.attachments.length;
   const locked =
     pending || ["Syncing", "Rejected", "Detached"].includes(state.phase);
+  useEffect(() => {
+    const ref = props.restoreRef;
+    if (!ref) return;
+    ref.current = (prompt) => {
+      if (!ready || pending)
+        throw Error(t("Waiting for draft synchronization", "正在等待草稿同步"));
+      if (
+        !empty &&
+        !window.confirm(
+          t(
+            "Replace the current draft with the recovered prompt?",
+            "用恢复的提示词替换当前草稿？",
+          ),
+        )
+      )
+        return false;
+      room.restore(prompt);
+      input.current?.focus();
+      return true;
+    };
+    return () => {
+      ref.current = null;
+    };
+  }, [props.restoreRef, ready, pending, empty, room, t]);
   async function action(fn: () => Promise<unknown>) {
     if (pending) return;
     setPending(true);
@@ -107,9 +142,10 @@ export default function Editor(props: Props) {
     /^\/([\w-]*)(?:[ \t]+([^\n]*))?$/.exec(state.text);
   const suggestions =
     slash &&
-    props.commands?.filter(
-      (item) =>
-        slash[2] ? item.args && item.name === slash[1] : item.name.startsWith(slash[1]),
+    props.commands?.filter((item) =>
+      slash[2]
+        ? item.args && item.name === slash[1]
+        : item.name.startsWith(slash[1]),
     );
   function choose(command: NonNullable<Props["commands"]>[number], arg = "") {
     room.edit("");
@@ -298,12 +334,25 @@ export default function Editor(props: Props) {
         <span className="spacer" />
         {props.dictate && navigator.mediaDevices && (
           <Mic
-            disabled={locked}
-            finish={(wav) =>
-              action(async () => {
-                room.edit(room.read().text + (await props.dictate!(wav)));
-              })
-            }
+            disabled={locked || !ready}
+            dictate={props.dictate}
+            capture={() => {
+              const text = room.read().text;
+              const start = input.current?.selectionStart ?? text.length;
+              const end = input.current?.selectionEnd ?? start;
+              return {
+                insert: room.captureSelection(start, end),
+                reference: {
+                  draft_before: text.slice(Math.max(0, start - 100_000), start),
+                  draft_selection: text.slice(
+                    start,
+                    Math.min(end, start + 100_000),
+                  ),
+                  draft_after: text.slice(end, end + 100_000),
+                  title: props.dictationTitle?.slice(0, 1024),
+                },
+              };
+            }}
             fail={fail}
           />
         )}
@@ -329,93 +378,4 @@ export default function Editor(props: Props) {
       )}
     </div>
   );
-}
-function Mic({
-  finish,
-  fail,
-  disabled,
-}: {
-  finish: (wav: string) => void;
-  fail: (message: string) => void;
-  disabled: boolean;
-}) {
-  const t = useLanguage();
-  const [active, set] = useState(false),
-    stop = useRef<((save: boolean) => void) | null>(null);
-  useEffect(() => () => stop.current?.(false), []);
-  async function start() {
-    if (active) {
-      stop.current?.(true);
-      return;
-    }
-    let context: AudioContext | undefined, stream: MediaStream | undefined;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      context = new AudioContext({ sampleRate: 16000 });
-      await context.audioWorklet.addModule("/dictation-recorder.js");
-      const worklet = new AudioWorkletNode(context, "owl-dictation");
-      const source = context.createMediaStreamSource(stream);
-      const samples: number[] = [];
-      worklet.port.onmessage = (e) => {
-        if (samples.length < 16000 * 120) samples.push(...e.data);
-      };
-      source.connect(worklet);
-      worklet.connect(context.destination);
-      set(true);
-      stop.current = (save) => {
-        source.disconnect();
-        worklet.disconnect();
-        stream?.getTracks().forEach((t) => t.stop());
-        void context?.close();
-        stop.current = null;
-        set(false);
-        if (save) finish(wav16(samples));
-      };
-    } catch (error) {
-      stream?.getTracks().forEach((t) => t.stop());
-      void context?.close();
-      fail(String(error));
-    }
-  }
-  return (
-    <>
-      {active && (
-        <button onClick={() => stop.current?.(false)}>
-          {t("Cancel", "取消")}
-        </button>
-      )}
-      <IconButton
-        label={
-          active ? t("Stop dictation", "停止听写") : t("Dictate", "语音听写")
-        }
-        disabled={disabled}
-        aria-pressed={active}
-        onClick={start}
-      >
-        {active ? <StopIcon /> : <MicrophoneIcon />}
-      </IconButton>
-    </>
-  );
-}
-function wav16(samples: number[]) {
-  const bytes = new Uint8Array(44 + samples.length * 2),
-    v = new DataView(bytes.buffer);
-  const label = (pos: number, text: string) =>
-    bytes.set(new TextEncoder().encode(text), pos);
-  label(0, "RIFF");
-  v.setUint32(4, bytes.length - 8, true);
-  label(8, "WAVEfmt ");
-  v.setUint32(16, 16, true);
-  v.setUint16(20, 1, true);
-  v.setUint16(22, 1, true);
-  v.setUint32(24, 16000, true);
-  v.setUint32(28, 32000, true);
-  v.setUint16(32, 2, true);
-  v.setUint16(34, 16, true);
-  label(36, "data");
-  v.setUint32(40, bytes.length - 44, true);
-  samples.forEach((s, i) =>
-    v.setInt16(44 + i * 2, Math.max(-1, Math.min(s, 1)) * 32767, true),
-  );
-  return toBase64(bytes);
 }

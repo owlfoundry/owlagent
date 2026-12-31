@@ -78,6 +78,8 @@ pub(super) struct Offer {
     pub(super) child: Option<subagents::Admission>,
     pub(super) snapshot: Option<crate::config::Config>,
     pub(super) authored: Option<AuthoredInput>,
+    pub(super) pending: Option<super::pending::Payload>,
+    pub(super) pending_retry: Option<String>,
     pub(super) display: Option<crate::display::UserInput>,
     pub(super) retry: Option<String>,
     pub(super) rewind: Option<Rewind>,
@@ -462,7 +464,10 @@ const WORKTREE_PRESET: &str = "Work in an isolated linked Git worktree. Follow t
 async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     let mut prepared = prepare(&app, id.clone(), &offer).await?;
     if let Some(authored) = &offer.authored {
-        if offer.rewind.is_none() && authored.mode == Some(owlagent_protocol::RunMode::Goal) {
+        if offer.rewind.is_none()
+            && offer.pending_retry.is_none()
+            && authored.mode == Some(owlagent_protocol::RunMode::Goal)
+        {
             require(
                 !prepared.thread.goal.as_ref().is_some_and(goal::active),
                 Code::CONFLICT,
@@ -516,10 +521,15 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
             let found = prepared
                 .skills
                 .mentions(&authored.parts, authored.skills.as_deref())?;
-            if offer.retry.is_none() || authored.skills.is_none() {
+            if (offer.retry.is_none() && offer.pending_retry.is_none()) || authored.skills.is_none()
+            {
                 authored.skills = Some(found);
             }
         }
+    }
+    if let (Some(payload), Some(input)) = (&mut offer.pending, &offer.authored) {
+        payload.skills = input.skills.clone().unwrap_or_default();
+        require(payload.skills.len() <= 512, Code::PAYLOAD_TOO_LARGE)?;
     }
     let activities: Vec<_> = offer
         .mailbox
@@ -606,6 +616,7 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
         cancel: cancel.clone(),
     };
     let goal = offer.goal.clone();
+    let pending = offer.pending.is_some();
     if let Err(e) = reserve(&app, prepared, live, offer, composition, excerpt).await {
         app.runs.remove(&id, &run);
         return Err(e);
@@ -616,6 +627,17 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     let state = app.clone();
     app.tasks.spawn(async move {
         let _blob_use = blob_use;
+        if pending && begin_pending(&state, &rid).await.is_err() {
+            settle_with_recovery(
+                &state,
+                key,
+                rid,
+                old,
+                Terminal::failure("admission_unavailable"),
+            )
+            .await;
+            return;
+        }
         let terminal = Box::pin(drive(&state, stream, projection)).await;
         cancel.cancel();
         let quiet = silent.load(std::sync::atomic::Ordering::Acquire);
@@ -902,6 +924,7 @@ async fn admit_acp(
         cancel,
     };
     let goal = offer.goal.clone();
+    let pending = offer.pending.is_some();
     if let Err(e) = reserve(&app, prepared, live, offer, composition, excerpt).await {
         app.runs.remove(&id, &run);
         return Err(e);
@@ -912,6 +935,17 @@ async fn admit_acp(
     let rid = run.clone();
     app.tasks.spawn(async move {
         let _cancel_on_exit = cancel_on_error;
+        if pending && begin_pending(&state, &rid).await.is_err() {
+            settle_with_recovery(
+                &state,
+                key,
+                rid,
+                None,
+                Terminal::failure("admission_unavailable"),
+            )
+            .await;
+            return;
+        }
         let result = turn.drive(&state).await;
         let terminal = match result {
             Ok((StopReason::EndTurn, reply, marker, quiet)) => Terminal {
@@ -962,6 +996,13 @@ pub(super) fn running(id: String, run: String, goal: Option<owlagent_protocol::G
         error_code: None,
         goal,
     }
+}
+
+async fn begin_pending(app: &Shared, run: &str) -> Result<()> {
+    let run = run.to_owned();
+    app.db.write(move |db| {
+        require(db.execute("UPDATE runs SET status='running' WHERE run_id=? AND status='preparing' AND ended_at IS NULL", [&run])? == 1, Code::CONFLICT)
+    }).await
 }
 
 fn reserve_segment(
@@ -1036,10 +1077,15 @@ async fn reserve(
     let approval = prepared.approval;
     let rev = prepared.thread.config_version;
     let maintenance = offer.compact.is_some();
-    let draft_guard = app
-        .runs
-        .lock_draft(&format!("thread:{}", prepared.thread.thread_id))
-        .await;
+    let draft_guard = if offer.pending_retry.is_none() {
+        Some(
+            app.runs
+                .lock_draft(&format!("thread:{}", prepared.thread.thread_id))
+                .await,
+        )
+    } else {
+        None
+    };
     let supervisor = app.clone();
     let auxiliary = app.clone();
     let association = if offer.patch.is_some() {
@@ -1108,6 +1154,10 @@ async fn reserve(
                 if let Some(old) = offer.retry.as_deref() {
                     require(current.retryable_run_id.as_deref() == Some(old), Code::CONFLICT)?;
                 }
+                if let Some(old) = &offer.pending_retry {
+                    super::pending::retry(tx, id, old, &instance)?;
+                    if let Some(payload) = &offer.pending { super::pending::source(tx, id, Some(payload.source_id.clone()))?; }
+                }
                 if offer.rewind.is_none() && current.goal.as_ref().is_some_and(|goal| goal.prompt_run_id.is_some() && goal::active(goal)) {
                     require(approval_continuation || offer.goal_predecessor.is_some(), Code::CONFLICT)?;
                 }
@@ -1131,7 +1181,6 @@ async fn reserve(
                     threads::patch_config(tx, id, patch.expected_config_version, &prepared.thread.config)?;
                 }
                 if let Some(guest) = &offer.guest { guest.thread(tx, &supervisor, id, true, true)?; }
-                let draft = drafts::consume_send(tx, id, offer.draft.as_ref(), true)?;
                 let edited = if let Some(edit) = &offer.rewind {
                     super::history::apply_edit(tx, &current, edit,
                         prepared.edit_target.as_ref().context("edit target")?,
@@ -1168,8 +1217,8 @@ async fn reserve(
                 )?;
                 tx.execute(
                     "INSERT INTO runs(run_id, thread_id, segment_index, instance_id, writer_epoch,
-                     composition_digest, predecessor_cut_id, status, started_at, input_json, input_excerpt, goal_json, history_revision, purpose,turn_key,schedule_authority,schedule_id,schedule_occurrence_id,schedule_name_snapshot)
-                     VALUES(?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     composition_digest, predecessor_cut_id, status, started_at, input_json, input_excerpt, goal_json, history_revision, purpose,turn_key,schedule_authority,schedule_id,schedule_occurrence_id,schedule_name_snapshot,prompt_source_id)
+                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         run,
                         id,
@@ -1178,6 +1227,7 @@ async fn reserve(
                         s.writer_epoch,
                         composition_digest,
                         s.predecessor_cut_id.as_ref().map(CutId::as_str),
+                        if offer.pending.is_some() { "preparing" } else { "running" },
                         now,
                         offer.authored.as_ref().map(serde_json::to_string).transpose()?,
                         offer.authored.as_ref().and_then(|input| input.excerpt.as_deref()),
@@ -1188,8 +1238,13 @@ async fn reserve(
                         schedule.as_ref().map(|s|s.schedule.as_str()),
                         schedule.as_ref().map(|s|s.occurrence.as_str()),
                         schedule.as_ref().map(|s|s.name.as_str()),
+                        offer.pending.as_ref().map(|p| p.source_id.as_str()),
                     ],
                 )?;
+                if let Some(pending) = &offer.pending { super::pending::insert(tx, id, run, pending)?; }
+                let draft = if offer.pending_retry.is_none() {
+                    Some(drafts::consume_send(tx, id, offer.draft.as_ref(), true)?)
+                } else { None };
                 if let Some(origin)=&schedule { crate::schedules::attach(tx,origin,id,run)?; }
                 if let Some(input)=offer.bot_input {
                     crate::bot::admit(tx,&input,run)?;
@@ -1215,7 +1270,7 @@ async fn reserve(
                 for id in retired_schedules { crate::schedules::changed(&auxiliary, id); }
                 auxiliary.auxiliary.cancel_before(thread,*generation);
                 drop((composition, rebind));
-                draft.publish(&hub);
+                if let Some(draft) = draft { draft.publish(&hub); }
                 if let Some((id, counts)) = edited {
                     auxiliary.auxiliary.cancel_title(id);
                     hub.focus(id, json!({"op":"focus.reset","reason":"history_rewound"}));

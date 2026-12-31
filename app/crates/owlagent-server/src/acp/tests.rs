@@ -66,6 +66,7 @@ async fn display_app(root: &Path) -> (Shared, Writer) {
     .await
     .unwrap();
     let app = Arc::new(App {
+        started: std::time::Instant::now(),
         root: root.into(),
         share_computer: true,
         host: crate::host::HostSharing::new().unwrap(),

@@ -31,20 +31,32 @@ pub(super) struct PoolScheduler {
 impl Default for PoolScheduler {
     fn default() -> Self {
         Self {
-            state: Mutex::default(),
+            state: Mutex::new(State::default()),
             salt: uuid::Uuid::new_v4(),
         }
     }
 }
 
-#[derive(Default)]
 struct State {
     cursors: HashMap<String, usize>,
-    sticky: HashMap<(String, ThreadId), String>,
+    sticky: lru::LruCache<(String, ThreadId), String>,
     health: HashMap<String, (u64, Health)>,
     enabled: HashMap<String, bool>,
     quota_exhausted: HashMap<String, (u64, i64)>,
     copilot: BindingMode<String>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            cursors: HashMap::new(),
+            sticky: lru::LruCache::new(std::num::NonZeroUsize::new(1_024).unwrap()),
+            health: HashMap::new(),
+            enabled: HashMap::new(),
+            quota_exhausted: HashMap::new(),
+            copilot: BindingMode::default(),
+        }
+    }
 }
 
 impl State {
@@ -88,6 +100,19 @@ impl State {
 }
 
 impl PoolScheduler {
+    pub(super) fn forget_thread(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let keys: Vec<_> = state
+            .sticky
+            .iter()
+            .filter(|((_, thread), _)| thread.as_str() == id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            state.sticky.pop(&key);
+        }
+    }
+
     pub fn health(
         &self,
         account: &AccountMeta,
@@ -240,7 +265,7 @@ impl PoolScheduler {
             index
         });
         accounts.rotate_left(first);
-        state.sticky.insert(key, accounts[0].account_id.clone());
+        state.sticky.put(key, accounts[0].account_id.clone());
         accounts
     }
 
@@ -466,7 +491,7 @@ impl Model for Tracked {
                         && state.health(&self.account, OffsetDateTime::now_utc()).0
                             == AccountHealth::Healthy
                     {
-                        state.sticky.insert(
+                        state.sticky.put(
                             (self.scope.provider.clone(), self.scope.thread.clone()),
                             self.account.account_id.clone(),
                         );
@@ -642,4 +667,49 @@ async fn compaction_does_not_dispatch_on_credits_while_an_included_route_remains
         .collect()
         .await;
     assert_eq!(provider.received().len(), 1);
+}
+
+#[test]
+fn sticky_accounts_evict_the_least_recent_thread_and_forget_deleted_threads() {
+    let pool = PoolScheduler::default();
+    let account = fixture_account("a");
+    let now = OffsetDateTime::now_utc();
+    let use_thread = |provider: &str, thread: &str| {
+        pool.select(
+            provider,
+            Some(&ThreadId::new(thread)),
+            PoolStrategy::RoundRobin,
+            vec![&account],
+            now,
+        );
+    };
+    for id in 0..1024 {
+        use_thread("codex", &format!("thread_{id}"));
+    }
+    use_thread("codex", "thread_0");
+    use_thread("codex", "thread_latest");
+    {
+        let state = pool.state.lock().unwrap();
+        assert_eq!(state.sticky.len(), 1024);
+        assert!(
+            state
+                .sticky
+                .contains(&("codex".into(), ThreadId::new("thread_0")))
+        );
+        assert!(
+            !state
+                .sticky
+                .contains(&("codex".into(), ThreadId::new("thread_1")))
+        );
+    }
+    use_thread("grok", "thread_0");
+    pool.forget_thread("thread_0");
+    assert!(
+        pool.state
+            .lock()
+            .unwrap()
+            .sticky
+            .iter()
+            .all(|((_, id), _)| id.as_str() != "thread_0")
+    );
 }

@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useEffect,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -14,6 +15,8 @@ import {
 } from "react-router";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
+import { Menu } from "@base-ui/react/menu";
+import type { RefObject } from "react";
 import {
   SidebarSimpleIcon,
   PlusIcon,
@@ -41,6 +44,7 @@ import clsx from "clsx";
 import {
   act,
   api,
+  authLost,
   compact,
   head,
   notice,
@@ -51,6 +55,7 @@ import {
   refresh,
   useData,
   useDrafts,
+  usePlugins,
   useRuns,
   useThread,
   useThreads,
@@ -58,7 +63,14 @@ import {
 import { csrf, enc, idPath, result } from "./transport/wire";
 import type { Api } from "./transport/wire";
 import { IconButton, locale, Presence, State, useLanguage } from "./ui";
-import { Slot, activity, environment } from "./plugins/host";
+import {
+  Slot,
+  activity,
+  environment,
+  clearPluginConfigs,
+  prunePluginConfigs,
+} from "./plugins/host";
+import { clearRecovery } from "./transport/draft-recovery";
 import { sections } from "./sections";
 const Chat = lazy(() => import("./chat")),
   Dock = lazy(() => import("./dock/index")),
@@ -73,9 +85,15 @@ async function login(key: string) {
     }),
   );
 }
+function clearOwnerSession() {
+  realtime.clearSession();
+  clearRecovery();
+  clearPluginConfigs();
+  queries.clear();
+}
 async function logout() {
   await result(api.POST("/api/v1/auth/logout"));
-  queries.clear();
+  clearOwnerSession();
   location.reload();
 }
 export default function OwnerApp({
@@ -99,6 +117,15 @@ export default function OwnerApp({
       set("login");
     });
   }, [initialKey]);
+  useEffect(
+    () =>
+      authLost.subscribe(() => {
+        if (!authLost.read()) return;
+        clearOwnerSession();
+        set("login");
+      }),
+    [],
+  );
   const t = useLanguage();
   if (status !== "ready")
     return (
@@ -116,6 +143,7 @@ export default function OwnerApp({
               try {
                 await login(field.value);
                 field.value = "";
+                authLost.set(false);
                 set("ready");
               } catch (e) {
                 fail(String(e));
@@ -169,6 +197,7 @@ function Shell() {
           : "";
   const [drawer, toggle] = useState(false),
     [dock, panel] = useState(route === "control" ? 2 : 0),
+    [dockVisited, rememberDock] = useState(false),
     [hidden, collapse] = useState(false),
     [search, find] = useState("");
   const thread = useThread(id),
@@ -199,6 +228,13 @@ function Shell() {
     document.title = `${title.slice(0, 65)} · OwlAgent`;
   }, [title]);
   useEffect(() => realtime.connect(), []);
+  useEffect(() => {
+    if (dock) rememberDock(true);
+  }, [dock]);
+  const plugins = usePlugins().data?.plugins;
+  useEffect(() => {
+    if (plugins) prunePluginConfigs(plugins);
+  }, [plugins]);
   useEffect(() => realtime.focus(id), [id]);
   useEffect(() => {
     toggle(false);
@@ -445,7 +481,7 @@ function Shell() {
           )}
         </Suspense>
       </main>
-      {chat && !!dock && (
+      {chat && (!!dock || dockVisited) && (
         <Suspense>
           <Dock id={id} tab={dock} change={panel} />
         </Suspense>
@@ -522,6 +558,9 @@ function ThreadDialog({
   description,
   danger = false,
   submit,
+  close,
+  trigger,
+  open,
 }: {
   title: string;
   label: string;
@@ -529,28 +568,24 @@ function ThreadDialog({
   description?: string;
   danger?: boolean;
   submit: (value: string) => Promise<unknown>;
+  close: () => void;
+  trigger: RefObject<HTMLButtonElement | null>;
+  open: boolean;
 }) {
   const t = useLanguage();
-  const [open, show] = useState(false),
-    [value, type] = useState(initial ?? ""),
+  const [value, type] = useState(initial ?? ""),
     [pending, busy] = useState(false),
     [error, fail] = useState("");
   return (
     <Dialog.Root
       open={open}
       onOpenChange={(next) => {
-        if (pending) return;
-        type(initial ?? "");
-        fail("");
-        show(next);
+        if (!next && !pending) close();
       }}
     >
-      <Dialog.Trigger className={danger ? "danger" : ""}>
-        {label}
-      </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Backdrop className="shade" />
-        <Dialog.Popup className="dialog">
+        <Dialog.Popup className="dialog" finalFocus={trigger}>
           <form
             className="form"
             onSubmit={async (e) => {
@@ -559,7 +594,7 @@ function ThreadDialog({
               busy(true);
               try {
                 await submit(value.trim());
-                show(false);
+                close();
               } catch (e) {
                 fail(String(e));
               } finally {
@@ -604,18 +639,170 @@ function ThreadDialog({
     </Dialog.Root>
   );
 }
+function ThreadActions({
+  thread,
+  title,
+  child,
+  workers,
+}: {
+  thread: Api["Thread"];
+  title: string;
+  child: boolean;
+  workers: number;
+}) {
+  const t = useLanguage(),
+    navigate = useNavigate();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [dialog, setDialog] = useState<"rename" | "worker" | "delete">();
+  const [open, setOpen] = useState(false);
+  const [invocation, nextInvocation] = useState(0);
+  const choose = (next: typeof dialog) => {
+    setDialog(next);
+    nextInvocation((value) => value + 1);
+    setOpen(true);
+  };
+  const close = () => setOpen(false);
+  const { thread_id: id, metadata_version: version } = thread;
+  const params = idPath(id);
+  const patch = async (value: Partial<Api["MetadataPatch"]>) => {
+    await result(
+      api.PATCH("/api/v1/threads/{id}/metadata", {
+        params,
+        body: { expected_metadata_version: version, ...value },
+      }),
+    );
+    await refresh("thread");
+  };
+  const rename = t("Rename", "重命名"),
+    worker = t("New worker", "新建工作线程"),
+    remove = t("Stop and delete", "停止并删除");
+  return (
+    <>
+      <Menu.Root>
+        <Menu.Trigger
+          ref={trigger}
+          className="icon more"
+          aria-label={t("Chat actions", "对话操作")}
+        >
+          <DotsThreeIcon />
+        </Menu.Trigger>
+        <Menu.Portal>
+          <Menu.Positioner
+            align="end"
+            sideOffset={4}
+            className="thread-menu-positioner"
+          >
+            <Menu.Popup
+              className="thread-menu"
+              finalFocus={() => (open ? false : trigger.current)}
+            >
+              <Menu.Item onClick={act(() => patch({ pinned: !thread.pinned }))}>
+                {thread.pinned ? t("Unpin", "取消置顶") : t("Pin", "置顶")}
+              </Menu.Item>
+              <Menu.Item
+                onClick={act(() => patch({ starred: !thread.starred }))}
+              >
+                {thread.starred ? t("Unstar", "取消星标") : t("Star", "星标")}
+              </Menu.Item>
+              <Menu.Item onClick={() => choose("rename")}>{rename}</Menu.Item>
+              {!child &&
+                (thread.role === "coordinator" ? (
+                  <Menu.Item onClick={() => choose("worker")}>
+                    {worker}
+                  </Menu.Item>
+                ) : (
+                  <Menu.Item
+                    onClick={act(async () => {
+                      await result(
+                        api.PATCH("/api/v1/threads/{id}", {
+                          params,
+                          body: {
+                            role: "coordinator",
+                            expected_metadata_version: version,
+                          },
+                        }),
+                      );
+                      await refresh("thread");
+                    })}
+                  >
+                    {t("Make coordinator", "设为协调线程")}
+                  </Menu.Item>
+                ))}
+              <Menu.Item onClick={act(() => patch({ archived: true }))}>
+                {t("Archive", "归档")}
+              </Menu.Item>
+              <Menu.Item className="danger" onClick={() => choose("delete")}>
+                {remove}
+              </Menu.Item>
+            </Menu.Popup>
+          </Menu.Positioner>
+        </Menu.Portal>
+      </Menu.Root>
+      {dialog && (
+        <ThreadDialog
+          key={invocation}
+          open={open}
+          close={close}
+          trigger={trigger}
+          title={
+            dialog === "rename"
+              ? t("Rename chat", "重命名对话")
+              : dialog === "worker"
+                ? t("Worker assignment", "工作任务")
+                : t("Delete chat?", "删除对话？")
+          }
+          label={
+            dialog === "rename" ? rename : dialog === "worker" ? worker : remove
+          }
+          initial={dialog === "rename" ? title : undefined}
+          danger={dialog === "delete"}
+          description={
+            dialog === "delete"
+              ? `${title} · ${workers} ${t("workers", "工作线程")}`
+              : undefined
+          }
+          submit={async (value) => {
+            if (dialog === "rename") return patch({ title: value });
+            if (dialog === "worker") {
+              const created = await result(
+                api.POST("/api/v1/threads/{id}/workers", {
+                  params,
+                  body: { prompt: value, expected_metadata_version: version },
+                }),
+              );
+              navigate(`/threads/${created.thread_id}`);
+            } else {
+              await result(
+                api.DELETE("/api/v1/threads/{id}", {
+                  params: {
+                    ...params,
+                    query: {
+                      expected_metadata_version: version,
+                      stop_active: true,
+                      cascade_workers: true,
+                    },
+                  },
+                }),
+              );
+              navigate("/");
+            }
+            await refresh("thread");
+          }}
+        />
+      )}
+    </>
+  );
+}
 function ThreadList() {
   const t = useLanguage(),
     threads = useThreads(),
     projects = useData("projects", () => api.GET("/api/v1/projects")),
-    runs = useRuns(),
-    navigate = useNavigate();
+    runs = useRuns();
   const [order, sort] = useState<string[]>(() =>
       JSON.parse(localStorage.getItem("ownerOrder") ?? "[]"),
     ),
     [group, groupBy] = useState(true),
-    [fold, close] = useState<string[]>([]),
-    [menu, open] = useState("");
+    [fold, close] = useState<string[]>([]);
   const all = threads.data ?? [],
     roots = all
       .filter((r) => !r.coordinator_thread_id && r.kind === "root")
@@ -634,23 +821,11 @@ function ThreadList() {
     localStorage.setItem("ownerOrder", JSON.stringify(next));
   };
   const row = (thread: Api["Thread"], child = false): React.ReactNode => {
-    const { thread_id: id, metadata_version: version } = thread,
-      params = idPath(id),
+    const { thread_id: id } = thread,
       workers = all.filter((w) => w.coordinator_thread_id === id),
       title =
         thread.title || thread.latest_input_excerpt || t("Untitled", "未命名");
     const run = runs.data?.find((r) => r.thread_id === id);
-    const patch = (value: Partial<Api["MetadataPatch"]>) =>
-      act(async () => {
-        await result(
-          api.PATCH("/api/v1/threads/{id}/metadata", {
-            params,
-            body: { expected_metadata_version: version, ...value },
-          }),
-        );
-        open("");
-        await refresh("thread");
-      });
     return (
       <div key={id} className={child ? "child" : ""}>
         <div
@@ -706,99 +881,13 @@ function ThreadList() {
               )}
             </span>
           </NavLink>
-          <IconButton
-            label={t("Chat actions", "对话操作")}
-            className="icon more"
-            onClick={() => open(menu === id ? "" : id)}
-          >
-            <DotsThreeIcon />
-          </IconButton>
+          <ThreadActions
+            thread={thread}
+            title={title}
+            child={child}
+            workers={workers.length}
+          />
         </div>
-        {menu === id && (
-          <div className="group small-actions">
-            <button onClick={patch({ pinned: !thread.pinned })}>
-              {thread.pinned ? t("Unpin", "取消置顶") : t("Pin", "置顶")}
-            </button>
-            <button onClick={patch({ starred: !thread.starred })}>
-              {t("Star", "星标")}
-            </button>
-            <ThreadDialog
-              title={t("Rename chat", "重命名对话")}
-              label={t("Rename", "重命名")}
-              initial={title}
-              submit={async (title) => {
-                await result(
-                  api.PATCH("/api/v1/threads/{id}/metadata", {
-                    params,
-                    body: { expected_metadata_version: version, title },
-                  }),
-                );
-                open("");
-                await refresh("thread");
-              }}
-            />
-            {!child &&
-              (thread.role === "coordinator" ? (
-                <ThreadDialog
-                  label={t("New worker", "新建工作线程")}
-                  title={t("Worker assignment", "工作任务")}
-                  submit={async (prompt) => {
-                    const worker = await result(
-                      api.POST("/api/v1/threads/{id}/workers", {
-                        params,
-                        body: { prompt, expected_metadata_version: version },
-                      }),
-                    );
-                    open("");
-                    navigate(`/threads/${worker.thread_id}`);
-                    await refresh("thread");
-                  }}
-                />
-              ) : (
-                <button
-                  onClick={act(async () => {
-                    await result(
-                      api.PATCH("/api/v1/threads/{id}", {
-                        params,
-                        body: {
-                          role: "coordinator",
-                          expected_metadata_version: version,
-                        },
-                      }),
-                    );
-                    await refresh("thread");
-                  })}
-                >
-                  {t("Make coordinator", "设为协调线程")}
-                </button>
-              ))}
-            <button onClick={patch({ archived: true })}>
-              {t("Archive", "归档")}
-            </button>
-            <ThreadDialog
-              danger
-              label={t("Stop and delete", "停止并删除")}
-              title={t("Delete chat?", "删除对话？")}
-              description={`${title} · ${workers.length} ${t("workers", "工作线程")}`}
-              submit={async () => {
-                await result(
-                  api.DELETE("/api/v1/threads/{id}", {
-                    params: {
-                      ...params,
-                      query: {
-                        expected_metadata_version: version,
-                        stop_active: true,
-                        cascade_workers: true,
-                      },
-                    },
-                  }),
-                );
-                navigate("/");
-                await refresh("thread");
-              }}
-            />
-          </div>
-        )}
         {!fold.includes(id) && workers.map((w) => row(w, true))}
       </div>
     );

@@ -117,6 +117,7 @@ async fn selectors(
             })
             .collect(),
         mcp_servers,
+        dictation_incremental: crate::dictation::incremental(&app, &c),
         devices: root.devices.keys().cloned().collect(),
         environment_profiles: ["default", "local", "envd", "sandbox"]
             .map(String::from)

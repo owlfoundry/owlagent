@@ -252,9 +252,17 @@ pub(crate) struct Ticket {
 }
 
 pub(crate) fn begin_session(c: &CredentialRegistry, accepts_paste: bool) -> Result<Ticket> {
+    begin_session_for(c, accepts_paste, Duration::from_mins(15))
+}
+
+pub(crate) fn begin_session_for(
+    c: &CredentialRegistry,
+    accepts_paste: bool,
+    ttl: Duration,
+) -> Result<Ticket> {
     let id = new_id("login");
     let (tx, paste) = oneshot::channel();
-    let expires = Instant::now() + Duration::from_mins(15);
+    let expires = Instant::now() + ttl;
     let mut sessions = c.sessions.lock().unwrap();
     sessions.retain(|_, s| s.expires > Instant::now());
     require(sessions.len() < 64, Code::TOO_MANY_REQUESTS)?;

@@ -20,13 +20,14 @@ use std::{
     io::{self, Read, Write},
     path::Path as FsPath,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const MAX_SESSIONS: usize = 32;
+const EXITED_TTL: Duration = Duration::from_mins(15);
 const OUTPUT_CAPACITY: usize = 1024 * 1024;
 const INPUT_CAPACITY: usize = 16 * 1024;
 const SYNC_START: &[u8] = b"\x1b[?2026h";
@@ -43,6 +44,22 @@ pub(super) fn routes() -> Router<Shared> {
 pub(super) struct Registry(Mutex<HashMap<Uuid, Arc<Session>>>);
 
 impl Registry {
+    pub(super) fn counts(&self) -> (usize, usize) {
+        let sessions = self.0.lock().unwrap();
+        let exited = sessions
+            .values()
+            .filter(|session| session.inner.lock().unwrap().exited_at.is_some())
+            .count();
+        (sessions.len() - exited, exited)
+    }
+
+    pub(super) fn reap(&self, now: Instant) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|_, session| !session.reapable(now, EXITED_TTL));
+    }
+
     fn get(&self, id: Uuid) -> ApiResult<Arc<Session>> {
         self.0
             .lock()
@@ -90,6 +107,7 @@ struct Terminal {
     controller: Option<Uuid>,
     epoch: u64,
     exit: Option<u32>,
+    exited_at: Option<Instant>,
 }
 
 impl Terminal {
@@ -140,6 +158,16 @@ impl Terminal {
 }
 
 impl Session {
+    fn reapable(&self, now: Instant, ttl: Duration) -> bool {
+        self.changed.receiver_count() == 0
+            && self
+                .inner
+                .lock()
+                .unwrap()
+                .exited_at
+                .is_some_and(|exited| now.saturating_duration_since(exited) >= ttl)
+    }
+
     fn publish(&self) {
         self.changed.send_modify(|version| *version += 1);
     }
@@ -253,6 +281,7 @@ impl Session {
                     let mut state = live.inner.lock().unwrap();
                     state.push(pending);
                     state.exit = Some(code);
+                    state.exited_at = Some(Instant::now());
                     state.controller = None;
                 }
                 live.stopping.cancel();
@@ -326,7 +355,7 @@ async fn open(
             require(dir.is_dir(), Code::BAD_REQUEST)?;
             let mut registry = app.host.pty.0.lock().unwrap();
             if registry.len() >= MAX_SESSIONS {
-                registry.retain(|_, session| session.inner.lock().unwrap().exit.is_none());
+                registry.retain(|_, session| !session.reapable(Instant::now(), Duration::ZERO));
             }
             require(
                 registry.len() < MAX_SESSIONS && !app.stop.is_cancelled(),
@@ -369,37 +398,64 @@ async fn attach(
     Query(query): Query<PtyAttach>,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
-    let session = app.host.pty.get(id)?;
+    let (session, updates) = {
+        let registry = app.host.pty.0.lock().unwrap();
+        let session = registry
+            .get(&id)
+            .cloned()
+            .ok_or(ApiError(Code::NOT_FOUND, None))?;
+        let updates = session.changed.subscribe();
+        (session, updates)
+    };
     Ok(ws
         .max_message_size(INPUT_CAPACITY * 6 + 1024)
         .on_upgrade(move |socket| async move {
             let _task = app.tasks.token();
-            let _ = view(&app, session, socket, query.after_offset.unwrap_or(0)).await;
+            let _ = view(
+                &app,
+                session,
+                updates,
+                socket,
+                query.after_offset.unwrap_or(0),
+            )
+            .await;
         }))
 }
 
 async fn view(
     app: &Shared,
     session: Arc<Session>,
+    mut updates: watch::Receiver<u64>,
     mut socket: WebSocket,
     mut cursor: u64,
 ) -> Result<()> {
     let viewer = Uuid::new_v4();
-    let mut updates = session.changed.subscribe();
     let _control = ReleaseControl(&session, viewer);
     loop {
-        let (state, gap, frames, end) = {
+        let (state, gap, frames, end, exited) = {
             let terminal = session.inner.lock().unwrap();
             let (gap, frames) = terminal.frames(cursor);
-            (terminal.report(viewer), gap, frames, terminal.end)
+            (
+                terminal.report(viewer),
+                gap,
+                frames,
+                terminal.end,
+                terminal.exit.is_some(),
+            )
         };
         cursor = end;
-        send(&mut socket, &state).await?;
+        if !exited {
+            send(&mut socket, &state).await?;
+        }
         if gap {
             send(&mut socket, &PtyEvent::Gap).await?;
         }
         for frame in frames {
             send(&mut socket, &frame).await?;
+        }
+        if exited {
+            send(&mut socket, &state).await?;
+            break;
         }
         tokio::select! {
             () = app.stop.cancelled() => break,
@@ -491,4 +547,47 @@ async fn send(socket: &mut WebSocket, event: &PtyEvent) -> Result<()> {
     )
     .await??;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn exited_terminal_reaps_only_after_the_viewer_disconnects_and_idle_ttl_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::new(
+        dir.path(),
+        PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+    )
+    .unwrap();
+    let pid = session.pid.unwrap();
+    assert_eq!(nix::unistd::getpgid(Some(pid)).unwrap(), pid);
+    let mut viewer = session.changed.subscribe();
+    session.close().await;
+    let exited = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(exited) = session.inner.lock().unwrap().exited_at {
+                break exited;
+            }
+            viewer.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        nix::unistd::getpgid(Some(pid)),
+        Err(nix::errno::Errno::ESRCH)
+    );
+    let id = Uuid::new_v4();
+    let registry = Registry(Mutex::new(HashMap::from([(id, session.clone())])));
+    registry.reap(exited + EXITED_TTL);
+    assert_eq!(registry.counts(), (0, 1));
+    drop(viewer);
+    registry.reap(exited + EXITED_TTL.checked_sub(Duration::from_secs(1)).unwrap());
+    assert_eq!(registry.counts(), (0, 1));
+    registry.reap(exited + EXITED_TTL);
+    assert_eq!(registry.counts(), (0, 0));
 }

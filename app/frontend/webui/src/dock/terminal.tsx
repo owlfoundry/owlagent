@@ -7,53 +7,94 @@ import "@xterm/xterm/css/xterm.css";
 import { Store, socket, enc, result, idPath } from "../transport/wire";
 import type { Api } from "../transport/wire";
 import { api, refresh, useData, useWorkspace } from "../transport/owner";
-import { Action, useLanguage } from "../ui";
-class TerminalClient extends Store<{ epoch?: number; status: string }> {
+import { Action, IconButton, useLanguage } from "../ui";
+type NoticeKind = "connection" | "runtime" | "action";
+class TerminalClient extends Store<{
+  epoch?: number;
+  connected?: boolean;
+  exit?: number;
+  notices: Partial<Record<NoticeKind, string>>;
+}> {
   private ws?: WebSocket;
   private offset = 0;
   constructor() {
-    super({ status: "Connecting…" });
+    super({ notices: {} });
+  }
+  notice(kind: NoticeKind, message?: string) {
+    const state = this.read();
+    if (state.notices[kind] !== message)
+      this.set({ ...state, notices: { ...state.notices, [kind]: message } });
   }
   send = (value: Api["PtyCommand"]) => {
     if (this.ws?.readyState === 1) this.ws.send(JSON.stringify(value));
+    else if (value.type === "control")
+      this.notice("action", "Terminal is disconnected");
   };
   attach(id: string, terminal: Terminal) {
     let disposed = false,
-      timer = 0,
+      exited = false,
+      retry = 0,
+      offline = 0,
       buffer = "";
-    const decoder = new TextDecoder();
+    let decoder = new TextDecoder();
     const connect = () => {
       const ws = socket(
         `/api/v1/host/pty/${enc(id)}/ws?after_offset=${this.offset}`,
       );
       this.ws = ws;
       ws.onclose = () => {
-        if (!disposed) {
-          this.set({ status: "Disconnected" });
-          timer = window.setTimeout(connect, 2000);
-        }
+        if (disposed || exited || ws !== this.ws) return;
+        this.set({ ...this.read(), connected: false, epoch: undefined });
+        // A short transport interruption should not flash a reconnect banner.
+        if (!offline)
+          offline = window.setTimeout(() => {
+            offline = 0;
+            this.notice("connection", "Reconnecting to terminal…");
+          }, 2400);
+        retry = window.setTimeout(connect, 1000);
       };
       ws.onmessage = (e) => {
+        if (disposed || exited || ws !== this.ws) return;
         const f: Api["PtyEvent"] = JSON.parse(e.data);
         switch (f.type) {
-          case "state":
-            this.set({
-              epoch: f.controlling ? f.control_epoch : undefined,
-              status:
-                f.exit_code != null
-                  ? `Exited (${f.exit_code})`
-                  : f.controlling
-                    ? "In control"
-                    : "Read only",
-            });
-            if (f.exit_code != null) disposed = true;
+          case "state": {
+            clearTimeout(offline);
+            offline = 0;
+            this.notice("connection");
+            const state = this.read();
+            if (f.exit_code != null) {
+              exited = true;
+              const tail = buffer + decoder.decode();
+              if (tail) terminal.write(tail);
+              buffer = "";
+              this.set({
+                ...state,
+                connected: false,
+                epoch: undefined,
+                exit: f.exit_code,
+              });
+              this.notice("runtime", `Exited (${f.exit_code})`);
+              ws.close();
+              void refresh("pty");
+            } else if (
+              !state.connected ||
+              state.epoch !== (f.controlling ? f.control_epoch : undefined)
+            ) {
+              this.set({
+                ...state,
+                connected: true,
+                epoch: f.controlling ? f.control_epoch : undefined,
+              });
+            }
             break;
+          }
           case "error":
-            this.set({ status: f.code });
+            this.notice("action", f.code);
             break;
           case "gap":
-            terminal.writeln("[Earlier output no longer retained]");
+            this.notice("runtime", "Earlier output no longer retained");
             buffer = "";
+            decoder = new TextDecoder();
             break;
           case "output":
             this.offset = f.end;
@@ -76,8 +117,15 @@ class TerminalClient extends Store<{ epoch?: number; status: string }> {
     connect();
     return () => {
       disposed = true;
-      clearTimeout(timer);
-      this.ws?.close();
+      clearTimeout(retry);
+      clearTimeout(offline);
+      buffer = "";
+      if (this.ws) {
+        this.ws.onmessage = null;
+        this.ws.onclose = null;
+        this.ws.close();
+        this.ws = undefined;
+      }
     };
   }
 }
@@ -88,6 +136,25 @@ export default function TerminalPane({ thread }: { thread: string }) {
     { roots, root } = useWorkspace(thread),
     cwd = chosen ?? root ?? "",
     t = useLanguage();
+  const [closeError, setCloseError] = useState("");
+  async function closeTerminal(session: Api["PtySession"]) {
+    if (
+      session.exit_code == null &&
+      !confirm(t("Close this running terminal?", "关闭这个运行中的终端？"))
+    )
+      return;
+    try {
+      const request = await api.DELETE("/api/v1/host/pty/{id}", {
+        params: idPath(session.id),
+      });
+      if (request.response.status !== 404)
+        await result(Promise.resolve(request));
+      set((current) => (current === session.id ? "" : current));
+      await refresh("pty");
+    } catch (error) {
+      setCloseError(String(error));
+    }
+  }
   return (
     <>
       <div className="row">
@@ -116,16 +183,65 @@ export default function TerminalPane({ thread }: { thread: string }) {
           {t("New terminal", "新建终端")}
         </Action>
       </div>
-      {sessions.data?.map((s) => (
-        <button key={s.id} aria-pressed={s.id === id} onClick={() => set(s.id)}>
-          {s.cwd.split("/").pop()} · {s.id.slice(-6)}
-        </button>
-      ))}
-      {id && <Session key={id} id={id} close={() => set("")} />}
+      <div className="row wrap" aria-label={t("Terminal sessions", "终端会话")}>
+        {sessions.data?.map((session) => (
+          <div
+            className="terminal-tab"
+            key={session.id}
+            onMouseDown={(event) => {
+              if (event.button === 1) event.preventDefault();
+            }}
+            onAuxClick={(event) => {
+              if (event.button === 1) void closeTerminal(session);
+            }}
+          >
+            <button
+              aria-pressed={session.id === id}
+              onClick={() => {
+                setCloseError("");
+                set(session.id);
+              }}
+            >
+              {session.cwd.split(/[\\/]/).pop()} · {session.id.slice(-6)}
+            </button>
+            <IconButton
+              label={t(
+                `Close terminal ${session.id.slice(-6)}`,
+                `关闭终端 ${session.id.slice(-6)}`,
+              )}
+              onClick={() => void closeTerminal(session)}
+            >
+              ×
+            </IconButton>
+          </div>
+        ))}
+      </div>
+      {id ? (
+        <Session
+          key={id}
+          id={id}
+          closeError={closeError}
+          dismissClose={() => setCloseError("")}
+        />
+      ) : (
+        closeError && (
+          <button className="terminal-notice" onClick={() => setCloseError("")}>
+            {closeError} ×
+          </button>
+        )
+      )}
     </>
   );
 }
-function Session({ id, close }: { id: string; close: () => void }) {
+function Session({
+  id,
+  closeError,
+  dismissClose,
+}: {
+  id: string;
+  closeError: string;
+  dismissClose: () => void;
+}) {
   const ref = useRef<HTMLDivElement>(null),
     [client] = useState(() => new TerminalClient()),
     state = useSyncExternalStore(client.subscribe, client.read),
@@ -181,34 +297,43 @@ function Session({ id, close }: { id: string; close: () => void }) {
     <>
       <div className="row">
         <small>
-          {t(
-            state.status,
-            (
-              {
-                "In control": "已接管",
-                "Read only": "只读",
-                Disconnected: "已断开",
-                "Connecting…": "正在连接…",
-              } as Record<string, string>
-            )[state.status] ?? state.status,
-          )}
+          {state.exit != null
+            ? t("Exited", "已退出")
+            : state.epoch != null
+              ? t("In control", "已接管")
+              : state.connected
+                ? t("Read only", "只读")
+                : t("Connecting…", "正在连接…")}
         </small>
-        <button onClick={() => client.send({ type: "control" })}>
+        <button
+          disabled={!state.connected || state.epoch != null}
+          onClick={() => client.send({ type: "control" })}
+        >
           {t("Take control", "接管")}
         </button>
-        <Action
-          run={async () => {
-            await result(
-              api.DELETE("/api/v1/host/pty/{id}", { params: idPath(id) }),
-            );
-            close();
-            await refresh("pty");
-          }}
-        >
-          {t("End", "结束")}
-        </Action>
       </div>
-      <div ref={ref} className="terminal" />
+      <div className="terminal-viewport">
+        <div ref={ref} className="terminal" />
+        <div className="terminal-notices" aria-live="polite">
+          {Object.entries(state.notices).map(
+            ([kind, message]) =>
+              message && (
+                <button
+                  key={kind}
+                  className="terminal-notice"
+                  onClick={() => client.notice(kind as NoticeKind)}
+                >
+                  {message} ×
+                </button>
+              ),
+          )}
+          {closeError && (
+            <button className="terminal-notice" onClick={dismissClose}>
+              {closeError} ×
+            </button>
+          )}
+        </div>
+      </div>
       <input
         type="search"
         placeholder={t("Search output", "搜索输出")}

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   QueryClient,
   QueryClientProvider,
@@ -10,6 +10,7 @@ import type { paths } from "./transport/api.generated";
 import { enc, csrf, result, socket } from "./transport/wire";
 import type { Api } from "./transport/wire";
 import { Action, Presence, State, useLanguage } from "./ui";
+import { PendingPromptCard, type RestorePrompt } from "./pending-prompt";
 const Editor = lazy(() => import("./editor")),
   Prose = lazy(() => import("./markdown"));
 const share_id = location.pathname.split("/")[2] ?? "";
@@ -193,6 +194,17 @@ function GuestChat({
   const [display, set] = useState<Api["GuestDisplay"]>(),
     [run, active] = useState("");
   const path = { share_id, id };
+  const restoreRef = useRef<RestorePrompt | null>(null);
+  const detail = useQuery({
+    queryKey: ["thread", id],
+    enabled: prompt,
+    queryFn: () =>
+      result(
+        guestTransport.GET("/api/v1/guest/{share_id}/threads/{id}", {
+          params: { path },
+        }),
+      ),
+  });
   useEffect(() => {
     let ended = false,
       timer = 0,
@@ -204,6 +216,7 @@ function GuestChat({
         const f = JSON.parse(e.data);
         if (f.display) {
           set(f.display);
+          void cache.invalidateQueries({ queryKey: ["thread", id] });
         }
       };
       ws.onclose = () => {
@@ -222,7 +235,7 @@ function GuestChat({
   }, [id]);
   const latest = run || display?.runs[0]?.run_id;
   const status = useQuery({
-    queryKey: ["run", id, latest, display?.runs[0]?.watermark],
+    queryKey: ["run", id, latest],
     enabled: !!latest && prompt,
     queryFn: () =>
       result(
@@ -231,6 +244,13 @@ function GuestChat({
         }),
       ),
   });
+  useEffect(() => {
+    if (latest && prompt)
+      void cache.invalidateQueries({
+        queryKey: ["run", id, latest],
+        exact: true,
+      });
+  }, [id, latest, prompt, display]);
   const steering = status.data?.status === "running";
   return (
     <Suspense>
@@ -260,6 +280,12 @@ function GuestChat({
                 ),
               ),
             )}
+          {prompt && detail.data?.pending_prompt && (
+            <PendingPromptCard
+              prompt={detail.data.pending_prompt}
+              restore={(pending) => restoreRef.current?.(pending) ?? false}
+            />
+          )}
         </div>
       </div>
       {prompt && display && (
@@ -267,6 +293,7 @@ function GuestChat({
           <Editor
             path={`${base}/ws/drafts/${enc(id)}`}
             guest
+            restoreRef={restoreRef}
             onClose={check}
             replicas={replicas}
             upload={async (file) =>

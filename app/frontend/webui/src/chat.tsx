@@ -31,7 +31,6 @@ import {
   notice,
   composer,
   attachment,
-  quote,
   realtime,
   refresh,
   useData,
@@ -48,6 +47,7 @@ import GoalDrawer from "./goal";
 import { useSideConversation } from "./side";
 import { Slot } from "./plugins/host";
 import { McpAppCard } from "./mcp";
+import { PendingPromptCard, type RestorePrompt } from "./pending-prompt";
 const Prose = lazy(() => import("./markdown"));
 function mentions(parts: unknown[], skills: Api["SkillInfo"][]) {
   const bytes = (s: string) => new TextEncoder().encode(s).length;
@@ -99,14 +99,20 @@ export default function Chat({
   const focus = state.id === id ? state.focus : undefined;
   const goal = tr?.goal;
   const ongoing = goal?.status === "running" || goal?.status === "waiting";
-  const display = useData(
-    `goal-head:${id}:${goal?.iteration}:${tr?.writer_epoch}`,
-    () =>
-      api.GET("/api/v1/threads/{id}/display", {
-        params: { ...idPath(id), query: { limit: 1 } },
-      }),
-    !!id && !!ongoing && !active,
-  );
+  const goalHeadEnabled = !!id && !!ongoing && !active;
+  const display = useQuery({
+    queryKey: ["goal-head", id],
+    queryFn: () =>
+      result(
+        api.GET("/api/v1/threads/{id}/display", {
+          params: { ...idPath(id), query: { limit: 1 } },
+        }),
+      ),
+    enabled: goalHeadEnabled,
+  });
+  useEffect(() => {
+    if (goalHeadEnabled) void display.refetch();
+  }, [goalHeadEnabled, id, goal?.iteration, tr?.writer_epoch]);
   const goalRun = active?.run_id ?? display.data?.runs[0]?.run_id;
   const config_patch = Object.keys(initial).length ? initial : undefined;
   const skills = useData(
@@ -116,9 +122,24 @@ export default function Chat({
   );
   const scope = id ? `thread:${id}` : `new:${project}`;
   const open = (target: string) => nav(`/threads/${target}`);
-  const restore = tr?.retryable_run_id;
+  const restoreRef = useRef<RestorePrompt | null>(null);
+  const pending = tr?.pending_prompt;
+  const legacyRetry = !pending && tr?.retryable_run_id;
   const botStatus = useData("bot", () => api.GET("/api/v1/bot"), bot);
-  const [transfer] = useState(() => transfers.get(id));
+  const [transfer, setTransfer] = useState<File>();
+  useEffect(() => {
+    if (id && pendingTransfer?.target === id) {
+      setTransfer(pendingTransfer.file);
+      pendingTransfer = undefined;
+    }
+    return () => {
+      if (
+        pendingTransfer &&
+        location.pathname !== `/threads/${pendingTransfer.target}`
+      )
+        pendingTransfer = undefined;
+    };
+  }, [id]);
   async function send(room: DraftRoomClient) {
     const captured = room.capture(!bot && !active),
       mode = room.read().mode;
@@ -173,7 +194,8 @@ export default function Chat({
               params: { query: { thread_id: target } },
             }),
           ));
-        const refs = mentions(captured.parts, list);
+        const refs =
+          room.restoredSkills(captured.parts) ?? mentions(captured.parts, list);
         await result(
           api.POST("/api/v1/threads/{id}/runs", {
             params: idPath(target),
@@ -214,7 +236,7 @@ export default function Chat({
       // The promotion frame can beat the POST response. Publish the handoff
       // before starting the request, keyed by this create's proposed ID.
       const target = `thread_${crypto.randomUUID().replaceAll("-", "")}`;
-      transfers.set(target, file);
+      pendingTransfer = { target, file };
       try {
         const created = await result(
           api.POST("/api/v1/threads", {
@@ -229,7 +251,7 @@ export default function Chat({
         open(created.thread_id);
         void refresh("threads", "drafts");
       } catch (error) {
-        transfers.delete(target);
+        if (pendingTransfer?.target === target) pendingTransfer = undefined;
         throw error;
       }
       return;
@@ -238,7 +260,7 @@ export default function Chat({
       `/api/v1/threads/${enc(id)}/attachments`,
       file,
     );
-    if (transfers.get(id) === file) transfers.delete(id);
+    if (transfer === file) setTransfer(undefined);
     return item;
   };
   const targetModel =
@@ -277,13 +299,33 @@ export default function Chat({
                 focus={focus}
               />
             )}
-            {restore && (
+            {pending && (
+              <PendingPromptCard
+                prompt={pending}
+                restore={(prompt) => {
+                  if (!restoreRef.current?.(prompt)) return false;
+                  if (prompt.max_iterations != null)
+                    setIterations(String(prompt.max_iterations));
+                  return true;
+                }}
+                retry={async () => {
+                  await result(
+                    api.POST("/api/v1/threads/{id}/pending-prompt/retry", {
+                      params: idPath(id),
+                      body: { retry_of: pending.execution_id },
+                    }),
+                  );
+                  await refresh(`thread:${id}`, "runs");
+                }}
+              />
+            )}
+            {legacyRetry && (
               <div className="row">
                 <Action
                   run={async () => {
                     await result(
                       api.POST("/api/v1/threads/{id}/runs/{run_id}/retry", {
-                        params: { path: { id, run_id: restore } },
+                        params: { path: { id, run_id: legacyRetry } },
                       }),
                     );
                     await refresh("runs");
@@ -291,9 +333,6 @@ export default function Chat({
                 >
                   {t("Retry", "重试")}
                 </Action>
-                <button onClick={() => quote(tr?.latest_input_excerpt ?? "")}>
-                  {t("Restore to composer", "恢复到输入框")}
-                </button>
               </div>
             )}
           </div>
@@ -418,6 +457,7 @@ export default function Chat({
           upload={upload}
           transfer={transfer}
           registerUpload={attachment.set}
+          restoreRef={restoreRef}
           commands={
             bot
               ? undefined
@@ -475,20 +515,52 @@ export default function Chat({
                   )
               : undefined
           }
-          dictate={async (wav) =>
-            (
-              await result(
+          dictationTitle={tr?.title ?? undefined}
+          dictate={{
+            transcribe: (wav, reference, signal) =>
+              result(
                 api.POST("/api/v1/dictation", {
+                  signal,
                   body: {
+                    ...reference,
                     wav_base64: wav,
                     locale: locale.read(),
                     thread_id: id || undefined,
-                    project_id: project || undefined,
+                    project_id: !id ? project || undefined : undefined,
                   },
                 }),
-              )
-            ).text
-          }
+              ),
+            incremental: selectors.data?.dictation_incremental
+              ? {
+                  chunk: async (wav, signal) =>
+                    (
+                      await result(
+                        api.POST("/api/v1/dictation/chunk", {
+                          signal,
+                          body: {
+                            wav_base64: wav,
+                            thread_id: id || undefined,
+                            project_id: !id ? project || undefined : undefined,
+                          },
+                        }),
+                      )
+                    ).text,
+                  finalize: (text, reference, signal) =>
+                    result(
+                      api.POST("/api/v1/dictation/finalize", {
+                        signal,
+                        body: {
+                          ...reference,
+                          transcript: text,
+                          locale: locale.read(),
+                          thread_id: id || undefined,
+                          project_id: !id ? project || undefined : undefined,
+                        },
+                      }),
+                    ),
+                }
+              : undefined,
+          }}
           extras={(room) => (
             <>
               <Quotation room={room} />
@@ -559,7 +631,7 @@ export default function Chat({
     </div>
   );
 }
-const transfers = new Map<string, File>();
+let pendingTransfer: { target: string; file: File } | undefined;
 function Quotation({ room }: { room: DraftRoomClient }) {
   const [chip, set] = useState("");
   const t = useLanguage();
@@ -892,7 +964,11 @@ function History({ id }: { id: string }) {
                   <Worked key={itemKey(group.steps[0])} steps={group.steps} />
                 );
               if ("activity" in group)
-                return <div className="tool-activity" key={group.key}>{group.activity}</div>;
+                return (
+                  <div className="tool-activity" key={group.key}>
+                    {group.activity}
+                  </div>
+                );
               const raw = group.message;
               const item = object(raw),
                 shape = object(item.shape),

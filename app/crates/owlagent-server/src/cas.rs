@@ -60,6 +60,10 @@ struct Inner {
 }
 
 impl Cas {
+    pub(crate) fn lease_count(&self) -> usize {
+        self.0.leases.lock().unwrap().values().sum()
+    }
+
     pub fn new(root: &Path) -> Self {
         Self(Arc::new(Inner {
             base: root.join("cas"),

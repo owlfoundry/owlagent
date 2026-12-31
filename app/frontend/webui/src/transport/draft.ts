@@ -54,31 +54,87 @@ export function replaceText(target: Y.Text, value: string) {
   )
     end++;
   if (end && /[\uDC00-\uDFFF]/.test(old.at(-end)!)) end--;
-  // The textarea projects visible UTF-16 text only. Preserve each inline token
-  // (including its CRDT identity) even for a selection spanning attachments.
-  let removed = 0,
-    insertion = start;
+  replaceRange(
+    target,
+    start,
+    old.length - end,
+    value.slice(start, value.length - end),
+  );
+}
+
+function rawOffset(raw: string, visible: number, afterAttachments: boolean) {
+  let at = visible;
+  for (const token of raw.matchAll(marker)) {
+    if (token.index > at || (!afterAttachments && token.index === at)) break;
+    at += token[0].length;
+  }
+  return at;
+}
+
+function replaceRange(
+  target: Y.Text,
+  start: number,
+  end: number,
+  value: string,
+) {
+  const raw = target.toString();
+  // The textarea projects visible UTF-16 text only. Preserve inline tokens,
+  // including their CRDT identity, even for a selection spanning attachments.
+  const insertion = rawOffset(raw, start, true);
+  let removed = 0;
   const ranges: Array<[number, number]> = [];
   let cursor = 0;
   for (const match of raw.matchAll(marker)) {
     const at = match.index - removed;
-    if (at <= start) insertion += match[0].length;
-    if (at > start && cursor < old.length - end) {
-      const left = Math.max(cursor, start),
-        right = Math.min(at, old.length - end);
-      if (right > left) ranges.push([left + removed, right - left]);
-    }
+    const left = Math.max(cursor, start),
+      right = Math.min(at, end);
+    if (right > left) ranges.push([left + removed, right - left]);
     cursor = at;
     removed += match[0].length;
   }
   const left = Math.max(cursor, start);
-  if (left < old.length - end)
-    ranges.push([left + removed, old.length - end - left]);
+  if (left < end) ranges.push([left + removed, end - left]);
   for (const [offset, length] of ranges.reverse())
     target.delete(offset, length);
-  if (value.length > start + end)
-    target.insert(insertion, value.slice(start, value.length - end));
+  if (value) target.insert(insertion, value);
 }
+
+export function relativeSelection(target: Y.Text, start: number, end: number) {
+  const raw = target.toString();
+  const from = Y.createRelativePositionFromTypeIndex(
+    target,
+    rawOffset(raw, start, true),
+  );
+  const to =
+    start === end
+      ? from
+      : Y.createRelativePositionFromTypeIndex(
+          target,
+          rawOffset(raw, end, false),
+          -1,
+        );
+  return { from, to };
+}
+
+export function insertSelection(
+  target: Y.Text,
+  selection: ReturnType<typeof relativeSelection>,
+  value: string,
+) {
+  const doc = target.doc!;
+  const from = Y.createAbsolutePositionFromRelativePosition(
+    selection.from,
+    doc,
+  );
+  const to = Y.createAbsolutePositionFromRelativePosition(selection.to, doc);
+  if (!from || !to || from.type !== target || to.type !== target) return false;
+  const raw = target.toString();
+  const start = raw.slice(0, from.index).replace(marker, "").length;
+  const end = raw.slice(0, to.index).replace(marker, "").length;
+  doc.transact(() => replaceRange(target, start, Math.max(start, end), value));
+  return true;
+}
+
 type Phase =
   "Detached" | "Syncing" | "Ready" | "Dirty" | "AwaitAck" | "Rejected";
 type Snapshot = {
@@ -102,6 +158,11 @@ export class DraftRoomClient extends Store<Snapshot> {
   private error = "";
   private owner = false;
   private uncommitted = false;
+  private restored?: {
+    draft: string;
+    parts: string;
+    skills: Api["SkillMention"][];
+  };
   get dirty() {
     return this.uncommitted;
   }
@@ -263,6 +324,75 @@ export class DraftRoomClient extends Store<Snapshot> {
       clearTimeout(timer);
       this.channel?.close();
       this.channel = undefined;
+    };
+  }
+  restore(prompt: Api["PendingPrompt"]) {
+    if (this.read().phase !== "Ready")
+      throw Error("Waiting for draft synchronization");
+    let raw = "";
+    const attachments: [string, string][] = [];
+    const merged: Api["PromptPart"][] = [];
+    const remap = new Map<number, { part: number; offset: number }>();
+    prompt.parts.forEach((part, index) => {
+      if (typeof part === "string") {
+        const last = merged.at(-1);
+        if (typeof last === "string") {
+          const offset = new TextEncoder().encode(last + "\n").length;
+          remap.set(index, { part: merged.length - 1, offset });
+          merged[merged.length - 1] += "\n" + part;
+          raw += "\n" + part;
+        } else {
+          remap.set(index, { part: merged.length, offset: 0 });
+          merged.push(part);
+          raw += part;
+        }
+      } else {
+        const key = `inline-${crypto.randomUUID()}`;
+        attachments.push([key, part.attachment_id]);
+        raw += `\uFFFC${key}\uFFFC`;
+        merged.push(part);
+      }
+    });
+    const skills = prompt.skill_mentions.flatMap((skill) => {
+      const at = remap.get(skill.part);
+      return at
+        ? [
+            {
+              ...skill,
+              part: at.part,
+              start: skill.start + at.offset,
+              end: skill.end + at.offset,
+            },
+          ]
+        : [];
+    });
+    this.docs[0].transact(() => {
+      this.text.delete(0, this.text.length);
+      this.attachments.clear();
+      for (const [key, value] of attachments) this.attachments.set(key, value);
+      this.text.insert(0, raw);
+    });
+    this.mode(prompt.mode);
+    this.restored = { draft: this.id, parts: JSON.stringify(merged), skills };
+  }
+  restoredSkills(parts: Api["PromptPart"][]) {
+    const restored = this.restored;
+    if (restored?.draft === this.id && restored.parts === JSON.stringify(parts))
+      return restored.skills;
+  }
+  captureSelection(start: number, end: number) {
+    const doc = this.docs[0],
+      id = this.id;
+    const selection = relativeSelection(this.text, start, end);
+    return (value: string) => {
+      if (
+        doc !== this.docs[0] ||
+        id !== this.id ||
+        !["Ready", "Dirty", "AwaitAck"].includes(this.read().phase)
+      )
+        throw Error("The draft changed during dictation");
+      if (!insertSelection(this.text, selection, value))
+        throw Error("The dictation selection is no longer available");
     };
   }
   edit(value: string) {

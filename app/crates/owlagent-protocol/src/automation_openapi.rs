@@ -1,9 +1,9 @@
 //! HTTP descriptions for the automation surfaces.
 use crate::automation::{
-    BotInputReceipt, BotMessagePage, BotNote, BotSend, BotStatus, BotText, DictationRequest,
-    DictationResponse, PushConfiguration, PushSubscriptionId, PushSubscriptionInput, Schedule,
-    ScheduleInput, ScheduleOccurrence, SchedulePreview, ScheduleRunPage, ScheduleRunQuery,
-    ScheduleUpdate,
+    BotInputReceipt, BotMessagePage, BotNote, BotSend, BotStatus, BotText, DictationChunkRequest,
+    DictationChunkResponse, DictationFinalizeRequest, DictationRequest, DictationResponse,
+    PushConfiguration, PushSubscriptionId, PushSubscriptionInput, Schedule, ScheduleInput,
+    ScheduleOccurrence, SchedulePreview, ScheduleRunPage, ScheduleRunQuery, ScheduleUpdate,
 };
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -125,3 +125,11 @@ pub(crate) fn dictation() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(post, path = "/api/v1/guest/{share_id}/dictation", params(("share_id" = String, Path)), request_body = DictationRequest, responses((status = 200, body = DictationResponse), (status = 403), (status = 413), (status = 503)))]
 pub(crate) fn guest_dictation() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/dictation/chunk", request_body = DictationChunkRequest, responses((status = 200, body = DictationChunkResponse), (status = 400), (status = 401), (status = 403), (status = 413), (status = 429), (status = 502), (status = 503)))]
+pub(crate) fn dictation_chunk() {}
+
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/dictation/finalize", request_body = DictationFinalizeRequest, responses((status = 200, body = DictationResponse), (status = 400), (status = 401), (status = 403), (status = 413), (status = 429), (status = 503)))]
+pub(crate) fn dictation_finalize() {}

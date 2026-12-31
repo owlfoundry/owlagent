@@ -363,6 +363,13 @@ impl Turn {
                         let run = run.clone();
                         app.db.write(move |db| crate::goal::record_delivery(db, &run, guidance.offered)).await?;
                     }
+                    // Updates alone do not prove that an interrupted peer retained the input.
+                    if let Some((source, count)) = self.initial.as_ref().and_then(|input| input.source.clone())
+                        && result.as_ref().is_ok_and(|reason| *reason != StopReason::Cancelled || !self.cancel.is_cancelled())
+                    {
+                        let run = run.clone();
+                        app.db.write(move |db| crate::runs::pending::select_acp(db, &run, &source, count)).await?;
+                    }
                     if let Some(supports_compact) = supports_compact {
                         peer.supports_compact = supports_compact;
                     }

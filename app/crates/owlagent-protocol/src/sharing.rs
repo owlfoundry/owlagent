@@ -179,6 +179,8 @@ pub struct GuestThread {
     pub model_id: Option<String>,
     pub last_primary_input_tokens: Option<u64>,
     pub context_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_prompt: Option<crate::PendingPrompt>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

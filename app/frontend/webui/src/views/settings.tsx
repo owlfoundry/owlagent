@@ -1096,7 +1096,8 @@ function Connections() {
     plugins = useData("content-plugins", () =>
       api.GET("/api/v1/content-plugins"),
     ),
-    [repo, type] = useState("");
+    [repo, type] = useState(""),
+    [consent, setConsent] = useState<{ server: string; url: string }>();
   return (
     <>
       <h3>{t("MCP servers", "MCP 服务器")}</h3>
@@ -1109,19 +1110,23 @@ function Connections() {
                 const challenge = await result(
                   api.POST("/api/v1/mcp/{id}/oauth/login", {
                     params: idPath(s.id),
-                    body: { flow: "loopback" },
+                    body: { flow: "web" },
                   }),
                 );
                 if (challenge.authorization_url)
-                  window.open(
-                    challenge.authorization_url,
-                    "_blank",
-                    "noopener,noreferrer",
-                  );
+                  setConsent({
+                    server: s.id,
+                    url: challenge.authorization_url,
+                  });
               }}
             >
               {t("Sign in", "登录")}
             </Action>
+          )}
+          {s.oauth === "login_required" && consent?.server === s.id && (
+            <a href={consent.url} target="_blank" rel="noopener noreferrer">
+              {t("Open consent page", "打开授权页面")}
+            </a>
           )}
           {s.oauth === "authorized" && (
             <Action
@@ -1335,6 +1340,10 @@ function PluginSettings({ id }: { id: string }) {
 function Diagnostics() {
   const status = useData("status", () => api.GET("/api/v1/status")),
     config = useData("config", () => api.GET("/api/v1/config/status")),
+    runtime = useData("runtime-diagnostics", () =>
+      api.GET("/api/v1/diagnostics/runtime"),
+    ),
+    t = useLanguage(),
     [update, set] = useState<Api["UpdateCheck"]>();
   return (
     <>
@@ -1352,6 +1361,42 @@ function Diagnostics() {
           <p key={item}>{item}</p>
         ))}
       </div>
+      <section aria-labelledby="runtime-diagnostics">
+        <div className="row wrap">
+          <h2 id="runtime-diagnostics">
+            {t("Runtime diagnostics", "运行时诊断")}
+          </h2>
+          <Action disabled={runtime.isFetching} run={() => runtime.refetch()}>
+            {t("Refresh", "刷新")}
+          </Action>
+        </div>
+        <State query={runtime}>
+          {runtime.data && (
+            <div className="runtime-metrics">
+              <Metrics
+                title={t("Process memory", "进程内存")}
+                metrics={runtime.data.process}
+              />
+              <Metrics
+                title={t("File descriptors", "文件描述符")}
+                metrics={runtime.data.process.fd_counts}
+              />
+              <Metrics
+                title={t("TCP states", "TCP 状态")}
+                metrics={runtime.data.process.tcp_states}
+              />
+              <Metrics
+                title={t("Daemon components", "守护进程组件")}
+                metrics={runtime.data.components}
+              />
+              <Metrics
+                title={t("SQLite and WAL", "SQLite 与 WAL")}
+                metrics={runtime.data.sqlite}
+              />
+            </div>
+          )}
+        </State>
+      </section>
       <Action run={async () => set(await result(api.GET("/api/v1/update")))}>
         Check for updates
       </Action>
@@ -1379,6 +1424,43 @@ function Diagnostics() {
           <small>{update.version}</small>
         ))}
     </>
+  );
+}
+function Metrics({
+  title,
+  metrics,
+}: {
+  title: string;
+  metrics?: object | null;
+}) {
+  const t = useLanguage();
+  const entries = Object.entries(metrics ?? {}).filter(
+    ([, value]) => value == null || typeof value === "number",
+  );
+  return (
+    <section className="group" aria-label={title}>
+      <h3>{title}</h3>
+      {entries.length ? (
+        <dl>
+          {entries
+            .filter(([key]) => key !== "fd_counts" && key !== "tcp_states")
+            .map(([key, value]) => (
+              <div key={key}>
+                <dt>{key.replaceAll("_", " ")}</dt>
+                <dd>
+                  {value == null
+                    ? "—"
+                    : typeof value === "number"
+                      ? value.toLocaleString(locale.read())
+                      : "—"}
+                </dd>
+              </div>
+            ))}
+        </dl>
+      ) : (
+        <small>{metrics ? t("None", "无") : t("Unavailable", "不可用")}</small>
+      )}
+    </section>
   );
 }
 function Setup() {

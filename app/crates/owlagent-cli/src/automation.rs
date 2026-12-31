@@ -157,7 +157,7 @@ pub async fn dictation(
         thread_id: thread,
         project_id: project,
         locale,
-        context: None,
+        reference: owlagent_protocol::automation::DictationReference::default(),
     };
     print_json(&client.dictation(&input).await?)
 }

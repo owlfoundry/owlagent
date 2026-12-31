@@ -21,6 +21,7 @@ CREATE TABLE runs (
     approval_hard_deadline INTEGER,
     pending_approvals_json TEXT,            -- Detached DeferredToolRequests batch when waiting_approval
     input_json TEXT,
+    prompt_source_id TEXT,
     input_excerpt TEXT,
     history_revision INTEGER NOT NULL DEFAULT 0,
     dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1)),
@@ -39,6 +40,19 @@ CREATE TABLE runs (
     CHECK ((schedule_authority = 'scheduled') = (schedule_occurrence_id IS NOT NULL)),
     UNIQUE (run_id, thread_id)
 );
+
+CREATE UNIQUE INDEX idx_runs_prompt_source ON runs(thread_id, prompt_source_id) WHERE prompt_source_id IS NOT NULL;
+
+CREATE TABLE thread_pending_prompt (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+    execution_id TEXT NOT NULL,
+    continuation_id TEXT,
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+    projected_parts INTEGER NOT NULL DEFAULT 0,
+    frozen_parts INTEGER NOT NULL DEFAULT 0,
+    partial INTEGER NOT NULL DEFAULT 0 CHECK(partial IN (0,1)),
+    FOREIGN KEY (execution_id, thread_id) REFERENCES runs(run_id, thread_id) ON DELETE CASCADE
+) STRICT;
 
 CREATE INDEX idx_runs_schedule_occ ON runs(schedule_occurrence_id) WHERE schedule_occurrence_id IS NOT NULL;
 CREATE INDEX idx_runs_thread ON runs(thread_id, started_at DESC, run_id DESC);

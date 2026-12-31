@@ -101,7 +101,7 @@ async fn post_rpc(State(mcp): State<Mcp>, headers: HeaderMap, bytes: Bytes) -> R
     });
     let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
     let result = if params.is_object() {
-        dispatch(&mcp, method, &params, version, &headers).await
+        Box::pin(dispatch(&mcp, method, &params, version, &headers)).await
     } else {
         Err(RpcError::invalid("params must be an object"))
     };

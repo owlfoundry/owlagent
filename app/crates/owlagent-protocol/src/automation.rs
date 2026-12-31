@@ -273,7 +273,55 @@ pub struct DictationRequest {
     pub thread_id: Option<String>,
     pub project_id: Option<String>,
     pub locale: Option<String>,
+    #[serde(flatten)]
+    pub reference: DictationReference,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DictationReference {
     pub context: Option<String>,
+    #[cfg_attr(feature = "openapi", schema(max_length = 100_000))]
+    pub draft_before: Option<String>,
+    #[cfg_attr(feature = "openapi", schema(max_length = 100_000))]
+    pub draft_selection: Option<String>,
+    #[cfg_attr(feature = "openapi", schema(max_length = 100_000))]
+    pub draft_after: Option<String>,
+    #[cfg_attr(feature = "openapi", schema(max_length = 1024))]
+    pub title: Option<String>,
+    #[cfg_attr(feature = "openapi", schema(max_length = 500_000))]
+    pub nearby_prose: Option<String>,
+    #[cfg_attr(feature = "openapi", schema(maximum = 10_000))]
+    pub context_words: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DictationChunkRequest {
+    #[cfg_attr(feature = "openapi", schema(max_length = 2_500_000))]
+    pub wav_base64: String,
+    pub thread_id: Option<String>,
+    pub project_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DictationFinalizeRequest {
+    #[cfg_attr(feature = "openapi", schema(max_length = 500_000))]
+    pub transcript: String,
+    pub thread_id: Option<String>,
+    pub project_id: Option<String>,
+    pub locale: Option<String>,
+    #[serde(flatten)]
+    pub reference: DictationReference,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DictationChunkResponse {
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

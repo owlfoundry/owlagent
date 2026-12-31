@@ -67,6 +67,16 @@ impl Default for Directory {
 }
 
 impl Directory {
+    pub(crate) fn count(&self) -> usize {
+        let now = Instant::now();
+        self.rows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, deadline)| *deadline > now)
+            .count()
+    }
+
     fn upsert(&self, id: &str, data: Option<Participant>) -> Result<()> {
         let mut rows = self.rows.lock().unwrap();
         rows.retain(|_, (_, deadline)| *deadline > Instant::now());

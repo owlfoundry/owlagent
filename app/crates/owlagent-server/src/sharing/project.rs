@@ -26,6 +26,7 @@ pub(crate) fn thread(thread: Thread, grant: &ShareGrant) -> GuestThread {
         model_id: thread.config.default_model_id,
         last_primary_input_tokens: thread.last_primary_input_tokens,
         context_limit: thread.context_limit,
+        pending_prompt: thread.pending_prompt,
     }
 }
 

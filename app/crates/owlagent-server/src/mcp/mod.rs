@@ -3,6 +3,9 @@ mod app_sandbox;
 pub(crate) mod apps;
 pub mod interactions;
 mod oauth;
+#[cfg(test)]
+pub(crate) use oauth::callback_fixture;
+pub(crate) use oauth::public_routes as oauth_public_routes;
 mod probe;
 mod project;
 pub mod supervision;
@@ -154,13 +157,7 @@ impl Source {
             }));
         }
         let endpoint = endpoint(c)?;
-        let mut headers = HeaderMap::new();
-        for (name, value) in &c.headers {
-            insert_header(&mut headers, name, &self.configured_value(value)?)?;
-        }
-        for (name, reference) in &c.header_refs {
-            insert_header(&mut headers, name, &app.credentials.secret(reference)?)?;
-        }
+        let mut headers = self.transport_headers(app)?;
         if c.oauth.is_some() {
             let token = oauth::access_token(app, id, self).await?;
             insert_header(&mut headers, "authorization", &format!("Bearer {token}"))?;
@@ -178,6 +175,17 @@ impl Source {
             // Exact configured endpoint only; no credentials on another route.
             allow_hop: Arc::new(move |next, previous, _, _| previous.is_none() && next == &allowed),
         })))
+    }
+
+    fn transport_headers(&self, app: &Shared) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        for (name, value) in &self.config.headers {
+            insert_header(&mut headers, name, &self.configured_value(value)?)?;
+        }
+        for (name, reference) in &self.config.header_refs {
+            insert_header(&mut headers, name, &app.credentials.secret(reference)?)?;
+        }
+        Ok(headers)
     }
 }
 
@@ -290,11 +298,22 @@ fn explicit_version(mode: McpProtocolMode) -> Option<&'static str> {
     }
 }
 
-#[derive(Default)]
 pub struct McpManager {
-    cache: Mutex<BTreeMap<DiscoveryKey, Arc<CacheEntry>>>,
+    cache: Mutex<lru::LruCache<DiscoveryKey, Arc<CacheEntry>>>,
     oauth: oauth::OAuthStore,
     pub(crate) apps: apps::Apps,
+}
+
+impl Default for McpManager {
+    fn default() -> Self {
+        Self {
+            cache: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(256).unwrap(),
+            )),
+            oauth: oauth::OAuthStore::default(),
+            apps: apps::Apps::default(),
+        }
+    }
 }
 
 type DiscoveryKey = (String, Option<PathBuf>);
@@ -305,6 +324,10 @@ struct CacheEntry {
 }
 
 impl McpManager {
+    pub(crate) fn cache_count(&self) -> usize {
+        self.cache.lock().unwrap().len()
+    }
+
     fn cache_entry(&self, id: &str, source: &Source) -> Arc<CacheEntry> {
         let mut cache = self.cache.lock().unwrap();
         let key = (id.to_owned(), source.project_root.clone());
@@ -315,10 +338,7 @@ impl McpManager {
             digest: source.digest.clone(),
             result: tokio::sync::Mutex::new(None),
         });
-        if cache.len() >= 256 {
-            cache.pop_first();
-        }
-        cache.insert(key, entry.clone());
+        cache.put(key, entry.clone());
         entry
     }
 
@@ -341,11 +361,16 @@ impl McpManager {
     }
 
     fn summary(&self, app: &Shared, id: String, source: Source, trust: McpTrust) -> McpServer {
-        let (version, health) = match self
-            .cache_entry(&id, &source)
-            .result
-            .try_lock()
-            .ok()
+        let cached = self
+            .cache
+            .lock()
+            .unwrap()
+            .peek(&(id.clone(), source.project_root.clone()))
+            .filter(|entry| entry.digest == source.digest)
+            .cloned();
+        let (version, health) = match cached
+            .as_ref()
+            .and_then(|entry| entry.result.try_lock().ok())
             .as_deref()
         {
             Some(Some(Ok(result))) => (Some(result.version.to_owned()), McpHealth::Ready),

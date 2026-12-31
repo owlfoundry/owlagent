@@ -148,6 +148,7 @@ pub enum DesktopAvailability {
 pub struct BrowserInventoryItem {
     pub browser_id: String,
     pub control: BrowserControl,
+    pub control_epoch: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

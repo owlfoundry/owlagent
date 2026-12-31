@@ -212,6 +212,7 @@ fn sample_row(r: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
             read_state_version: r.get(33)?,
             completion_version: r.get(34)?,
             git_branch: json_field(r, 37, "null")?,
+            pending_prompt: None,
         },
     })
 }
@@ -455,7 +456,16 @@ async fn lookup(
     ))
 }
 async fn get_one(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Thread>> {
-    Ok(Json(app.db.read(move |c| find_visible(c, &id)).await?))
+    let instance = app.status.instance_id.clone();
+    Ok(Json(
+        app.db
+            .read(move |c| {
+                let mut thread = find_visible(c, &id)?;
+                thread.pending_prompt = crate::runs::pending::view(c, &id, &instance, true)?;
+                Ok(thread)
+            })
+            .await?,
+    ))
 }
 async fn create(
     State(app): State<Shared>,
@@ -1295,6 +1305,7 @@ async fn clear(
             idle_tree(tx, &id)?;
             crate::retention::retire_pin(tx, &id, None)?;
             crate::retention::retire_turn_cuts(tx, &id)?;
+            crate::runs::pending::clear(tx, &id)?;
             let retired_schedules = crate::checkpoint::retire_selected_handoff(tx, &id)?;
             tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [&id])?;
             tx.execute("DELETE FROM codeact_state WHERE thread_id=?", [&id])?;

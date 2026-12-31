@@ -27,6 +27,7 @@ pub use config::{
 mod collaboration;
 mod credentials;
 mod db;
+mod diagnostics;
 mod dictation;
 mod display;
 mod drafts;
@@ -432,6 +433,7 @@ async fn listen(
     }
     let (push, push_rx) = push::Sender::new();
     let app = Arc::new(http::App {
+        started: std::time::Instant::now(),
         root,
         sources,
         share_computer,
@@ -491,6 +493,8 @@ async fn listen(
                 res = accounts.changed() => { if res.is_err() { break; } },
                 res = changes.changed() => {
                     if res.is_err() { break; }
+                    state.envd.prune_direct();
+                    state.browsers.sweep(&state);
                     state.hub.invalidate("config", "current");
                 }
             }
@@ -518,6 +522,7 @@ async fn listen(
         files::publish(&path, &serde_json::to_vec(&runtime)?)?;
         app.tasks.spawn(acp::AcpSessionPool::maintain(app.clone()));
         app.tasks.spawn(retention::run(app.clone()));
+        app.tasks.spawn(retention::maintain_live(app.clone()));
         app.tasks.spawn(schedules::drive(app.clone()));
         app.tasks.spawn(bot::drive(app.clone()));
         app.tasks.spawn(envd::monitor::drive(app.clone()));
