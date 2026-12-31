@@ -12,17 +12,41 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
+  webui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: make app-webui-install app-webui-check app-webui-build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: owlagent-webui-dist
+          path: app/frontend/webui/dist
+          if-no-files-found: error
+
   application:
+    needs: webui
+    env:
+      OWLAGENT_REQUIRE_WEBUI_DIST: "1"
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: owlagent-webui-dist
+          path: app/frontend/webui/dist
       - name: Validate application migrations
         if: runner.os == 'Linux'
         env:
@@ -49,3 +73,10 @@ jobs:
       - run: cargo test --manifest-path app/Cargo.toml --workspace --locked
       - if: runner.os == 'Linux'
         run: python3 app/scripts/test_prepare_app_release.py
+      - name: Verify stripped application size
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked --manifest-path app/Cargo.toml --bin owlagent
+          size=$(stat -c %s app/target/release/owlagent)
+          echo "Stripped Linux owlagent: $size bytes" >> "$GITHUB_STEP_SUMMARY"
+          test "$size" -le 52428800

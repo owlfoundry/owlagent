@@ -528,7 +528,7 @@ async fn owner_guard(State(app): State<Shared>, req: Request, next: Next) -> Res
     next.run(req).await
 }
 
-pub(crate) const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; worker-src 'self'; manifest-src 'self'; font-src 'self'; form-action 'self'; object-src blob:; base-uri 'self'; frame-ancestors 'none'";
+pub(crate) const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; worker-src 'self'; manifest-src 'self'; font-src 'self'; form-action 'self'; object-src 'self' blob:; base-uri 'self'; frame-ancestors 'none'";
 
 async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
     let mut response = match common(&app, &req) {
@@ -539,6 +539,10 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
         .extensions_mut()
         .remove::<crate::host::TransferHeaders>();
     let h = response.headers_mut();
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     h.entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
     h.insert(
@@ -758,7 +762,7 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
         .route_layer(middleware::from_fn_with_state(app.clone(), owner_guard));
     let routes: Router = Router::new()
         .merge(owner)
-        .merge(crate::pwa::routes())
+        .merge(crate::webui::routes())
         .merge(crate::dictation::routes(app.clone()))
         .merge(crate::automation_mcp::routes(app.clone()))
         .nest(

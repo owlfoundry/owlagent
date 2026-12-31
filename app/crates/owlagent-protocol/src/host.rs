@@ -110,7 +110,7 @@ pub(crate) fn offer_upload() {}
 #[cfg(feature = "openapi")]
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/transfer/{token}", params(("token" = String, Path), ("Range" = Option<String>, Header)), responses((status = 200, content_type = "application/octet-stream", body = String, description = "Verified file bytes (or approved inline media)"), (status = 206, content_type = "application/octet-stream", body = String), (status = 403), (status = 409), (status = 416)))]
-pub(crate) fn download() {}
+pub(crate) fn transfer_download() {}
 
 #[cfg(feature = "openapi")]
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -120,7 +120,7 @@ pub(crate) fn download_meta() {}
 #[cfg(feature = "openapi")]
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(put, path = "/api/v1/transfer/{token}", params(("token" = String, Path)), request_body(content = String, content_type = "application/octet-stream"), responses((status = 200, body = HostRevision), (status = 403), (status = 409), (status = 413)))]
-pub(crate) fn upload() {}
+pub(crate) fn transfer_upload() {}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::IntoParams))]

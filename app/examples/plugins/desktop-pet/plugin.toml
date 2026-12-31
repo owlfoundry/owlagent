@@ -1,0 +1,4 @@
+name = "DeskBot"
+version = "1.0.0"
+entry = "index.js"
+slots = ["overlay-companion", "status-bar"]

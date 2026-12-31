@@ -7887,7 +7887,7 @@
         "tags": [
           "host"
         ],
-        "operationId": "download",
+        "operationId": "transfer_download",
         "parameters": [
           {
             "name": "token",
@@ -7945,7 +7945,7 @@
         "tags": [
           "host"
         ],
-        "operationId": "upload",
+        "operationId": "transfer_upload",
         "parameters": [
           {
             "name": "token",
@@ -11259,6 +11259,15 @@
           }
         }
       },
+      "GitDiffAxis": {
+        "type": "string",
+        "enum": [
+          "staged",
+          "unstaged",
+          "untracked",
+          "committed"
+        ]
+      },
       "GitMutation": {
         "type": "object",
         "required": [
@@ -12189,6 +12198,13 @@
         "enum": [
           "needs_human",
           "updates"
+        ]
+      },
+      "InboxState": {
+        "type": "string",
+        "enum": [
+          "open",
+          "done"
         ]
       },
       "InstallContentPlugin": {
