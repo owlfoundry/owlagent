@@ -38,6 +38,14 @@ The Question Card uses arrows to focus, Space to select, Tab to switch to free-f
 
 On a synced, empty, idle composer with no active input overlay, Tab accepts a visible prediction as one undoable insertion, Esc dismisses it locally, and Enter does not accept it. The Daemon produces predictions only when `input_prediction.enabled` is set. `/thinking`, `/fast` and `/pro` inspect or change the selected Thread's sticky model controls. `/compact [instruction]` requests a separate maintenance Run; `/context` reads the selected context breakdown. `/read` and `/unread` synchronize the Thread attention state with the Daemon. Skill mentions are resolved from submitted content, after the TUI handles local commands.
 
+## Automation and installed WebUI
+
+Use `owlagent schedules`, `owlagent bot`, `owlagent dictation <pcm16.wav>`, or `owlagent automation-rpc <request.json>` to call the daemon's owner automation surfaces from a terminal. `schedules create`, `update` and `preview` take typed JSON documents. The CLI prints returned data without retrying writes or starting a Run for dictation.
+
+The WebUI manifest supports standalone installation. `/sw.js` is a public, revalidated notification worker with root scope. It handles notifications without intercepting requests or caching application data. Notification clicks open only allowed same-origin application paths. Push is opt-in from a user gesture; enable it from the installed Home Screen app on iOS or iPadOS. The HTTP-only login cookie and persisted session expire after seven days; a daemon restart preserves an unexpired session.
+
+Microphone dictation records locally, sends a bounded WAV to the daemon, and inserts the response into the composer without submitting it. The user can edit the text before sending. Cleanup errors retain the transcription for editing.
+
 ## Reserved Desktop contracts
 
 - **Browser:** `/api/v1/browsers/attach` accepts `browser.hello` with `browser_key`, `tab_access`, `supports_resize` and `protocol` (`cdp.v1`). The Desktop binding uses `browser_key: desktop` and `tab_access: owned`. Follow with ordered CDP messages. `owlagent.control` and the `/api/v1/browsers/desktop/takeover` and `/handback` actions transfer control. Disconnect retires the SDK runtime and removes the binding.

@@ -27,11 +27,19 @@ CREATE TABLE runs (
     goal_json TEXT,
     safe_failure_json TEXT,
     usage_summary_json TEXT,
+    schedule_id TEXT,
+    schedule_occurrence_id TEXT,
+    schedule_name_snapshot TEXT,
+    schedule_authority TEXT NOT NULL DEFAULT 'none' CHECK(schedule_authority IN ('none','interactive','scheduled')),
     started_at TEXT NOT NULL,
     ended_at TEXT,
+    CHECK ((schedule_id IS NULL) = (schedule_occurrence_id IS NULL)),
+    CHECK ((schedule_id IS NULL) = (schedule_name_snapshot IS NULL)),
+    CHECK ((schedule_authority = 'scheduled') = (schedule_occurrence_id IS NOT NULL)),
     UNIQUE (run_id, thread_id)
 );
 
+CREATE INDEX idx_runs_schedule_occ ON runs(schedule_occurrence_id) WHERE schedule_occurrence_id IS NOT NULL;
 CREATE INDEX idx_runs_thread ON runs(thread_id, started_at DESC, run_id DESC);
 CREATE INDEX idx_runs_epoch ON runs(thread_id, writer_epoch DESC);
 CREATE INDEX idx_runs_history_epoch ON runs(thread_id, history_revision, writer_epoch DESC);
@@ -307,3 +315,45 @@ CREATE INDEX idx_mailbox_pending
 CREATE INDEX idx_mailbox_reports ON thread_mailbox(from_run_id) WHERE kind = 'report';
 CREATE UNIQUE INDEX idx_mailbox_pending_lifecycle
     ON thread_mailbox(to_thread_id) WHERE kind='lifecycle' AND delivered_at IS NULL;
+
+CREATE TABLE schedule_runs (
+    occurrence_id TEXT PRIMARY KEY CHECK(length(occurrence_id)=36 AND substr(occurrence_id,1,4)='occ_'),
+    schedule_id TEXT NOT NULL REFERENCES schedules(schedule_id) ON DELETE CASCADE,
+    trigger TEXT NOT NULL CHECK(trigger IN ('timer','manual')),
+    scheduled_at INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('dispatching','running','succeeded','failed','interrupted','skipped','cancelled')),
+    outcome TEXT,
+    thread_id TEXT REFERENCES threads(thread_id) ON DELETE SET NULL,
+    run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    unread INTEGER NOT NULL DEFAULT 0 CHECK(unread IN (0,1)),
+    CHECK ((status IN ('dispatching','running')) = (ended_at IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX idx_schedule_runs_one_active ON schedule_runs(schedule_id) WHERE ended_at IS NULL;
+CREATE UNIQUE INDEX idx_schedule_runs_timer_slot ON schedule_runs(schedule_id,scheduled_at) WHERE trigger='timer';
+CREATE INDEX idx_schedule_runs_recent ON schedule_runs(schedule_id,created_at DESC,occurrence_id DESC);
+CREATE INDEX idx_schedule_runs_active_run ON schedule_runs(run_id) WHERE ended_at IS NULL;
+
+CREATE TABLE bot_inputs (
+    input_id TEXT PRIMARY KEY,
+    run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL,
+    envelope_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_bot_inputs_run ON bot_inputs(run_id);
+
+CREATE TABLE bot_messages (
+    message_id TEXT PRIMARY KEY,
+    run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_bot_messages_recent ON bot_messages(created_at DESC,message_id DESC);
+CREATE INDEX idx_bot_messages_run ON bot_messages(run_id);
+
+-- Only Runs whose owner received (or could have received) a SEP-2663 task
+-- identity are visible through tasks/get and tasks/cancel.
+CREATE TABLE automation_tasks (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE NOT NULL
+) STRICT;

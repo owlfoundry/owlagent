@@ -946,6 +946,151 @@ pub(crate) fn saved_turn_runs(
     Ok(result)
 }
 
+pub(crate) struct AutomationHistory {
+    pub entries: Vec<Value>,
+    pub turns: Vec<Value>,
+    pub total: u64,
+    pub earlier: Option<u64>,
+}
+
+/// Project bounded conversation text, never raw display metadata, tool input or results.
+pub(crate) async fn automation_history(
+    app: &Shared,
+    id: String,
+    revision: u64,
+    before: Option<u64>,
+    limit: usize,
+) -> Result<AutomationHistory> {
+    let cas = app.db.cas.clone();
+    let (heads, pages, total, earlier) = app
+        .db
+        .read(move |db| {
+            let snapshot = window_rows(db, &id, limit + 1, before)?;
+            check_generation(before, Some(revision), snapshot.history)?;
+            let total: u64 = db.query_row(
+                "SELECT count(*) FROM turn_display WHERE thread_id=? AND active=1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            let mut heads = snapshot.heads;
+            let more = heads.len() > limit;
+            heads.truncate(limit);
+            let earlier = heads.last().filter(|_| more).map(|head| head.ordinal);
+            let pages = heads
+                .iter()
+                .map(|head| {
+                    head.pages
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .rev()
+                        .map(|digest| cas.lease(Kind::DisplayPage, digest.clone()))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((heads, pages, total, earlier))
+        })
+        .await?;
+    let cache = app.display_cache.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut entries = Vec::new();
+        let mut turns = Vec::new();
+        for (head, leases) in heads.into_iter().zip(pages).rev() {
+            let mut parts: [Vec<Value>; 2] = [vec![], vec![]];
+            let mut remaining = [1024usize; 2];
+            let mut output = None;
+            let mut append = |item: &Item| {
+                if !item.is_visible() || item.id.kind != ItemKind::TextMessage || item.owner.is_some() {
+                    return;
+                }
+                let (index, role) = match item.shape.role.as_deref() {
+                    Some("user") => (0, "user"),
+                    Some("assistant") => (1, "assistant"),
+                    _ => return,
+                };
+                let Some(ItemValue::Inline(text)) = item.data.get("content") else { return };
+                if index == 1 {
+                    output = Some(text.chars().take(512).collect::<String>());
+                }
+                if remaining[index] > 0 && parts[index].len() < 16 {
+                    let end = text.floor_char_boundary(text.len().min(remaining[index]));
+                    parts[index].push(json!({"kind":role,"text":&text[..end],"display_id":item.id.id,"text_truncated":end<text.len()}));
+                    remaining[index] -= end;
+                }
+            };
+            for page in leases {
+                cache.load(&page)?.items.iter().for_each(&mut append);
+            }
+            serde_json::from_str::<Vec<Item>>(&head.tail)?.iter().for_each(&mut append);
+            let position = head.ordinal.saturating_mul(2);
+            let preview: String = head.input_excerpt.unwrap_or_default().chars().take(512).collect();
+            if parts[0].is_empty() && !preview.is_empty() {
+                parts[0].push(json!({"kind":"user","text":preview,"text_truncated":true}));
+            }
+            let [input, reply] = parts;
+            entries.push(json!({"position":position,"message_kind":"request","parts":input}));
+            entries.push(json!({"position":position+1,"message_kind":"response","parts":reply}));
+            turns.push(json!({"turn_id":head.run,"input_position":position,"end_position":position+1,
+                "output_position":output.as_ref().map(|_|position+1),"output_preview":output,"preview":preview}));
+        }
+        Ok(AutomationHistory { entries, turns, total: total.saturating_mul(2), earlier })
+    }).await?
+}
+
+/// Exact saved Run output, independent of the Thread head and of later Runs.
+/// Large or reference-backed output is deliberately omitted, not truncated.
+pub(crate) async fn automation_output(app: &Shared, run: &str) -> Result<Option<String>> {
+    let key = run.to_owned();
+    let cas = app.db.cas.clone();
+    let saved = app.db.read(move |db| {
+        let tail = db.query_row("SELECT active_tail_json FROM display_runs WHERE run_id=?", [&key], |r| r.get::<_,String>(0)).optional()?;
+        let Some(tail) = tail else { return Ok(None) };
+        let digests = db.prepare_cached("SELECT digest_sha256 FROM display_pages WHERE run_id=? ORDER BY page_index LIMIT 5")?
+            .query_map([key], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if digests.len() > 4 { return Ok(None) }
+        let pages = digests.into_iter().map(|digest| cas.lease(Kind::DisplayPage, digest)).collect::<Result<_>>()?;
+        Ok(Some(SavedRun { tail, pages }))
+    }).await?;
+    let Some(saved) = saved else { return Ok(None) };
+    let cache = app.display_cache.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut output = String::new();
+        let mut append = |item: &Item| {
+            if !item.is_visible()
+                || item.id.kind != ItemKind::TextMessage
+                || item.shape.role.as_deref() != Some("assistant")
+                || item.status != owlagent::stream_protocol::display::ItemStatus::Completed
+            {
+                return true;
+            }
+            let Some(ItemValue::Inline(text)) = item.data.get("content") else {
+                return false;
+            };
+            if output.len() + text.len() + usize::from(!output.is_empty()) > 16_384 {
+                return false;
+            }
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(text);
+            true
+        };
+        for page in saved.pages {
+            if !cache.load(&page)?.items.iter().all(&mut append) {
+                return Ok(None);
+            }
+        }
+        if !serde_json::from_str::<Vec<Item>>(&saved.tail)?
+            .iter()
+            .all(append)
+        {
+            return Ok(None);
+        }
+        Ok(Some(output))
+    })
+    .await?
+}
+
 pub(crate) fn saved_guest_text(runs: Vec<SavedRun>, cache: &PageCache) -> Result<String> {
     saved_text(runs, cache, |item| {
         match crate::sharing::project::item(item)? {

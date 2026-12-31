@@ -124,6 +124,57 @@ fn question_contract(
         }), Ok, question_answer))
 }
 
+pub(crate) const BLOCKING_QUESTION: &str = "tool/owlagent.user_interaction/ask_user_question";
+
+pub(crate) fn question_descriptor(arguments: &Value) -> Value {
+    json!({"question":arguments["question"],"options":arguments["options"],
+        "min_selections":arguments["min_selections"],"max_selections":arguments["max_selections"],
+        "allow_free_form":arguments["allow_free_form"]})
+}
+
+pub(crate) async fn index_question(
+    db: &Db,
+    request: &owlagent::harness::tools::AdmissionRequest,
+    id: &ExecutionId,
+    expiry: Option<time::OffsetDateTime>,
+) -> Result<(), SafeFailure> {
+    let effect = &request.effect;
+    if question_contract(
+        &effect.method,
+        &effect.target,
+        &effect.owner,
+        &effect.decision,
+        "1",
+    )
+    .is_none()
+    {
+        return Ok(());
+    }
+    let origin = request.origin.clone();
+    let id = id.clone();
+    let admitting = expiry.is_some();
+    let expires_at = expiry.and_then(|time| {
+        time.format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    });
+    let descriptor =
+        json!({"question":question_descriptor(&effect.operands),"expires_at":expires_at})
+            .to_string();
+    db.write(move |tx| {
+        // Reconciliation can repair an admission whose original writer ended;
+        // it still belongs to that Run and the same Thread lineage.
+        let changed = tx.execute("INSERT INTO retained_executions(execution_id,thread_id,origin_run_id,kind,status,target_json,updated_at)
+            SELECT ?1,r.thread_id,r.run_id,'external_question','pending',?2,?3 FROM runs r JOIN threads t USING(thread_id)
+            WHERE r.run_id=?4 AND r.thread_id=?5 AND t.lineage_id=?6 AND (NOT ?7 OR (r.writer_epoch=t.writer_epoch AND r.ended_at IS NULL))
+            ON CONFLICT(execution_id) DO UPDATE SET target_json=CASE WHEN json_extract(retained_executions.target_json,'$.question') IS NULL
+                THEN excluded.target_json ELSE retained_executions.target_json END
+            WHERE retained_executions.kind='external_question' AND retained_executions.thread_id=excluded.thread_id
+            AND retained_executions.origin_run_id=excluded.origin_run_id",
+            params![id.as_str(),descriptor,crate::now()?,origin.run_id.as_str(),origin.history.thread_id.as_str(),origin.history.lineage_id.as_str(),admitting])?;
+        crate::http::require(changed == 1, Code::CONFLICT)
+    }).await.map_err(|_| lost())
+}
+
 fn question_answer(arguments: &Value, result: &ExternalResult) -> Result<Value, SafeFailure> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -183,13 +234,13 @@ fn question_answer(arguments: &Value, result: &ExternalResult) -> Result<Value, 
     })
 }
 
-pub(crate) async fn caller(app: &Shared, id: String) -> Result<RunIdentity> {
+pub(crate) async fn caller(app: &Shared, id: String, respond: bool) -> Result<RunIdentity> {
     app.db
         .read(move |c| {
             let lineage: String = c
                 .query_row(
-                    "SELECT lineage_id FROM threads WHERE thread_id=? AND kind IN ('root','async_child')",
-                    [&id],
+                    "SELECT lineage_id FROM threads WHERE thread_id=?1 AND (kind IN ('root','async_child') OR (?3 AND kind='bot' AND thread_id=?2))",
+                    params![id, crate::bot::ID, respond],
                     |r| r.get(0),
                 )
                 .optional()?
@@ -206,7 +257,7 @@ pub(crate) async fn caller(app: &Shared, id: String) -> Result<RunIdentity> {
         .await
 }
 pub(crate) async fn stop_for_delete(app: &Shared, id: &str) -> Result<()> {
-    let caller = caller(app, id.to_owned()).await?;
+    let caller = caller(app, id.to_owned(), false).await?;
     for item in app
         .executions
         .pending(&caller, 50)
@@ -224,7 +275,7 @@ pub(crate) async fn stop_for_delete(app: &Shared, id: &str) -> Result<()> {
     Ok(())
 }
 async fn list(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let who = caller(&app, id).await?;
+    let who = caller(&app, id, false).await?;
     let pending = app
         .executions
         .pending(&who, 50)
@@ -237,7 +288,7 @@ async fn cancel(
     Path((id, exec)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     let control = ExecutionControl {
-        caller: caller(&app, id.clone()).await?,
+        caller: caller(&app, id.clone(), false).await?,
         execution: ExecutionId::new(exec),
     };
     let status = app
@@ -254,7 +305,7 @@ async fn respond(
     Json(answer): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let control = ExecutionControl {
-        caller: caller(&app, id.clone()).await?,
+        caller: caller(&app, id.clone(), true).await?,
         execution: ExecutionId::new(exec),
     };
     let status = app
@@ -379,7 +430,8 @@ pub fn retain(
         let status = json!(entry.owner);
         tx.execute("INSERT INTO retained_executions(execution_id,thread_id,origin_run_id,kind,status,target_json,updated_at)
             VALUES(?,?,?,?,?,?,?) ON CONFLICT(execution_id) DO UPDATE SET status=excluded.status,
-            target_json=excluded.target_json,updated_at=excluded.updated_at WHERE thread_id=excluded.thread_id
+            target_json=CASE WHEN kind='external_question' AND json_extract(target_json,'$.question') IS NOT NULL
+            THEN target_json ELSE excluded.target_json END,updated_at=excluded.updated_at WHERE thread_id=excluded.thread_id
             AND json_extract(retained_executions.target_json,'$.association') IS NULL",
             params![exec.as_str(),id,entry.producing_run.as_str(),kind,status.as_str(),serde_json::to_string(&target)?,crate::now()?])?;
     }

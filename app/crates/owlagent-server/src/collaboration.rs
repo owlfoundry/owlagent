@@ -34,6 +34,7 @@ pub struct Surface {
     pub kind: ThreadKind,
     pub role: ThreadRole,
     pub inbox: bool,
+    pub bot_reports: bool,
 }
 
 pub fn specs(surface: Surface, silent: bool) -> Vec<ToolSpec> {
@@ -141,6 +142,7 @@ pub async fn dispatch(
     name: &str,
     args: Value,
     call_id: String,
+    bot_reports: bool,
 ) -> Result<Value> {
     let optional = |key| args[key].as_str().map(str::to_owned);
     let string = |key| optional(key).ok_or_else(|| fail(Code::BAD_REQUEST));
@@ -158,6 +160,13 @@ pub async fn dispatch(
         }
         "list_threads" => json!(ThreadBus::list(app, source).await?),
         "get_thread" => json!(ThreadBus::get(app, source, string("thread_id")?).await?),
+        "send_thread_message" if string("thread_id")? == crate::bot::ID => {
+            let kind = string("kind")?;
+            if !bot_reports || !matches!(kind.as_str(), "report" | "task") {
+                return Err(fail(Code::FORBIDDEN));
+            }
+            crate::bot::report(app, source, call_id, kind, string("message")?).await?
+        }
         "send_thread_message" => json!(
             ThreadBus::send(
                 app,
@@ -331,6 +340,7 @@ impl BoundToolset for ThreadCollaborationCapability {
                         CollaborationTool {
                             app: self.app.clone(),
                             source: self.source.clone(),
+                            bot_reports: self.surface.bot_reports,
                             spec,
                         },
                     ))
@@ -343,6 +353,7 @@ struct CollaborationTool {
     app: Shared,
     source: Source,
     spec: ToolSpec,
+    bot_reports: bool,
 }
 impl ToolAdapter for CollaborationTool {
     fn validate(&self, args: Value) -> Result<ValidatedInvocation, SafeFailure> {
@@ -356,6 +367,7 @@ impl ToolAdapter for CollaborationTool {
         let app = self.app.clone();
         let source = self.source.clone();
         let name = self.spec.name.clone();
+        let bot_reports = self.bot_reports;
         Ok(ValidatedInvocation::local(args.clone(), move |call| {
             Box::pin(async move {
                 let result = dispatch(
@@ -364,6 +376,7 @@ impl ToolAdapter for CollaborationTool {
                     &name,
                     args,
                     call.operation_id().as_str().to_owned(),
+                    bot_reports,
                 )
                 .await
                 .map_err(|e| failure(&e))?;

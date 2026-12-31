@@ -152,6 +152,18 @@ impl Account {
     pub fn client_secret(&self) -> Option<String> {
         self.state.lock().unwrap().client_secret.clone()
     }
+    /// The fixed `ChatGPT` transcription exchange uses an already-current Codex
+    /// grant. A reserved rotation or retired grant is never used here.
+    pub(super) fn codex_transcription_grant(&self) -> Option<(String, String)> {
+        let state = self.state.lock().unwrap();
+        let grant = &state.grant;
+        (!state.retired
+            && state.reserved.is_none()
+            && grant.provider_family == "codex"
+            && grant.expires_at > SystemTime::now())
+        .then(|| (grant.access_token.clone(), grant.account.clone()))
+    }
+
     pub fn status(&self) -> &'static str {
         let r = self.state.lock().unwrap();
         if r.retired {

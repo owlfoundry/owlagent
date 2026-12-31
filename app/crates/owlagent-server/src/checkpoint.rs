@@ -102,6 +102,7 @@ pub(crate) fn receipt_insert(
 #[derive(Clone)]
 pub struct Owner {
     pub db: Db,
+    pub app: std::sync::Weak<crate::http::App>,
     pub selection: PublicationSelection,
     pub composition: String,
     pub revoked: CancellationToken,
@@ -162,6 +163,14 @@ impl Owner {
         reconcile: bool,
     ) -> Publication {
         let cas = self.db.cas.clone();
+        let pending_external = cut.state().execution.entries.iter().any(|entry| {
+            entry.producing_run == self.selection.writer_run
+                && matches!(
+                    entry.admission.owner,
+                    owlagent::harness::tools::EffectOwner::External { .. }
+                )
+                && entry.execution.is_some()
+        });
         let close_after_commit = self.closing && cut.kind() == BoundaryKind::ReadyForModel;
         let owner = self.clone();
         let copy = cut.clone();
@@ -178,32 +187,75 @@ impl Owner {
         else {
             return Publication::Rejected(failed());
         };
+        let app = self.app.clone();
         let result = self
             .db
-            .write_guarded(lease, move |tx| {
-                let cid = cut.cut_id().as_str();
-                let saved = tx
-                    .query_row(
-                        "SELECT committed_revision, digest
+            .publish(
+                move |tx| {
+                    let cid = cut.cut_id().as_str();
+                    let saved = tx
+                        .query_row(
+                            "SELECT committed_revision, digest
                          FROM publication_receipts
                          WHERE cut_id=?",
-                        [cid],
-                        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
-                    )
-                    .optional()?;
-                if let Some((revision, recorded)) = saved {
-                    ensure!(recorded == digest, "receipt mismatch");
-                    return Ok(Publication::Committed(PublicationReceipt::for_cut(
-                        &cut, revision,
-                    )));
+                            [cid],
+                            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
+                        )
+                        .optional()?;
+                    if let Some((revision, recorded)) = saved {
+                        ensure!(recorded == digest, "receipt mismatch");
+                        let receipt = PublicationReceipt::for_cut(&cut, revision);
+                        return Ok((Publication::Committed(receipt), Vec::new()));
+                    }
+                    if reconcile {
+                        return Ok((Publication::Rejected(failed()), Vec::new()));
+                    }
+                    let (revision, instance) = owner.check_writer(tx, &cut, claim)?;
+                    owner.select_cut(tx, &cut, &digest, revision + 1, &instance)
+                },
+                move |(_, retired_schedules)| {
+                    drop(lease);
+                    if !retired_schedules.is_empty()
+                        && let Some(app) = app.upgrade()
+                    {
+                        for id in retired_schedules {
+                            crate::schedules::changed(&app, id);
+                        }
+                    }
+                },
+            )
+            .await
+            .map(|(publication, _)| publication);
+        if pending_external
+            && !reconcile
+            && matches!(result, Ok(Publication::Committed(_)))
+            && let Some(app) = self.app.upgrade()
+        {
+            let thread = self.selection.scope.thread_id.as_str();
+            let run = self.selection.writer_run.as_str();
+            if let Ok(state) = crate::automation_wait::inspect(&app, run).await
+                && !state.pending_questions.is_empty()
+            {
+                app.hub.invalidate("run", thread);
+                let key = thread.to_owned();
+                if app
+                    .db
+                    .read(move |db| crate::push::human_eligible(db, &key))
+                    .await
+                    .unwrap_or(false)
+                {
+                    for question in &state.pending_questions {
+                        if let Some(id) = question["execution_id"].as_str() {
+                            app.push.offer(crate::push::Event::human(
+                                thread,
+                                run,
+                                &format!("question:{id}"),
+                            ));
+                        }
+                    }
                 }
-                if reconcile {
-                    return Ok(Publication::Rejected(failed()));
-                }
-                let (revision, instance) = owner.check_writer(tx, &cut, claim)?;
-                owner.select_cut(tx, &cut, &digest, revision + 1, &instance)
-            })
-            .await;
+            }
+        }
         if close_after_commit && matches!(result, Ok(Publication::Committed(_))) {
             self.revoked.cancel();
         }
@@ -289,7 +341,7 @@ impl Owner {
         digest: &str,
         revision: u64,
         instance: &str,
-    ) -> Result<Publication> {
+    ) -> Result<(Publication, Vec<String>)> {
         let selection = &self.selection;
         let cid = cut.cut_id().as_str();
         let id = selection.scope.thread_id.as_str();
@@ -300,7 +352,7 @@ impl Owner {
         let pin = format!("owlagent.checkpoint:{cid}");
         crate::runs::history::retain_terminal(tx, cut, digest, &pin)?;
         crate::retention::retire_pin(tx, id, Some(&pin))?;
-        retire_selected_handoff(tx, id)?;
+        let retired_schedules = retire_selected_handoff(tx, id)?;
         tx.execute(
             "UPDATE threads
              SET selected_cut_id=?, selected_checkpoint_digest=?, selected_state_pin_id=?,
@@ -328,9 +380,10 @@ impl Owner {
                 params![run, instance, now()?],
             )?;
         }
-        Ok(Publication::Committed(PublicationReceipt::for_cut(
-            cut, revision,
-        )))
+        Ok((
+            Publication::Committed(PublicationReceipt::for_cut(cut, revision)),
+            retired_schedules,
+        ))
     }
 }
 pub(crate) const RETIRE_SELECTED_HANDOFF: &str =
@@ -338,10 +391,21 @@ pub(crate) const RETIRE_SELECTED_HANDOFF: &str =
      SELECT r.run_id FROM runs r WHERE r.thread_id=?1 AND r.latest_cut_id =
      (SELECT selected_cut_id FROM threads WHERE thread_id=?1))";
 
-/// Retire the handoff for the cut being replaced, before changing the selected head.
-pub(crate) fn retire_selected_handoff(db: &rusqlite::Connection, thread: &str) -> Result<()> {
-    db.execute(RETIRE_SELECTED_HANDOFF, [thread])?;
-    Ok(())
+/// Retire the handoff before replacing the selected cut. The caller publishes
+/// changes to the returned Schedules after committing the transaction.
+pub(crate) fn retire_selected_handoff(
+    db: &rusqlite::Connection,
+    thread: &str,
+) -> Result<Vec<String>> {
+    let retired = db
+        .prepare_cached(&format!("{RETIRE_SELECTED_HANDOFF} RETURNING run_id"))?
+        .query_map([thread], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut schedules = Vec::new();
+    for run in retired {
+        schedules.extend(crate::schedules::abandon_handoff(db, &run)?);
+    }
+    Ok(schedules)
 }
 
 fn consume(

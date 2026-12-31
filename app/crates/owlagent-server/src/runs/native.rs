@@ -260,6 +260,7 @@ fn host(
     let s = &p.selection;
     let owner = Arc::new(Owner {
         db: app.db.clone(),
+        app: Arc::downgrade(app),
         selection: s.clone(),
         composition: composition.into(),
         revoked: cancel.clone(),
@@ -543,7 +544,8 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
             .is_none_or(|d| d == composition.digest()),
         Code::CONFLICT,
     )?;
-    let mounts = if dynamic_child {
+    let bot = p.thread.kind == owlagent_protocol::ThreadKind::Bot;
+    let mounts = if dynamic_child || bot {
         None
     } else {
         app.envd
@@ -592,6 +594,33 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
     } else {
         None
     };
+    let schedule_tools =
+        if (bot || p.thread.kind == owlagent_protocol::ThreadKind::Root) && offer.guest.is_none() {
+            let previous = offer
+                .approval
+                .as_ref()
+                .map(|approval| approval.0.as_str())
+                .or(offer.recovery.as_deref())
+                .or(offer.goal_predecessor.as_deref());
+            if offer.schedule.is_some() {
+                true
+            } else if let Some(previous) = previous {
+                let previous = previous.to_owned();
+                app.db
+                    .read(move |db| {
+                        Ok(db.query_row(
+                            "SELECT schedule_authority!='none' FROM runs WHERE run_id=?",
+                            [previous],
+                            |r| r.get::<_, bool>(0),
+                        )?)
+                    })
+                    .await?
+            } else {
+                offer.interactive_schedule
+            }
+        } else {
+            false
+        };
     let mut models = select_models(app, p, model_id)?.into_iter();
     let binding = models
         .next()
@@ -713,6 +742,9 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
             || agent.instructions.clone(),
             |append| format!("{}\n\n{}", agent.instructions, append),
         ));
+    if bot {
+        builder=builder.instructions(format!("{}\n\nYou are the instance owner's personal assistant. Incoming requests are a JSON array of inbox envelopes. Use finish_silently for quiet heartbeats.\n{}",agent.instructions,root.webui.bot.instructions));
+    }
     macro_rules! enable {
         ($field:ident, $capability:expr) => {
             if patch.and_then(|p| p.$field).unwrap_or(capabilities.$field) {
@@ -731,10 +763,19 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
                 kind: p.thread.kind,
                 role: p.thread.role,
                 inbox: patch.and_then(|p| p.inbox).unwrap_or(capabilities.inbox),
+                bot_reports: offer.guest.is_none(),
             },
             p.thread.coordinator_thread_id.as_deref(),
             offer.authored.is_some(),
         ));
+    }
+    if schedule_tools {
+        builder = crate::schedules::ScheduleCapability::bind(
+            builder,
+            app,
+            &p.thread.thread_id,
+            s.writer_run.as_str(),
+        );
     }
     builder = builder.capability(collaboration::GoalCapability::new(
         offer.goal.clone(),
@@ -868,10 +909,23 @@ pub(super) async fn configure(app: &Shared, p: &mut Prepared, offer: &Offer) -> 
     }
     bindings = bindings.with_request_context(context);
     let shell_review = &snapshot.resolved.root.security.shell_review;
-    let has_environment = mounts.is_some();
+    let has_environment = mounts.is_some() || bot;
     let borrowed_mount = mounts
         .as_ref()
         .and_then(|catalog| catalog.mount_id("workspace"));
+    if bot {
+        let mut environment =
+            EnvironmentCapability::default().with_codeact_actions(Action::ALL.iter().copied());
+        if shell_review.enabled {
+            environment =
+                environment.with_shell_review_projection(crate::native_review::projection);
+        }
+        builder = builder
+            .capability(environment)
+            .capability(FileContextCapability::default());
+        (bindings, builder) =
+            crate::bot::bind(app, &snapshot, s.writer_run.as_str(), bindings, builder)?;
+    }
     if let Some(mounts) = mounts {
         let mut environment =
             EnvironmentCapability::default().with_codeact_actions(Action::ALL.iter().copied());

@@ -88,7 +88,7 @@ pub(crate) fn try_offer(app: &Shared, thread: String, source_run: String) {
         let daemon = lookup.0.clone();
         let source = daemon.db.read(move |db| {
             Ok(db.query_row("SELECT c.agent_id,c.project_id FROM threads t JOIN thread_configs c USING(thread_id)
-                 WHERE t.thread_id=? AND t.kind='root' AND t.memory_scope IS NULL AND t.role!='worker'", [thread],
+                 WHERE t.thread_id=? AND t.thread_id IN (SELECT thread_id FROM ordinary_visible_roots) AND t.role!='worker'", [thread],
                  |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).optional()?)
         }).await;
         drop(lookup);

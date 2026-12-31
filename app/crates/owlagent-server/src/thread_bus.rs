@@ -168,12 +168,12 @@ impl ThreadBus {
                 let own = source.authorize(db)?;
                 Ok(db
                     .prepare(&format!(
-                        "{} WHERE kind='root' AND CASE ?1
+                        "{} WHERE CASE ?1
                 WHEN 'ordinary' THEN role IN ('ordinary','coordinator')
                 WHEN 'coordinator' THEN thread_id=?2 OR (role='worker' AND coordinator_thread_id=?2)
                 WHEN 'worker' THEN thread_id IN (?2,?3) ELSE 0 END
                 ORDER BY touched_at DESC, thread_id LIMIT 100",
-                        threads::SELECT
+                        threads::ordinary_select()
                     ))?
                     .query_map(
                         params![own.role.as_str(), own.thread_id, own.coordinator_thread_id],

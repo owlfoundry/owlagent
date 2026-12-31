@@ -38,6 +38,8 @@ notify = "8"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["client-proxy", "service", "tokio"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+tower = { version = "0.5", features = ["util"] }
 jsonschema = { version = "0.67", default-features = false }
 reqwest = { workspace = true, features = ["stream"] }
 html5gum = { version = "0.9.2", default-features = false }

@@ -1,6 +1,7 @@
 //! Typed v1 requests. All methods propagate transport, HTTP status (including CAS
 //! conflicts), and decoding errors. Never retry an uncertain write.
 use super::Client;
+mod automation;
 use anyhow::{Result, ensure};
 use owlagent_protocol::{
     Account, AccountPatch, Accounts, AcpOptions, AcpOptionsUpdate, AcpPresetStatus, AcpProbe,

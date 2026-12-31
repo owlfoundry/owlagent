@@ -341,7 +341,9 @@ async fn start_with_rewind(
         || goal
             .as_ref()
             .is_some_and(|goal| goal.prompt_run_id.is_some());
+    let interactive_schedule = guest.is_none();
     let plan = Offer {
+        interactive_schedule,
         run_id: reserved,
         prompt: Some(prompt),
         rewind,
@@ -426,6 +428,46 @@ pub(super) async fn retry(
         ..Offer::default()
     };
     Ok((Code::ACCEPTED, Json(spawn(app, id, plan).await?)))
+}
+
+pub(crate) async fn start_automation(
+    app: &Shared,
+    id: String,
+    text: String,
+    schedule: Option<crate::schedules::Origin>,
+    bot_input: Option<String>,
+) -> Result<Run> {
+    let _gate = app
+        .thread_bus
+        .try_lock(&id)
+        .ok_or_else(|| fail(Code::CONFLICT))?;
+    let key = id.clone();
+    app.db
+        .read(move |db| {
+            threads::idle(db, &key)?;
+            require(!threads::find(db, &key)?.archived, Code::CONFLICT)
+        })
+        .await?;
+    let (prompt, _) = input(
+        app,
+        id.clone(),
+        bot_input.clone().unwrap_or_else(|| new_id("input")),
+        vec![serde_json::json!(text)],
+    )
+    .await?;
+    spawn(
+        app.clone(),
+        id,
+        Offer {
+            prompt: Some(prompt),
+            schedule,
+            interactive_schedule: bot_input.is_some(),
+            automatic: true,
+            bot_input,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 pub fn start_mailbox(

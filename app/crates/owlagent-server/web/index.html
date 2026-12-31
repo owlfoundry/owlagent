@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#252824">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<title>OwlAgent</title>
+<style>
+  :root{color-scheme:light dark;font:16px system-ui;--accent:#a35e37}
+  body{max-width:44rem;margin:2rem auto;padding:0 1rem;line-height:1.5}
+  header,section{padding-bottom:1.3rem;border-bottom:1px solid color-mix(in srgb,currentColor 20%,transparent)}
+  h1{letter-spacing:-.03em} header a{margin-right:1rem} a{color:inherit}
+  button,input,textarea,select{font:inherit;padding:.45rem;margin:.2rem 0;border-radius:.25rem}
+  button{cursor:pointer} textarea{display:block;box-sizing:border-box;width:100%}
+  ol{padding-left:1.4rem} li{margin:.6rem 0;white-space:pre-wrap;overflow-wrap:anywhere}
+  [role=status]{color:var(--accent)}
+</style>
+<header><h1>OwlAgent</h1><nav><a href="/">Home</a><a href="/inbox">Inbox</a><a href="/bot">Assistant</a></nav></header>
+<main>
+  <section id="login" hidden><h2>Connect to this instance</h2><form id="login-form"><label>Instance API key <input name="key" type="password" autocomplete="off" required></label> <button>Sign in</button></form></section>
+  <section id="notifications" hidden><h2>Notifications</h2><label>Deliver <select id="scope"><option value="all">All notifications</option><option value="bot">Assistant only</option><option value="inbox">Inbox only</option></select></label> <button id="subscribe">Enable</button> <button id="test" disabled>Send test</button> <button id="unsubscribe" disabled>Disable</button></section>
+  <section id="view" hidden><h2 id="heading"></h2><ol id="items"></ol></section>
+  <section id="compose" hidden><h2>Message</h2><form id="composer"><label for="message">Compose a message</label><textarea id="message" rows="5" required></textarea><button>Send</button> <button id="dictate" type="button">Dictate</button></form></section>
+  <p id="status" role="status"></p>
+</main>
+<script src="/pwa.js" defer></script>
+</html>

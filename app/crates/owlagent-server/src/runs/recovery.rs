@@ -9,7 +9,7 @@ use crate::now;
 use crate::thread_bus;
 use anyhow::Result;
 use owlagent::harness::checkpoint::Frontier;
-use owlagent::harness::run::RunDisposition;
+use owlagent::harness::{run::RunDisposition, tools::DeferredRequestKind};
 use rusqlite::params;
 use serde_json::json;
 
@@ -193,7 +193,17 @@ fn recover_waiting(tx: &rusqlite::Transaction<'_>, cas: &Cas, soft_limit: i64) -
             let public = d
                 .targets
                 .iter()
-                .map(|t| json!({"request_id": t.request.request_id, "target": t.request.target, "override_allowed": false}))
+                .map(|t| {
+                    let request = &t.request;
+                    let mut item = json!({"request_id":request.request_id,"target":request.target,"override_allowed":false,"expires_at":request.expires_at});
+                    if request.target == crate::executions::BLOCKING_QUESTION
+                        && let DeferredRequestKind::ExternalResult(question) = &request.kind
+                    {
+                        item["kind"] = json!("external_result");
+                        item["question"] = crate::executions::question_descriptor(&question.arguments);
+                    }
+                    item
+                })
                 .collect::<Vec<_>>();
             tx.execute(
                 "UPDATE runs SET ended_at=NULL, status='waiting_approval', approval_revision=1,

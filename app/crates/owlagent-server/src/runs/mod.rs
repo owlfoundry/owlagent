@@ -29,7 +29,8 @@ mod request;
 use control::steer;
 pub(crate) use control::stop_for_delete;
 pub(crate) use control::{
-    cancel, persist_acp_steering, steer_child, steer_detached, steering_receipt,
+    cancel, persist_acp_steering, steer_child, steer_detached, steer_scheduled_bot,
+    steering_receipt,
 };
 pub use control::{native_steering, steer_mailbox, stop_orphaned_goal};
 #[cfg(test)]
@@ -37,7 +38,7 @@ pub(crate) use drive::SETTLE_HANDOFFS;
 pub(crate) use native::{model_settings, permissions};
 pub use recovery::recover;
 pub(crate) use request::reserved_run;
-pub(crate) use request::start_authorized;
+pub(crate) use request::{start_authorized, start_automation};
 pub use request::{start_child, start_mailbox};
 
 pub fn routes() -> Router<Shared> {

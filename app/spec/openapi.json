@@ -10,6 +10,44 @@
     "version": "1"
   },
   "paths": {
+    "/api/automation/mcp": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "mcp",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "202": {
+            "description": "Notification accepted"
+          },
+          "401": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/acp/presets": {
       "get": {
         "tags": [],
@@ -597,6 +635,305 @@
         }
       }
     },
+    "/api/v1/automation/mcp": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "mcp_v1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "202": {
+            "description": "Notification accepted"
+          },
+          "401": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/bot": {
+      "get": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "bot",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/bot/heartbeat": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "bot_heartbeat",
+        "responses": {
+          "202": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/bot/messages": {
+      "get": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "bot_messages",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BotMessage"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "send_bot",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotText"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotInputReceipt"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/bot/notes": {
+      "get": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "bot_notes",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BotNote"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/bot/notes/{id}": {
+      "get": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "bot_note",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BotText"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "write_bot_note",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotText"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "clear_bot_note",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/bot/pause": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "pause_bot",
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/bot/read": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "read_bot",
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/bot/resume": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "resume_bot",
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/browsers/attach": {
       "get": {
         "tags": [],
@@ -934,6 +1271,45 @@
         }
       }
     },
+    "/api/v1/dictation": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "dictation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DictationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DictationResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          },
+          "503": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/drafts": {
       "get": {
         "tags": [],
@@ -1117,6 +1493,55 @@
             "description": ""
           },
           "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/guest/{share_id}/dictation": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "guest_dictation",
+        "parameters": [
+          {
+            "name": "share_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DictationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DictationResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          },
+          "503": {
             "description": ""
           }
         }
@@ -2996,6 +3421,140 @@
         }
       }
     },
+    "/api/v1/push/configuration": {
+      "get": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "push_configuration",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushConfiguration"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/push/subscription": {
+      "put": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "push_subscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushSubscriptionInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushSubscriptionId"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/push/subscriptions/{id}": {
+      "delete": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "push_unsubscribe",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/push/subscriptions/{id}/activity": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "push_activity",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/push/subscriptions/{id}/test": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "push_test",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/realtime/ws": {
       "get": {
         "tags": [],
@@ -3072,6 +3631,349 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/schedules": {
+      "get": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "schedules",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Schedule"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "create_schedule",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Schedule"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/schedules/preview": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "preview_schedule",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SchedulePreview"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/schedules/{id}": {
+      "get": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "schedule",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Schedule"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "update_schedule",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Schedule"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "delete_schedule",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/schedules/{id}/occurrences": {
+      "get": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "occurrences",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ScheduleOccurrence"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/schedules/{id}/occurrences/{occ}": {
+      "get": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "occurrence",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "occ",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleOccurrence"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/schedules/{id}/occurrences/{occ}/read": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "read_occurrence",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "occ",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleOccurrence"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/schedules/{id}/run": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "run_schedule",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleOccurrence"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
           }
         }
       }
@@ -6087,6 +6989,113 @@
           "server"
         ]
       },
+      "BotInputReceipt": {
+        "type": "object",
+        "required": [
+          "input_id"
+        ],
+        "properties": {
+          "input_id": {
+            "type": "string"
+          }
+        }
+      },
+      "BotMessage": {
+        "type": "object",
+        "required": [
+          "message_id",
+          "text",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "BotNote": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "text",
+          "updated_at"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "BotStatus": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "paused",
+          "introduced",
+          "unread",
+          "queued"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "introduced": {
+            "type": "boolean"
+          },
+          "last_heartbeat_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "queued": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "unread": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "BotText": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "BranchPoint": {
         "type": "object",
         "required": [
@@ -6858,6 +7867,69 @@
               }
             }
           }
+        ]
+      },
+      "DictationRequest": {
+        "type": "object",
+        "required": [
+          "wav_base64"
+        ],
+        "properties": {
+          "context": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wav_base64": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DictationResponse": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "warning": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DictationWarning"
+              }
+            ]
+          }
+        }
+      },
+      "DictationWarning": {
+        "type": "string",
+        "enum": [
+          "cleanup_failed"
         ]
       },
       "DiscoveredModel": {
@@ -9108,6 +10180,18 @@
           }
         }
       },
+      "OccurrenceStatus": {
+        "type": "string",
+        "enum": [
+          "dispatching",
+          "running",
+          "succeeded",
+          "failed",
+          "interrupted",
+          "skipped",
+          "cancelled"
+        ]
+      },
       "Position": {
         "oneOf": [
           {
@@ -9215,6 +10299,75 @@
             "type": "boolean"
           }
         }
+      },
+      "PushConfiguration": {
+        "type": "object",
+        "required": [
+          "public_key"
+        ],
+        "properties": {
+          "public_key": {
+            "type": "string"
+          }
+        }
+      },
+      "PushLocale": {
+        "type": "string",
+        "enum": [
+          "en",
+          "zh-CN"
+        ]
+      },
+      "PushScope": {
+        "type": "string",
+        "enum": [
+          "all",
+          "bot",
+          "inbox"
+        ]
+      },
+      "PushSubscriptionId": {
+        "type": "object",
+        "required": [
+          "subscription_id"
+        ],
+        "properties": {
+          "subscription_id": {
+            "type": "string"
+          }
+        }
+      },
+      "PushSubscriptionInput": {
+        "type": "object",
+        "required": [
+          "browser_id",
+          "endpoint",
+          "p256dh",
+          "auth",
+          "scope",
+          "locale"
+        ],
+        "properties": {
+          "auth": {
+            "type": "string"
+          },
+          "browser_id": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "locale": {
+            "$ref": "#/components/schemas/PushLocale"
+          },
+          "p256dh": {
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/PushScope"
+          }
+        },
+        "additionalProperties": false
       },
       "PutSource": {
         "type": "object",
@@ -9443,6 +10596,289 @@
           "normal",
           "goal"
         ]
+      },
+      "Schedule": {
+        "type": "object",
+        "required": [
+          "schedule_id",
+          "version",
+          "schedule",
+          "run_count"
+        ],
+        "properties": {
+          "created_by_thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "paused_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/ScheduleInput"
+          },
+          "schedule_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ScheduleInput": {
+        "type": "object",
+        "required": [
+          "name",
+          "prompt",
+          "target",
+          "rule"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "max_lateness_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_runs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "rule": {
+            "$ref": "#/components/schemas/ScheduleRule"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ScheduleTarget"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ScheduleOccurrence": {
+        "type": "object",
+        "required": [
+          "occurrence_id",
+          "schedule_id",
+          "scheduled_at",
+          "status",
+          "unread"
+        ],
+        "properties": {
+          "occurrence_id": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule_id": {
+            "type": "string"
+          },
+          "scheduled_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OccurrenceStatus"
+          },
+          "thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unread": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SchedulePreview": {
+        "type": "object",
+        "required": [
+          "rule"
+        ],
+        "properties": {
+          "after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "rule": {
+            "$ref": "#/components/schemas/ScheduleRule"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ScheduleRule": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "expression",
+              "timezone",
+              "kind"
+            ],
+            "properties": {
+              "expression": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "cron"
+                ]
+              },
+              "timezone": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "seconds",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "interval"
+                ]
+              },
+              "seconds": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "at",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "once"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "ScheduleTarget": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "thread_id",
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "thread"
+                ]
+              },
+              "thread_id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "new_thread"
+                ]
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "ScheduleUpdate": {
+        "type": "object",
+        "required": [
+          "version",
+          "schedule"
+        ],
+        "properties": {
+          "schedule": {
+            "$ref": "#/components/schemas/ScheduleInput"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "Selectors": {
         "type": "object",

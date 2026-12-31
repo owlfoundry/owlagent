@@ -653,6 +653,7 @@ done
         draft: Some(capture),
     };
     assert!(client.steer(&run, &queued).await.is_err());
+    assert_guest_cannot_queue_to_privileged_acp(&server, id, &run.run_id).await;
     assert!(
         !db.prepare("SELECT 1 FROM steering_submissions")
             .unwrap()
@@ -1278,4 +1279,19 @@ async fn fresh_acp_controls_apply_before_prompt_and_a_projection_can_be_forked_a
     );
     drop(focus);
     server.stop().await;
+}
+
+async fn assert_guest_cannot_queue_to_privileged_acp(server: &Server, thread: &str, run: &str) {
+    let guest = super::sharing::Guest::new(server, "thread", thread, "prompt").await;
+    let rejected = guest.request(server, reqwest::Method::POST, &format!("threads/{thread}/runs/{run}/steer"))
+        .json(&json!({"submission_id":"guest-queued","input_id":"guest-queued","mode":"queued","parts":["Rejected"]}))
+        .send().await.unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(
+        rejected
+            .text()
+            .await
+            .unwrap()
+            .contains("guest_cannot_steer_privileged_run")
+    );
 }

@@ -236,7 +236,7 @@ impl AcpApprovalBroker {
         let raw = public.to_string();
         let current = revocation.clone();
         let cancel = self.cancel.clone();
-        let hub = app.hub.clone();
+        let state = app.clone();
         app.db.publish(move |tx| {
             require(!current.is_cancelled() && !cancel.is_cancelled(), Code::CONFLICT)?;
             let revision = tx.query_row(
@@ -246,10 +246,12 @@ impl AcpApprovalBroker {
                 params![raw,run,thread,epoch], |r| r.get::<_, u64>(0),
             ).optional()?.ok_or_else(|| fail(Code::CONFLICT))?;
             let interactions = crate::mcp::interactions::pending(tx, &thread)?;
-            Ok((thread,run,revision,interactions))
-        }, move |(thread,run,revision,interactions)| {
-            hub.invalidate("run", thread);
-            hub.focus(thread, json!({"op":"focus.approval_state", "run_id":run, "status":"waiting_approval",
+            let push = crate::push::human_eligible(tx, &thread)?;
+            Ok((thread,run,revision,interactions,push))
+        }, move |(thread,run,revision,interactions,push)| {
+            if *push { state.push.offer(crate::push::Event::human(thread, run, &format!("approval:{revision}"))); }
+            state.hub.invalidate("run", thread);
+            state.hub.focus(thread, json!({"op":"focus.approval_state", "run_id":run, "status":"waiting_approval",
                 "latest_cut_id":null,"approval_revision":revision,"pending_approvals":public,"pending_interactions":interactions}));
         }).await?;
         *pending = Some(Pending {

@@ -46,7 +46,10 @@ pub async fn file_memory(
         return Ok(None);
     }
     let mounts = if bot {
-        vec![memory_mount(app, "bot", &Scope::Bot).await?]
+        vec![
+            memory_mount(app, "global", &Scope::Global).await?,
+            memory_mount(app, "bot", &Scope::Bot).await?,
+        ]
     } else {
         let mut mounts = vec![memory_mount(app, "global", &Scope::Global).await?];
         if let Some(project) = project {

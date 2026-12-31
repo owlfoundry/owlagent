@@ -149,7 +149,7 @@ impl Turn {
     pub async fn drive(
         self,
         app: &Shared,
-    ) -> Result<(StopReason, String, Option<crate::goal::Marker>)> {
+    ) -> Result<(StopReason, String, Option<crate::goal::Marker>, bool)> {
         let _cancel_on_exit = self.cancel.clone().drop_guard();
         let thread = self.scope.thread_id.as_str().to_owned();
         let run = self.run.as_str().to_owned();
@@ -239,6 +239,9 @@ impl Turn {
                                 peer: session.clone(),
                                 broker: self.broker.clone(),
                                 network: surface.network,
+                                bot_reports: surface
+                                    .collaboration
+                                    .is_some_and(|access| access.bot_reports),
                                 web: if surface.web {
                                     Some(crate::native_web::ServerWebProvider::bind(app, None)?)
                                 } else {
@@ -320,7 +323,7 @@ impl Turn {
                         self.allow_silent,
                         self.inbox_reminder,
                     );
-                    let (result, (stream, answer, marker, supports_compact)) =
+                    let (result, (stream, answer, marker, supports_compact, quiet)) =
                         tokio::join!(peer.client.prompt(prompt, self.controls), observe);
                     if let Some(supports_compact) = supports_compact {
                         peer.supports_compact = supports_compact;
@@ -370,7 +373,7 @@ impl Turn {
                             sink.reset(app);
                         }
                     }
-                    result.map(|reason| (reason, answer, marker))
+                    result.map(|reason| (reason, answer, marker, quiet))
                 }
                 .await
             }
@@ -384,7 +387,7 @@ impl Turn {
         }
         if result
             .as_ref()
-            .is_ok_and(|(reason, _, _)| *reason != StopReason::Cancelled)
+            .is_ok_and(|(reason, _, _, _)| *reason != StopReason::Cancelled)
             && !self.cancel.is_cancelled()
             && restored_options
         {
@@ -560,7 +563,9 @@ async fn observe(
     String,
     Option<crate::goal::Marker>,
     Option<bool>,
+    bool,
 ) {
+    let mut quiet = false;
     let mut stream = None;
     let mut supports_compact = None;
     let mut messages = AssistantMessages::default();
@@ -692,6 +697,7 @@ async fn observe(
                 SteeringOffers::reject_buffered(&mut steering.receive);
                 prefix.take().map_or_else(Vec::new, |(text, buffered)| {
                     if text.trim() == "[FINISH_SILENTLY]" {
+                        quiet = true;
                         vec![]
                     } else {
                         buffered
@@ -763,6 +769,7 @@ async fn observe(
         answer,
         tail.marker(),
         supports_compact,
+        quiet,
     )
 }
 

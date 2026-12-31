@@ -506,8 +506,8 @@ async fn publish_prediction_impl(
         let eligible = if let Some((source,private,token)) = fence {
             !token.is_cancelled() && config.borrow().resolved.root.input_prediction.enabled
                 && source.prediction_allowed(tx,private)?
-        } else { tx.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN thread_configs c USING(thread_id)
-            JOIN runs r ON r.thread_id=t.thread_id AND r.run_id=?1 WHERE t.thread_id=?2 AND t.kind='root' AND t.archived=0
+        } else { tx.query_row("SELECT EXISTS(SELECT 1 FROM ordinary_visible_roots t JOIN thread_configs c USING(thread_id)
+            JOIN runs r ON r.thread_id=t.thread_id AND r.run_id=?1 WHERE t.thread_id=?2 AND t.archived=0
             AND r.status='completed' AND r.history_revision=t.history_revision AND r.writer_epoch=t.writer_epoch
             AND t.last_completed_run_id=r.run_id AND t.selected_cut_id IS ?3
             AND (c.agent_runtime='acp' OR t.selected_cut_id IS NOT NULL)

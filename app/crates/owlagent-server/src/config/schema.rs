@@ -36,6 +36,7 @@ pub struct RootConfig {
     pub retention: RetentionConfig,
     pub pricing: PricingConfig,
     pub webui: WebUiConfig,
+    pub dictation: DictationConfig,
     pub envd: Option<LocalDeviceConfig>,
     pub computer: Option<ComputerConfig>,
 }
@@ -605,14 +606,41 @@ pub enum McpErrorPolicy {
     Fail,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProjectConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remote_roots: Vec<ProjectRemoteRoot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_environment: Option<String>,
     pub roots: Vec<String>,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub environment_profile: Option<String>,
     pub mcp_servers: Option<Vec<String>>,
+}
+
+impl ProjectConfig {
+    pub fn mount_aliases(&self) -> Vec<String> {
+        let local = (0..self.roots.len()).map(|i| {
+            if i == 0 {
+                "workspace".into()
+            } else {
+                format!("workspace_{i}")
+            }
+        });
+        let remote = (0..self.remote_roots.len()).map(|i| format!("device_{i}"));
+        local.chain(remote).collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRemoteRoot {
+    pub device_id: String,
+    pub working_directory: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -924,6 +952,85 @@ impl PricingConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct WebUiConfig {
     pub allowed_origins: Vec<String>,
+    pub schedules: SchedulesConfig,
+    pub bot: BotConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SchedulesConfig {
+    pub retention_limit: u16,
+}
+
+impl Default for SchedulesConfig {
+    fn default() -> Self {
+        Self {
+            retention_limit: 20,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BotConfig {
+    pub enabled: bool,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub files_enabled: Option<bool>,
+    pub shell_enabled: Option<bool>,
+    pub computer_enabled: Option<bool>,
+    pub instructions: String,
+    pub heartbeat_enabled: bool,
+    pub interval_seconds: u32,
+    #[serde(alias = "connector_interval_seconds")]
+    pub inbox_interval_seconds: u32,
+}
+
+impl Default for BotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            agent: None,
+            model: None,
+            files_enabled: None,
+            shell_enabled: None,
+            computer_enabled: None,
+            instructions: String::new(),
+            heartbeat_enabled: true,
+            interval_seconds: 3600,
+            inbox_interval_seconds: 60,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationBackend {
+    #[default]
+    Auto,
+    Model,
+    Codex,
+    OpenaiTranscribe,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DictationConfig {
+    pub backend: DictationBackend,
+    pub model: Option<String>,
+    pub cleanup_model: Option<String>,
+    pub context_words: usize,
+}
+
+impl Default for DictationConfig {
+    fn default() -> Self {
+        Self {
+            backend: DictationBackend::Auto,
+            model: None,
+            cleanup_model: None,
+            context_words: 2000,
+        }
+    }
 }
 
 #[test]

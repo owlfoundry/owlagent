@@ -274,7 +274,7 @@ fn insert<T>(map: &mut BTreeMap<String, T>, kind: &str, id: String, item: T) -> 
     Ok(())
 }
 
-fn read(path: &Path) -> Result<ResolvedConfig> {
+pub(crate) fn read(path: &Path) -> Result<ResolvedConfig> {
     let dir = path.parent().context("missing config directory")?;
     let mut resolved = ResolvedConfig::default();
     if path.try_exists()? {
@@ -422,11 +422,88 @@ pub(crate) fn enrolled_child_ids<'a>(root: &'a RootConfig, parent: &str) -> BTre
         .collect()
 }
 
+fn validate_automation(root: &RootConfig) -> Result<()> {
+    ensure!(
+        (1..=500).contains(&root.webui.schedules.retention_limit),
+        "webui.schedules.retention_limit must be 1..=500"
+    );
+    let bot = &root.webui.bot;
+    if let Some(agent) = bot
+        .agent
+        .as_deref()
+        .or_else(|| bot.enabled.then_some(root.defaults.agent.as_str()))
+    {
+        ensure!(
+            root.agents
+                .get(agent)
+                .is_some_and(|a| a.runtime() == AgentRuntime::Native),
+            "webui.bot.agent must resolve to a Native agent"
+        );
+    }
+    ensure!(
+        bot.instructions.len() <= 1024 * 1024,
+        "webui.bot.instructions exceeds 1 MiB"
+    );
+    ensure!(
+        (60..=86_400).contains(&bot.interval_seconds),
+        "webui.bot.interval_seconds must be 60..=86400"
+    );
+    ensure!(
+        (1..=86_400).contains(&bot.inbox_interval_seconds),
+        "webui.bot.inbox_interval_seconds must be 1..=86400"
+    );
+    ensure!(
+        root.dictation.context_words <= 10_000,
+        "dictation.context_words must be 0..=10000"
+    );
+    for spec in [
+        &bot.model,
+        &root.dictation.model,
+        &root.dictation.cleanup_model,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        root.route(spec)?;
+    }
+    Ok(())
+}
+
+fn device_directory(mount: &DeviceMountConfig, cwd: &str) -> bool {
+    let windows = matches!(mount.path_style, Some(RemotePathStyle::Windows));
+    let normalize = |value: &str| {
+        if windows {
+            value.replace('\\', "/").to_ascii_lowercase()
+        } else {
+            value.to_owned()
+        }
+    };
+    let base = normalize(&mount.root);
+    let base = base.trim_end_matches('/');
+    let cwd = normalize(cwd);
+    let valid = |path: &str| {
+        !path.contains('\0') && !path.split('/').any(|part| matches!(part, "." | ".."))
+    };
+    let absolute = if windows {
+        cwd.starts_with("//") || cwd.as_bytes().get(1..3) == Some(b":/")
+    } else {
+        cwd.starts_with('/')
+    };
+    absolute
+        && valid(&cwd)
+        && valid(base)
+        && (cwd == base
+            || cwd
+                .strip_prefix(base)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "validate one typed configuration with all cross-resource references visible"
 )]
 fn validate(root: &RootConfig) -> Result<()> {
+    validate_automation(root)?;
     for id in root
         .agents
         .keys()
@@ -548,9 +625,42 @@ fn validate(root: &RootConfig) -> Result<()> {
     }
     for (id, project) in &root.projects {
         ensure!(
-            !project.roots.is_empty() && project.roots.iter().all(|root| !root.trim().is_empty()),
+            (!project.roots.is_empty() || !project.remote_roots.is_empty())
+                && project.roots.len() <= 64
+                && project.remote_roots.len() <= 64
+                && project.roots.iter().all(|root| !root.trim().is_empty())
+                && project
+                    .name
+                    .as_ref()
+                    .is_none_or(|name| !name.trim().is_empty() && name.len() <= 512),
             "project {id}: expected roots"
         );
+        let mut remote = BTreeSet::new();
+        for binding in &project.remote_roots {
+            ensure!(
+                remote.insert((&binding.device_id, &binding.working_directory)),
+                "project {id}: duplicate device root"
+            );
+            let device = root
+                .devices
+                .get(&binding.device_id)
+                .or_else(|| {
+                    root.devices
+                        .values()
+                        .find(|device| device.device_id.as_ref() == Some(&binding.device_id))
+                })
+                .with_context(|| format!("project {id}: unknown device"))?;
+            ensure!(
+                device_directory(&device.mount, &binding.working_directory),
+                "project {id}: directory outside device root"
+            );
+        }
+        if let Some(default) = &project.default_environment {
+            ensure!(
+                project.mount_aliases().contains(default),
+                "project {id}: unknown default environment"
+            );
+        }
         if let Some(agent) = &project.agent {
             ensure!(
                 root.agents.contains_key(agent),
@@ -713,7 +823,7 @@ fn validate_preset(id: &str, preset: &ModelPreset, provider: &ProviderConfig) ->
     Ok(())
 }
 
-fn finish(mut resolved: ResolvedConfig) -> Result<Config> {
+pub(crate) fn finish(mut resolved: ResolvedConfig) -> Result<Config> {
     add_builtins(&mut resolved.root);
     validate(&resolved.root)?;
     let origins = resolved

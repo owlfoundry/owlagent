@@ -8,6 +8,7 @@ use owlagent::model::{
 use owlagent::stream_protocol::display::{ItemList, ItemPatch};
 use owlagent_client::{Client as AppClient, RealtimeSession};
 use owlagent_protocol::{Frame, Position};
+mod automation;
 mod conversation_power;
 mod drafts;
 mod memory_ledger;
@@ -36,8 +37,14 @@ impl Server {
         Self::launch(dir, open, None).await
     }
     pub(super) async fn inspected(dir: &Path) -> (Self, crate::http::Shared) {
+        Self::inspected_with(dir, CredentialRegistry::open).await
+    }
+    async fn inspected_with(
+        dir: &Path,
+        open: impl FnOnce(&Path) -> anyhow::Result<CredentialRegistry> + Send + 'static,
+    ) -> (Self, crate::http::Shared) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let server = Self::launch(dir, CredentialRegistry::open, Some(tx)).await;
+        let server = Self::launch(dir, open, Some(tx)).await;
         (server, rx.await.unwrap())
     }
     async fn launch(
@@ -806,17 +813,31 @@ async fn async_question_can_only_be_answered_by_its_thread_after_restart() {
     let other = data(server.post("threads", &json!({}))).await;
     let other = other["thread_id"].as_str().unwrap();
     let mut focus = server.focus(owner).await;
-    data(server.post(
+    let receipt = data(server.post(
         &format!("threads/{owner}/runs"),
         &json!({"parts":["Ask about the color"]}),
     ))
     .await;
+    let run = receipt["run_id"].as_str().unwrap();
     segment(&mut focus, "completed").await;
     let listed = data(server.get(&format!("threads/{owner}/executions"))).await;
     let execution = listed[0]["execution"].as_str().unwrap().to_owned();
     drop(focus);
     server.stop().await;
     let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let inspect = || {
+        automation::tool(
+            &server,
+            "manage_run",
+            json!({"action":"inspect","run_id":run}),
+        )
+    };
+    let info = inspect().await;
+    assert_eq!(info["run"]["human_input"], true);
+    let question = &info["run"]["pending_questions"][0];
+    assert_eq!(question["execution_id"], execution);
+    assert_eq!(question["question"], "Choose a color");
+    assert_eq!(question["options"], json!(["Blue", "Green"]));
     let path = |thread: &str| format!("threads/{thread}/executions/{execution}/respond");
     for (thread, choice) in [(other, "Blue"), (owner, "Red")] {
         let response = server
@@ -828,6 +849,9 @@ async fn async_question_can_only_be_answered_by_its_thread_after_restart() {
     }
     let response = data(server.post(&path(owner), &json!({"choices":[" Blue "]}))).await;
     assert_eq!(response["status"], "succeeded");
+    let answered = inspect().await;
+    assert_eq!(answered["run"]["pending_questions"], json!([]));
+    assert_eq!(answered["run"]["human_input"], false);
     let latest = data(server.get(&format!("threads/{owner}"))).await;
     let deleted = server
         .client
@@ -965,13 +989,17 @@ async fn ordinary_role_does_not_grant_root_privileges_to_other_kinds() {
     let root = data(server.post("threads", &json!({}))).await;
     let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
-    for kind in ["async_child", "bot", "computer"] {
+    for (kind, id) in [
+        ("async_child", "test_child"),
+        ("bot", "thread_bot"),
+        ("computer", "thread_computer"),
+    ] {
         let parent = (kind == "async_child").then(|| root["thread_id"].as_str().unwrap());
         db.execute("INSERT INTO threads(thread_id,lineage_id,kind,role,parent_thread_id,auto_followup,
-            created_at,updated_at,activity_at,touched_at) VALUES(?1,?1,?1,'ordinary',?2,0,'now','now','now','now')",
-            rusqlite::params![kind, parent]).unwrap();
-        db.execute("INSERT INTO thread_configs(thread_id,agent_id,environment_profile_id) VALUES(?,'default','default')", [kind]).unwrap();
-        let path = format!("threads/{kind}");
+            created_at,updated_at,activity_at,touched_at) VALUES(?1,?1,?2,'ordinary',?3,0,'now','now','now','now')",
+            rusqlite::params![id, kind, parent]).unwrap();
+        db.execute("INSERT INTO thread_configs(thread_id,agent_id,environment_profile_id) VALUES(?,'default','default')", [id]).unwrap();
+        let path = format!("threads/{id}");
         let response = server.get(&path).send().await.unwrap();
         for (request, route) in [
             (server.post(&format!("{path}/runs/run/steer"), &json!({"submission_id":"steer","input_id":"input","parts":["steer"],"mode":"queued"})), "steer"),
@@ -1148,16 +1176,28 @@ async fn deleting_a_native_thread_closes_and_removes_its_object_catalog() {
     segment(&mut focus, "completed").await;
     assert!(namespace.is_dir());
     let latest = data(server.get(&format!("threads/{id}"))).await;
-    let deleted = server
-        .client
-        .delete(server.url(&format!(
-            "threads/{id}?expected_metadata_version={}",
-            latest["metadata_version"]
-        )))
-        .bearer_auth(&server.file.api_key)
-        .send()
-        .await
-        .unwrap();
+    // Settlement is published before the mailbox drain releases its Thread gate.
+    // A conflict is a confirmed refusal of this version-fenced delete.
+    let deleted = timeout(LIMIT, async {
+        loop {
+            let response = server
+                .client
+                .delete(server.url(&format!(
+                    "threads/{id}?expected_metadata_version={}",
+                    latest["metadata_version"]
+                )))
+                .bearer_auth(&server.file.api_key)
+                .send()
+                .await
+                .unwrap();
+            if response.status() != reqwest::StatusCode::CONFLICT {
+                break response;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(deleted.status(), reqwest::StatusCode::NO_CONTENT);
     assert!(!namespace.exists());
     let db = rusqlite::Connection::open(root.join("state.db")).unwrap();
@@ -1380,18 +1420,14 @@ async fn clear_context_retires_selected_ready_handoff_then_thread_delete_cascade
     let id = saved["thread_id"].as_str().unwrap();
     let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
-    db.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at,latest_cut_id)
-        VALUES('old-run',?,'i',1,'d','failed','now','now','cut')", [id]).unwrap();
-    db.execute(
-        "UPDATE threads SET selected_cut_id='cut' WHERE thread_id=?",
-        [id],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO restart_handoffs VALUES('old-run','i','ready','now')",
-        [],
-    )
-    .unwrap();
+    let schedule = data(server.post(
+        "schedules",
+        &json!({"name":"Recoverable","prompt":"Check status",
+        "target":{"mode":"thread","thread_id":id},"rule":{"kind":"interval","seconds":3600}}),
+    ))
+    .await;
+    let sid = schedule["schedule_id"].as_str().unwrap();
+    let occurrence = seed_scheduled_handoff(&db, id, sid);
     data(server.post(
         &format!("threads/{id}/clear-context"),
         &json!({"expected_cut_id":"cut","writer_epoch":0}),
@@ -1405,6 +1441,9 @@ async fn clear_context_retires_selected_ready_handoff_then_thread_delete_cascade
         )
         .unwrap();
     assert_eq!(state, "consumed");
+    let released = data(server.get(&format!("schedules/{sid}/occurrences/{occurrence}"))).await;
+    assert_eq!(released["status"], "interrupted");
+    assert_eq!(released["outcome"], "recovery_abandoned");
     response(
         server
             .client
@@ -1419,5 +1458,90 @@ async fn clear_context_retires_selected_ready_handoff_then_thread_delete_cascade
             .unwrap()
     );
     drop(db);
+    server.stop().await;
+}
+
+fn seed_scheduled_handoff(db: &rusqlite::Connection, id: &str, sid: &str) -> &'static str {
+    let occurrence = "occ_00000000000000000000000000000001";
+    db.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at,latest_cut_id,schedule_id,schedule_occurrence_id,schedule_name_snapshot,schedule_authority)
+        VALUES('old-run',?1,'i',1,'d','failed','now','now','cut',?2,?3,'Recoverable','scheduled')", rusqlite::params![id,sid,occurrence]).unwrap();
+    db.execute("INSERT INTO schedule_runs(occurrence_id,schedule_id,trigger,scheduled_at,status,thread_id,run_id,created_at)
+        VALUES(?1,?2,'manual',1,'running',?3,'old-run',1)", rusqlite::params![occurrence,sid,id]).unwrap();
+    db.execute(
+        "UPDATE threads SET selected_cut_id='cut' WHERE thread_id=?",
+        [id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO restart_handoffs VALUES('old-run','i','ready','now')",
+        [],
+    )
+    .unwrap();
+    occurrence
+}
+
+#[tokio::test]
+async fn clear_context_notifies_and_reaps_a_schedule_waiting_on_an_abandoned_handoff() {
+    const SCHEDULE: &str = "sch_00000000000000000000000000000001";
+    const PROBE: &str = "sch_00000000000000000000000000000002";
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = Server::inspected(dir.path()).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap().to_owned();
+    let key = id.clone();
+    app.db.write(move |tx| {
+        tx.execute("INSERT INTO schedules(schedule_id,name,prompt,target_mode,target_thread_id,rule_kind,rule_json,
+            enabled,max_lateness_seconds,created_at,updated_at,delete_requested_at) VALUES
+            (?1,'Recoverable','Check status','thread',?3,'interval',?4,0,600,1,1,1),
+            (?2,'Probe','Check status','new_thread',NULL,'interval',?4,0,600,1,1,1)",
+            rusqlite::params![SCHEDULE, PROBE, key, json!({"kind":"interval","seconds":3600}).to_string()])?;
+        seed_scheduled_handoff(tx, &key, SCHEDULE);
+        Ok(())
+    }).await.unwrap();
+    let exists = |schedule: &'static str| {
+        let app = app.clone();
+        async move {
+            app.db
+                .read(move |db| {
+                    Ok(db
+                        .prepare("SELECT 1 FROM schedules WHERE schedule_id=?")?
+                        .exists([schedule])?)
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let reaped = |schedule| async move {
+        timeout(LIMIT, async move {
+            while exists(schedule).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("scheduler should reap the pending delete");
+    };
+    // One initial maintenance pass removes the unblocked probe but cannot reap
+    // the target. No remaining timers or other API operations wake the scheduler.
+    app.scheduler.notify_one();
+    reaped(PROBE).await;
+    assert!(exists(SCHEDULE).await);
+    let mut events = app.hub.notifications();
+    data(server.post(
+        &format!("threads/{id}/clear-context"),
+        &json!({"expected_cut_id":"cut","writer_epoch":0}),
+    ))
+    .await;
+    timeout(LIMIT, async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event["kind"] == "schedule" && event["id"] == SCHEDULE {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("clear context should invalidate the affected schedule");
+    reaped(SCHEDULE).await;
+    drop(app);
     server.stop().await;
 }

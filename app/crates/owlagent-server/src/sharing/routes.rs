@@ -66,6 +66,7 @@ pub(crate) fn guest_routes(state: Shared) -> Router<Shared> {
             "/content-plugins/{*rest}",
             axum::routing::any(forbid_owner_resource),
         )
+        .merge(crate::dictation::guest_routes())
         .route("/threads", get(list_threads).post(create_thread))
         .route("/threads/{id}", get(thread))
         .route("/threads/{id}/subagents", get(children))
@@ -277,8 +278,8 @@ async fn list_threads(
                     )]);
                 }
                 let mut stmt = db.prepare(
-                    "SELECT t.thread_id FROM threads t JOIN thread_configs c USING(thread_id)
-            WHERE t.kind='root' AND t.memory_scope IS NULL AND t.archived=0 AND (?1 IS NULL OR t.coordinator_thread_id=?1)
+                    "SELECT t.thread_id FROM ordinary_visible_roots t JOIN thread_configs c USING(thread_id)
+            WHERE t.archived=0 AND (?1 IS NULL OR t.coordinator_thread_id=?1)
             AND (NOT ?2 OR t.coordinator_thread_id IS NULL) AND (?3 IS NULL OR c.project_id=?3)
             ORDER BY t.touched_at DESC,t.thread_id DESC LIMIT ?4",
                 )?;

@@ -69,34 +69,37 @@ pub async fn publish(
 ) -> Result<InboxItem> {
     require(
         !entry.title.trim().is_empty()
-            && entry.title.len() <= 240
+            && entry.title.chars().count() <= 240
             && !entry.message.trim().is_empty()
             && entry.message.len() <= 16_384,
         Code::BAD_REQUEST,
     )?;
-    let hub = app.hub.clone();
+    let state = app.clone();
     let (item, _) = app.db.publish(move |db| {
-        let (project, run, call) = if let Some((source, call)) = invocation {
+        let (thread, run, call) = if let Some((source, call)) = invocation {
             let thread = source.authorize(db)?;
             require(source.thread == id, Code::FORBIDDEN)?;
-            (thread.project_id, Some(source.run), Some(call))
+            (thread, Some(source.run), Some(call))
         } else {
-            threads::require_root(db, &id)?;
-            (threads::find(db, &id)?.project_id, None, None)
+            if id != crate::bot::ID {
+                threads::require_root(db, &id)?;
+            }
+            (threads::find(db, &id)?, None, None)
         };
         let key = new_id("inbox");
         let n = db.execute("INSERT INTO inbox_items(item_id,thread_id,project_id,run_id,tool_call_id,kind,title,message,created_at)
             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(thread_id,run_id,tool_call_id) DO NOTHING",
-            params![key, id, project, run, call, entry.kind.as_str(), entry.title, entry.message, now()?])?;
+            params![key, id, thread.project_id, run, call, entry.kind.as_str(), entry.title, entry.message, now()?])?;
         let stored = if n == 1 {
             db.query_row(&format!("{ITEMS} WHERE item_id=?"), [&key], item)?
         } else {
             db.query_row(&format!("{ITEMS} WHERE thread_id=? AND run_id=? AND tool_call_id=?"), params![id,run,call], item)?
         };
-        Ok((stored, if n == 1 { Some(summary(db)?) } else { None }))
+        Ok((stored, if n == 1 { Some((summary(db)?, thread.archived)) } else { None }))
     }, move |(item, snapshot)| {
-        if let Some(snapshot) = snapshot {
-            hub.invalidate_with("inbox", &item.item_id, Some(json!({
+        if let Some((snapshot, archived)) = snapshot {
+            if !archived { state.push.offer(crate::push::Event::inbox(&item.item_id)); }
+            state.hub.invalidate_with("inbox", &item.item_id, Some(json!({
                 "thread_id": item.thread_id, "kind": item.entry.kind, "title": item.entry.title,
                 "counts": snapshot.counts,
             })));
@@ -115,7 +118,7 @@ async fn post_inbox(
 
 pub(crate) fn summary(db: &Connection) -> Result<Summary> {
     let threads_unread = db.query_row(
-        "SELECT count(*) FROM threads INDEXED BY idx_threads_unread WHERE kind='root' AND role!='worker' AND archived=0 AND unread=1 AND memory_scope IS NULL",
+        "SELECT count(*) FROM ordinary_visible_roots WHERE role!='worker' AND archived=0 AND unread=1",
         [],
         |row| row.get(0),
     )?;
