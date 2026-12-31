@@ -7,7 +7,7 @@ use owlagent::{
     AgentBuilder, RunBindings,
     core::{ErrorKind, SafeFailure},
     harness::{
-        environment::{EnvironmentController, EnvironmentMount, MountCatalog},
+        environment::{ComputerCapability, EnvironmentController, EnvironmentMount, MountCatalog},
         tools::{Tool, ToolAdapter, ToolDeclaration, ValidatedInvocation},
     },
 };
@@ -66,36 +66,42 @@ impl ToolAdapter for Operation {
                                 Target::Remote(remote) => app.envd.project_device_online(root, remote),
                             };
                             json!({"id":id,"status":if ready {"available"} else {"unavailable"}})
-                        }).chain([json!({"id":"host-desktop","status":"unavailable"})]).collect::<Vec<_>>();
+                        }).chain([json!({"id":"host-desktop","status":if crate::envd::LocalEnvdManager::host_desktop_allowed(&app) {"available"} else {"unavailable"}})]).collect::<Vec<_>>();
                         Ok::<_, SafeFailure>(json!({"default":"bot","targets":targets}))
                     }
                     Self::Open(app, snapshot, controller, targets) => {
-                        if input == "host-desktop" {
-                            return Err(unavailable("host_desktop_unavailable"));
-                        }
-                        let target = targets
-                            .get(&input)
-                            .ok_or_else(|| unavailable("environment_target_unknown"))?;
                         let alias = format!("target-{}", uuid::Uuid::new_v4().simple());
                         let root = &snapshot.resolved.root;
                         let config = &root.webui.bot;
-                        let mount = match target {
-                            Target::Local(path) => mount(&app, path, &alias, config),
-                            Target::Remote(remote) => {
-                                let thread = app
-                                    .db
-                                    .read(|db| crate::threads::find(db, super::ID))
-                                    .await
-                                    .map_err(|_| unavailable("environment_target_unavailable"))?;
-                                app.envd
-                                    .project_remote_entry(
-                                        app.db.clone(),
-                                        &thread,
-                                        root,
-                                        remote,
-                                        alias.clone(),
-                                    )
-                                    .map(|mount| restrict(mount, config))
+                        let mount = if input == "host-desktop" {
+                            app.envd
+                                .desktop_mount(&app, super::ID, &input, alias.clone())
+                                .await
+                        } else {
+                            match targets
+                                .get(&input)
+                                .ok_or_else(|| unavailable("environment_target_unknown"))?
+                            {
+                                Target::Local(path) => mount(&app, path, &alias, config),
+                                Target::Remote(remote) => {
+                                    let thread = app
+                                        .db
+                                        .read(|db| crate::threads::find(db, super::ID))
+                                        .await
+                                        .map_err(|_| {
+                                            unavailable("environment_target_unavailable")
+                                        })?;
+                                    app.envd
+                                        .project_remote_entry(
+                                            &app,
+                                            &thread,
+                                            root,
+                                            remote,
+                                            alias.clone(),
+                                        )
+                                        .await
+                                        .map(|mount| restrict(mount, config))
+                                }
                             }
                         }
                         .map_err(|_| unavailable("environment_target_unavailable"))?;
@@ -194,6 +200,9 @@ pub(crate) fn bind<'a>(
             })
             .collect::<BTreeMap<_, _>>(),
     );
+    if crate::envd::LocalEnvdManager::host_desktop_allowed(app) {
+        builder = builder.capability(ComputerCapability::default());
+    }
     let snapshot = Arc::new(snapshot.clone());
     let operations = [
         (

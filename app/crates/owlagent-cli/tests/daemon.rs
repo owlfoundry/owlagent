@@ -125,6 +125,7 @@ async fn start(dir: &Path) -> (RuntimeFile, tokio::task::JoinHandle<anyhow::Resu
         child: false,
         key: Some("test-key".into()),
         skip_permissions: false,
+        share_computer: true,
         worker: WorkerCommand {
             program: BIN.into(),
             args: vec!["__codeact-worker".into()],

@@ -13,6 +13,7 @@ pub(crate) enum Kind {
     Composition,
     DisplayPage,
     Computer,
+    McpApp,
 }
 
 impl Kind {
@@ -22,6 +23,7 @@ impl Kind {
             Self::Composition => "compositions",
             Self::DisplayPage => "display_pages",
             Self::Computer => "computer",
+            Self::McpApp => "mcp_apps",
         }
     }
 }

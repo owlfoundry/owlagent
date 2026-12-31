@@ -115,6 +115,23 @@ pub struct ThreadLink {
     #[serde(flatten)]
     pub resource: LinkResource,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<LinkStatusSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LinkStatusSnapshot {
+    pub state: LinkState,
+    pub observed_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkState {
+    Open,
+    Draft,
+    Closed,
+    Merged,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]

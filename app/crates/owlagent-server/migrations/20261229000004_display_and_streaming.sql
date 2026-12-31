@@ -84,3 +84,29 @@ CREATE TABLE push_subscriptions (
 ) STRICT;
 CREATE INDEX idx_push_updated ON push_subscriptions(updated_at);
 CREATE INDEX idx_push_browser ON push_subscriptions(browser_id);
+
+CREATE TABLE mcp_app_references (
+    app_id TEXT NOT NULL PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL,
+    call_key_json TEXT NOT NULL,
+    server_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    snapshot_digest TEXT NOT NULL,
+    resource_digest TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id, thread_id) REFERENCES runs(run_id, thread_id) ON DELETE CASCADE,
+    UNIQUE (run_id, call_key_json)
+);
+CREATE INDEX idx_mcp_apps_thread ON mcp_app_references(thread_id, run_id);
+
+CREATE TABLE mcp_app_requests (
+    app_id TEXT NOT NULL REFERENCES mcp_app_references(app_id) ON DELETE CASCADE,
+    request_key TEXT NOT NULL,
+    method TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'denied', 'dispatched', 'settled')),
+    result_json TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (app_id, request_key)
+);

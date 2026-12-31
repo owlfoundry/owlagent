@@ -104,29 +104,41 @@ pub(crate) fn publish_checked(
     Ok(())
 }
 
+const PRIVATE_FILES: &[&str] = &[
+    "state.db",
+    "state.db-wal",
+    "state.db-shm",
+    "state.db-journal",
+    "runtime.json",
+    "planned-restart",
+    "service.json",
+    "daemon.lock",
+];
+const PRIVATE_DIRS: &[&str] = &[
+    "auth",
+    "blobs",
+    "memory",
+    "objects",
+    "cas",
+    "threads",
+    "updates",
+    "content-plugins",
+    "runtimes",
+];
+
+pub(crate) fn private_path(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|relative| {
+        PRIVATE_FILES.iter().any(|name| relative == Path::new(name))
+            || PRIVATE_DIRS.iter().any(|name| relative.starts_with(name))
+    })
+}
+
 pub fn protect(root: &Path) -> io::Result<[ProtectedFilesGuard; 2]> {
-    let files = [
-        "state.db",
-        "state.db-wal",
-        "state.db-shm",
-        "state.db-journal",
-        "runtime.json",
-        "planned-restart",
-        "service.json",
-        "daemon.lock",
-    ]
-    .map(|name| root.join(name));
-    let dirs = [
-        "auth",
-        "blobs",
-        "memory",
-        "objects",
-        "cas",
-        "threads",
-        "updates",
-        "content-plugins",
-    ]
-    .map(|name| root.join(name));
+    let files = PRIVATE_FILES.iter().map(|name| root.join(name));
+    let dirs = PRIVATE_DIRS
+        .iter()
+        .map(|name| root.join(name))
+        .collect::<Vec<_>>();
     for dir in &dirs {
         private_dir(dir)?;
     }

@@ -728,9 +728,7 @@ pub async fn fork(
                 environment_profile_id: workspace.environment_profile_id.clone(),
                 browser_bindings: None,
                 mcp_servers: None,
-                clear_default_model: false,
-                clear_mcp_servers: false,
-                model_controls: None,
+                ..Default::default()
             };
             let thread = app
                 .db
@@ -913,9 +911,7 @@ pub async fn fork(
                     environment_profile_id: workspace.environment_profile_id,
                     browser_bindings: None,
                     mcp_servers: None,
-                    clear_default_model: false,
-                    clear_mcp_servers: false,
-                    model_controls: None,
+                    ..Default::default()
                 };
                 let config = threads::preview_config(&snapshot.resolved.root, &before, &changes)?;
                 require(

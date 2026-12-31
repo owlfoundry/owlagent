@@ -113,8 +113,17 @@ async fn selectors(
             .collect(),
         mcp_servers,
         devices: root.devices.keys().cloned().collect(),
-        environment_profiles: ["default", "local", "envd"].map(String::from).to_vec(),
-        browsers: app.browsers.keys().into_iter().map(String::from).collect(),
+        environment_profiles: ["default", "local", "envd", "sandbox"]
+            .map(String::from)
+            .into_iter()
+            .chain(
+                root.devices
+                    .iter()
+                    .filter(|(_, device)| !device.revoked())
+                    .map(|(id, _)| id.clone()),
+            )
+            .collect(),
+        browsers: app.browsers.keys(&app),
     }))
 }
 async fn resolve(

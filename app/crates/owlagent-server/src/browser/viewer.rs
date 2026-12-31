@@ -1,0 +1,515 @@
+use super::{
+    Arc, BrowserAction, Code, ControlState, Message, Path, Response, Shared, Slot, State, Value,
+    WebSocket, WebSocketUpgrade, change, fail, json, require, shared::Channel,
+};
+use crate::http::ApiResult;
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::Number;
+use std::{collections::BTreeMap, time::Duration};
+use tokio::time::{Instant, interval, timeout};
+use uuid::Uuid;
+
+const LEASE: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+pub(super) struct View {
+    stream: Option<Stream>,
+    writer: Option<Writer>,
+    epoch: u64,
+}
+
+struct Stream {
+    channel: Arc<Channel>,
+    session: String,
+    target: String,
+    watchers: usize,
+}
+struct Writer {
+    owner: Uuid,
+    ends: Instant,
+    keys: BTreeMap<String, String>,
+    mouse: Option<(String, f64, f64)>,
+}
+
+impl Slot {
+    pub(super) async fn control(&self, action: BrowserAction, note: Option<String>) -> Result<()> {
+        let mut view = self.viewer.lock().await;
+        match action {
+            BrowserAction::Takeover => change(&self.runtime, action).await,
+            BrowserAction::Handback => self.release(&mut view, note).await,
+        }
+    }
+
+    async fn release(&self, view: &mut View, note: Option<String>) -> Result<()> {
+        if let Some(writer) = view.writer.take()
+            && let Some(stream) = &view.stream
+        {
+            let released = timeout(Duration::from_secs(3), async {
+                for (code,key) in writer.keys {
+                    stream.command("Input.dispatchKeyEvent",json!({"type":"keyUp","code":code,"key":key})).await?;
+                }
+                if let Some((button,x,y)) = writer.mouse {
+                    stream.command("Input.dispatchMouseEvent",json!({"type":"mouseReleased","button":button,"x":x,"y":y,"clickCount":1})).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            }).await;
+            if !matches!(released, Ok(Ok(()))) {
+                self.runtime.retire();
+                self.source.retire();
+                return Err(fail(Code::CONFLICT));
+            }
+        }
+        view.epoch = view.epoch.saturating_add(1);
+        *self.note.lock().unwrap() = note;
+        let result = change(&self.runtime, BrowserAction::Handback).await;
+        *self.note.lock().unwrap() = None;
+        result
+    }
+}
+
+impl Stream {
+    async fn command(&self, method: &str, params: Value) -> Result<Value> {
+        self.channel
+            .call(method, params, Some(&self.session))
+            .await
+            .map_err(|_| fail(Code::BAD_GATEWAY))
+    }
+}
+
+pub(super) async fn upgrade(
+    State(app): State<Shared>,
+    Path(key): Path<String>,
+    ws: WebSocketUpgrade,
+) -> ApiResult<Response> {
+    let slot = app.browsers.slot(&app, &key)?;
+    Ok(ws
+        .max_message_size(16_384)
+        .max_frame_size(16_384)
+        .on_upgrade(move |socket| async move {
+            let _task = app.tasks.token();
+            serve(&app, &key, slot, socket).await;
+        }))
+}
+
+async fn tabs(channel: &Channel) -> Result<Vec<Value>> {
+    let targets = channel
+        .call("Target.getTargets", json!({}), None)
+        .await
+        .map_err(|_| fail(Code::BAD_GATEWAY))?;
+    Ok(targets["targetInfos"].as_array().into_iter().flatten().filter(|v| v["type"] == "page" && v["targetId"].as_str().is_some_and(|id| !id.is_empty() && id.len() <= 256))
+        .take(64).map(|v| json!({"id":v["targetId"],"url":v["url"].as_str().unwrap_or_default().chars().take(2048).collect::<String>(),"title":v["title"].as_str().unwrap_or_default().chars().take(256).collect::<String>()})).collect())
+}
+
+async fn capture(channel: &Arc<Channel>, target: String, watchers: usize) -> Result<Stream> {
+    let session = channel
+        .attach(&target)
+        .await
+        .map_err(|_| fail(Code::BAD_GATEWAY))?;
+    let stream = Stream {
+        channel: channel.clone(),
+        session,
+        target,
+        watchers,
+    };
+    if let Err(error) = stream
+        .command(
+            "Page.startScreencast",
+            json!({"format":"jpeg","quality":65,"maxWidth":1280,"maxHeight":800,"everyNthFrame":1}),
+        )
+        .await
+    {
+        channel.detach(&stream.session).await;
+        return Err(error);
+    }
+    Ok(stream)
+}
+
+async fn initial(slot: &Slot, channel: &Arc<Channel>) -> Result<Value> {
+    let mut view = slot.viewer.lock().await;
+    if let Some(stream) = view.stream.as_mut() {
+        stream.watchers += 1;
+        return Ok(json!({"type":"state","target":stream.target}));
+    }
+    let mut targets = tabs(channel).await?;
+    if targets.is_empty() {
+        // Creating a new tab is a write; a passive viewer does not create one.
+        return Err(fail(Code::NOT_FOUND));
+    }
+    let target = targets[0]["id"].as_str().context("page id")?.to_owned();
+    view.stream = Some(capture(channel, target.clone(), 1).await?);
+    targets.truncate(64);
+    Ok(json!({"type":"state","target":target,"tabs":targets}))
+}
+
+async fn transmit(socket: &mut WebSocket, message: Message) -> bool {
+    matches!(
+        timeout(Duration::from_secs(3), socket.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn send(socket: &mut WebSocket, message: Value) -> bool {
+    transmit(socket, Message::Text(message.to_string().into())).await
+}
+
+async fn serve(app: &Shared, key: &str, slot: Arc<Slot>, mut socket: WebSocket) {
+    let Ok(channel) = slot.source.channel().await else {
+        send(
+            &mut socket,
+            json!({"type":"error","code":"browser_unavailable"}),
+        )
+        .await;
+        return;
+    };
+    let id = Uuid::new_v4();
+    let mut frames = channel.frames.subscribe();
+    let Ok(state) = initial(&slot, &channel).await else {
+        send(
+            &mut socket,
+            json!({"type":"error","code":"viewer_unavailable"}),
+        )
+        .await;
+        return;
+    };
+    if send(&mut socket, state).await {
+        let mut clock = interval(Duration::from_secs(1));
+        let mut dimensions = (0, 0);
+        loop {
+            tokio::select! {
+                () = app.stop.cancelled() => break,
+                () = channel.stop.cancelled() => break,
+                _ = clock.tick() => expire(app,key,&slot).await,
+                message = socket.recv() => match message {
+                    Some(Ok(Message::Text(text))) => {
+                        let result = match serde_json::from_str(&text) {
+                            Ok(input) => input_action(app,key,&slot,id,input,dimensions).await,
+                            Err(_) => Err(fail(Code::BAD_REQUEST)),
+                        };
+                        if !send(&mut socket,result.unwrap_or_else(|error| {
+                            let status = crate::http::ApiError::from(error).0.as_u16();
+                            json!({"type":"error","code":"viewer_action_rejected","status":status})
+                        })).await { break; }
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
+                    _ => break,
+                },
+                frame = frames.recv() => if let Ok(frame) = frame {
+                    let next = (frame.width,frame.height);
+                    if dimensions != next && !send(&mut socket,json!({"type":"dimensions","width":frame.width,"height":frame.height})).await { break; }
+                    dimensions = next;
+                    if !transmit(&mut socket,Message::Binary(frame.data)).await { break; }
+                },
+            }
+        }
+    }
+    let mut view = slot.viewer.lock().await;
+    if view
+        .writer
+        .as_ref()
+        .is_some_and(|writer| writer.owner == id)
+    {
+        let _ = slot.release(&mut view, None).await;
+        app.hub.invalidate("browser", key);
+    }
+    if let Some(stream) = view.stream.as_mut() {
+        stream.watchers = stream.watchers.saturating_sub(1);
+        if stream.watchers == 0 {
+            let stream = view.stream.take().unwrap();
+            let _ = stream.command("Page.stopScreencast", json!({})).await;
+            stream.channel.detach(&stream.session).await;
+        }
+    }
+}
+
+async fn expire(app: &Shared, key: &str, slot: &Slot) {
+    let mut view = slot.viewer.lock().await;
+    if view
+        .writer
+        .as_ref()
+        .is_some_and(|writer| writer.ends <= Instant::now())
+    {
+        let _ = slot.release(&mut view, None).await;
+        app.hub.invalidate("browser", key);
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Input {
+    Takeover,
+    Handback {
+        epoch: u64,
+        note: Option<String>,
+    },
+    Tabs,
+    Select {
+        epoch: u64,
+        target: String,
+    },
+    NewTab {
+        epoch: u64,
+        url: String,
+    },
+    Resize {
+        epoch: u64,
+        width: u32,
+        height: u32,
+    },
+    Text {
+        epoch: u64,
+        text: String,
+    },
+    Key {
+        epoch: u64,
+        code: String,
+        key: String,
+        down: bool,
+        modifiers: u8,
+    },
+    Pointer {
+        epoch: u64,
+        event: PointerEvent,
+        x: Number,
+        y: Number,
+        button: Option<String>,
+        modifiers: u8,
+        wheel: Option<Number>,
+    },
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum PointerEvent {
+    Move,
+    Down,
+    Up,
+    Wheel,
+}
+
+impl Input {
+    fn epoch(&self) -> Option<u64> {
+        match self {
+            Self::Handback { epoch, .. }
+            | Self::Select { epoch, .. }
+            | Self::NewTab { epoch, .. }
+            | Self::Resize { epoch, .. }
+            | Self::Text { epoch, .. }
+            | Self::Key { epoch, .. }
+            | Self::Pointer { epoch, .. } => Some(*epoch),
+            Self::Takeover | Self::Tabs => None,
+        }
+    }
+}
+
+async fn input_action(
+    app: &Shared,
+    key: &str,
+    slot: &Slot,
+    id: Uuid,
+    input: Input,
+    dimensions: (u64, u64),
+) -> Result<Value> {
+    let mut view = slot.viewer.lock().await;
+    if matches!(input, Input::Takeover) {
+        if view
+            .writer
+            .as_ref()
+            .is_some_and(|writer| writer.ends <= Instant::now())
+        {
+            slot.release(&mut view, None).await?;
+        }
+        require(
+            view.writer.as_ref().is_none_or(|owner| owner.owner == id),
+            Code::CONFLICT,
+        )?;
+        if slot.runtime.control_state() != ControlState::Human {
+            change(&slot.runtime, BrowserAction::Takeover).await?;
+        }
+        if view.writer.is_none() {
+            view.epoch = view.epoch.saturating_add(1);
+            view.writer = Some(Writer {
+                owner: id,
+                ends: Instant::now() + LEASE,
+                keys: BTreeMap::new(),
+                mouse: None,
+            });
+        }
+        app.hub.invalidate("browser", key);
+        return Ok(json!({"type":"control","epoch":view.epoch}));
+    }
+    if matches!(input, Input::Tabs) {
+        let stream = view.stream.as_ref().context("viewer stream")?;
+        return Ok(
+            json!({"type":"state","tabs":tabs(&stream.channel).await?,"target":stream.target}),
+        );
+    }
+    require(
+        input.epoch() == Some(view.epoch)
+            && slot.runtime.control_state() == ControlState::Human
+            && view
+                .writer
+                .as_ref()
+                .is_some_and(|writer| writer.owner == id && writer.ends > Instant::now()),
+        Code::CONFLICT,
+    )?;
+    if let Input::Handback { note, .. } = input {
+        require(
+            note.as_ref().is_none_or(|note| note.len() <= 4096),
+            Code::BAD_REQUEST,
+        )?;
+        slot.release(&mut view, note).await?;
+        app.hub.invalidate("browser", key);
+        return Ok(json!({"type":"control","epoch":null}));
+    }
+    let View { writer, stream, .. } = &mut *view;
+    let writer = writer.as_mut().context("viewer writer")?;
+    writer.ends = Instant::now() + LEASE;
+    let current = stream.as_ref().context("viewer stream")?;
+    if let Input::Select { target, .. } | Input::NewTab { url: target, .. } = &input {
+        require(
+            writer.keys.is_empty() && writer.mouse.is_none(),
+            Code::CONFLICT,
+        )?;
+        let target = if matches!(&input, Input::NewTab { .. }) {
+            let url = url::Url::parse(target).map_err(|_| fail(Code::BAD_REQUEST))?;
+            require(
+                matches!(url.scheme(), "http" | "https")
+                    && url.username().is_empty()
+                    && url.password().is_none(),
+                Code::BAD_REQUEST,
+            )?;
+            current
+                .channel
+                .call("Target.createTarget", json!({"url":url.as_str()}), None)
+                .await
+                .map_err(|_| fail(Code::BAD_GATEWAY))?["targetId"]
+                .as_str()
+                .context("created target")?
+                .to_owned()
+        } else {
+            require(
+                tabs(&current.channel)
+                    .await?
+                    .iter()
+                    .any(|tab| tab["id"] == *target),
+                Code::NOT_FOUND,
+            )?;
+            target.clone()
+        };
+        if current.target != target {
+            let next = capture(&current.channel, target.clone(), current.watchers).await?;
+            let old = stream.replace(next).context("viewer stream")?;
+            let _ = old.command("Page.stopScreencast", json!({})).await;
+            old.channel.detach(&old.session).await;
+        }
+        return Ok(json!({"type":"state","target":target}));
+    }
+    dispatch(current, writer, input, dimensions).await?;
+    Ok(json!({"type":"ack"}))
+}
+
+async fn dispatch(
+    stream: &Stream,
+    writer: &mut Writer,
+    input: Input,
+    (width, height): (u64, u64),
+) -> Result<()> {
+    let (method, params) = match input {
+        Input::Resize { width, height, .. } => {
+            require(
+                (240..=4096).contains(&width) && (200..=2160).contains(&height),
+                Code::BAD_REQUEST,
+            )?;
+            (
+                "Emulation.setDeviceMetricsOverride",
+                json!({"width":width,"height":height,"deviceScaleFactor":1,"mobile":false}),
+            )
+        }
+        Input::Text { text, .. } => {
+            require(text.len() <= 8192, Code::BAD_REQUEST)?;
+            ("Input.insertText", json!({"text":text}))
+        }
+        Input::Key {
+            code,
+            key,
+            down,
+            modifiers,
+            ..
+        } => {
+            require(
+                code.len() <= 48
+                    && key.len() <= 48
+                    && modifiers <= 15
+                    && (!down || writer.keys.len() < 32),
+                Code::BAD_REQUEST,
+            )?;
+            if down {
+                writer.keys.insert(code.clone(), key.clone());
+            }
+            (
+                "Input.dispatchKeyEvent",
+                json!({"type":if down{"keyDown"}else{"keyUp"},"code":code,"key":key,"text":if down && modifiers.trailing_zeros() >= 3 && key.chars().count()==1 { &key } else { "" },"modifiers":modifiers}),
+            )
+        }
+        Input::Pointer {
+            event,
+            x,
+            y,
+            button,
+            modifiers,
+            wheel,
+            ..
+        } => {
+            // Number preserves decimals through serde's internally tagged enum buffer.
+            let x = x.as_f64().ok_or_else(|| fail(Code::BAD_REQUEST))?;
+            let y = y.as_f64().ok_or_else(|| fail(Code::BAD_REQUEST))?;
+            require(
+                width > 0
+                    && height > 0
+                    && (0.0..=1.0).contains(&x)
+                    && (0.0..=1.0).contains(&y)
+                    && modifiers <= 15,
+                Code::BAD_REQUEST,
+            )?;
+            #[allow(clippy::cast_precision_loss)]
+            let (x, y) = (x * width as f64, y * height as f64);
+            let button = button.as_deref().unwrap_or("none");
+            require(
+                matches!(button, "none" | "left" | "middle" | "right"),
+                Code::BAD_REQUEST,
+            )?;
+            let kind = match event {
+                PointerEvent::Move => "mouseMoved",
+                PointerEvent::Down => "mousePressed",
+                PointerEvent::Up => "mouseReleased",
+                PointerEvent::Wheel => "mouseWheel",
+            };
+            if event == PointerEvent::Down {
+                writer.mouse = Some((button.into(), x, y));
+            }
+            let mut data = json!({"type":kind,"x":x,"y":y,"button":button,"modifiers":modifiers,"clickCount":1});
+            if event == PointerEvent::Wheel {
+                data["deltaX"] = json!(0);
+                data["deltaY"] = json!(
+                    wheel
+                        .and_then(|delta| delta.as_f64())
+                        .unwrap_or_default()
+                        .clamp(-2000.0, 2000.0)
+                );
+            }
+            ("Input.dispatchMouseEvent", data)
+        }
+        _ => return Err(fail(Code::BAD_REQUEST)),
+    };
+    stream.command(method, params.clone()).await?;
+    if params["type"] == "keyUp"
+        && let Some(code) = params["code"].as_str()
+    {
+        writer.keys.remove(code);
+    }
+    if params["type"] == "mouseReleased" {
+        writer.mouse = None;
+    }
+    Ok(())
+}

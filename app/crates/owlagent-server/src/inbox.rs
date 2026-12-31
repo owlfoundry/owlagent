@@ -329,11 +329,12 @@ fn link(row: &Row<'_>) -> rusqlite::Result<ThreadLink> {
             label: row.get(4)?,
         },
         created_at: row.get(5)?,
+        status: threads::json_field(row, 6, "null")?,
     })
 }
 
 pub fn links(db: &Connection, id: &str) -> Result<Vec<ThreadLink>> {
-    Ok(db.prepare("SELECT link_id, thread_id,kind,target,label,created_at FROM thread_links WHERE thread_id=? ORDER BY created_at,link_id")?
+    Ok(db.prepare("SELECT link_id, thread_id,kind,target,label,created_at,status_snapshot_json FROM thread_links WHERE thread_id=? ORDER BY created_at,link_id")?
         .query_map([id], link)?.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -375,7 +376,7 @@ pub async fn put_link(
         let kind = link_key(&resource)?;
         Ok(db.query_row("INSERT INTO thread_links(link_id,thread_id,kind,target,label,created_at)
             VALUES(?,?,?,?,?,?) ON CONFLICT(thread_id,kind,target) DO UPDATE SET label=excluded.label
-            RETURNING link_id,thread_id,kind,target,label,created_at", params![new_id("link"),key,kind,resource.target,resource.label,now()?], link)?)
+            RETURNING link_id,thread_id,kind,target,label,created_at,status_snapshot_json", params![new_id("link"),key,kind,resource.target,resource.label,now()?], link)?)
     }).await?;
     app.hub.invalidate("thread", &id);
     Ok(stored)

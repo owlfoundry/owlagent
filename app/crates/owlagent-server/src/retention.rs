@@ -540,6 +540,7 @@ fn trim_detail(tx: &Transaction<'_>, tree: &[String], now: &str) -> Result<()> {
             params![child, now],
         )?;
         tx.execute("DELETE FROM display_runs WHERE thread_id=?", [child])?;
+        tx.execute("DELETE FROM mcp_app_references WHERE thread_id=?", [child])?;
         tx.execute(
             "UPDATE runs SET input_json=NULL, latest_checkpoint_digest=NULL WHERE thread_id=?",
             [child],

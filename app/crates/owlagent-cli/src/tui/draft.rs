@@ -561,6 +561,7 @@ mod tests {
             bind: "127.0.0.1:0".parse().unwrap(),
             key: Some("draft-reconnect-fixture".into()),
             skip_permissions: false,
+            share_computer: true,
             worker: owlagent_server::codeact::WorkerCommand {
                 program: std::env::current_exe().unwrap(),
                 args: vec![],

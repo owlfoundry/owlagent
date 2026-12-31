@@ -11,6 +11,7 @@ use owlagent_protocol::{Frame, Position};
 mod automation;
 mod conversation_power;
 mod drafts;
+mod host;
 mod memory_ledger;
 mod sharing;
 use reqwest::{Client, RequestBuilder, Response};
@@ -34,7 +35,7 @@ impl Server {
         dir: &Path,
         open: impl FnOnce(&Path) -> anyhow::Result<CredentialRegistry> + Send + 'static,
     ) -> Self {
-        Self::launch(dir, open, None).await
+        Self::launch(dir, open, None, true).await
     }
     pub(super) async fn inspected(dir: &Path) -> (Self, crate::http::Shared) {
         Self::inspected_with(dir, CredentialRegistry::open).await
@@ -44,13 +45,14 @@ impl Server {
         open: impl FnOnce(&Path) -> anyhow::Result<CredentialRegistry> + Send + 'static,
     ) -> (Self, crate::http::Shared) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let server = Self::launch(dir, open, Some(tx)).await;
+        let server = Self::launch(dir, open, Some(tx), true).await;
         (server, rx.await.unwrap())
     }
     async fn launch(
         dir: &Path,
         open: impl FnOnce(&Path) -> anyhow::Result<CredentialRegistry> + Send + 'static,
         inspect: Option<tokio::sync::oneshot::Sender<crate::http::Shared>>,
+        share_computer: bool,
     ) -> Self {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let root = dir.join("data");
@@ -62,6 +64,7 @@ impl Server {
                 child: true,
                 key: Some("daemon-test-key".into()),
                 skip_permissions: false,
+                share_computer,
                 worker: WorkerCommand {
                     program: std::env::current_exe().unwrap(),
                     args: vec![],

@@ -749,6 +749,7 @@ impl Operator {
                 pinned: false,
                 last_primary_input_tokens: None,
                 context_limit: None,
+                git_branch: None,
                 selected_cut_id: None,
                 writer_epoch: 0,
                 config: ThreadConfig {

@@ -38,6 +38,7 @@ pub struct RootConfig {
     pub webui: WebUiConfig,
     pub dictation: DictationConfig,
     pub envd: Option<LocalDeviceConfig>,
+    pub browser: BrowserConfig,
     pub computer: Option<ComputerConfig>,
 }
 
@@ -611,10 +612,20 @@ pub enum McpErrorPolicy {
 pub struct ProjectConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "environment_bindings",
+        alias = "remote_roots",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub remote_roots: Vec<ProjectRemoteRoot>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "default_mount",
+        alias = "default_environment",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_environment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browsers: Option<Vec<String>>,
     pub roots: Vec<String>,
     pub agent: Option<String>,
     pub model: Option<String>,
@@ -631,7 +642,12 @@ impl ProjectConfig {
                 format!("workspace_{i}")
             }
         });
-        let remote = (0..self.remote_roots.len()).map(|i| format!("device_{i}"));
+        let remote = self.remote_roots.iter().enumerate().map(|(i, binding)| {
+            binding
+                .alias
+                .clone()
+                .unwrap_or_else(|| format!("device_{i}"))
+        });
         local.chain(remote).collect()
     }
 }
@@ -641,35 +657,118 @@ impl ProjectConfig {
 pub struct ProjectRemoteRoot {
     pub device_id: String,
     pub working_directory: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ceiling: Option<std::collections::BTreeSet<owlagent::harness::environment::Action>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceConfig {
+    pub name: Option<String>,
     pub transport: DeviceTransport,
     pub device_id: Option<String>,
-    pub credential_ref: String,
-    pub generation: NonZeroU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<DeviceAuth>,
+    pub generation: Option<NonZeroU64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_control: bool,
     #[serde(flatten)]
     pub mount: DeviceMountConfig,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+impl DeviceConfig {
+    pub fn revoked(&self) -> bool {
+        matches!(
+            self.auth,
+            Some(
+                DeviceAuth::Paired { revoked: true, .. }
+                    | DeviceAuth::CredentialRef { revoked: true, .. }
+            )
+        )
+    }
+
+    pub fn key_ref(&self) -> Option<&str> {
+        match &self.auth {
+            Some(DeviceAuth::CredentialRef { credential_ref, .. }) => Some(credential_ref),
+            Some(DeviceAuth::Paired { .. }) => None,
+            None => self.credential_ref.as_deref(),
+        }
+    }
+
+    pub fn matches_identity(
+        &self,
+        profile: &str,
+        identity: &owlagent::envd_client::session::DeviceIdentity,
+    ) -> bool {
+        self.device_id.as_deref().unwrap_or(profile) == identity.id
+            && self
+                .generation
+                .is_none_or(|expected| expected == identity.generation)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceTransport {
     ReverseWs,
+    Http { url: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeviceAuth {
+    Paired {
+        credential_sha256: String,
+        #[serde(default)]
+        revoked: bool,
+    },
+    CredentialRef {
+        credential_ref: String,
+        #[serde(default)]
+        revoked: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalDeviceConfig {
-    pub binary: String,
+    pub binary: Option<String>,
     pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub computer_use: bool,
+    #[serde(default = "monitor_interval")]
+    pub monitoring_interval_seconds: u8,
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
     #[serde(flatten)]
     pub mount: DeviceMountConfig,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+pub const fn monitor_interval() -> u8 {
+    60
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    #[default]
+    Restricted,
+    Filesystem,
+    Disabled,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    pub mode: SandboxMode,
+    pub full_disk_read: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceMountConfig {
     pub configuration: serde_json::Value,
@@ -689,7 +788,7 @@ impl Default for DeviceMountConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemotePathStyle {
     Posix,
@@ -706,9 +805,70 @@ impl RemotePathStyle {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ComputerConfig {
+    pub enabled: bool,
     pub model: Option<String>,
+    pub compaction_model: Option<String>,
+    pub default_mode: ComputerMode,
+    pub files_enabled: bool,
+    pub shell_enabled: bool,
+    pub instructions: String,
+}
+
+impl Default for ComputerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: None,
+            compaction_model: None,
+            default_mode: ComputerMode::Guide,
+            files_enabled: true,
+            shell_enabled: true,
+            instructions: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerMode {
+    #[default]
+    Guide,
+    Control,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserMode {
+    #[default]
+    Auto,
+    Disabled,
+    ExternalCdp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrowserConfig {
+    pub mode: BrowserMode,
+    pub executable: Option<String>,
+    pub headless: bool,
+    pub no_sandbox: bool,
+    pub cdp_url: Option<String>,
+    pub auth: Option<String>,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            mode: BrowserMode::Auto,
+            executable: None,
+            headless: true,
+            no_sandbox: false,
+            cdp_url: None,
+            auth: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -952,8 +1112,43 @@ impl PricingConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct WebUiConfig {
     pub allowed_origins: Vec<String>,
+    pub theme: Option<String>,
+    pub plugins: WebPluginConfig,
+    pub mcp_apps: McpAppsConfig,
     pub schedules: SchedulesConfig,
     pub bot: BotConfig,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebPluginConfig {
+    pub enabled: Option<std::collections::BTreeSet<String>>,
+    pub disabled: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpAppsConfig {
+    pub enabled: bool,
+    pub servers: std::collections::BTreeSet<String>,
+    pub sandbox: McpSandboxConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpSandboxConfig {
+    pub bind: std::net::IpAddr,
+    pub port: u16,
+    pub public_url: Option<String>,
+}
+impl Default for McpSandboxConfig {
+    fn default() -> Self {
+        Self {
+            bind: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 0,
+            public_url: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

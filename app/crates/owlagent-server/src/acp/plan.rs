@@ -37,6 +37,7 @@ pub struct Plan {
     sticky_controls: crate::model_controls::Resolved,
     effective_controls: crate::model_controls::Resolved,
     pub(super) surface: Surface,
+    pub(super) browser_keys: Vec<String>,
     pub(super) project_id: Option<String>,
     pub(super) scope: PeerScope,
 }
@@ -144,7 +145,11 @@ pub(crate) fn preserve_association(
 }
 
 impl Plan {
-    pub(crate) fn set_bot_reports(&mut self, allowed: bool) {
+    pub(crate) fn set_owner_tools(&mut self, allowed: bool) {
+        if !allowed {
+            self.browser_keys.clear();
+            self.surface.browser_handback = false;
+        }
         if let Some(surface) = &mut self.surface.collaboration {
             surface.bot_reports = allowed;
         }
@@ -183,6 +188,10 @@ impl Plan {
             &conf.acp_options,
             thread.project_id.clone(),
         )?;
+        if thread.kind == ThreadKind::Root {
+            plan.browser_keys = crate::browser::thread_keys(app, &snapshot.resolved.root, thread);
+            plan.surface.browser_handback = !plan.browser_keys.is_empty();
+        }
         plan.surface.collaboration = Some(crate::collaboration::Surface {
             kind: thread.kind,
             role: thread.role,
@@ -252,7 +261,9 @@ impl Plan {
             options,
             sticky_controls: BTreeMap::new(),
             effective_controls: BTreeMap::new(),
+            browser_keys: Vec::new(),
             surface: Surface {
+                browser_handback: false,
                 file_memory: snapshot.resolved.root.memory.enabled
                     && snapshot.resolved.root.capabilities.file_memory
                     && agent

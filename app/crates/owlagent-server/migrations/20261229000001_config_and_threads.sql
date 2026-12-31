@@ -33,6 +33,7 @@ CREATE TABLE threads (
     first_input_excerpt TEXT,
     latest_input_excerpt TEXT,
     latest_reply_excerpt TEXT,
+    git_branch_snapshot_json TEXT,
     reply_kind TEXT NOT NULL DEFAULT 'none' CHECK (reply_kind IN ('none', 'progress', 'final')),
     selected_cut_id TEXT,
     selected_checkpoint_digest TEXT,        -- cas/checkpoints/<sha256>.json
@@ -105,6 +106,7 @@ CREATE TABLE thread_configs (
     agent_id TEXT NOT NULL,
     default_model_id TEXT,
     environment_profile_id TEXT NOT NULL,
+    default_mount_alias TEXT,
     mounts_json TEXT NOT NULL DEFAULT '[]',
     mcp_servers_json TEXT,
     acp_options_json TEXT NOT NULL DEFAULT '{}',
@@ -161,8 +163,18 @@ CREATE TABLE thread_links (
     kind TEXT NOT NULL CHECK (kind IN ('worktree', 'url')),
     target TEXT NOT NULL,
     label TEXT,
+    status_snapshot_json TEXT,
+    status_updated_at TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (thread_id, kind, target)
+);
+
+CREATE TABLE plugin_settings (
+    plugin_id TEXT NOT NULL PRIMARY KEY,
+    schema_digest TEXT NOT NULL,
+    settings_json TEXT NOT NULL DEFAULT '{}',
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE inbox_items (

@@ -35,6 +35,7 @@ async fn configured(
             Ok(registry)
         },
         Some(tx),
+        true,
     )
     .await;
     let client = AppClient::remote(&server.file.url, server.file.api_key.clone())

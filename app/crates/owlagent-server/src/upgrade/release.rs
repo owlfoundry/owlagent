@@ -111,20 +111,7 @@ impl Distribution {
             api: api.parse()?,
             keys,
             mirror_http: client().redirect(Policy::none()).build()?,
-            github_http: client()
-                .redirect(Policy::custom(|attempt| {
-                    if attempt.previous().len() < 4
-                        && attempt.url().scheme() == "https"
-                        && attempt.url().host_str().is_some_and(|host| {
-                            host == "github.com" || host.ends_with(".githubusercontent.com")
-                        })
-                    {
-                        attempt.follow()
-                    } else {
-                        attempt.error("unexpected GitHub release redirect")
-                    }
-                }))
-                .build()?,
+            github_http: client().redirect(github_redirect()).build()?,
         })
     }
 
@@ -288,7 +275,14 @@ impl Distribution {
                 let dir =
                     tempfile::tempdir_in(path.parent().context("missing staging directory")?)?;
                 let archive = dir.path().join("archive");
-                download(http, base.join(&target.archive_name)?, &archive, target).await?;
+                download(
+                    http,
+                    base.join(&target.archive_name)?,
+                    &archive,
+                    target.size,
+                    &target.sha256,
+                )
+                .await?;
                 let archive = fs::File::open(archive)?;
                 unpack(archive, path)?;
             }
@@ -412,10 +406,31 @@ async fn bounded(http: &Client, url: Url, max: usize) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-async fn download(http: &Client, url: Url, path: &Path, artifact: &Artifact) -> Result<()> {
+pub(super) fn github_redirect() -> Policy {
+    Policy::custom(|attempt| {
+        if attempt.previous().len() < 4
+            && attempt.url().scheme() == "https"
+            && attempt.url().host_str().is_some_and(|host| {
+                host == "github.com" || host.ends_with(".githubusercontent.com")
+            })
+        {
+            attempt.follow()
+        } else {
+            attempt.error("unexpected GitHub release redirect")
+        }
+    })
+}
+
+pub(super) async fn download(
+    http: &Client,
+    url: Url,
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<()> {
     let mut response = response(http, url).await?;
     ensure!(
-        response.content_length().is_none_or(|n| n == artifact.size),
+        response.content_length().is_none_or(|n| n == expected_size),
         "artifact size mismatch"
     );
     let mut file = tokio::fs::File::create(path).await?;
@@ -423,12 +438,12 @@ async fn download(http: &Client, url: Url, path: &Path, artifact: &Artifact) -> 
     let mut digest = Sha256::new();
     while let Some(chunk) = response.chunk().await? {
         size += chunk.len() as u64;
-        ensure!(size <= artifact.size, "artifact size mismatch");
+        ensure!(size <= expected_size, "artifact size mismatch");
         digest.update(&chunk);
         file.write_all(&chunk).await?;
     }
     ensure!(
-        size == artifact.size && hex::encode(digest.finalize()) == artifact.sha256,
+        size == expected_size && hex::encode(digest.finalize()) == expected_sha256,
         "artifact size or SHA-256 mismatch"
     );
     file.flush().await?;
