@@ -55,6 +55,7 @@ pub(crate) const ATTACHMENTS_FIELD: &str = "metadata.owlagent.attachments";
 #[derive(Default)]
 pub struct UserInput {
     pub text: String,
+    pub tool_activities: Vec<Value>,
     /// Offsets are UTF-8 byte positions until events are formed.
     pub attachments: Vec<(usize, owlagent_protocol::Attachment)>,
 }
@@ -64,11 +65,13 @@ impl From<String> for UserInput {
         Self {
             text,
             attachments: Vec::new(),
+            tool_activities: Vec::new(),
         }
     }
 }
 pub struct Projection {
     initial: Option<UserInput>,
+    identity: owlagent::RunIdentity,
     pub steering: SteeringText,
     observer: AguiObserver,
     pub silent: Arc<std::sync::atomic::AtomicBool>,
@@ -166,6 +169,11 @@ impl Projection {
         sink.calls = calls;
         Ok(Self {
             initial,
+            identity: owlagent::RunIdentity {
+                history: scope.clone(),
+                run_id: run.clone(),
+                principal: "owner".into(),
+            },
             steering: SteeringText::default(),
             silent: Arc::default(),
             observer,
@@ -214,6 +222,52 @@ impl Projection {
                 )
             });
         }
+        let mut watch = None;
+        if let RunEvent::Observation {
+            observation: RunObservation::CallReplied(reply),
+            ..
+        } = event
+            && let Some(owlagent::core::CallDisposition::Retained { execution_id }) =
+                &reply.disposition
+            && let Some(Event::ToolCallResult { tool_call_id, .. }) = batch
+                .durable
+                .iter()
+                .find(|event| matches!(event, Event::ToolCallResult { .. }))
+        {
+            let tool = self
+                .sink
+                .calls
+                .get(tool_call_id)
+                .map(|(_, name)| name.as_str())
+                .or_else(|| {
+                    batch.durable.iter().find_map(|event| match event {
+                        Event::ToolCallStart {
+                            tool_call_id: id,
+                            tool_call_name,
+                            ..
+                        } if id == tool_call_id => Some(tool_call_name.as_str()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or("tool");
+            let status = reply
+                .content
+                .iter()
+                .find_map(|part| match part {
+                    owlagent::harness::run::PublicResultPart::Structured(value) => {
+                        value["status"].as_str()
+                    }
+                    _ => None,
+                })
+                .unwrap_or("running");
+            let value = crate::executions::receipt(execution_id.as_str(), tool, status);
+            if let Some(receipt) = owlagent::stream_protocol::extract_host_tool_receipt(&value) {
+                batch
+                    .durable
+                    .push(tool_activity(serde_json::to_value(&receipt)?));
+                watch = Some(receipt);
+            }
+        }
         let text = self.user_input(event);
         self.sink
             .write(
@@ -223,7 +277,11 @@ impl Projection {
                 batch.transient,
                 text.as_ref(),
             )
-            .await
+            .await?;
+        if let Some(receipt) = watch {
+            crate::executions::watch_completion(app, self.identity.clone(), receipt);
+        }
+        Ok(())
     }
 }
 
@@ -494,7 +552,17 @@ fn sealed_page_diff_removes_only_a_replaced_or_shortened_suffix() {
 
 // The SDK omits oversized inline fields. Keep consecutive, individually valid
 // AG-UI messages rather than losing the entire prompt above the field limit.
+pub(crate) fn tool_activity(value: Value) -> Event {
+    Event::Custom {
+        header: BaseEvent::default(),
+        name: "owlagent.tool_execution".into(),
+        subagent_run_id: None,
+        value,
+    }
+}
+
 fn append_user(events: &mut Vec<Event>, run: &str, input: &UserInput, position: u64) {
+    events.extend(input.tool_activities.iter().cloned().map(tool_activity));
     let mut rest = input.text.as_str();
     let mut offset = 0;
     let mut attachments = input.attachments.iter().peekable();

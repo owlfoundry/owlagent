@@ -1037,6 +1037,54 @@ iframe {
   overflow: auto;
   margin-top: 8px;
 }
+.chat-drawer {
+  inset: 0 0 0 auto;
+  width: min(32rem, 100%);
+  max-height: 100dvh;
+  overflow: auto;
+  transform: none;
+  border-radius: 16px 0 0 16px;
+}
+.chat-drawer h2 {
+  margin: 0;
+}
+.chat-drawer textarea {
+  display: block;
+  width: 100%;
+  min-height: 5rem;
+  margin-block: 0.5rem;
+  resize: vertical;
+}
+.chat-drawer dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.35em 1em;
+}
+.chat-drawer dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.side-turns {
+  max-height: 55dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.side-turns section {
+  border-block-start: 1px solid var(--line);
+  padding-block: 0.75rem;
+}
+.side-excerpt {
+  max-height: 12rem;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.composer-commands {
+  display: grid;
+  justify-items: start;
+  gap: 0.25rem;
+  padding: 0.5rem;
+}
 .toast {
   position: fixed;
   top: 16px;
@@ -1351,4 +1399,11 @@ iframe {
     animation: none !important;
     transition: none !important;
   }
+}
+
+.tool-activity {
+  color: var(--muted);
+  font-size: 0.82rem;
+  margin: 0.45rem 0;
+  overflow-wrap: anywhere;
 }

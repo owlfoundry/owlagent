@@ -72,37 +72,37 @@ async fn list(mcp: &Mcp, a: &Value) -> Result<Value> {
         .as_str()
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
+    let projectless = a["projectless"].as_bool().unwrap_or_default();
+    let coordinator = a["coordinator_thread_id"].as_str().map(str::to_owned);
+    let active = a["active_only"].as_bool();
+    require(!projectless || project.is_none(), Code::BAD_REQUEST)?;
     let limit = a["limit"].as_u64().unwrap_or(20);
-    let tag = json!([project, filter, archive]);
+    let tag = json!([project, filter, archive, projectless, coordinator, active]);
     let before = decode_cursor(&tag, &a["cursor"])?
-        .map(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| fail(Code::BAD_REQUEST))
-        })
-        .transpose()?;
-    let (rows,total,next)=mcp.app.db.read(move |db| {
-        let total:u64=db.query_row("SELECT count(*) FROM ordinary_visible_roots threads JOIN thread_configs c USING(thread_id)
-            WHERE (?1 IS NULL OR c.project_id=?1) AND (?2 IS NULL OR instr(lower(coalesce(title,'')||' '||coalesce(latest_input_excerpt,'')),?2)>0)
-            AND (?3 OR NOT archived)",params![project,filter,archive],|r|r.get(0))?;
-        let archive=if archive {""} else {"AND NOT archived"};
-        let sql=threads::list_sql("touched_at",archive,before.is_some());
-        let mut statement=db.prepare_cached(&sql)?;
-        let mut rows:Vec<Thread>=if let Some(id)=before {
-            let time:String=db.query_row("SELECT touched_at FROM ordinary_visible_roots WHERE thread_id=?",[&id],|r|r.get(0)).optional()?.ok_or_else(||fail(Code::BAD_REQUEST))?;
-            statement.query_map(params![project,filter,limit+1,false,Option::<String>::None,Option::<bool>::None,time,id],threads::row)?.collect::<rusqlite::Result<_>>()?
-        } else {
-            statement.query_map(params![project,filter,limit+1,false,Option::<String>::None,Option::<bool>::None],threads::row)?.collect::<rusqlite::Result<_>>()?
-        };
+        .map(serde_json::from_value::<(String, String)>)
+        .transpose()
+        .map_err(|_| fail(Code::BAD_REQUEST))?;
+    let (time, id) = before.unzip();
+    let (rows, total, next) = mcp.app.db.read(move |db| {
+        const FILTER: &str = "WHERE (?1 IS NULL OR project_id=?1) AND (NOT ?2 OR project_id IS NULL)
+            AND (?3 IS NULL OR coordinator_thread_id=?3) AND (?4 OR NOT archived)
+            AND (?5 IS NULL OR EXISTS(SELECT 1 FROM runs r WHERE r.thread_id=threads.thread_id AND r.ended_at IS NULL)=?5)
+            AND (?6 IS NULL OR instr(lower(coalesce(title,'')||' '||coalesce(latest_input_excerpt,'')),?6)>0)";
+        let total: u64 = db.query_row(&format!("SELECT count(*) FROM ordinary_visible_roots threads JOIN thread_configs c USING(thread_id) {FILTER}"),
+            params![project,projectless,coordinator,archive,active,filter], |row| row.get(0))?;
+        let mut statement = db.prepare_cached(&format!("{} {FILTER} AND (?7 IS NULL OR (touched_at,threads.thread_id)<(?7,?8))
+            ORDER BY touched_at DESC,threads.thread_id DESC LIMIT ?9", threads::ordinary_select()))?;
+        let mut rows = statement.query_map(params![project,projectless,coordinator,archive,active,filter,time,id,limit+1], threads::row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let next = if rows.len() as u64 > limit {
             rows.pop();
-            rows.last().map(|row| row.thread_id.clone())
+            rows.last().map(|row| json!([row.touched_at,row.thread_id]))
         } else { None };
         let rows = rows.iter().map(|thread| summary(db, thread)).collect::<Result<Vec<_>>>()?;
         Ok((rows,total,next))
     }).await?;
     Ok(
-        json!({"ok":true,"threads":rows,"total":total,"next_cursor":next.map(|id|cursor(&tag,&json!(id)))}),
+        json!({"ok":true,"threads":rows,"total":total,"next_cursor":next.map(|position|cursor(&tag,&position))}),
     )
 }
 
@@ -201,7 +201,11 @@ async fn get(mcp: &Mcp, a: &Value) -> Result<Value> {
 
 async fn create(mcp: &Mcp, a: &Value) -> Result<(Value, Option<String>)> {
     let opt = |key: &str| a[key].as_str().map(str::to_owned);
-    let prompt = opt("prompt");
+    require(
+        opt("prompt").is_none() || opt("task").is_none(),
+        Code::BAD_REQUEST,
+    )?;
+    let prompt = opt("prompt").or_else(|| opt("task"));
     require(
         prompt
             .as_ref()
@@ -219,16 +223,34 @@ async fn create(mcp: &Mcp, a: &Value) -> Result<(Value, Option<String>)> {
         None,
         None,
         opt("agent_id"),
-        true,
+        if a["coordinator"] == true {
+            threads::RootProject::Coordinator
+        } else {
+            threads::RootProject::Explicit
+        },
     )
     .await?;
     let id = thread.thread_id;
+    let mut created = json!({"ok":true,"thread_id":id,"thread_url":format!("/threads/{id}"),"admitted":false,"receipt":null});
     let Some(prompt) = prompt else {
-        return Ok((json!({"ok":true,"thread_id":id,"receipt":null}), None));
+        return Ok((created, None));
     };
-    let (mut result, run) = start(mcp, &id, prompt, opt("model_id"), false).await?;
-    result["thread_id"] = id.into();
-    Ok((result, run))
+    match start(mcp, &id, prompt, opt("model_id"), false).await {
+        Ok((result, Some(run))) => {
+            created["admitted"] = true.into();
+            created["run_id"] = result["run_id"].clone();
+            created["receipt"] = result["receipt"].clone();
+            Ok((created, Some(run)))
+        }
+        Ok((result, None)) => {
+            created["admission_error"] = result["error"].clone();
+            Ok((created, None))
+        }
+        Err(error) => {
+            created["admission_error"] = api_error(ApiError::from(error).0)["error"].clone();
+            Ok((created, None))
+        }
+    }
 }
 
 async fn start(

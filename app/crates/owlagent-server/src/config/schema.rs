@@ -120,12 +120,54 @@ impl Default for AutoChatTitle {
 #[serde(default, deny_unknown_fields)]
 pub struct ToolSettings {
     pub interaction_timeout_seconds: NonZeroU32,
+    pub execution: ToolExecutionSettings,
+    pub enable_codeact: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExecutionMode {
+    #[default]
+    Auto,
+    Inline,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolExecutionSettings {
+    pub mode: ToolExecutionMode,
+    pub foreground_wait_seconds: u64,
+}
+
+impl Default for ToolExecutionSettings {
+    fn default() -> Self {
+        Self {
+            mode: ToolExecutionMode::Auto,
+            foreground_wait_seconds: 5,
+        }
+    }
+}
+
+impl ToolExecutionSettings {
+    pub(crate) fn legacy() -> Self {
+        Self {
+            mode: ToolExecutionMode::Inline,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn auto_wait(self) -> Option<std::time::Duration> {
+        (self.mode == ToolExecutionMode::Auto)
+            .then(|| std::time::Duration::from_secs(self.foreground_wait_seconds))
+    }
 }
 
 impl Default for ToolSettings {
     fn default() -> Self {
         Self {
             interaction_timeout_seconds: NonZeroU32::new(120).expect("nonzero default"),
+            execution: ToolExecutionSettings::default(),
+            enable_codeact: true,
         }
     }
 }

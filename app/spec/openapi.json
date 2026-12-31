@@ -5151,6 +5151,24 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -5159,13 +5177,13 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/ScheduleOccurrence"
-                  }
+                  "$ref": "#/components/schemas/ScheduleRunPage"
                 }
               }
             }
+          },
+          "400": {
+            "description": ""
           },
           "403": {
             "description": ""
@@ -6493,6 +6511,47 @@
         }
       }
     },
+    "/api/v1/threads/{id}/cancel-goal": {
+      "post": {
+        "tags": [],
+        "operationId": "cancel_goal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelGoal"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoalView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/threads/{id}/clear-context": {
       "post": {
         "tags": [],
@@ -6987,6 +7046,57 @@
             "description": ""
           },
           "502": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/threads/{id}/goal": {
+      "patch": {
+        "tags": [],
+        "operationId": "edit_goal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditGoal"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoalEditResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoalEditResult"
+                }
+              }
+            }
+          },
+          "422": {
             "description": ""
           }
         }
@@ -9130,6 +9240,18 @@
           }
         }
       },
+      "CancelGoal": {
+        "type": "object",
+        "required": [
+          "expected_continuation_id"
+        ],
+        "properties": {
+          "expected_continuation_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "CancelRun": {
         "type": "object",
         "properties": {
@@ -10610,6 +10732,36 @@
         },
         "additionalProperties": false
       },
+      "EditGoal": {
+        "type": "object",
+        "required": [
+          "expected_goal_id",
+          "objective"
+        ],
+        "properties": {
+          "expected_goal_id": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "notify": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "objective": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "EditMessage": {
         "allOf": [
           {
@@ -11378,6 +11530,33 @@
           }
         }
       },
+      "GoalEditResult": {
+        "type": "object",
+        "required": [
+          "notified"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "goal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GoalView"
+              }
+            ]
+          },
+          "notified": {
+            "type": "boolean"
+          }
+        }
+      },
       "GoalStatus": {
         "type": "string",
         "enum": [
@@ -11398,6 +11577,31 @@
           "needs_restore_audit"
         ],
         "properties": {
+          "delivered_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "diff_baseline": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "goal_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "iteration": {
             "type": "integer",
             "format": "int32",
@@ -11414,12 +11618,22 @@
           "objective": {
             "type": "string"
           },
+          "output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "prompt_run_id": {
             "type": [
               "string",
               "null"
             ],
             "description": "First Run of a Goal whose verification rounds are owned by an ACP prompt."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "status": {
             "$ref": "#/components/schemas/GoalStatus"
@@ -14848,6 +15062,26 @@
           }
         ]
       },
+      "ScheduleRunPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleOccurrence"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ScheduleTarget": {
         "oneOf": [
           {
@@ -14874,10 +15108,22 @@
               "mode"
             ],
             "properties": {
+              "agent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "mode": {
                 "type": "string",
                 "enum": [
                   "new_thread"
+                ]
+              },
+              "model_id": {
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
               "project_id": {
@@ -15128,19 +15374,73 @@
           }
         }
       },
+      "SideAdmission": {
+        "type": "object",
+        "required": [
+          "side_id",
+          "accepted"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "forked_continuation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "side_id": {
+            "type": "string"
+          },
+          "turn_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "SideCancel": {
         "type": "object",
         "required": [
-          "request_id"
+          "turn_id"
         ],
         "properties": {
-          "request_id": {
+          "side_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turn_id": {
             "type": "string"
           }
         }
       },
       "SideEvent": {
         "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SideAdmission"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "admission"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
           {
             "type": "object",
             "required": [
@@ -15209,9 +15509,6 @@
       },
       "SidePrompt": {
         "type": "object",
-        "required": [
-          "question"
-        ],
         "properties": {
           "acp_ancestry": {
             "type": [
@@ -15226,6 +15523,12 @@
             "type": "string"
           },
           "request_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "side_id": {
             "type": [
               "string",
               "null"
@@ -15915,6 +16218,9 @@
               "string",
               "null"
             ]
+          },
+          "side_available": {
+            "type": "boolean"
           },
           "starred": {
             "type": "boolean"

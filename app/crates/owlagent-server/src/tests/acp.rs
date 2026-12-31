@@ -1342,3 +1342,140 @@ async fn assert_guest_cannot_queue_to_privileged_acp(server: &Server, thread: &s
             .contains("guest_cannot_steer_privileged_run")
     );
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "observe both response deliveries in the same lineage"
+)]
+async fn hosted_result_delivery_is_owned_by_each_response_and_keeps_lineage() {
+    use owlagent::{
+        ExecutionId, HistoryScope, LineageId, RunId, RunIdentity, ThreadId, ToolExecutionRuntime,
+        harness::tools::ExecutionControl,
+    };
+    use tokio_util::sync::CancellationToken;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = super::Server::inspected(dir.path()).await;
+    let root = super::data(server.post("threads", &json!({}))).await;
+    let id = root["thread_id"].as_str().unwrap();
+    let store = super::coordination::db(dir.path());
+    store.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at) SELECT 'acp-host-origin',thread_id,'test',writer_epoch,'fixture','running','now' FROM threads WHERE thread_id=?",[id]).unwrap();
+    let lineage: String = store
+        .query_row(
+            "SELECT lineage_id FROM threads WHERE thread_id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let identity = RunIdentity {
+        history: HistoryScope {
+            thread_id: ThreadId::new(id),
+            lineage_id: LineageId::new(lineage),
+        },
+        run_id: RunId::new("acp-host-origin"),
+        principal: "owner".into(),
+    };
+    let invoke = || {
+        crate::executions_hosted::invoke(
+            &app,
+            identity.clone(),
+            "run_code".to_owned(),
+            CancellationToken::new(),
+            Some(std::time::Duration::from_millis(1)),
+            Box::new(|cancel| {
+                Box::pin(async move {
+                    tokio::select! {
+                        () = cancel.cancelled() => Err(owlagent::harness::subagents::acp::CallbackError::Denied),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(100)) => Ok(json!({"value":"computed"})),
+                    }
+                })
+            }),
+        )
+    };
+    let lost = invoke().await.unwrap();
+    let written = invoke().await.unwrap();
+    let execution = |response: &owlagent::harness::subagents::acp::bridge::DispatchOutcome| {
+        response.value["structuredContent"]["data"]["execution_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let lost_id = execution(&lost);
+    let written_id = execution(&written);
+    assert_ne!(lost_id, written_id);
+    drop(lost);
+    written.on_written.unwrap()();
+    let control = ExecutionControl {
+        caller: identity.clone(),
+        execution: ExecutionId::new(&written_id),
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    assert_eq!(
+        app.executions.wait(&control, until).await.unwrap(),
+        owlagent::harness::tools::ExecutionStatus::Succeeded
+    );
+    let another = ExecutionControl {
+        caller: RunIdentity {
+            history: HistoryScope {
+                lineage_id: LineageId::new("another"),
+                ..identity.history
+            },
+            ..identity
+        },
+        execution: control.execution.clone(),
+    };
+    assert!(app.executions.result(&another).await.is_err());
+    let state = |key: &str| {
+        store
+            .query_row(
+                "SELECT handed_off,result_delivered FROM acp_host_executions WHERE execution_id=?",
+                [key],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(state(&lost_id), (false, false));
+    assert_eq!(state(&written_id), (true, false));
+    let (value, ready) = crate::executions_hosted::control(
+        &app,
+        &control.caller,
+        "tool_execution_result",
+        &json!({"execution_id":written_id}),
+    )
+    .await
+    .unwrap();
+    assert!(ready);
+    let outcome = crate::executions_hosted::with_result_ack(&app, written_id.clone(), value);
+    assert_eq!(state(&written_id), (true, false));
+    outcome.on_written.unwrap()();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !state(&written_id).1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    store
+        .execute(
+            "UPDATE runs SET status='failed',ended_at='now' WHERE instance_id='test'",
+            [],
+        )
+        .unwrap();
+    drop(store);
+    drop(app);
+    server.stop().await;
+}
+
+#[test]
+fn large_acp_host_outputs_fit_the_carrier_with_explicit_truncation() {
+    let forty = "a".repeat(40 * 1024);
+    let wire = crate::acp_bridge::reply(json!({"value":forty}));
+    let returned: serde_json::Value =
+        serde_json::from_str(wire["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(returned["value"], forty);
+    let wire = crate::acp_bridge::reply(json!({"value":"\\\"🌿".repeat(40 * 1024)}));
+    let returned: serde_json::Value =
+        serde_json::from_str(wire["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(returned["truncated"], true);
+    assert!(wire.to_string().len() < 64 * 1024);
+}

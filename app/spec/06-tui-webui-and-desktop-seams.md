@@ -38,6 +38,12 @@ The Question Card uses arrows to focus, Space to select, Tab to switch to free-f
 
 On a synced, empty, idle composer with no active input overlay, Tab accepts a visible prediction as one undoable insertion, Esc dismisses it locally, and Enter does not accept it. The Daemon produces predictions only when `input_prediction.enabled` is set. `/thinking`, `/fast` and `/pro` inspect or change the selected Thread's sticky model controls. `/compact [instruction]` requests a separate maintenance Run; `/context` reads the selected context breakdown. `/read` and `/unread` synchronize the Thread attention state with the Daemon. Skill mentions are resolved from submitted content, after the TUI handles local commands.
 
+## Goal and Side Chat controls
+
+`/goal`, `/worktree`, and `/normal` stage composer modes locally. Selecting a Harness command leaves the draft unsent; ACP peer commands remain a separate list. The terminal supports Goal inspection, editing and cancellation from the Goal screen. The Owner WebUI opens the same revisioned Goal from its status bar. **Save** is quiet; **Save & notify** is the primary action for a waiting Coordinator. A conflict shows the committed revision without discarding the user's draft. Transcript markers report what the Agent said; the Goal status reflects the daemon's decision.
+
+`/btw` opens the Side Chat panel, and `/btw <question>` starts a fresh side with that question. The terminal accepts `/new [question]` inside its side viewport; the WebUI provides a New side chat action. The panel streams its own transcript and stops only its current turn. Side actions leave the main conversation and its draft intact. Guests do not receive these Owner controls.
+
 ## Automation and installed WebUI
 
 Use `owlagent schedules`, `owlagent bot`, `owlagent dictation <pcm16.wav>`, or `owlagent automation-rpc <request.json>` to call the daemon's owner automation surfaces from a terminal. `schedules create`, `update` and `preview` take typed JSON documents. The CLI prints returned data without retrying writes or starting a Run for dictation.

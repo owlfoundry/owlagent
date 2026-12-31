@@ -186,6 +186,8 @@ async fn barrier_flushes_only_the_frozen_observation_prefix() {
             &mut sink,
             observations,
             flushes,
+            mpsc::channel(1).1,
+            None,
             offers,
             THREAD.into(),
             RUN.into(),

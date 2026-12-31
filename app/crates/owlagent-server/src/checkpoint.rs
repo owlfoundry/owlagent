@@ -366,6 +366,12 @@ impl Owner {
              WHERE run_id=?",
             params![cid, digest, format!("{:?}", cut.kind()), run],
         )?;
+        if cut.kind() == BoundaryKind::ReadyForModel {
+            tx.execute(
+                "UPDATE runs SET goal_boundary_json=goal_json WHERE run_id=?",
+                [run],
+            )?;
+        }
         if !self.closing
             && (cut.kind() == BoundaryKind::ReadyForModel
                 || cut

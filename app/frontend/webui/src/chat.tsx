@@ -29,7 +29,6 @@ import {
   api,
   compact,
   notice,
-  palette,
   composer,
   attachment,
   quote,
@@ -45,6 +44,8 @@ import type { Api } from "./transport/wire";
 import type { DraftRoomClient } from "./transport/draft";
 import { Action, IconButton, locale, State, useLanguage } from "./ui";
 import Editor, { uploadFile } from "./editor";
+import GoalDrawer from "./goal";
+import { useSideConversation } from "./side";
 import { Slot } from "./plugins/host";
 import { McpAppCard } from "./mcp";
 const Prose = lazy(() => import("./markdown"));
@@ -91,7 +92,9 @@ export default function Chat({
   const [initial, choose] = useState<Api["InitialConfig"]>({}),
     [iterations, setIterations] = useState("5"),
     [options, show] = useState(false),
-    [details, toggle] = useState(false);
+    [details, toggle] = useState(false),
+    [goalOpen, setGoalOpen] = useState(false);
+  const side = useSideConversation(id);
   const state = useSyncExternalStore(realtime.subscribe, realtime.read);
   const focus = state.id === id ? state.focus : undefined;
   const goal = tr?.goal;
@@ -349,6 +352,11 @@ export default function Chat({
             </button>
             {tr.role !== "ordinary" && <small>{tr.role}</small>}
             <span className="spacer" />
+            {tr.side_available && (
+              <button onClick={() => side.show()}>
+                {t("Side chat", "旁聊")}
+              </button>
+            )}
             <button onClick={() => panel(6)}>
               <span
                 className="ring"
@@ -364,31 +372,34 @@ export default function Chat({
             </button>
           </div>
         )}
-        {goal && ongoing && (
-          <div className="goal-bar row" role="status">
-            <strong>
-              {t("Goal", "目标")} · {goal.iteration}/{goal.max_iterations}
-            </strong>
-            <span className="grow truncate" title={goal.objective}>
-              {goal.status === "waiting" && !!tr?.active_worker_count
-                ? t("Waiting for workers", "等待工作线程")
-                : goal.objective}
-            </span>
-            <Action
-              disabled={!goalRun || !!goal.prompt_run_id}
-              run={async () => {
-                await result(
-                  api.POST("/api/v1/threads/{id}/runs/{run_id}/cancel", {
-                    params: { path: { id, run_id: goalRun! } },
-                  }),
-                );
-                await refresh("runs", "thread", "goal-head");
-              }}
+        {goal && tr && !bot && (
+          <>
+            <button
+              className="goal-bar row"
+              onClick={() => setGoalOpen(true)}
+              aria-haspopup="dialog"
             >
-              {t("End Goal", "结束目标")}
-            </Action>
-          </div>
+              <strong>
+                {t("Goal", "目标")} · {goal.iteration}/{goal.max_iterations}
+              </strong>
+              <span className="grow truncate" title={goal.objective}>
+                {goal.status === "waiting" && !!tr.active_worker_count
+                  ? t("Waiting for workers", "等待工作线程")
+                  : goal.objective}
+              </span>
+              <small>{goal.status.replaceAll("_", " ")}</small>
+            </button>
+            {goalOpen && (
+              <GoalDrawer
+                thread={tr}
+                goal={goal}
+                close={() => setGoalOpen(false)}
+                continuation={tr.selected_cut_id ?? goalRun}
+              />
+            )}
+          </>
         )}
+        {tr?.side_available && !bot && side.drawer}
         {options && (
           <ModelPicker
             id={id}
@@ -406,7 +417,39 @@ export default function Chat({
           upload={upload}
           transfer={transfer}
           registerUpload={attachment.set}
-          command={() => palette.set(true)}
+          commands={
+            bot
+              ? undefined
+              : [
+                  {
+                    name: "goal",
+                    label: t("Stage Goal mode", "切换到目标模式"),
+                    run: (room) => room.mode("goal"),
+                  },
+                  {
+                    name: "worktree",
+                    label: t("Stage Worktree mode", "切换到工作树模式"),
+                    run: (room) => room.mode("worktree"),
+                  },
+                  {
+                    name: "normal",
+                    label: t("Stage Normal mode", "切换到普通模式"),
+                    run: (room) => room.mode("normal"),
+                  },
+                  ...(tr?.side_available
+                    ? [
+                        {
+                          name: "btw",
+                          label: t("Open side chat", "打开旁聊"),
+                          args: true,
+                          run: (_room: DraftRoomClient, question: string) =>
+                            side.show(question),
+                        },
+                      ]
+                    : []),
+                ]
+          }
+          peerCommands={tr?.config?.agent_runtime === "acp"}
           stop={
             active
               ? () =>
@@ -832,6 +875,8 @@ function History({ id }: { id: string }) {
                 return (
                   <Worked key={itemKey(group.steps[0])} steps={group.steps} />
                 );
+              if ("activity" in group)
+                return <div className="tool-activity" key={group.key}>{group.activity}</div>;
               const raw = group.message;
               const item = object(raw),
                 shape = object(item.shape),

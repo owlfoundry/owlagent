@@ -43,7 +43,7 @@ pub mod worker;
 pub use update::*;
 mod usage;
 pub use usage::*;
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// Reserve an exact Run ID before sending a state-changing request.
 pub const RUN_RESERVATION_HEADER: &str = "x-owlagent-run-id";
 
@@ -197,6 +197,8 @@ pub struct Thread {
     pub created_at: String,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub side_available: bool,
     #[serde(default)]
     pub starred: bool,
     #[serde(default)]
@@ -383,7 +385,7 @@ pub enum Frame {
     Snapshot {
         channel: String,
         thread: Box<Thread>,
-        active_run: Option<Run>,
+        active_run: Option<Box<Run>>,
         approval_soft_deadline: Option<i64>,
         approval_hard_deadline: Option<i64>,
         pending_approvals: Vec<Value>,
@@ -703,6 +705,16 @@ fn steer() {}
     responses((status = 202, body = CancelRun), (status = 409))
 )]
 fn cancel_run() {}
+#[cfg(feature = "openapi")]
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(patch, path = "/api/v1/threads/{id}/goal", params(("id" = String, Path)),
+    request_body = EditGoal, responses((status = 200, body = GoalEditResult), (status = 409, body = GoalEditResult), (status = 422)))]
+fn edit_goal() {}
+#[cfg(feature = "openapi")]
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/threads/{id}/cancel-goal", params(("id" = String, Path)),
+    request_body = CancelGoal, responses((status = 200, body = GoalView), (status = 409)))]
+fn cancel_goal() {}
 #[cfg(feature = "openapi")]
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
@@ -1447,6 +1459,8 @@ fn side_delete() {}
         download,
         steer,
         cancel_run,
+        edit_goal,
+        cancel_goal,
         approve,
         executions,
         cancel_execution,

@@ -31,3 +31,13 @@ CREATE TABLE envd_sessions (
 );
 
 CREATE INDEX idx_envd_thread_device ON envd_sessions(thread_id, device_id);
+
+-- App-owned ACP callbacks are accessed through the same Thread-scoped execution controls.
+CREATE TABLE acp_host_executions (
+    execution_id TEXT PRIMARY KEY REFERENCES retained_executions(execution_id) ON DELETE CASCADE NOT NULL,
+    lineage_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    result_json TEXT,
+    handed_off INTEGER NOT NULL DEFAULT 0 CHECK(handed_off IN (0, 1)),
+    result_delivered INTEGER NOT NULL DEFAULT 0 CHECK(result_delivered IN (0, 1))
+) STRICT;

@@ -1,12 +1,13 @@
 //! One lazy OS process per SDK sandbox session. The daemon never executes Python.
 mod callbacks;
 mod pipe;
+mod store;
 use callbacks::Callbacks;
 use owlagent::{
-    BoxFuture,
+    BoxFuture, HistoryScope,
     harness::capability::codeact::{
-        CodeActFault as Fault, CodeActLimits as Limits, CodeActRequest, CodeActRuntime,
-        CodeActSession,
+        CodeActCallbacks, CodeActFault as Fault, CodeActLimits as Limits, CodeActRequest,
+        CodeActRuntime, CodeActSession,
     },
 };
 use owlagent_protocol::worker::{self, Body, Method, Mode};
@@ -16,7 +17,9 @@ use std::{
     ffi::OsString,
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
+    time::Instant,
 };
+use store::Store;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
@@ -69,6 +72,16 @@ impl CodeActRuntime for SubprocessCodeActRuntime {
     }
 
     fn open(&self, limits: Limits) -> Result<Arc<dyn CodeActSession>> {
+        Ok(self.open_session(limits, None)?)
+    }
+}
+
+impl SubprocessCodeActRuntime {
+    fn open_session(
+        &self,
+        limits: Limits,
+        store: Option<Store>,
+    ) -> Result<Arc<SubprocessCodeActSession>> {
         let mut sessions = self.sessions.lock().map_err(|_| Fault::Script)?;
         if !self.supports(limits) || self.shutdown.is_cancelled() {
             return Err(Fault::Unsupported);
@@ -78,11 +91,73 @@ impl CodeActRuntime for SubprocessCodeActRuntime {
             command: self.command.clone(),
             closed: self.shutdown.child_token(),
             process: Arc::default(),
+            store,
         });
         sessions.retain(|s| s.strong_count() > 0);
         sessions.push(Arc::downgrade(&session));
         Ok(session)
     }
+}
+
+pub(crate) struct ScopedRuntime {
+    pub runtime: Arc<SubprocessCodeActRuntime>,
+    pub db: crate::db::Db,
+    pub scope: HistoryScope,
+}
+
+impl ScopedRuntime {
+    fn store(&self) -> Store {
+        Store {
+            db: self.db.clone(),
+            scope: self.scope.clone(),
+        }
+    }
+
+    pub(crate) async fn evaluate_acp(
+        &self,
+        source: String,
+        inputs: Value,
+        program: bool,
+        cancellation: CancellationToken,
+    ) -> Result<Value> {
+        let limits = Limits {
+            output_bytes: 128 * 1024,
+            ..Limits::default()
+        };
+        let session = self.runtime.open_session(limits, Some(self.store()))?;
+        let result = session
+            .evaluate_request(Evaluation {
+                source,
+                inputs,
+                limits,
+                cancellation,
+                deadline: Instant::now() + limits.wall_time,
+                mode: if program { Mode::Program } else { Mode::Repl },
+                callbacks: None,
+            })
+            .await;
+        session.close().await;
+        result
+    }
+}
+
+impl CodeActRuntime for ScopedRuntime {
+    fn supports(&self, limits: Limits) -> bool {
+        self.runtime.supports(limits)
+    }
+    fn open(&self, limits: Limits) -> Result<Arc<dyn CodeActSession>> {
+        Ok(self.runtime.open_session(limits, Some(self.store()))?)
+    }
+}
+
+struct Evaluation {
+    source: String,
+    inputs: Value,
+    mode: Mode,
+    limits: Limits,
+    deadline: Instant,
+    cancellation: CancellationToken,
+    callbacks: Option<CodeActCallbacks>,
 }
 
 fn frame_limit(l: Limits) -> Option<usize> {
@@ -98,16 +173,18 @@ pub struct SubprocessCodeActSession {
     limits: Limits,
     closed: CancellationToken,
     process: Arc<AsyncMutex<Option<Worker>>>,
+    store: Option<Store>,
 }
 
-impl CodeActSession for SubprocessCodeActSession {
-    fn evaluate(&self, request: CodeActRequest) -> BoxFuture<'static, Result<Value>> {
+impl SubprocessCodeActSession {
+    fn evaluate_request(&self, mut request: Evaluation) -> BoxFuture<'static, Result<Value>> {
         let (command, limits, closed, process) = (
             self.command.clone(),
             self.limits,
             self.closed.clone(),
             self.process.clone(),
         );
+        let store = self.store.clone();
         Box::pin(async move {
             if limits != request.limits || request.source.len() > limits.source_bytes {
                 return Err(Fault::Unsupported);
@@ -121,12 +198,9 @@ impl CodeActSession for SubprocessCodeActSession {
             let dropped = CancellationToken::new();
             let _guard = dropped.clone().drop_guard();
             tokio::spawn(async move {
-                let mut callbacks = Callbacks::new(request.callbacks.clone(), limits);
-                let mode = if request.inputs.is_null() {
-                    Mode::Repl
-                } else {
-                    Mode::Program
-                };
+                let native = request.callbacks.is_some();
+                let mut callbacks = Callbacks::new(request.callbacks.take(), store, limits);
+                let mode = request.mode;
                 let cancel = request.cancellation.clone();
                 let deadline = tokio::time::Instant::from_std(request.deadline)
                     .min(tokio::time::Instant::now() + limits.wall_time);
@@ -146,10 +220,40 @@ impl CodeActSession for SubprocessCodeActSession {
                     }
                 }
                 callbacks.close().await;
-                answer
+                answer.and_then(|output| {
+                    if native {
+                        return Ok(output);
+                    }
+                    let result = serde_json::json!({"output":output,"printed":callbacks.printed});
+                    if serde_json::to_string(&result)
+                        .map_or(true, |json| json.len() > limits.output_bytes)
+                    {
+                        return Err(Fault::OutputLimit);
+                    }
+                    Ok(result)
+                })
             })
             .await
             .map_err(|_| Fault::Script)?
+        })
+    }
+}
+
+impl CodeActSession for SubprocessCodeActSession {
+    fn evaluate(&self, request: CodeActRequest) -> BoxFuture<'static, Result<Value>> {
+        let mode = if request.inputs.is_null() {
+            Mode::Repl
+        } else {
+            Mode::Program
+        };
+        self.evaluate_request(Evaluation {
+            mode,
+            source: request.source,
+            inputs: request.inputs,
+            limits: request.limits,
+            deadline: request.deadline,
+            cancellation: request.cancellation,
+            callbacks: Some(request.callbacks),
         })
     }
 
@@ -169,7 +273,7 @@ async fn run(
     slot: &mut Option<Worker>,
     command: &WorkerCommand,
     mode: Mode,
-    request: CodeActRequest,
+    request: Evaluation,
     callbacks: &mut Callbacks,
 ) -> Result<Value> {
     let l = request.limits;

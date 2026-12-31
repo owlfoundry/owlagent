@@ -872,7 +872,6 @@ function ThreadList() {
 }
 const commands = [
   "new",
-  "btw",
   "retry",
   "read",
   "unread",
@@ -990,18 +989,6 @@ function Commands({
         }),
       );
       go(`/threads/${fork.thread_id}`);
-    }
-    if (cmd === "btw") {
-      const question = prompt("Side question");
-      if (question) {
-        const reply = await result(
-          api.POST("/api/v1/threads/{id}/side", {
-            params,
-            body: { question, request_id: crypto.randomUUID() },
-          }),
-        );
-        notice.set(JSON.stringify(reply));
-      }
     }
     if (cmd === "retry" && thread.retryable_run_id)
       await result(

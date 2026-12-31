@@ -10,7 +10,10 @@ use std::{
 use tokio::{sync::Semaphore, task::JoinSet};
 
 pub(super) struct Callbacks {
-    sdk: CodeActCallbacks,
+    sdk: Option<CodeActCallbacks>,
+    store: Option<super::store::Store>,
+    limits: Limits,
+    pub printed: String,
     calls: JoinSet<Settlement>,
     timers: JoinSet<Settlement>,
     ready: BTreeMap<u32, Settlement>,
@@ -19,9 +22,16 @@ pub(super) struct Callbacks {
 }
 
 impl Callbacks {
-    pub fn new(sdk: CodeActCallbacks, limits: Limits) -> Self {
+    pub fn new(
+        sdk: Option<CodeActCallbacks>,
+        store: Option<super::store::Store>,
+        limits: Limits,
+    ) -> Self {
         Self {
             sdk,
+            store,
+            limits,
+            printed: String::new(),
             calls: JoinSet::new(),
             timers: JoinSet::new(),
             ready: BTreeMap::new(),
@@ -31,7 +41,13 @@ impl Callbacks {
     }
 
     pub fn catalog(&self) -> Result<Catalog> {
-        let raw = self.sdk.catalog().map_err(|_| Fault::Script)?;
+        let raw = self
+            .sdk
+            .as_ref()
+            .map(CodeActCallbacks::catalog)
+            .transpose()
+            .map_err(|_| Fault::Script)?
+            .unwrap_or_default();
         let mut catalog = Catalog {
             functions: BTreeMap::new(),
             outputs: BTreeMap::new(),
@@ -126,6 +142,10 @@ impl Callbacks {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatch from the closed worker callback vocabulary"
+    )]
     pub async fn dispatch(
         &mut self,
         method: Method,
@@ -133,22 +153,58 @@ impl Callbacks {
     ) -> Result<Option<Value>> {
         let result = match method {
             Method::Print { text } => {
-                self.sdk.print(&text).map_err(|_| Fault::OutputLimit)?;
+                if let Some(sdk) = &self.sdk {
+                    sdk.print(&text).map_err(|_| Fault::OutputLimit)?;
+                } else {
+                    if text.len().saturating_add(self.printed.len()) > self.limits.output_bytes {
+                        return Err(Fault::OutputLimit);
+                    }
+                    self.printed.push_str(&text);
+                }
                 Value::Null
             }
             Method::Store { key, value } => {
-                self.sdk.store(&key, value).map_err(|_| Fault::Script)?;
+                if let Some(store) = &self.store {
+                    store.write(key.clone(), Some(value), self.limits).await?;
+                } else {
+                    self.sdk
+                        .as_ref()
+                        .ok_or(Fault::Script)?
+                        .store(&key, value)
+                        .map_err(|_| Fault::Script)?;
+                }
                 keys.insert(key);
                 Value::Null
             }
-            Method::Load { key: Some(key) } => self
-                .sdk
-                .load(&key)
-                .map_err(|_| Fault::Script)?
-                .ok_or(Fault::Script)?,
-            Method::Load { key: None } => json!(keys),
+            Method::Load { key: Some(key) } => {
+                if let Some(store) = &self.store {
+                    store.read().await?.remove(&key).ok_or(Fault::Script)?
+                } else {
+                    self.sdk
+                        .as_ref()
+                        .ok_or(Fault::Script)?
+                        .load(&key)
+                        .map_err(|_| Fault::Script)?
+                        .ok_or(Fault::Script)?
+                }
+            }
+            Method::Load { key: None } => {
+                if let Some(store) = &self.store {
+                    json!(store.read().await?.keys().collect::<Vec<_>>())
+                } else {
+                    json!(keys)
+                }
+            }
             Method::Forget { key } => {
-                let deleted = self.sdk.forget(&key).map_err(|_| Fault::Script)?;
+                let deleted = if let Some(store) = &self.store {
+                    store.write(key.clone(), None, self.limits).await?
+                } else {
+                    self.sdk
+                        .as_ref()
+                        .ok_or(Fault::Script)?
+                        .forget(&key)
+                        .map_err(|_| Fault::Script)?
+                };
                 keys.remove(&key);
                 Value::Bool(deleted)
             }
@@ -158,7 +214,7 @@ impl Callbacks {
                 kwargs,
             } => {
                 self.remaining = self.remaining.checked_sub(1).ok_or(Fault::Script)?;
-                let sdk = self.sdk.clone();
+                let sdk = self.sdk.clone().ok_or(Fault::Script)?;
                 let slots = self.slots.clone();
                 self.calls.spawn(async move {
                     let Ok(_permit) = slots.acquire().await else {
@@ -195,7 +251,11 @@ impl Callbacks {
             Method::AwaitFutures { monty_call_ids } => self.wait(&monty_call_ids).await?,
             Method::SubmitOutput { name, kwargs } => {
                 self.drain().await?;
-                self.sdk.submit(name, kwargs).map_err(|_| Fault::Script)?;
+                self.sdk
+                    .as_ref()
+                    .ok_or(Fault::Script)?
+                    .submit(name, kwargs)
+                    .map_err(|_| Fault::Script)?;
                 return Ok(None);
             }
             _ => return Err(Fault::Script),

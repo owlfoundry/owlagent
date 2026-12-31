@@ -208,6 +208,8 @@ CREATE TABLE schedules (
     target_mode TEXT NOT NULL CHECK(target_mode IN ('thread','new_thread')),
     target_thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
     target_project_id TEXT,
+    target_agent_id TEXT,
+    target_model_id TEXT,
     created_by_thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
     rule_kind TEXT NOT NULL CHECK(rule_kind IN ('cron','interval','once')),
     rule_json TEXT NOT NULL,

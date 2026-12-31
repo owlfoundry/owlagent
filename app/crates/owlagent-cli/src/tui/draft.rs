@@ -377,6 +377,38 @@ impl DraftSession {
         })
     }
 
+    pub async fn stage_mode(&mut self, mode: RunMode) -> Result<()> {
+        ensure!(
+            self.ready(),
+            "Wait for the draft to sync before changing mode"
+        );
+        let value = match mode {
+            RunMode::Normal => "normal",
+            RunMode::Goal => "goal",
+            RunMode::Worktree => "worktree",
+        };
+        let delta = {
+            let mut txn = self.options.transact_mut();
+            let options = txn.get_map("options").context("missing draft options")?;
+            options.insert(&mut txn, "mode", value);
+            txn.encode_update_v1()
+        };
+        self.local_dirty = true;
+        self.send(OPTIONS, SyncMessage::Update(delta), true).await
+    }
+
+    pub fn mode(&self) -> RunMode {
+        let options = self.options.transact();
+        match options
+            .get_map("options")
+            .and_then(|map| map.get(&options, "mode"))
+        {
+            Some(Out::Any(Any::String(s))) if s.as_ref() == "goal" => RunMode::Goal,
+            Some(Out::Any(Any::String(s))) if s.as_ref() == "worktree" => RunMode::Worktree,
+            _ => RunMode::Normal,
+        }
+    }
+
     pub fn capture(&self, steer: bool) -> Result<(DraftCapture, Vec<Value>, Option<RunMode>)> {
         ensure!(self.ready(), "Wait for the draft to sync before sending");
         let content = self.content.transact();
@@ -404,7 +436,7 @@ impl DraftSession {
             parts.push(json!(text[start..]));
         }
         let opts = self.options.transact();
-        let mode = opts.get_map("options").and_then(|m| m.get(&opts, "mode"));
+        let mode = self.mode();
         Ok((
             DraftCapture {
                 draft_id: self.id.clone().context("draft not attached")?,
@@ -415,11 +447,7 @@ impl DraftSession {
                 }),
             },
             parts,
-            (!steer).then_some(match mode {
-                Some(Out::Any(Any::String(s))) if s.as_ref() == "goal" => RunMode::Goal,
-                Some(Out::Any(Any::String(s))) if s.as_ref() == "worktree" => RunMode::Worktree,
-                _ => RunMode::Normal,
-            }),
+            (!steer).then_some(mode),
         ))
     }
 

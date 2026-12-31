@@ -2,7 +2,8 @@
 use crate::automation::{
     BotInputReceipt, BotMessagePage, BotNote, BotSend, BotStatus, BotText, DictationRequest,
     DictationResponse, PushConfiguration, PushSubscriptionId, PushSubscriptionInput, Schedule,
-    ScheduleInput, ScheduleOccurrence, SchedulePreview, ScheduleUpdate,
+    ScheduleInput, ScheduleOccurrence, SchedulePreview, ScheduleRunPage, ScheduleRunQuery,
+    ScheduleUpdate,
 };
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -42,7 +43,7 @@ pub(crate) fn delete_schedule() {}
 pub(crate) fn run_schedule() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(get, path = "/api/v1/schedules/{id}/occurrences", params(("id" = String, Path)), responses((status = 200, body = [ScheduleOccurrence]), (status = 403)))]
+#[utoipa::path(get, path = "/api/v1/schedules/{id}/occurrences", params(("id" = String, Path), ScheduleRunQuery), responses((status = 200, body = ScheduleRunPage), (status = 400), (status = 403)))]
 pub(crate) fn occurrences() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

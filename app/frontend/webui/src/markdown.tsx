@@ -140,8 +140,8 @@ export default function Prose({
           className={`goal-pill ${reply.status === "VERIFIED" ? "add" : "remove"}`}
         >
           {reply.status === "VERIFIED"
-            ? t("Goal verified", "目标已验证")
-            : t("Goal blocked", "目标受阻")}
+            ? t("Agent reported verified", "助手报告已验证")
+            : t("Agent reported blocked", "助手报告受阻")}
         </span>
       )}
     </Complete.Provider>

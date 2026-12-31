@@ -27,6 +27,7 @@ pub struct AcpApprovalBroker {
     pending: Mutex<Option<Pending>>,
     display: std::sync::Mutex<Option<crate::display::FlushHandle>>,
     prompt_deadline: std::sync::Mutex<Option<Instant>>,
+    interaction_generation: std::sync::Mutex<Option<CancellationToken>>,
 }
 
 struct Pending {
@@ -36,6 +37,7 @@ struct Pending {
     options: Vec<OptionChoice>,
     answer: oneshot::Sender<Option<String>>,
     revocation: CancellationToken,
+    generation: CancellationToken,
 }
 
 #[derive(Clone, Serialize)]
@@ -63,15 +65,34 @@ impl AcpApprovalBroker {
             pending: Mutex::new(None),
             display: std::sync::Mutex::default(),
             prompt_deadline: std::sync::Mutex::default(),
+            interaction_generation: std::sync::Mutex::default(),
         }
     }
 
     pub fn attach_display(&self, handle: crate::display::FlushHandle, prompt_deadline: Instant) {
         *self.display.lock().unwrap() = Some(handle);
         *self.prompt_deadline.lock().unwrap() = Some(prompt_deadline);
+        *self.interaction_generation.lock().unwrap() = Some(CancellationToken::new());
     }
 
-    async fn ask(&self, callback: Callback) -> Result<Option<String>> {
+    /// Replace only prompt-bound permission authority. Retained work has a separate lease.
+    pub fn advance_interaction(&self, continues: bool) {
+        let mut current = self.interaction_generation.lock().unwrap();
+        if let Some(previous) = current.take() {
+            previous.cancel();
+            *current = continues.then(CancellationToken::new);
+        }
+    }
+
+    pub(crate) fn interaction(&self) -> Option<CancellationToken> {
+        self.interaction_generation.lock().unwrap().clone()
+    }
+
+    async fn ask(
+        &self,
+        callback: Callback,
+        generation: Option<CancellationToken>,
+    ) -> Result<Option<String>> {
         let choices = callback.params["options"]
             .as_array()
             .into_iter()
@@ -114,6 +135,7 @@ impl AcpApprovalBroker {
             title,
             choices,
             callback.revocation(),
+            generation,
         )
         .await
     }
@@ -123,6 +145,7 @@ impl AcpApprovalBroker {
         operation: &str,
         callback: &Callback,
         action: &str,
+        generation: Option<CancellationToken>,
     ) -> Result<bool> {
         let choices = [
             ("allow", "Allow once", "allow_once"),
@@ -145,6 +168,7 @@ impl AcpApprovalBroker {
                 title,
                 choices,
                 callback.revocation(),
+                generation,
             )
             .await?
             .as_deref()
@@ -155,6 +179,7 @@ impl AcpApprovalBroker {
         &self,
         title: &str,
         revocation: CancellationToken,
+        generation: Option<CancellationToken>,
     ) -> Result<Option<String>> {
         let choices = [("yes", "Yes", "allow_once"), ("no", "No", "reject_once")]
             .into_iter()
@@ -171,13 +196,15 @@ impl AcpApprovalBroker {
             title.into(),
             choices,
             revocation,
+            generation,
         )
         .await
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "keep approval persistence, publication and wait together"
+        reason = "keep approval identity, authority, publication and wait together"
     )]
     async fn offer(
         &self,
@@ -187,12 +214,17 @@ impl AcpApprovalBroker {
         title: String,
         choices: Vec<OptionChoice>,
         revocation: CancellationToken,
+        generation: Option<CancellationToken>,
     ) -> Result<Option<String>> {
         if choices.is_empty() {
             return Ok(None);
         }
+        let Some(generation) = generation else {
+            return Ok(None);
+        };
         let stopped = async {
             tokio::select! {
+                () = generation.cancelled() => (),
                 () = revocation.cancelled() => (),
                 () = self.cancel.cancelled() => (),
             }
@@ -244,10 +276,11 @@ impl AcpApprovalBroker {
         let epoch = self.epoch;
         let raw = public.to_string();
         let current = revocation.clone();
+        let admitted_generation = generation.clone();
         let cancel = self.cancel.clone();
         let state = app.clone();
         app.db.publish(move |tx| {
-            require(!current.is_cancelled() && !cancel.is_cancelled(), Code::CONFLICT)?;
+            require(!current.is_cancelled() && !cancel.is_cancelled() && !admitted_generation.is_cancelled(), Code::CONFLICT)?;
             let revision = tx.query_row(
                 "UPDATE runs SET status='waiting_approval',approval_revision=approval_revision+1,pending_approvals_json=?,
                  approval_soft_deadline=?,approval_hard_deadline=? WHERE run_id=? AND thread_id=? AND writer_epoch=? AND status='running' AND ended_at IS NULL
@@ -271,6 +304,7 @@ impl AcpApprovalBroker {
             hard_deadline,
             answer,
             revocation: revocation.clone(),
+            generation: generation.clone(),
         });
         drop(pending);
         let answer = loop {
@@ -290,18 +324,25 @@ impl AcpApprovalBroker {
                 }
             }
         };
-        self.pending.lock().await.take();
+        let mut pending = self.pending.lock().await;
+        if pending.take().is_some()
+            && generation.is_cancelled()
+            && self.interaction_generation.lock().unwrap().is_some()
+        {
+            self.clear_expired(&app).await?;
+        }
         Ok(answer)
     }
 
     async fn clear_expired(&self, app: &Shared) -> Result<()> {
         let thread = self.thread.clone();
         let id = self.run.clone();
+        let epoch = self.epoch;
         let hub = app.hub.clone();
         app.db.publish(move |db| {
             let revision = db.query_row(
-                "UPDATE runs SET status='running',pending_approvals_json=NULL,approval_soft_deadline=NULL,approval_hard_deadline=NULL WHERE run_id=? AND ended_at IS NULL AND status='waiting_approval' RETURNING approval_revision",
-                [&id], |row| row.get::<_, u64>(0),
+                "UPDATE runs SET status='running',pending_approvals_json=NULL,approval_soft_deadline=NULL,approval_hard_deadline=NULL WHERE run_id=? AND writer_epoch=?2 AND ended_at IS NULL AND status='waiting_approval' RETURNING approval_revision",
+                params![id, epoch], |row| row.get::<_, u64>(0),
             ).optional()?;
             let interactions = crate::mcp::interactions::pending(db, &thread)?;
             Ok((thread, id, revision, interactions))
@@ -333,7 +374,10 @@ impl AcpApprovalBroker {
         let id = self.run.clone();
         let epoch = self.epoch;
         let hub = app.hub.clone();
+        let generation = current.generation.clone();
+        let revocation = current.revocation.clone();
         let (run, _, _) = app.db.publish(move |db| {
+            require(!generation.is_cancelled() && !revocation.is_cancelled(), Code::CONFLICT)?;
             let (approval_revision, approvals, goal, soft, hard) = db.query_row(
                 "UPDATE runs SET approval_revision=approval_revision+1,approval_soft_deadline=approval_soft_deadline+? WHERE run_id=? AND thread_id=? AND writer_epoch=?
                  AND approval_revision=? AND ended_at IS NULL AND status='waiting_approval'
@@ -366,7 +410,11 @@ impl AcpApprovalBroker {
         let mut pending = self.pending.lock().await;
         let current = pending
             .as_ref()
-            .filter(|p| !p.answer.is_closed() && !p.revocation.is_cancelled())
+            .filter(|p| {
+                !p.answer.is_closed()
+                    && !p.revocation.is_cancelled()
+                    && !p.generation.is_cancelled()
+            })
             .ok_or_else(|| fail(Code::CONFLICT))?;
         if let Some(seconds) = a.extend_seconds {
             return self
@@ -434,9 +482,10 @@ impl AcpApprovalBroker {
         let epoch = self.epoch;
         let hub = app.hub.clone();
         let revocation = current.revocation.clone();
+        let generation = current.generation.clone();
         let cancel = self.cancel.clone();
         let output = app.db.publish(move |tx| {
-            require(!revocation.is_cancelled() && !cancel.is_cancelled(), Code::CONFLICT)?;
+            require(!revocation.is_cancelled() && !cancel.is_cancelled() && !generation.is_cancelled(), Code::CONFLICT)?;
             require(tx.execute(
                 "UPDATE runs SET status='running',pending_approvals_json=NULL,approval_soft_deadline=NULL,approval_hard_deadline=NULL
                  WHERE run_id=? AND thread_id=? AND writer_epoch=? AND status='waiting_approval'
@@ -463,7 +512,8 @@ impl AcpApprovalBroker {
 
 impl PromptCallbacks for AcpApprovalBroker {
     fn permission(&self, callback: Callback) -> BoxFuture<'_, Option<String>> {
-        Box::pin(async move { self.ask(callback).await.ok().flatten() })
+        let generation = self.interaction();
+        Box::pin(async move { self.ask(callback, generation).await.ok().flatten() })
     }
 
     fn dispatch(&self, _callback: Callback) -> BoxFuture<'_, Result<Value, CallbackError>> {

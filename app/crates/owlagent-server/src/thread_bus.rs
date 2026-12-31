@@ -11,10 +11,12 @@ use axum::{
     http::StatusCode as Code,
     routing::post,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use owlagent_protocol::{
     CreateThread, GoalStatus, MailboxDelivery, MailboxMode, Thread, ThreadKind, ThreadRole,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -75,8 +77,8 @@ pub struct Source {
 
 impl Source {
     pub fn authorize(&self, db: &Connection) -> Result<Thread> {
-        threads::require_root(db, &self.thread)?;
-        let thread = threads::find(db, &self.thread)?;
+        let thread = ordinary_root(db, &self.thread)?;
+        require(!thread.archived, Code::FORBIDDEN)?;
         require(
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=? AND run_id=?
@@ -90,6 +92,43 @@ impl Source {
     }
 }
 
+#[derive(Default, Deserialize)]
+pub struct ThreadFilter {
+    project_id: Option<String>,
+    #[serde(default)]
+    projectless: bool,
+    coordinator_thread_id: Option<String>,
+    active_only: Option<bool>,
+    query: Option<String>,
+    #[serde(default)]
+    include_archived: bool,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+pub struct CreateChat {
+    pub worker: bool,
+    pub coordinator: bool,
+    pub project: Option<String>,
+    pub explicit_project: bool,
+    pub title: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub task: Option<String>,
+}
+
+pub(crate) fn ordinary_root(db: &Connection, id: &str) -> Result<Thread> {
+    require(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ordinary_visible_roots WHERE thread_id=?)",
+            [id],
+            |r| r.get(0),
+        )?,
+        Code::NOT_FOUND,
+    )?;
+    threads::find(db, id)
+}
+
 fn visible(source: &Thread, target: &Thread) -> bool {
     if source.kind != ThreadKind::Root || target.kind != ThreadKind::Root {
         return false;
@@ -99,13 +138,10 @@ fn visible(source: &Thread, target: &Thread) -> bool {
             target.thread_id == source.thread_id
                 || source.coordinator_thread_id.as_deref() == Some(&target.thread_id)
         }
-        ThreadRole::Coordinator => {
-            target.thread_id == source.thread_id
-                || target.role == ThreadRole::Worker
+        ThreadRole::Coordinator | ThreadRole::Ordinary => {
+            target.role != ThreadRole::Worker
+                || source.role == ThreadRole::Coordinator
                     && target.coordinator_thread_id.as_deref() == Some(&source.thread_id)
-        }
-        ThreadRole::Ordinary => {
-            matches!(target.role, ThreadRole::Ordinary | ThreadRole::Coordinator)
         }
     }
 }
@@ -162,74 +198,121 @@ impl ThreadBus {
         self.activities.lock().unwrap().contains_key(id)
     }
 
-    pub async fn list(app: &Shared, source: Source) -> Result<Vec<Thread>> {
-        app.db
-            .read(move |db| {
-                let own = source.authorize(db)?;
-                Ok(db
-                    .prepare(&format!(
-                        "{} WHERE CASE ?1
-                WHEN 'ordinary' THEN role IN ('ordinary','coordinator')
-                WHEN 'coordinator' THEN thread_id=?2 OR (role='worker' AND coordinator_thread_id=?2)
-                WHEN 'worker' THEN thread_id IN (?2,?3) ELSE 0 END
-                ORDER BY touched_at DESC, thread_id LIMIT 100",
-                        threads::ordinary_select()
-                    ))?
-                    .query_map(
-                        params![own.role.as_str(), own.thread_id, own.coordinator_thread_id],
-                        threads::row,
-                    )?
-                    .collect::<rusqlite::Result<_>>()?)
+    pub async fn list(app: &Shared, source: Source, filter: ThreadFilter) -> Result<Value> {
+        require(
+            !(filter.projectless && filter.project_id.is_some()),
+            Code::BAD_REQUEST,
+        )?;
+        let limit = filter.limit.unwrap_or(20);
+        require((1..=100).contains(&limit), Code::BAD_REQUEST)?;
+        let (time, id) = filter
+            .cursor
+            .as_deref()
+            .map(|token| {
+                require(token.len() <= 512, Code::BAD_REQUEST)?;
+                let bytes = URL_SAFE_NO_PAD
+                    .decode(token)
+                    .map_err(|_| fail(Code::BAD_REQUEST))?;
+                serde_json::from_slice::<(String, String)>(&bytes)
+                    .map_err(|_| fail(Code::BAD_REQUEST))
             })
-            .await
+            .transpose()?
+            .unzip();
+        let rows = app.db.read(move |db| {
+            let own = source.authorize(db)?;
+            let mut statement = db.prepare_cached(&format!("{} WHERE
+                CASE ?1 WHEN 'worker' THEN thread_id IN (?2,?3)
+                    WHEN 'coordinator' THEN role!='worker' OR coordinator_thread_id=?2
+                    ELSE role!='worker' END
+                AND (?4 IS NULL OR project_id=?4) AND (NOT ?5 OR project_id IS NULL)
+                AND (?6 IS NULL OR coordinator_thread_id=?6) AND (?7 OR NOT archived)
+                AND (?8 IS NULL OR EXISTS(SELECT 1 FROM runs r WHERE r.thread_id=threads.thread_id AND r.ended_at IS NULL)=?8)
+                AND (?9 IS NULL OR instr(lower(coalesce(title,'')||' '||coalesce(latest_input_excerpt,'')),lower(?9))>0)
+                AND (?10 IS NULL OR (touched_at,thread_id)<(?10,?11))
+                ORDER BY touched_at DESC,thread_id DESC LIMIT ?12", threads::ordinary_select()))?;
+            Ok(statement.query_map(params![own.role.as_str(),own.thread_id,own.coordinator_thread_id,
+                filter.project_id,filter.projectless,filter.coordinator_thread_id,filter.include_archived,
+                filter.active_only,filter.query,time,id,limit+1], threads::row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        }).await?;
+        let mut rows = rows;
+        let next_cursor = if rows.len() > limit as usize {
+            rows.pop();
+            rows.last().map(|row| {
+                URL_SAFE_NO_PAD.encode(json!([row.touched_at, row.thread_id]).to_string())
+            })
+        } else {
+            None
+        };
+        Ok(json!({"threads":rows,"next_cursor":next_cursor}))
     }
 
-    pub async fn get(app: &Shared, source: Source, id: String) -> Result<Thread> {
-        app.db
-            .read(move |db| {
-                let own = source.authorize(db)?;
-                threads::require_root(db, &id).map_err(|_| fail(Code::NOT_FOUND))?;
-                let target = threads::find(db, &id)?;
-                require(visible(&own, &target), Code::NOT_FOUND)?;
-                Ok(target)
-            })
-            .await
+    pub async fn get(app: &Shared, source: Source, id: String) -> Result<Value> {
+        app.db.read(move |db| {
+            let own = source.authorize(db)?;
+            let target = ordinary_root(db, &id)?;
+            require(visible(&own, &target), Code::NOT_FOUND)?;
+            let activity = db.query_row("SELECT run_id,status FROM runs WHERE thread_id=? AND ended_at IS NULL ORDER BY segment_index DESC LIMIT 1", [&id], |r| {
+                Ok(json!({"receipt_id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?}))
+            }).optional()?;
+            let mut value = serde_json::to_value(target)?;
+            value["root_activity"] = activity.unwrap_or_else(|| json!({"state":"inactive"}));
+            Ok(value)
+        }).await
     }
 
-    pub async fn create(
-        app: &Shared,
-        source: Source,
-        worker: bool,
-        title: Option<String>,
-        agent: Option<String>,
-        task: Option<String>,
-    ) -> Result<Value> {
+    pub async fn stop(app: &Shared, source: Source, id: String, receipt: String) -> Result<Value> {
+        let _gate = app.thread_bus.lock(&id).await;
+        let key = id.clone();
+        let expected = receipt.clone();
+        app.db.read(move |db| {
+            let own = source.authorize(db)?;
+            require(own.role != ThreadRole::Worker && own.thread_id != key, Code::FORBIDDEN)?;
+            let target = ordinary_root(db, &key)?;
+            require(visible(&own, &target) && !target.archived, Code::NOT_FOUND)?;
+            require(db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=?1 AND run_id=?2 AND ended_at IS NULL)", params![key,expected], |r|r.get(0))?, Code::CONFLICT)
+        }).await?;
+        runs::require_prompt_owner(app, &id, &receipt, false).await?;
+        runs::cancel_exact(app.clone(), id.clone(), receipt.clone(), None, false).await?;
+        Ok(json!({"thread_id":id,"receipt_id":receipt,"stop_requested":true}))
+    }
+
+    pub async fn create(app: &Shared, source: Source, args: CreateChat) -> Result<Value> {
         let (created, message) = threads::create_root(
             app,
             CreateThread {
-                config_patch: None,
-                thread_id: None,
-                consume_draft_scope: None,
-                workspace: None,
-                title,
-                project_id: None,
+                title: args.title,
+                project_id: args.project,
+                ..Default::default()
             },
             Some(threads::Spawn {
                 owner: threads::SpawnOwner::Active(source),
-                worker,
-                agent,
-                model: None,
-                task,
+                worker: args.worker,
+                independent_coordinator: args.coordinator,
+                explicit_project: args.explicit_project,
+                agent: args.agent,
+                model: args.model,
+                task: args.task,
             }),
         )
         .await?;
         let id = created.thread_id;
-        let admission = if let Some(message) = message {
-            Some(Self::delivery(app, id.clone(), message).await?)
-        } else {
-            None
-        };
-        Ok(json!({"thread_id": id, "thread_url": format!("/threads/{id}"), "admission": admission}))
+        let mut result = json!({"ok":true,"thread_id":id,"thread_url":format!("/threads/{id}"),"admitted":false});
+        if let Some(message) = message {
+            match Self::delivery(app, id, message).await {
+                Ok(delivery) => {
+                    result["admitted"] = delivery.run_id.is_some().into();
+                    if delivery.run_id.is_none() {
+                        result["admission_error"] = "initial_prompt_pending_in_mailbox".into();
+                    }
+                    result["admission"] = serde_json::to_value(delivery)?;
+                }
+                Err(error) => {
+                    eprintln!("owlagent: initial mailbox delivery unavailable: {error}");
+                    result["admission_error"] = "initial_admission_unavailable".into();
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub async fn post_to_inbox(
@@ -274,9 +357,17 @@ impl ThreadBus {
         let message = app
             .db
             .write(move |tx| {
-                threads::require_root(tx, &target).map_err(|_| fail(Code::NOT_FOUND))?;
                 let own = source.authorize(tx)?;
-                require(visible(&own, &threads::find(tx, &target)?), Code::NOT_FOUND)?;
+                let recipient = ordinary_root(tx, &target)?;
+                require(
+                    visible(&own, &recipient) && !recipient.archived,
+                    Code::NOT_FOUND,
+                )?;
+                require(
+                    own.role != ThreadRole::Worker
+                        || own.coordinator_thread_id.as_deref() == Some(target.as_str()),
+                    Code::FORBIDDEN,
+                )?;
                 require(
                     !state.thread_bus.closing(&target) && !state.thread_bus.closing(&source.thread),
                     Code::CONFLICT,
@@ -332,7 +423,7 @@ impl ThreadBus {
                 return Ok(queued);
             }
             let key = id.to_owned();
-            let Some((thread, active, messages, mut next_goal)) = app
+            let Some((thread, active, mut messages, mut next_goal)) = app
                 .db
                 .read(move |db| {
                     if explicit {
@@ -389,7 +480,10 @@ impl ThreadBus {
             if let Some((run, status)) = active {
                 let mut steered = false;
                 if status == "running" && runs::native_steering(app, id, &run) {
-                    for message in messages.iter().filter(|m| m.kind != "lifecycle") {
+                    for message in messages
+                        .iter()
+                        .filter(|m| !matches!(m.kind.as_str(), "lifecycle" | "tool_execution"))
+                    {
                         if runs::steer_mailbox(app, id, &run, message).await.is_err() {
                             break;
                         }
@@ -419,7 +513,10 @@ impl ThreadBus {
                     if messages.is_empty() {
                         return Ok(queued);
                     }
-                } else if explicit
+                } else if (explicit
+                    || messages
+                        .iter()
+                        .any(|message| message.kind == "tool_execution"))
                     && !messages.is_empty()
                     && thread.role == ThreadRole::Coordinator
                     && thread
@@ -435,11 +532,16 @@ impl ThreadBus {
             }
             if !explicit
                 && !thread.auto_followup
-                && next_goal.is_none()
+                && (next_goal.is_none() || carry_goal)
                 && (!thread.config.workspace_roots.is_empty()
-                    || messages.iter().all(|m| m.kind == "lifecycle"))
+                    || messages
+                        .iter()
+                        .all(|m| matches!(m.kind.as_str(), "lifecycle" | "tool_execution")))
             {
-                return Ok(queued);
+                messages.retain(|message| message.kind == "tool_execution");
+                if messages.is_empty() {
+                    return Ok(queued);
+                }
             }
             let run =
                 runs::start_mailbox(app.clone(), id.to_owned(), messages, next_goal, carry_goal)
@@ -517,6 +619,14 @@ pub struct Pending {
 }
 
 impl Pending {
+    pub fn tool_activity(&self) -> Option<Value> {
+        (self.kind == "tool_execution").then(|| {
+            json!({
+                "text": self.body, "_meta": self.meta,
+            })
+        })
+    }
+
     pub fn text(&self) -> String {
         json!({"kind": self.kind, "from_thread_id": self.from, "from_run_id": self.run,
             "body": self.body, "meta": self.meta})
@@ -727,8 +837,8 @@ mod tests {
         let (_dir, db) = state();
         for (from, allowed) in [
             ("root", &["root", "coord", "other"][..]),
-            ("coord", &["coord", "one", "two"]),
-            ("other", &["other"]),
+            ("coord", &["root", "coord", "other", "one", "two"]),
+            ("other", &["root", "coord", "other"]),
             ("one", &["coord", "one"]),
             ("two", &["coord", "two"]),
             ("child", &[]),

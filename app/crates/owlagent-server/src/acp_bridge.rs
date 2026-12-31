@@ -1,20 +1,25 @@
 //! Prompt-scoped host tools for ACP, with an authenticated loopback MCP carrier.
-use crate::{acp_approval::AcpApprovalBroker, db::Db, http::Shared};
+use crate::{
+    acp_approval::AcpApprovalBroker,
+    db::Db,
+    executions_hosted::{CONTROLS, control_schema},
+    http::Shared,
+};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
 };
 use owlagent::{
-    BoxFuture,
+    BoxFuture, RunIdentity,
     core::PrivateNetworkAccess,
     harness::{
         run::RunLimits,
         subagents::acp::{
             CallbackError, CallbackScope, PromptBridge,
-            bridge::{Bridge, DispatchTool, ToolCall, ToolDispatcher, ToolSpec},
+            bridge::{Bridge, DispatchOutcome, DispatchTool, ToolCall, ToolDispatcher, ToolSpec},
         },
         web::WebAccess,
     },
@@ -38,9 +43,12 @@ const MAX_WRITE_IDS: usize = 16_384;
 #[allow(clippy::struct_excessive_bools)] // Independent prompt-scoped tool capabilities.
 pub struct Surface {
     pub file_memory: bool,
+    pub schedule_tools: bool,
     pub questions: bool,
     pub browser_handback: bool,
     pub web: bool,
+    pub codeact: bool,
+    pub execution: Option<crate::config::ToolExecutionSettings>,
     pub network: PrivateNetworkAccess,
     pub collaboration: Option<crate::collaboration::Surface>,
 }
@@ -100,8 +108,86 @@ impl Surface {
         if let Some(surface) = self.collaboration {
             tools.extend(crate::collaboration::specs(surface, false));
         }
+        if self.schedule_tools {
+            tools.extend(crate::schedules::tool_specs());
+        }
+        if self.codeact {
+            for (name, description, properties) in [
+                (
+                    "run_code",
+                    "Evaluate restricted CodeAct source with Thread-scoped store, load, and forget.",
+                    json!({"code":{"type":"string","maxLength":131_072}}),
+                ),
+                (
+                    "run_program",
+                    "Evaluate restricted CodeAct program source in a fresh interpreter with explicit inputs.",
+                    json!({"code":{"type":"string","maxLength":131_072},"inputs":{"type":"object"}}),
+                ),
+            ] {
+                tools.push(spec(name,description,json!({"type":"object","properties":properties,"required":["code"],"additionalProperties":false})));
+            }
+        }
+        if self
+            .execution
+            .and_then(crate::config::ToolExecutionSettings::auto_wait)
+            .is_some()
+        {
+            for (name, description) in CONTROLS {
+                tools.push(spec(name, description, control_schema(name)));
+            }
+        }
         tools
     }
+}
+
+fn spec(name: &str, description: &str, input_schema: Value) -> ToolSpec {
+    ToolSpec {
+        name: name.into(),
+        identity: format!("acp/host/{name}"),
+        description: description.into(),
+        input_schema,
+    }
+}
+
+pub(crate) fn reply(data: Value) -> Value {
+    // Leave headroom under the bridge's 64 KiB JSON limit, including string escaping.
+    const PROJECTION_LIMIT: usize = 60 * 1024;
+    let text = data.to_string();
+    if text.len() <= PROJECTION_LIMIT / 3 {
+        let mut output =
+            json!({"content":[{"type":"text","text":text}],"structuredContent":{"data":null}});
+        output["structuredContent"]["data"] = data;
+        if output.to_string().len() <= PROJECTION_LIMIT {
+            return output;
+        }
+    }
+    let output = json!({"content":[{"type":"text","text":text}]});
+    if output.to_string().len() <= PROJECTION_LIMIT {
+        return output;
+    }
+    let preview = &text[..text.floor_char_boundary(8 * 1024)];
+    let clipped = json!({"truncated":true,"original_bytes":text.len(),"preview":preview});
+    json!({"content":[{"type":"text","text":clipped.to_string()}]})
+}
+
+async fn web_scrape(
+    provider: Arc<dyn owlagent::WebProvider>,
+    network: PrivateNetworkAccess,
+    url: String,
+    cancel: CancellationToken,
+) -> Result<Value, CallbackError> {
+    let limits = RunLimits {
+        private_network_access: Some(network),
+        ..Default::default()
+    };
+    let page = WebAccess::new(provider.as_ref(), &limits)
+        .scrape(&url, cancel)
+        .await
+        .map_err(|_| CallbackError::Denied)?;
+    let text = std::str::from_utf8(&page.data).map_err(|_| CallbackError::Denied)?;
+    Ok(
+        json!({"source":page.source,"untrusted":true,"data":text.chars().take(8000).collect::<String>()}),
+    )
 }
 
 pub struct Dispatcher {
@@ -110,6 +196,9 @@ pub struct Dispatcher {
     pub thread: String,
     pub writer: String,
     pub epoch: u64,
+    pub identity: RunIdentity,
+    pub tool_activities: tokio::sync::mpsc::Sender<Value>,
+    pub execution: Option<crate::config::ToolExecutionSettings>,
     pub run_cancel: CancellationToken,
     pub memory: Option<Arc<crate::acp_memory::Session>>,
     pub peer: String,
@@ -149,7 +238,112 @@ impl Dispatcher {
 }
 
 impl ToolDispatcher for Dispatcher {
+    fn dispatch_with_ack(
+        &self,
+        tool: DispatchTool,
+    ) -> BoxFuture<'_, Result<DispatchOutcome, CallbackError>> {
+        Box::pin(async move {
+            let name = tool.target.name.clone();
+            if !matches!(name.as_str(), "web_scrape" | "run_code" | "run_program")
+                && !CONTROLS.iter().any(|(key, _)| *key == name)
+            {
+                return self.dispatch(tool).await.map(Into::into);
+            }
+            if !jsonschema::is_valid(&tool.target.input_schema, &tool.arguments) {
+                return Err(CallbackError::InvalidParameters);
+            }
+            self.allowed(&tool).await?;
+            let wait = self
+                .execution
+                .and_then(crate::config::ToolExecutionSettings::auto_wait);
+            if CONTROLS.iter().any(|(key, _)| *key == name) {
+                if wait.is_none() {
+                    return Err(CallbackError::Denied);
+                }
+                let (data, acknowledge) = crate::executions_hosted::control(
+                    &self.app,
+                    &self.identity,
+                    &name,
+                    &tool.arguments,
+                )
+                .await?;
+                self.allowed(&tool).await?;
+                return Ok(if acknowledge {
+                    crate::executions_hosted::with_result_ack(
+                        &self.app,
+                        tool.arguments["execution_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        data,
+                    )
+                } else {
+                    reply(data).into()
+                });
+            }
+            let args = tool.arguments.clone();
+            let invocation: Box<
+                dyn FnOnce(CancellationToken) -> BoxFuture<'static, Result<Value, CallbackError>>
+                    + Send,
+            > = if name == "web_scrape" {
+                let provider = self.web.clone().ok_or(CallbackError::Denied)?;
+                let network = self.network;
+                let url = args["url"]
+                    .as_str()
+                    .ok_or(CallbackError::InvalidParameters)?
+                    .to_owned();
+                Box::new(move |cancel| Box::pin(web_scrape(provider, network, url, cancel)))
+            } else {
+                self.execution.ok_or(CallbackError::Denied)?;
+                let runtime = crate::codeact::ScopedRuntime {
+                    runtime: self.app.workers.clone(),
+                    db: self.db.clone(),
+                    scope: self.identity.history.clone(),
+                };
+                let source = args["code"]
+                    .as_str()
+                    .ok_or(CallbackError::InvalidParameters)?
+                    .to_owned();
+                let input = args["inputs"].clone();
+                let program = name == "run_program";
+                Box::new(move |cancel| {
+                    Box::pin(async move {
+                        runtime
+                            .evaluate_acp(source, input, program, cancel)
+                            .await
+                            .map_err(|_| CallbackError::Denied)
+                    })
+                })
+            };
+            let mut outcome = crate::executions_hosted::invoke(
+                &self.app,
+                self.identity.clone(),
+                name,
+                tool.revocation(),
+                wait,
+                invocation,
+            )
+            .await?;
+            if outcome.on_written.is_some()
+                && let Some(receipt) =
+                    owlagent::stream_protocol::extract_host_tool_receipt(&outcome.value)
+                && let Ok(value) = serde_json::to_value(receipt)
+            {
+                let written = outcome.on_written.take();
+                let activities = self.tool_activities.clone();
+                outcome.on_written = Some(Box::new(move || {
+                    if let Some(written) = written {
+                        written();
+                    }
+                    let _ = activities.try_send(value);
+                }));
+            }
+            Ok(outcome)
+        })
+    }
+
     fn dispatch(&self, tool: DispatchTool) -> BoxFuture<'_, Result<Value, CallbackError>> {
+        let generation = self.broker.interaction();
         Box::pin(async move {
             if !jsonschema::is_valid(&tool.target.input_schema, &tool.arguments) {
                 return Err(CallbackError::InvalidParameters);
@@ -174,7 +368,7 @@ impl ToolDispatcher for Dispatcher {
                 "acp/host/ask_user_question" => {
                     let answer = self
                         .broker
-                        .question(string("question")?, tool.revocation())
+                        .question(string("question")?, tool.revocation(), generation)
                         .await
                         .map_err(|_| CallbackError::Denied)?;
                     json!({"answer":answer.as_deref().unwrap_or("cancelled")})
@@ -187,26 +381,33 @@ impl ToolDispatcher for Dispatcher {
                     crate::browser::observe_handback(&self.app, &self.thread, browser)
                         .map_err(|_| CallbackError::Denied)?
                 }
-                "acp/host/web_scrape" => {
-                    let provider = self.web.as_ref().ok_or(CallbackError::Denied)?;
-                    let limits = RunLimits {
-                        private_network_access: Some(self.network),
-                        ..Default::default()
-                    };
-                    let page = WebAccess::new(provider.as_ref(), &limits)
-                        .scrape(string("url")?, self.run_cancel.clone())
-                        .await
-                        .map_err(|_| CallbackError::Denied)?;
-                    let text =
-                        std::str::from_utf8(&page.data).map_err(|_| CallbackError::Denied)?;
-                    json!({"source":page.source,"untrusted":true,"data":text.chars().take(8000).collect::<String>()})
-                }
                 identity if identity.starts_with("acp/host/memory_file_") => {
                     let memory = self.memory.as_ref().ok_or(CallbackError::Denied)?;
                     let name = identity
                         .strip_prefix("acp/host/")
                         .ok_or(CallbackError::Denied)?;
                     memory.call(name, &tool, self.memory_fence()).await?
+                }
+                "acp/host/manage_schedules" | "acp/host/inspect_schedule_runs" => {
+                    let name = tool.target.name.as_str();
+                    let caller = crate::schedules::Caller {
+                        thread: self.thread.clone(),
+                        run: self.writer.clone(),
+                    };
+                    match crate::schedules::tool_call(
+                        &self.app,
+                        caller,
+                        name,
+                        tool.arguments.clone(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => {
+                            let api = crate::http::ApiError::from(error);
+                            json!({"ok":false,"code":api.1.unwrap_or("schedule_operation_rejected")})
+                        }
+                    }
                 }
                 identity => {
                     let name = identity
@@ -232,9 +433,7 @@ impl ToolDispatcher for Dispatcher {
                 }
             };
             self.allowed(&tool).await?;
-            Ok(
-                json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":{"data":result}}),
-            )
+            Ok(reply(result))
         })
     }
 }
@@ -307,6 +506,8 @@ impl HttpState {
     }
 }
 
+type WriteCommit = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 pub struct HttpBridge {
     state: Arc<HttpState>,
     addr: SocketAddr,
@@ -334,9 +535,27 @@ impl HttpBridge {
             .with_state(state.clone());
         let stop = app.stop.clone();
         let task = app.tasks.spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(stop.cancelled_owned())
-                .await;
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    _ = connections.join_next(), if !connections.is_empty() => (),
+                    socket = listener.accept(), if connections.len() < 128 => {
+                        let Ok((socket,_)) = socket else { break; };
+                        let slot = WriteCommit::default();
+                        let service = hyper_util::service::TowerToHyperService::new(router.clone().layer(Extension(slot.clone())));
+                        connections.spawn(async move {
+                            // One request per connection makes a successful Hyper write/flush
+                            // the commit boundary; neither JSON-RPC IDs nor body polling can ACK it.
+                            let result = hyper::server::conn::http1::Builder::new().keep_alive(false)
+                                .serve_connection(hyper_util::rt::TokioIo::new(socket), service).await;
+                            if result.is_ok() && let Some(commit) = slot.lock().unwrap().take() {
+                                commit();
+                            }
+                        });
+                    }
+                }
+            }
         });
         Ok(Self { state, addr, task })
     }
@@ -363,6 +582,7 @@ struct Rpc {
 
 async fn rpc(
     State(state): State<Arc<HttpState>>,
+    Extension(slot): Extension<WriteCommit>,
     headers: HeaderMap,
     Json(input): Json<Rpc>,
 ) -> Response {
@@ -398,14 +618,14 @@ async fn rpc(
                 .as_str()
                 .unwrap_or("2025-11-25");
             Ok(
-                json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":SERVER,"version":env!("CARGO_PKG_VERSION")}}),
+                json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":SERVER,"version":env!("CARGO_PKG_VERSION")}}).into(),
             )
         }
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools":state.bridge.list(scope.as_ref())})),
+        "ping" => Ok(json!({}).into()),
+        "tools/list" => Ok(json!({"tools":state.bridge.list(scope.as_ref())}).into()),
         "tools/call" => match (scope, serde_json::from_value::<ToolCall>(input.params)) {
             (Some(scope), Ok(mut call)) => match state.anchor_write(&scope, &id, &mut call) {
-                Ok(()) => state.bridge.call(&scope, call).await,
+                Ok(()) => state.bridge.call_with_ack(&scope, call).await,
                 Err(error) => Err(error),
             },
             (None, _) => Err(CallbackError::Denied),
@@ -414,7 +634,10 @@ async fn rpc(
         _ => Err(CallbackError::Unsupported),
     };
     Json(match result {
-        Ok(data) => json!({"jsonrpc":"2.0","id":id,"result":data}),
+        Ok(data) => {
+            *slot.lock().unwrap() = data.on_written;
+            json!({"jsonrpc":"2.0","id":id,"result":data.value})
+        }
         Err(error) => {
             let (code, message) = match error {
                 CallbackError::InvalidParameters => (-32602, "Invalid tool call"),
@@ -436,9 +659,12 @@ async fn http_discovery_lists_sdk_memory_tools_before_a_prompt() -> anyhow::Resu
         &app,
         Surface {
             file_memory: true,
+            schedule_tools: false,
             questions: false,
             browser_handback: false,
             web: false,
+            codeact: false,
+            execution: None,
             network: PrivateNetworkAccess::default(),
             collaboration: None,
         },

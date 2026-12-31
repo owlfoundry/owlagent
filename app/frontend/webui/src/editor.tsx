@@ -28,7 +28,13 @@ type Props = {
   before?: ReactNode;
   actions?: (room: DraftRoomClient) => ReactNode;
   dictate?: (wav: string) => Promise<string>;
-  command?: () => void;
+  commands?: {
+    name: string;
+    label: string;
+    args?: boolean;
+    run: (room: DraftRoomClient, arg: string) => void;
+  }[];
+  peerCommands?: boolean;
   extras?: (room: DraftRoomClient) => ReactNode;
   stop?: () => Promise<unknown>;
 };
@@ -96,8 +102,30 @@ export default function Editor(props: Props) {
       setPending(false);
     }
   }
-  function submit() {
-    if (ready && !empty) void action(() => props.send(room));
+  const slash =
+    !state.attachments.length &&
+    /^\/([\w-]*)(?:[ \t]+([^\n]*))?$/.exec(state.text);
+  const suggestions =
+    slash &&
+    !slash[2] &&
+    props.commands?.filter((item) => item.name.startsWith(slash[1]));
+  function choose(command: NonNullable<Props["commands"]>[number], arg = "") {
+    room.edit("");
+    command.run(room, arg);
+    input.current?.focus();
+  }
+  function submit(peer = false) {
+    if (!ready || empty) return;
+    if (!peer && slash) {
+      const local = props.commands?.find(
+        (item) => item.name === slash[1] && (!slash[2] || item.args),
+      );
+      if (local) {
+        choose(local, slash[2]?.trim());
+        return;
+      }
+    }
+    void action(() => props.send(room));
   }
   function accept() {
     room.edit(ghost);
@@ -158,6 +186,33 @@ export default function Editor(props: Props) {
           </button>
         ))}
       </div>
+      {suggestions && suggestions.length > 0 && (
+        <div
+          className="composer-commands"
+          role="group"
+          aria-label={t("Harness commands", "宿主命令")}
+        >
+          {suggestions.map((item) => (
+            <button
+              type="button"
+              key={item.name}
+              disabled={!ready || locked}
+              onClick={() => choose(item)}
+            >
+              /{item.name} · {item.label} <small>Harness</small>
+            </button>
+          ))}
+          {props.peerCommands && slash?.[1] && (
+            <button
+              type="button"
+              disabled={!ready || locked}
+              onClick={() => submit(true)}
+            >
+              {t("Send as ACP peer command", "发送给 ACP 对端")}
+            </button>
+          )}
+        </div>
+      )}
       <textarea
         aria-label={t("Message", "消息")}
         ref={input}
@@ -188,17 +243,6 @@ export default function Editor(props: Props) {
           if (ghost && e.key === "Escape") {
             e.stopPropagation();
             hide(ghost);
-          }
-          if (
-            e.isTrusted &&
-            props.command &&
-            e.key === "/" &&
-            empty &&
-            !e.ctrlKey &&
-            !e.metaKey
-          ) {
-            e.preventDefault();
-            props.command();
           }
           if (
             e.key === "Enter" &&
@@ -273,7 +317,7 @@ export default function Editor(props: Props) {
           label={t("Send", "发送")}
           className="icon send primary"
           disabled={pending || !ready || empty}
-          onClick={submit}
+          onClick={() => submit()}
         >
           <ArrowUpIcon weight="bold" />
         </IconButton>

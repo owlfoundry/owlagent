@@ -435,6 +435,7 @@ impl Selected {
         identity: RunIdentity,
         access: PrivateNetworkAccess,
         allow_apps: bool,
+        release_after: Option<Duration>,
     ) -> Result<(McpCapability, McpRunInput)> {
         let c = &self.source.config;
         let prefix = c.tool_prefix.clone().unwrap_or_else(|| prefix(&self.id));
@@ -449,8 +450,8 @@ impl Selected {
                 McpErrorPolicy::Fail => McpOnError::Fail,
                 McpErrorPolicy::Skip => McpOnError::Skip,
             });
-        if let Some(seconds) = c.task_release_after_secs {
-            capability = capability.with_release_after(Duration::from_secs(seconds));
+        if let Some(wait) = release_after {
+            capability = capability.with_release_after(wait);
         }
         let host = Host {
             app: Arc::downgrade(app),

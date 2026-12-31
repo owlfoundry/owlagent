@@ -165,6 +165,7 @@ impl EnvironmentHost for FileHost {
     }
 
     fn authorize<'a>(&'a self, authorization: Authorization<'a>) -> BoxFuture<'a, Option<Permit>> {
+        let generation = self.broker.interaction();
         Box::pin(async move {
             let Authorization {
                 callback,
@@ -178,7 +179,7 @@ impl EnvironmentHost for FileHost {
             let operation = OperationId::new(threads::new_id("acp_file"));
             if !self
                 .broker
-                .allow_file(operation.as_str(), callback, action.name())
+                .allow_file(operation.as_str(), callback, action.name(), generation)
                 .await
                 .ok()?
             {

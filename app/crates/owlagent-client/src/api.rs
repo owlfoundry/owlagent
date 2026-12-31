@@ -235,6 +235,37 @@ impl Client {
     pub async fn thread(&self, id: &str) -> Result<Thread> {
         read(self.endpoint(Method::GET, &["threads", id])?).await
     }
+    /// A revision conflict returns the current Goal and its typed reason.
+    pub async fn edit_goal(
+        &self,
+        id: &str,
+        edit: &owlagent_protocol::EditGoal,
+    ) -> Result<owlagent_protocol::GoalEditResult> {
+        let response = self
+            .endpoint(Method::PATCH, &["threads", id, "goal"])?
+            .json(edit)
+            .send()
+            .await?;
+        let response = if response.status() == reqwest::StatusCode::CONFLICT {
+            response
+        } else {
+            response.error_for_status()?
+        };
+        Ok(response.json().await?)
+    }
+    pub async fn cancel_goal(
+        &self,
+        id: &str,
+        continuation: String,
+    ) -> Result<owlagent_protocol::GoalView> {
+        read(
+            self.endpoint(Method::POST, &["threads", id, "cancel-goal"])?
+                .json(&owlagent_protocol::CancelGoal {
+                    expected_continuation_id: continuation,
+                }),
+        )
+        .await
+    }
     pub async fn subagents(
         &self,
         thread: &str,
@@ -957,13 +988,24 @@ impl Client {
         )
         .await
     }
-    pub async fn cancel_side(&self, id: &str) -> Result<()> {
-        submit(self.endpoint(Method::POST, &["threads", id, "side", "cancel"])?).await
+    pub async fn cancel_side_request(&self, id: &str, turn_id: String) -> Result<()> {
+        self.cancel_side_turn(
+            id,
+            owlagent_protocol::SideCancel {
+                side_id: None,
+                turn_id,
+            },
+        )
+        .await
     }
-    pub async fn cancel_side_request(&self, id: &str, request_id: String) -> Result<()> {
+    pub async fn cancel_side_turn(
+        &self,
+        id: &str,
+        input: owlagent_protocol::SideCancel,
+    ) -> Result<()> {
         submit(
             self.endpoint(Method::POST, &["threads", id, "side", "cancel"])?
-                .json(&owlagent_protocol::SideCancel { request_id }),
+                .json(&input),
         )
         .await
     }
@@ -976,15 +1018,24 @@ impl Client {
         question: String,
     ) -> Result<impl futures_util::Stream<Item = Result<owlagent_protocol::SideEvent>> + use<>>
     {
-        self.side_stream(
-            id,
-            owlagent_protocol::SidePrompt {
-                question,
-                request_id: None,
-                acp_ancestry: None,
-            },
-        )
-        .await
+        use futures_util::StreamExt;
+        Ok(self
+            .side_stream(
+                id,
+                owlagent_protocol::SidePrompt {
+                    question,
+                    side_id: None,
+                    request_id: None,
+                    acp_ancestry: None,
+                },
+            )
+            .await?
+            .filter(|item| {
+                std::future::ready(!matches!(
+                    item,
+                    Ok(owlagent_protocol::SideEvent::Admission(_))
+                ))
+            }))
     }
 
     pub async fn side_stream(

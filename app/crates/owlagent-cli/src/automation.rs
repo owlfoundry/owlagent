@@ -38,6 +38,10 @@ pub enum Schedule {
     },
     Occurrences {
         id: String,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        cursor: Option<String>,
     },
     Occurrence {
         id: String,
@@ -106,7 +110,14 @@ pub async fn schedule(client: &Client, command: Schedule) -> Result<()> {
             print_json(&client.preview_schedule(&json_file(&json)?).await?)
         }
         Schedule::RunNow { id } => print_json(&client.run_schedule_now(&id).await?),
-        Schedule::Occurrences { id } => print_json(&client.schedule_occurrences(&id).await?),
+        Schedule::Occurrences { id, limit, cursor } => print_json(
+            &client
+                .schedule_occurrences(
+                    &id,
+                    &owlagent_protocol::automation::ScheduleRunQuery { limit, cursor },
+                )
+                .await?,
+        ),
         Schedule::Occurrence { id, occurrence } => {
             print_json(&client.schedule_occurrence(&id, &occurrence).await?)
         }

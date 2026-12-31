@@ -1771,3 +1771,100 @@ async fn reenabling_an_oauth_account_wakes_an_idle_bot_for_its_introduction() {
     drop(app);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn interactive_schedule_tools_share_occurrence_pages_and_fence_the_writer() {
+    use crate::schedules::{Caller, tool_call};
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = Server::inspected(dir.path()).await;
+    let root = data(server.post("threads", &json!({}))).await;
+    let id = root["thread_id"].as_str().unwrap();
+    let schedule = data(server.post("schedules", &json!({
+        "name":"Owner interval", "prompt":"Fixture", "target":{"mode":"thread","thread_id":id}, "rule":{"kind":"interval","seconds":3600}
+    }))).await;
+    let sid = schedule["schedule_id"].as_str().unwrap();
+    let store = super::coordination::db(dir.path());
+    for n in 1..=3 {
+        store.execute("INSERT INTO schedule_runs(occurrence_id,schedule_id,trigger,scheduled_at,status,created_at,ended_at) VALUES(?1,?2,'manual',10,'skipped',?3,?3)",rusqlite::params![format!("occ_{n:032x}"),sid,n]).unwrap();
+    }
+    store.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,schedule_authority) SELECT 'interactive',thread_id,'test',writer_epoch,'fixture','running','now','interactive' FROM threads WHERE thread_id=?",[id]).unwrap();
+    let caller = Caller {
+        thread: id.into(),
+        run: "interactive".into(),
+    };
+    let tool_first = tool_call(
+        &app,
+        caller.clone(),
+        "inspect_schedule_runs",
+        json!({"schedule_id":sid,"limit":2}),
+    )
+    .await
+    .unwrap();
+    let route = format!("schedules/{sid}/occurrences");
+    let http_first = data(server.get(&format!("{route}?limit=2"))).await;
+    assert_eq!(http_first, tool_first);
+    let next = tool_first["next_cursor"].as_str().unwrap();
+    let second = data(server.get(&format!("{route}?limit=2&cursor={next}"))).await;
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert!(second["next_cursor"].is_null());
+    for item in tool_first["items"].as_array().unwrap() {
+        assert_ne!(item["occurrence_id"], second["items"][0]["occurrence_id"]);
+    }
+    let paused = tool_call(
+        &app,
+        caller.clone(),
+        "manage_schedules",
+        json!({"action":"update","schedule_id":sid,"version":schedule["version"],"enabled":false}),
+    )
+    .await
+    .unwrap();
+    assert!(tool_call(&app,caller.clone(),"manage_schedules",json!({"action":"update","schedule_id":sid,"version":paused["schedule"]["version"],"enabled":true})).await.is_err());
+    assert!(
+        tool_call(
+            &app,
+            caller.clone(),
+            "manage_schedules",
+            json!({"action":"delete","schedule_id":sid,"expected_version":schedule["version"]})
+        )
+        .await
+        .is_err()
+    );
+    store
+        .execute(
+            "UPDATE runs SET schedule_authority='scheduled',schedule_id=?1,schedule_occurrence_id=?2,
+            schedule_name_snapshot='Owner interval' WHERE run_id='interactive'",
+            rusqlite::params![sid, format!("occ_{:032x}", 1)],
+        )
+        .unwrap();
+    assert!(
+        tool_call(
+            &app,
+            caller.clone(),
+            "manage_schedules",
+            json!({"action":"list"})
+        )
+        .await
+        .is_err()
+    );
+    store.execute("UPDATE runs SET schedule_authority='interactive',schedule_id=NULL,schedule_occurrence_id=NULL,
+        schedule_name_snapshot=NULL,writer_epoch=writer_epoch+1 WHERE run_id='interactive'",[]).unwrap();
+    assert!(
+        tool_call(
+            &app,
+            caller,
+            "inspect_schedule_runs",
+            json!({"schedule_id":sid})
+        )
+        .await
+        .is_err()
+    );
+    store
+        .execute(
+            "UPDATE runs SET status='failed',ended_at='now' WHERE instance_id='test'",
+            [],
+        )
+        .unwrap();
+    drop(store);
+    drop(app);
+    server.stop().await;
+}

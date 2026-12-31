@@ -139,6 +139,7 @@ pub struct Turn {
     pub(crate) workspace: Option<Workspace>,
     pub allow_silent: bool,
     pub inbox_reminder: bool,
+    pub goal_active: bool,
 }
 
 impl Turn {
@@ -207,6 +208,7 @@ impl Turn {
                     }
                     let mut content = self.content;
                     let mut memory_delivery = None;
+                    let (tool_activities, activities) = mpsc::channel(64);
                     let prompt_bridge = window
                         .wait(async {
                             if surface.specs().is_empty() {
@@ -234,6 +236,13 @@ impl Turn {
                                 thread: thread.clone(),
                                 writer: run.clone(),
                                 epoch: self.epoch,
+                                identity: owlagent::RunIdentity {
+                                    history: self.scope.clone(),
+                                    run_id: self.run.clone(),
+                                    principal: "owner".into(),
+                                },
+                                execution: surface.execution,
+                                tool_activities,
                                 run_cancel: self.cancel.clone(),
                                 browser_keys: self.plan.browser_keys.clone(),
                                 memory,
@@ -270,7 +279,7 @@ impl Turn {
                         .write(move |db| {
                             crate::http::require(
                             db.execute(
-                                "UPDATE runs SET dispatched=1 WHERE run_id=? AND ended_at IS NULL",
+                                "UPDATE runs SET dispatched=1,goal_boundary_json=goal_json WHERE run_id=? AND ended_at IS NULL",
                                 [&dispatch_run],
                             )? == 1,
                             Code::CONFLICT,
@@ -294,13 +303,20 @@ impl Turn {
                         (callbacks, Some(host))
                     } else {
                         (
-                            self.broker
+                            self.broker.clone()
                                 as Arc<dyn owlagent::harness::subagents::acp::PromptCallbacks>,
                             None,
                         )
                     };
                     let host_server = (prompt_bridge.is_some() && peer.bridge.is_some())
                         .then(|| bridge::SERVER.to_owned());
+                    if self.goal_active
+                        && let Some(guidance) = crate::goal::offer(app, &thread, &run, true).await?
+                    {
+                        content.push(json!({"type":"text","text":guidance.text}));
+                        let run = run.clone();
+                        app.db.write(move |db| crate::goal::record_delivery(db, &run, guidance.offered)).await?;
+                    }
                     let prompt = Prompt {
                         content,
                         timeout,
@@ -314,6 +330,8 @@ impl Turn {
                         &mut sink,
                         receiver,
                         flushes,
+                        activities,
+                        Some(&self.broker),
                         self.steering,
                         thread,
                         run,
@@ -324,8 +342,13 @@ impl Turn {
                         self.allow_silent,
                         self.inbox_reminder,
                     );
+                    let prompt = async {
+                        let result = peer.client.prompt(prompt, self.controls).await;
+                        self.broker.advance_interaction(false);
+                        result
+                    };
                     let (result, (stream, answer, marker, supports_compact, quiet)) =
-                        tokio::join!(peer.client.prompt(prompt, self.controls), observe);
+                        tokio::join!(prompt, observe);
                     if let Some(supports_compact) = supports_compact {
                         peer.supports_compact = supports_compact;
                     }
@@ -550,6 +573,8 @@ async fn observe(
     sink: &mut DisplaySink,
     mut receive: mpsc::Receiver<Observation>,
     mut flushes: mpsc::Receiver<oneshot::Sender<()>>,
+    mut activities: mpsc::Receiver<Value>,
+    broker: Option<&AcpApprovalBroker>,
     mut steering: SteeringOffers,
     thread: String,
     run: String,
@@ -578,6 +603,7 @@ async fn observe(
     let mut observing = true;
     let mut offering = true;
     let mut flush_open = true;
+    let mut activities_open = true;
     let mut flush = None::<(usize, oneshot::Sender<()>)>;
     let mut prefix = allow_silent.then(|| (String::new(), Vec::<Observation>::new()));
     let timer = tokio::time::sleep(Duration::from_mins(10));
@@ -613,6 +639,19 @@ async fn observe(
                     }
                     continue;
                 }
+                activity = activities.recv(), if activities_open => {
+                    match activity {
+                        Some(value) if projecting => {
+                            if sink.write(app, vec![crate::display::tool_activity(value)], &[], vec![], None).await.is_err() {
+                                projecting = false;
+                                sink.reset(app);
+                            }
+                        }
+                        Some(_) => {},
+                        None => activities_open = false,
+                    }
+                    continue;
+                }
                 () = crate::display::due(deadline) => {
                     if sink.flush(app).await.is_err() {
                         projecting = false;
@@ -630,6 +669,9 @@ async fn observe(
                         let receipt = owlagent_protocol::SteeringReceipt::Acp {
                             submission_id: offer.submission.clone(), acp_acknowledgement: ack,
                         };
+                        if receipt.outcome() == owlagent_protocol::SteeringOutcome::Accepted && observing && let Some(broker) = broker {
+                            broker.advance_interaction(true);
+                        }
                         // The receipt and draft must commit before the accepted text becomes observable.
                         let value = crate::runs::persist_acp_steering(app, thread.clone(), run.clone(), offer.submission, &receipt).await?;
                         if receipt.outcome() == owlagent_protocol::SteeringOutcome::Accepted && projecting && let Some(text) = offer.text.as_ref()

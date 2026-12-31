@@ -3,7 +3,7 @@ use crate::{
     goal,
     http::{Shared, fail},
     inbox,
-    thread_bus::{Source, ThreadBus},
+    thread_bus::{CreateChat, Source, ThreadBus},
 };
 use anyhow::Result;
 use axum::http::StatusCode as Code;
@@ -14,12 +14,12 @@ use owlagent::{
         capability::{
             Binding, BoundCapability, Capability, CapabilityId, HookFuture, HookPhase, RunView,
         },
-        run::{BindContext, ContextBlock, ContextContribution, ContextRetention},
+        run::{BindContext, ContextBlock, ContextContribution, ContextPosition, ContextRetention},
         subagents::acp::bridge::ToolSpec,
         tools::{BoundToolset, Tool, ToolAdapter, ToolDeclaration, Toolset, ValidatedInvocation},
     },
 };
-use owlagent_protocol::{GoalView, ThreadKind, ThreadRole};
+use owlagent_protocol::{ThreadKind, ThreadRole};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -37,6 +37,10 @@ pub struct Surface {
     pub bot_reports: bool,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one declaration catalog for both runtimes"
+)]
 pub fn specs(surface: Surface, silent: bool) -> Vec<ToolSpec> {
     let mut tools = vec![];
     let mut add = |name: &str,
@@ -67,18 +71,46 @@ pub fn specs(surface: Surface, silent: bool) -> Vec<ToolSpec> {
                 &[],
                 &opts,
             );
+        }
+        if surface.role != ThreadRole::Worker {
             add(
                 "create_thread",
-                "Open an independent ordinary chat in this Project. An optional first task has neutral attribution.",
+                "Open an independent chat. Omit project_id to inherit this Project or pass null for a projectless chat. A Coordinator needs a Project. The chat can exist even if its first prompt is not admitted.",
                 &[],
-                &opts,
+                &[
+                    ("title", text(240)),
+                    (
+                        "project_id",
+                        json!({"type":["string","null"],"minLength":1,"maxLength":128}),
+                    ),
+                    ("coordinator", json!({"type":"boolean"})),
+                    ("agent_id", text(128)),
+                    ("model_id", text(128)),
+                    ("task", text(16_384)),
+                    ("prompt", text(16_384)),
+                ],
+            );
+            add(
+                "stop_thread",
+                "Request Stop for the exact active receipt of another visible Thread. Read the current receipt with get_thread first.",
+                &[("thread_id", text(128)), ("expected_receipt_id", text(128))],
+                &[],
             );
         }
         add(
             "list_threads",
-            "List Threads visible from this Thread.",
+            "List visible Threads across Projects with a cursor. Managed Workers see only themselves and their Coordinator.",
             &[],
-            &[],
+            &[
+                ("project_id", text(128)),
+                ("projectless", json!({"type":"boolean"})),
+                ("coordinator_thread_id", text(128)),
+                ("active_only", json!({"type":"boolean"})),
+                ("query", text(512)),
+                ("include_archived", json!({"type":"boolean"})),
+                ("limit", json!({"type":"integer","minimum":1,"maximum":100})),
+                ("cursor", text(512)),
+            ],
         );
         add(
             "get_thread",
@@ -148,18 +180,36 @@ pub async fn dispatch(
     let string = |key| optional(key).ok_or_else(|| fail(Code::BAD_REQUEST));
     Ok(match name {
         "create_worker" | "create_thread" => {
+            if optional("task").is_some() && optional("prompt").is_some() {
+                return Err(fail(Code::BAD_REQUEST));
+            }
             ThreadBus::create(
                 app,
                 source,
-                name == "create_worker",
-                optional("title"),
-                optional("agent_id"),
-                optional("task"),
+                CreateChat {
+                    worker: name == "create_worker",
+                    coordinator: args["coordinator"].as_bool().unwrap_or(false),
+                    project: optional("project_id"),
+                    explicit_project: args.get("project_id").is_some(),
+                    title: optional("title"),
+                    agent: optional("agent_id"),
+                    model: optional("model_id"),
+                    task: optional("task").or_else(|| optional("prompt")),
+                },
             )
             .await?
         }
-        "list_threads" => json!(ThreadBus::list(app, source).await?),
-        "get_thread" => json!(ThreadBus::get(app, source, string("thread_id")?).await?),
+        "list_threads" => ThreadBus::list(app, source, serde_json::from_value(args)?).await?,
+        "get_thread" => ThreadBus::get(app, source, string("thread_id")?).await?,
+        "stop_thread" => {
+            ThreadBus::stop(
+                app,
+                source,
+                string("thread_id")?,
+                string("expected_receipt_id")?,
+            )
+            .await?
+        }
         "send_thread_message" if string("thread_id")? == crate::bot::ID => {
             let kind = string("kind")?;
             if !bot_reports || !matches!(kind.as_str(), "report" | "task") {
@@ -389,17 +439,21 @@ impl ToolAdapter for CollaborationTool {
 #[derive(Clone)]
 pub struct GoalCapability {
     id: CapabilityId,
-    goal: Option<GoalView>,
+    target: Option<(Shared, Source, bool, goal::PendingDelivery)>,
     allow_silent: bool,
     silent: Arc<AtomicBool>,
 }
 
 impl GoalCapability {
-    pub fn new(goal: Option<GoalView>, automatic: bool, silent: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        target: Option<(Shared, Source, bool, goal::PendingDelivery)>,
+        automatic: bool,
+        silent: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             id: CapabilityId::new("app.goal"),
-            allow_silent: automatic && goal.is_none(),
-            goal,
+            allow_silent: automatic && target.is_none(),
+            target,
             silent,
         }
     }
@@ -427,8 +481,23 @@ impl BoundCapability for GoalCapability {
     }
     fn context<'a>(&'a self, _: RunView<'a>) -> HookFuture<'a, ContextContribution> {
         Box::pin(async move {
-            let data = self.goal.as_ref().map(|goal| context("goal", goal::instruction(goal)))
-                .or_else(|| self.allow_silent.then(|| context("automatic_wake", "If there is nothing new to report, call finish_silently without emitting a reply.".to_owned())));
+            let data = if let Some((app, source, readable, pending)) = &self.target {
+                goal::offer(app, &source.thread, &source.run, *readable)
+                    .await
+                    .map_err(|e| failure(&e))?
+                    .map(|guidance| {
+                        *pending.lock().unwrap() = Some(guidance.offered);
+                        ContextBlock::new(
+                            "app.goal",
+                            ContextGroup::RuntimeState,
+                            guidance.text,
+                            ContextRetention::Required,
+                        )
+                        .with_position(ContextPosition::Epilogue)
+                    })
+            } else {
+                self.allow_silent.then(|| context("automatic_wake", "If there is nothing new to report, call finish_silently without emitting a reply.".to_owned()))
+            };
             Ok(ContextContribution {
                 data: data.into_iter().collect(),
                 ..Default::default()

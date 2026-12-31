@@ -25,6 +25,7 @@ CREATE TABLE runs (
     history_revision INTEGER NOT NULL DEFAULT 0,
     dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1)),
     goal_json TEXT,
+    goal_boundary_json TEXT,
     safe_failure_json TEXT,
     usage_summary_json TEXT,
     schedule_id TEXT,
@@ -222,6 +223,7 @@ CREATE TABLE usage_facts (
 ) STRICT;
 
 CREATE INDEX idx_usage_day ON usage_facts(day_utc, project_id, provider, model, actor, kind);
+CREATE INDEX idx_usage_facts_writer ON usage_facts(writer_run);
 
 CREATE TABLE quota_cache (
     source_key TEXT NOT NULL PRIMARY KEY,
@@ -300,7 +302,7 @@ CREATE TABLE thread_mailbox (
     to_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     from_thread_id TEXT,
     from_run_id TEXT,
-    kind TEXT NOT NULL CHECK (kind IN ('task', 'report', 'lifecycle','subagent_progress','subagent_terminal')),
+    kind TEXT NOT NULL CHECK (kind IN ('task', 'report', 'lifecycle','subagent_progress','subagent_terminal','tool_execution')),
     body TEXT NOT NULL,
     meta_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
@@ -334,7 +336,7 @@ CREATE TABLE schedule_runs (
 ) STRICT;
 CREATE UNIQUE INDEX idx_schedule_runs_one_active ON schedule_runs(schedule_id) WHERE ended_at IS NULL;
 CREATE UNIQUE INDEX idx_schedule_runs_timer_slot ON schedule_runs(schedule_id,scheduled_at) WHERE trigger='timer';
-CREATE INDEX idx_schedule_runs_recent ON schedule_runs(schedule_id,created_at DESC,occurrence_id DESC);
+CREATE INDEX idx_schedule_runs_recent ON schedule_runs(schedule_id,scheduled_at DESC,occurrence_id DESC);
 CREATE INDEX idx_schedule_runs_run ON schedule_runs(run_id) WHERE run_id IS NOT NULL;
 CREATE INDEX idx_schedule_runs_thread ON schedule_runs(thread_id) WHERE thread_id IS NOT NULL;
 
@@ -361,4 +363,10 @@ CREATE INDEX idx_bot_messages_run ON bot_messages(run_id);
 -- identity are visible through tasks/get and tasks/cancel.
 CREATE TABLE automation_tasks (
     run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE NOT NULL
+) STRICT;
+
+CREATE TABLE codeact_state (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE NOT NULL,
+    lineage_id TEXT NOT NULL,
+    state_json TEXT NOT NULL
 ) STRICT;

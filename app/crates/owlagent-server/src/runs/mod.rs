@@ -29,8 +29,8 @@ mod request;
 use control::steer;
 pub(crate) use control::stop_for_delete;
 pub(crate) use control::{
-    cancel, persist_acp_steering, steer_child, steer_detached, steer_scheduled_bot,
-    steering_receipt,
+    cancel, cancel_exact, persist_acp_steering, require_prompt_owner, steer_child, steer_detached,
+    steer_scheduled_bot, steering_receipt,
 };
 pub use control::{native_steering, steer_mailbox, stop_orphaned_goal};
 #[cfg(test)]
@@ -76,6 +76,7 @@ enum LiveControl {
     Native {
         steering: SteeringHandle,
         text: crate::display::SteeringText,
+        side: crate::side::Capture,
     },
     Acp {
         steering: acp::Steer,
@@ -96,6 +97,14 @@ impl RunSupervisor {
             }
         };
         gate.lock_owned().await
+    }
+
+    pub(crate) fn side_capture(&self, id: &str) -> Option<crate::side::Capture> {
+        let live = self.live.lock().unwrap();
+        let LiveControl::Native { side, .. } = &live.get(id)?.control else {
+            return None;
+        };
+        Some(side.clone())
     }
 
     pub fn count(&self) -> u32 {

@@ -162,11 +162,53 @@ impl Plan {
         if !allowed {
             self.browser_keys.clear();
             self.surface.browser_handback = false;
-        }
-        if let Some(surface) = &mut self.surface.collaboration {
-            surface.bot_reports = allowed;
+            self.surface.collaboration = None;
+            self.surface.codeact = false;
+            self.surface.execution = None;
+        } else if let Some(surface) = &mut self.surface.collaboration {
+            surface.bot_reports = surface.role != owlagent_protocol::ThreadRole::Worker;
         }
     }
+    pub(crate) fn set_execution(
+        &mut self,
+        execution: Option<crate::config::ToolExecutionSettings>,
+    ) {
+        self.surface.execution = execution;
+        self.surface.codeact &= execution.is_some();
+    }
+
+    pub(crate) fn tool_guidance(&self) -> Vec<String> {
+        use owlagent::harness::tools::{
+            PermissionMode, ToolDeclaration, collect_host_toolset_instructions_from_declarations,
+        };
+        let tools = self
+            .surface
+            .specs()
+            .into_iter()
+            .map(|spec| {
+                let mut declaration = ToolDeclaration::new(spec.name, spec.input_schema);
+                declaration.presentation.instructions = Some(spec.description);
+                declaration
+            })
+            .collect::<Vec<_>>();
+        let mut guidance = collect_host_toolset_instructions_from_declarations(
+            tools.iter().map(|tool| (tool, PermissionMode::Allow)),
+            false,
+        );
+        if let Some(wait) = self
+            .surface
+            .execution
+            .and_then(crate::config::ToolExecutionSettings::auto_wait)
+        {
+            guidance.push(format!("Eligible owlagent-host calls that are still running after {} seconds return a tool_execution_receipt. Do not repeat the call; use tool_execution_result or tool_execution_wait with the execution ID.", wait.as_secs()));
+        }
+        guidance
+    }
+
+    pub(crate) fn set_schedule_tools(&mut self, allowed: bool) {
+        self.surface.schedule_tools = allowed;
+    }
+
     pub async fn prepare(app: &Shared, snapshot: &Config, thread: &Thread) -> Result<Self> {
         Self::prepare_scoped(app, snapshot, thread, None, None, &[]).await
     }
@@ -276,6 +318,7 @@ impl Plan {
             effective_controls: BTreeMap::new(),
             browser_keys: Vec::new(),
             surface: Surface {
+                schedule_tools: false,
                 browser_handback: false,
                 file_memory: snapshot.resolved.root.memory.enabled
                     && snapshot.resolved.root.capabilities.file_memory
@@ -286,6 +329,13 @@ impl Plan {
                         .unwrap_or(true),
                 questions: snapshot.resolved.root.capabilities.user_interaction,
                 web: snapshot.resolved.root.capabilities.web.enabled,
+                codeact: snapshot.resolved.root.tools.enable_codeact
+                    && agent
+                        .capabilities
+                        .as_ref()
+                        .and_then(|p| p.codeact)
+                        .unwrap_or(snapshot.resolved.root.capabilities.codeact),
+                execution: None,
                 network: agent.private_network_access.unwrap_or_default(),
                 collaboration: None,
             },
