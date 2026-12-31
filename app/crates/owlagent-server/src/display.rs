@@ -47,9 +47,28 @@ pub fn routes() -> Router<Shared> {
 type Calls = BTreeMap<String, (CallAssociation, String)>;
 // The SDK exposes a receipt, not its text. The synchronous admission guard
 // stages each accepted input until its ordered observation is drained.
-pub type SteeringText = Arc<Mutex<BTreeMap<u64, String>>>;
+pub type SteeringText = Arc<Mutex<BTreeMap<u64, UserInput>>>;
+
+pub(crate) const ATTACHMENTS_KEY: &str = "owlagent.attachments";
+pub(crate) const ATTACHMENTS_FIELD: &str = "metadata.owlagent.attachments";
+
+#[derive(Default)]
+pub struct UserInput {
+    pub text: String,
+    /// Offsets are UTF-8 byte positions until events are formed.
+    pub attachments: Vec<(usize, owlagent_protocol::Attachment)>,
+}
+
+impl From<String> for UserInput {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            attachments: Vec::new(),
+        }
+    }
+}
 pub struct Projection {
-    initial: Option<String>,
+    initial: Option<UserInput>,
     pub steering: SteeringText,
     observer: AguiObserver,
     pub silent: Arc<std::sync::atomic::AtomicBool>,
@@ -64,6 +83,7 @@ pub struct DisplaySink {
     calls: Calls,
     pages: Vec<String>,
     pending: Vec<EncodedFrame>,
+    pending_attachments: Vec<String>,
     pending_bytes: usize,
     deadline: Option<Instant>,
 }
@@ -122,7 +142,7 @@ impl Projection {
         scope: &HistoryScope,
         run: &RunId,
         prior: Option<String>,
-        initial: Option<String>,
+        initial: Option<UserInput>,
     ) -> Result<Self> {
         let calls: Calls = if let Some(prior) = prior {
             app.db
@@ -166,7 +186,7 @@ impl Projection {
         self.observer.finish()?;
         Ok(())
     }
-    fn user_input(&mut self, event: &RunEvent<String>) -> Option<String> {
+    fn user_input(&mut self, event: &RunEvent<String>) -> Option<UserInput> {
         match event {
             RunEvent::Observation {
                 observation: RunObservation::RunStarted,
@@ -201,7 +221,7 @@ impl Projection {
                 batch.durable,
                 &batch.associations,
                 batch.transient,
-                text.as_deref(),
+                text.as_ref(),
             )
             .await
     }
@@ -225,6 +245,7 @@ impl DisplaySink {
             committed: 0,
             pages: vec![],
             pending: vec![],
+            pending_attachments: vec![],
             pending_bytes: 0,
             deadline: None,
         }
@@ -243,7 +264,7 @@ impl DisplaySink {
         mut durable: Vec<Event>,
         associations: &[CallAssociation],
         transient: Vec<Event>,
-        user_input: Option<&str>,
+        user_input: Option<&UserInput>,
     ) -> Result<()> {
         let deltas_only = user_input.is_none()
             && transient.is_empty()
@@ -258,8 +279,14 @@ impl DisplaySink {
         if !deltas_only {
             self.flush(app).await?;
         }
-        if let Some(text) = user_input {
-            append_user(&mut durable, &self.run, text, self.committed);
+        if let Some(input) = user_input {
+            append_user(&mut durable, &self.run, input, self.committed);
+            self.pending_attachments.extend(
+                input
+                    .attachments
+                    .iter()
+                    .map(|(_, attachment)| attachment.attachment_id.clone()),
+            );
         }
         for mut event in durable {
             // Make AG-UI's implicit assistant role explicit for wire consumers.
@@ -346,6 +373,7 @@ impl DisplaySink {
             return Ok(());
         }
         let updates = std::mem::take(&mut self.pending);
+        let attachments = std::mem::take(&mut self.pending_attachments);
         self.pending_bytes = 0;
         self.deadline = None;
         let from = self.committed;
@@ -415,6 +443,7 @@ impl DisplaySink {
                             ],
                         )?;
                     }
+                    record_attachments(tx, &run, &attachments)?;
                     let mut insert = tx.prepare_cached("INSERT INTO display_journal(run_id,position,event_json,patch_json) VALUES(?,?,?,?)")?;
                     for frame in &updates {
                         insert.execute(params![run, frame.pos, frame.event, frame.patch])?;
@@ -438,6 +467,18 @@ impl DisplaySink {
         Ok(())
     }
 }
+fn record_attachments(db: &Connection, run: &str, attachments: &[String]) -> Result<()> {
+    if !attachments.is_empty() {
+        let mut insert = db.prepare_cached(
+            "INSERT OR IGNORE INTO display_attachments(run_id,attachment_id) VALUES(?,?)",
+        )?;
+        for attachment in attachments {
+            insert.execute(params![run, attachment])?;
+        }
+    }
+    Ok(())
+}
+
 fn page_diff<T: Eq>(old: &[T], next: &[T]) -> (usize, Option<usize>) {
     let common = old.iter().zip(next).take_while(|(a, b)| a == b).count();
     (common, (old.len() > common).then_some(common))
@@ -453,15 +494,25 @@ fn sealed_page_diff_removes_only_a_replaced_or_shortened_suffix() {
 
 // The SDK omits oversized inline fields. Keep consecutive, individually valid
 // AG-UI messages rather than losing the entire prompt above the field limit.
-fn append_user(events: &mut Vec<Event>, run: &str, text: &str, position: u64) {
-    let mut rest = text;
-    while !rest.is_empty() {
+fn append_user(events: &mut Vec<Event>, run: &str, input: &UserInput, position: u64) {
+    let mut rest = input.text.as_str();
+    let mut offset = 0;
+    let mut attachments = input.attachments.iter().peekable();
+    while !rest.is_empty() || attachments.peek().is_some() {
         let end = rest
             .char_indices()
             .nth(FIELD_CHARS)
             .map_or(rest.len(), |(i, _)| i);
         let (part, suffix) = rest.split_at(end);
         rest = suffix;
+        let mut message_attachments = Vec::new();
+        while let Some((at, attachment)) = attachments.next_if(|(at, _)| *at <= offset + end) {
+            message_attachments.push(owlagent_protocol::MessageAttachment {
+                text_offset: part[..at - offset].chars().count(),
+                attachment: attachment.clone(),
+            });
+        }
+        offset += end;
         let message_id = format!("user:{run}:{position}:{}", events.len());
         events.extend([
             Event::TextMessageStart {
@@ -478,7 +529,14 @@ fn append_user(events: &mut Vec<Event>, run: &str, text: &str, position: u64) {
                 delta: part.to_owned(),
             },
             Event::TextMessageEnd {
-                header: BaseEvent::default(),
+                header: BaseEvent {
+                    metadata: (!message_attachments.is_empty()).then(|| {
+                        [(ATTACHMENTS_KEY.to_owned(), json!(message_attachments))]
+                            .into_iter()
+                            .collect()
+                    }),
+                    ..BaseEvent::default()
+                },
                 subagent_run_id: None,
                 message_id,
             },
@@ -569,7 +627,7 @@ pub(crate) fn window_sql(cursor: bool) -> String {
             FROM turn_display s INDEXED BY idx_turn_display_active
             JOIN display_runs d ON d.run_id=s.run_id JOIN runs r ON r.run_id=s.run_id
             WHERE s.thread_id=?1 AND s.active=1 {seek} ORDER BY s.ordinal DESC LIMIT ?2
-        ) h ON true WHERE t.thread_id=?1 AND t.kind IN ('root','async_child')
+        ) h ON true WHERE t.thread_id=?1 AND t.kind IN ('root','async_child','bot')
         ORDER BY h.run_ordinal DESC")
 }
 
@@ -1220,7 +1278,7 @@ async fn page(
                 db.prepare_cached(
                     "SELECT 1 FROM display_pages p JOIN turn_display s USING(run_id)
                 JOIN threads t ON t.thread_id=s.thread_id
-                WHERE s.thread_id=? AND s.active=1 AND p.digest_sha256=? AND t.kind IN ('root','async_child')",
+                WHERE s.thread_id=? AND s.active=1 AND p.digest_sha256=? AND t.kind IN ('root','async_child','bot')",
                 )?
                 .exists(params![id, digest])?,
                 Code::NOT_FOUND,
@@ -1290,7 +1348,7 @@ fn sealed_pages_round_trip_by_sdk_digest_and_reject_corruption() -> Result<()> {
 fn long_user_input_stays_inside_the_sdk_inline_limit_without_loss() {
     let text = "界".repeat(FIELD_CHARS + 1);
     let mut events = Vec::new();
-    append_user(&mut events, "run", &text, 0);
+    append_user(&mut events, "run", &UserInput::from(text.clone()), 0);
     assert_eq!(events.len(), 6);
     let parts: Vec<_> = events
         .iter()

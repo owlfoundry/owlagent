@@ -7,11 +7,14 @@ use crate::{
 use anyhow::Result;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode as Code,
     routing::{get, post},
 };
-use owlagent_protocol::automation::{BotMessage, BotStatus, BotText};
+use owlagent_protocol::MessageAttachment;
+use owlagent_protocol::automation::{
+    BotInputReceipt, BotMessage, BotMessagePage, BotMessageRole, BotSend, BotStatus, BotText,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf, time::Duration};
@@ -115,7 +118,7 @@ fn status(db: &Connection, enabled: bool) -> Result<BotStatus> {
 
 fn message(tx: &Connection, run: &str, text: &str, id: &str) -> Result<bool> {
     let written = tx.execute(
-        "INSERT OR IGNORE INTO bot_messages(message_id,run_id,text,created_at) VALUES(?1,?2,?3,?4)",
+        "INSERT OR IGNORE INTO bot_messages(message_id,run_id,text,created_at,role) VALUES(?1,?2,?3,?4,'assistant')",
         params![id, run, text, timestamp()],
     )?;
     if written > 0 {
@@ -132,7 +135,7 @@ pub(crate) fn record(tx: &Connection, run: &str, reply: Option<&str>) -> Result<
         return Ok(false);
     };
     let duplicate = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE run_id=?1 AND text=?2)",
+        "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE run_id=?1 AND text=?2 AND role='assistant')",
         params![run, text],
         |r| r.get::<_, bool>(0),
     )?;
@@ -169,6 +172,7 @@ pub(crate) fn admit(db: &Connection, input: &str, run: &str) -> Result<()> {
     if input == INTRO {
         db.execute("UPDATE bot_state SET introduced=1 WHERE singleton=1", [])?;
     }
+    db.execute("UPDATE bot_messages SET run_id=?2 WHERE role='user' AND message_id IN (SELECT value FROM json_each(?1))", params![ids, run])?;
     db.execute(
         "DELETE FROM bot_inbox WHERE envelope_id IN (SELECT value FROM json_each(?1))",
         [ids],
@@ -200,31 +204,22 @@ async fn tick(app: &Shared) -> Result<Option<i64>> {
     } else {
         config.heartbeat_enabled.then_some(due)
     };
-    let batch=app.db.write(move|db|{
-        if state.last_heartbeat_at.is_none() { db.execute("UPDATE bot_state SET last_heartbeat_at=?1 WHERE singleton=1 AND last_heartbeat_at IS NULL",[now])?; }
-        if db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=?1 AND ended_at IS NULL)",[ID],|r|r.get::<_,bool>(0))? {return Ok(None);}
-        let mut query=db.prepare("SELECT envelope_id,kind,payload_json FROM bot_inbox ORDER BY kind='intro' DESC,kind='heartbeat' DESC,created_at,envelope_id LIMIT 32")?;
-        let items=query.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?;
-        let mut ids=Vec::new();
-        let mut output=String::from("[");
-        for row in items {
-            let (id,kind,payload)=row?;
-            let item=serde_json::to_string(&json!({"kind":kind,"payload":serde_json::from_str::<Value>(&payload)?}))?;
-            if output.len()+item.len()+2>MAX_ENVELOPE {break;}
-            if !ids.is_empty(){output.push(',');}
-            ids.push(id);
-            output.push_str(&item);
-            if kind == "intro" { break; }
+    let batch = app.db.write(move |db| {
+        if state.last_heartbeat_at.is_none() {
+            db.execute("UPDATE bot_state SET last_heartbeat_at=?1 WHERE singleton=1 AND last_heartbeat_at IS NULL",[now])?;
         }
-        if ids.is_empty(){return Ok(None);}
-        output.push(']');
-        let input=if ids.len()==1 && ids[0]==INTRO {INTRO.to_owned()} else {new_id("input")};
-        db.execute("DELETE FROM bot_inputs WHERE run_id IS NULL",[])?;
-        db.execute("INSERT INTO bot_inputs(input_id,envelope_json,created_at) VALUES(?1,?2,?3)",params![input,serde_json::to_string(&ids)?,now])?;
-        Ok(Some((input,output)))
+        reserve_batch(db, now)
     }).await?;
-    if let Some((input, text)) = batch {
-        match crate::runs::start_automation(app, ID.to_owned(), text, None, Some(input)).await {
+    if let Some(batch) = batch {
+        match crate::runs::start_automation(
+            app,
+            ID.to_owned(),
+            batch.parts,
+            None,
+            Some(batch.input),
+        )
+        .await
+        {
             Ok(_) => {}
             Err(e) if e.downcast_ref::<Code>() == Some(&Code::CONFLICT) => {}
             Err(e) => return Err(e),
@@ -237,6 +232,85 @@ async fn tick(app: &Shared) -> Result<Option<i64>> {
         return Ok(Some(deadline.map_or(retry, |at| at.min(retry))));
     }
     Ok(deadline)
+}
+
+struct Batch {
+    input: String,
+    parts: Vec<Value>,
+}
+
+fn reserve_batch(db: &Connection, now: i64) -> Result<Option<Batch>> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=? AND ended_at IS NULL)",
+        [ID],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    let mut query = db.prepare_cached(
+        "SELECT envelope_id,kind,payload_json FROM bot_inbox
+        ORDER BY kind='intro' DESC,kind='heartbeat' DESC,seq LIMIT 32",
+    )?;
+    let items = query.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut ids = Vec::new();
+    let mut output = String::from("[");
+    let mut parts = Vec::new();
+    for row in items {
+        let (id, kind, payload) = row?;
+        let payload: Value = serde_json::from_str(&payload)?;
+        let attachments = if kind == "message" {
+            payload
+                .get("attachments")
+                .and_then(Value::as_array)
+                .filter(|items| !items.is_empty())
+        } else {
+            None
+        };
+        let item = serde_json::to_string(&json!({"kind":kind,"payload":payload}))?;
+        if output.len() + item.len() + 2 > MAX_ENVELOPE {
+            break;
+        }
+        if !ids.is_empty() {
+            output.push(',');
+        }
+        ids.push(id);
+        output.push_str(&item);
+        if let Some(attachments) = attachments {
+            // Each batch carries attachments from at most one Send, so it stays
+            // within that Send's media and extraction budgets.
+            parts.extend(
+                attachments
+                    .iter()
+                    .map(|attachment| json!({"attachment_id":attachment["attachment_id"]})),
+            );
+            break;
+        }
+        if kind == "intro" {
+            break;
+        }
+    }
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    output.push(']');
+    parts.insert(0, Value::String(output));
+    let input = if ids.len() == 1 && ids[0] == INTRO {
+        INTRO.to_owned()
+    } else {
+        new_id("input")
+    };
+    db.execute("DELETE FROM bot_inputs WHERE run_id IS NULL", [])?;
+    db.execute(
+        "INSERT INTO bot_inputs(input_id,envelope_json,created_at) VALUES(?1,?2,?3)",
+        params![input, serde_json::to_string(&ids)?, now],
+    )?;
+    Ok(Some(Batch { input, parts }))
 }
 
 pub(crate) async fn drive(app: Shared) {
@@ -346,35 +420,135 @@ async fn get_status(State(app): State<Shared>) -> ApiResult<Json<BotStatus>> {
     let enabled = app.config.borrow().resolved.root.webui.bot.enabled;
     Ok(Json(app.db.read(move |db| status(db, enabled)).await?))
 }
-async fn messages(State(app): State<Shared>) -> ApiResult<Json<Vec<BotMessage>>> {
-    Ok(Json(app.db.read(|db|Ok(db.prepare("SELECT message_id,run_id,text,created_at FROM bot_messages ORDER BY created_at DESC,message_id DESC LIMIT 200")?
-        .query_map([],|r|Ok(BotMessage {message_id:r.get(0)?,run_id:r.get(1)?,text:r.get(2)?,created_at:r.get(3)?}))?.collect::<rusqlite::Result<_>>()?)).await?))
+#[derive(serde::Deserialize)]
+struct MessageQuery {
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn messages(
+    State(app): State<Shared>,
+    Query(query): Query<MessageQuery>,
+) -> ApiResult<Json<BotMessagePage>> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    Ok(Json(
+        app.db
+            .read(move |db| {
+                let fields = "SELECT message_id,run_id,text,created_at,role,attachments_json FROM bot_messages";
+                let mut args = vec![i64::try_from(limit + 1)?];
+                let seek = if let Some(id) = query.before {
+                    let seq: i64 = db
+                        .query_row(
+                            "SELECT seq FROM bot_messages WHERE message_id=?",
+                            [&id],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .ok_or_else(|| fail(Code::BAD_REQUEST))?;
+                    args.push(seq);
+                    " WHERE seq<?2"
+                } else {
+                    ""
+                };
+                let mut messages = db
+                    .prepare_cached(&format!("{fields}{seek} ORDER BY seq DESC LIMIT ?1"))?
+                    .query_map(rusqlite::params_from_iter(args), |r| {
+                        Ok(BotMessage {
+                            message_id: r.get(0)?,
+                            run_id: r.get(1)?,
+                            text: r.get(2)?,
+                            created_at: r.get(3)?,
+                            attachments: crate::threads::json_field(r, 5, "[]")?,
+                            role: if r.get_ref(4)?.as_str()? == "user" {
+                                BotMessageRole::User
+                            } else {
+                                BotMessageRole::Assistant
+                            },
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let next_cursor = if messages.len() > limit {
+                    messages.pop();
+                    messages.last().map(|m| m.message_id.clone())
+                } else {
+                    None
+                };
+                Ok(BotMessagePage {
+                    messages,
+                    next_cursor,
+                })
+            })
+            .await?,
+    ))
 }
 async fn send(
     State(app): State<Shared>,
-    Json(input): Json<BotText>,
-) -> ApiResult<(Code, Json<Value>)> {
+    Json(input): Json<BotSend>,
+) -> ApiResult<(Code, Json<BotInputReceipt>)> {
     require(
         app.config.borrow().resolved.root.webui.bot.enabled,
         Code::CONFLICT,
     )?;
+    let mut parts = Vec::with_capacity(input.parts.len() + 1);
+    if let Some(text) = input.text.filter(|text| !text.is_empty()) {
+        parts.push(Value::String(text));
+    }
+    for part in input.parts {
+        parts.push(serde_json::to_value(part).map_err(anyhow::Error::from)?);
+    }
+    let id = new_id("input");
+    let (_, authored, _) =
+        crate::runs::prepare_input(&app, ID.into(), id.clone(), parts.clone()).await?;
+    let text = authored.text;
+    let attachments = authored
+        .attachments
+        .into_iter()
+        .map(|(offset, attachment)| MessageAttachment {
+            text_offset: text[..offset].chars().count(),
+            attachment,
+        })
+        .collect::<Vec<_>>();
     require(
-        !input.text.trim().is_empty() && input.text.len() <= 12 * 1024,
+        (!text.trim().is_empty() || !attachments.is_empty())
+            && text.len() <= 12 * 1024
+            && attachments.len() <= 8,
         Code::UNPROCESSABLE_ENTITY,
     )?;
-    let state = app.clone();
-    let id = app
-        .db
-        .publish(
-            move |db| {
-                let id = new_id("input");
-                enqueue(db, &id, "message", &json!({"text":input.text}))?;
-                Ok(id)
-            },
-            move |_| changed(&state),
+    let capture = if let Some(value) = input.draft {
+        Some(
+            tokio::task::spawn_blocking(move || crate::drafts::capture(value, &parts, None, true))
+                .await
+                .map_err(anyhow::Error::from)??,
         )
-        .await?;
-    Ok((Code::ACCEPTED, Json(json!({"input_id":id}))))
+    } else {
+        None
+    };
+    let scope = format!("thread:{ID}");
+    let guard = if capture.is_some() {
+        Some(app.runs.lock_draft(&scope).await)
+    } else {
+        None
+    };
+    let state = app.clone();
+    let settings = app.config.clone();
+    let (id, _) = app.db.publish(move |db| {
+        require(settings.borrow().resolved.root.webui.bot.enabled, Code::CONFLICT)?;
+        for item in &attachments {
+            crate::threads::attachment(db, ID, &item.attachment.attachment_id)?;
+        }
+        let mut payload = json!({"text":text});
+        if !attachments.is_empty() { payload["attachments"] = json!(attachments); }
+        enqueue(db, &id, "message", &payload)?;
+        db.execute("INSERT INTO bot_messages(message_id,role,text,created_at,attachments_json) VALUES(?1,'user',?2,?3,?4)",
+            params![id,text,timestamp(),serde_json::to_string(&attachments)?])?;
+        let effect = crate::drafts::consume_send(db, ID, capture.as_ref(), false)?;
+        Ok((id, effect))
+    }, move |(_, effect)| {
+        effect.publish(&state.hub);
+        drop(guard);
+        changed(&state);
+    }).await?;
+    Ok((Code::ACCEPTED, Json(BotInputReceipt { input_id: id })))
 }
 async fn paused(app: &Shared, pause: bool) -> ApiResult<Code> {
     let state = app.clone();

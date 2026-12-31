@@ -310,6 +310,10 @@ fn discovery(
             BindMode::Server
         },
         active_runs: 0,
+        share_computer: false,
+        auth_required: false,
+        sharing_enabled: false,
+        inbound_mcp_enabled: false,
         config_generation: None,
     };
     let runtime = RuntimeFile {

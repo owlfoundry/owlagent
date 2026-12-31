@@ -359,6 +359,78 @@ async fn prompt_activation_prediction_is_host_only_and_downgrade_closes_editors(
     server.stop().await;
 }
 
+#[tokio::test]
+async fn project_move_clears_private_prediction_and_revokes_live_guest_draft() {
+    use super::{CredentialRegistry, ScriptedModel, done, segment};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("owlagent.yaml"),
+        json!({
+            "auto_chat_title":false,"projects":{"shared":{"roots":[dir.path()]}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (server, app) = Server::inspected_with(dir.path(), |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(Arc::new(ScriptedModel::from_steps([done()])));
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(id).await;
+    let run = data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Private request"]}),
+    ))
+    .await;
+    segment(&mut focus, "completed").await;
+    let thread = data(server.get(&format!("threads/{id}"))).await;
+    let head = thread["selected_cut_id"].as_str().unwrap().to_owned();
+    assert!(
+        crate::drafts::publish_prediction(
+            &app,
+            id.into(),
+            run["run_id"].as_str().unwrap().into(),
+            Some(head),
+            "private prediction".into()
+        )
+        .await
+        .unwrap()
+    );
+    let guest = Guest::new(&server, "project", "shared", "prompt").await;
+    let path = format!("ws/drafts/{id}");
+    ws_denied(guest.socket(&server, &path).await, 403);
+    let update_config = |body: Value| {
+        server
+            .client
+            .patch(server.url(&format!("threads/{id}/config")))
+            .bearer_auth(&server.file.api_key)
+            .json(&body)
+    };
+    let moved = data(update_config(
+        json!({"project_id":"shared","expected_config_version":thread["config_version"]}),
+    ))
+    .await;
+    let mut socket = guest.socket(&server, &path).await.unwrap();
+    assert_eq!(until(&mut socket, "hello").await["prediction"], Value::Null);
+    let authority = app.hub.guest_authority();
+    data(update_config(
+        json!({"clear_project":true,"expected_config_version":moved["config_version"]}),
+    ))
+    .await;
+    assert!(authority.has_changed().unwrap());
+    timeout(std::time::Duration::from_secs(2), closed(&mut socket))
+        .await
+        .unwrap();
+    ws_denied(guest.socket(&server, &path).await, 403);
+    drop((focus, app));
+    server.stop().await;
+}
+
 fn malicious_options_update() -> Vec<u8> {
     let doc = Doc::with_options(Options {
         offset_kind: OffsetKind::Utf16,
@@ -368,6 +440,93 @@ fn malicious_options_update() -> Vec<u8> {
     let mut tx = doc.transact_mut();
     map.insert(&mut tx, "mode", "goal");
     tx.encode_update_v1()
+}
+
+#[tokio::test]
+async fn worktree_draft_requires_git_and_resets_one_shot_mode_after_send() {
+    use super::{CredentialRegistry, ScriptedModel, done, segment};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use yrs::ReadTxn;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("source");
+    std::fs::create_dir(&root).unwrap();
+    let fixture = std::sync::Arc::new(ScriptedModel::from_steps([done()]));
+    let model = fixture.clone();
+    let server = Server::start(dir.path(), move |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(model);
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post(
+        "threads",
+        &json!({"workspace":{"roots":[root],"environment_profile_id":"local"}}),
+    ))
+    .await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let path = format!("threads/{id}");
+    let links = || server.get(&format!("{path}/links"));
+    assert_eq!(data(links()).await["worktree_mode_available"], false);
+    let mut editor = super::drafts::Editor::open(&server, &format!("thread:{id}")).await;
+    let mut capture = editor.append("Change this independently").await;
+    let (mut options_ws, doc) = owner_options(&server, id).await;
+    let map = doc.get_or_insert_map("options");
+    let update = {
+        let mut tx = doc.transact_mut();
+        map.insert(&mut tx, "mode", "worktree");
+        tx.encode_update_v1()
+    };
+    options_ws
+        .send(options_frame(2, SyncMessage::Update(update)))
+        .await
+        .unwrap();
+    assert_eq!(control(&mut options_ws, "ack").await["seq"], 2);
+    capture.options_update_base64 = Some(
+        STANDARD.encode(
+            doc.transact()
+                .encode_state_as_update_v1(&StateVector::default()),
+        ),
+    );
+    let send = || {
+        server.post(
+            &format!("{path}/runs"),
+            &json!({"parts":["Change this independently"],"mode":"worktree","draft":capture}),
+        )
+    };
+    assert_eq!(send().send().await.unwrap().status(), 422);
+    assert!(
+        std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&root)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(data(links()).await["worktree_mode_available"], true);
+    let mut focus = server.focus(id).await;
+    data(send()).await;
+    segment(&mut focus, "completed").await;
+    let (_, reset) = owner_options(&server, id).await;
+    assert!(
+        reset
+            .get_or_insert_map("options")
+            .get(&reset.transact(), "mode")
+            .is_none()
+    );
+    let received = format!("{:?}", fixture.received()[0].0.instructions());
+    assert!(
+        received.contains("isolated linked Git worktree"),
+        "{received}"
+    );
+    let display = data(server.get(&format!("{path}/display?view=conversation")))
+        .await
+        .to_string();
+    assert!(display.contains("Change this independently"));
+    assert!(!display.contains("isolated linked Git worktree"));
+    drop((editor, options_ws, focus));
+    server.stop().await;
 }
 
 const CANARY: &str = "fixture-private-canary-rZ7J";
@@ -580,6 +739,118 @@ async fn project_guest_does_not_receive_canaries_in_pages_tail_live_or_reconnect
     closed(&mut replay).await;
     ws_denied(guest.socket(&server, &thread_ws).await, 403);
     drop(app);
+    server.stop().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verify one user message through owner and guest display and download"
+)]
+async fn attachment_only_message_projects_metadata_without_model_context() {
+    use super::{CredentialRegistry, ScriptedModel, done, segment};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = owlagent::model::testing::fixture_profile();
+    profile.capabilities.media_bytes = owlagent::model::Support::Yes;
+    profile.capabilities.image_mime = Some(["image/png".to_owned()].into());
+    let fixture = Arc::new(ScriptedModel::from_steps([done()]).with_profile(profile));
+    let model = fixture.clone();
+    let server = Server::start(dir.path(), move |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(model);
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let guest = Guest::new(&server, "thread", id, "view").await;
+    let path = format!("threads/{id}");
+    let upload = |filename: &str, media_type: &str, bytes: Vec<u8>| {
+        server
+            .client
+            .post(server.url(&format!("{path}/attachments")))
+            .bearer_auth(&server.file.api_key)
+            .query(&[("filename", filename), ("media_type", media_type)])
+            .body(bytes)
+    };
+    let sheet = data(upload(
+        "cells.xlsx",
+        crate::native_documents::XLSX_MEDIA_TYPE,
+        crate::native_documents::tests::sample_workbook(),
+    ))
+    .await;
+    let png = data(upload(
+        "pixel.png",
+        "image/png",
+        {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC").unwrap()
+    },
+    ))
+    .await;
+    let svg = data(upload("not-a-raster.svg", "image/png", b"<svg/>".to_vec())).await;
+    let mut focus = server.focus(id).await;
+    let context = "context-supplied-by-the-mcp-app";
+    data(server.post(
+        &format!("{path}/runs"),
+        &json!({"parts":[
+        {"attachment_id":sheet["attachment_id"]}, {"attachment_id":png["attachment_id"]}
+    ], "app_context":context}),
+    ))
+    .await;
+    segment(&mut focus, "completed").await;
+    let history = serde_json::to_string(&fixture.received()[0].0.history().messages).unwrap();
+    assert!(
+        history.contains("snow&ice") && history.contains(context),
+        "{history}"
+    );
+    let view = data(server.get(&format!("{path}/display?view=conversation"))).await;
+    let shared = data(guest.request(&server, Method::GET, &format!("{path}/display"))).await;
+    for display in [&view, &shared] {
+        let wire = display.to_string();
+        assert!(
+            wire.contains("cells.xlsx") && wire.contains("pixel.png"),
+            "{wire}"
+        );
+        assert!(
+            !wire.contains("snow&ice") && !wire.contains(context),
+            "{wire}"
+        );
+    }
+    let item = shared["runs"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["role"] == "user")
+        .unwrap();
+    assert_eq!(item["text"], "");
+    let slots = item["attachments"].as_array().unwrap();
+    assert_eq!(slots.len(), 2);
+    for (slot, mut attachment) in slots.iter().zip([sheet, png.clone()]) {
+        attachment["text_offset"] = json!(0);
+        assert_eq!(*slot, attachment);
+    }
+    for (attachment, mime, disposition) in [
+        (&png, "image/png", "inline"),
+        (&svg, "application/octet-stream", "attachment"),
+    ] {
+        let route = format!(
+            "{path}/attachments/{}",
+            attachment["attachment_id"].as_str().unwrap()
+        );
+        for get in [
+            server.get(&route),
+            guest.request(&server, Method::GET, &route),
+        ] {
+            let result = super::response(get).await;
+            assert_eq!(result.headers()["content-type"], mime);
+            assert_eq!(result.headers()["content-disposition"], disposition);
+            assert_eq!(result.headers()["x-content-type-options"], "nosniff");
+        }
+    }
+    drop(focus);
     server.stop().await;
 }
 

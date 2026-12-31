@@ -35,6 +35,7 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/themes", get(themes))
         .route("/themes/{id}", get(theme))
         .route("/plugins", get(plugins))
+        .route("/plugins/{id}/assets", get(asset_query))
         .route("/plugins/{id}/assets/{*path}", get(asset))
         .route("/plugins/{id}/settings", get(settings).put(set_settings))
 }
@@ -317,15 +318,40 @@ async fn asset(
     Query(version): Query<Version>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    require(plugins_allow(&app, &id), Code::NOT_FOUND)?;
-    let (root, manifest) = manifest(&root(&app, "plugins")?, &id).await?;
+    read_asset(&app, &id, &path, version.v.as_deref(), &headers).await
+}
+
+#[derive(Deserialize)]
+struct AssetQuery {
+    path: String,
+    v: Option<String>,
+}
+
+async fn asset_query(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Query(query): Query<AssetQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    read_asset(&app, &id, &query.path, query.v.as_deref(), &headers).await
+}
+
+async fn read_asset(
+    app: &Shared,
+    id: &str,
+    path: &str,
+    version: Option<&str>,
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
+    require(plugins_allow(app, id), Code::NOT_FOUND)?;
+    let (root, manifest) = manifest(&root(app, "plugins")?, id).await?;
     require(
-        path.split('/').all(asset_segment) && manifest.settings_schema.as_deref() != Some(&path),
+        path.split('/').all(asset_segment) && manifest.settings_schema.as_deref() != Some(path),
         Code::NOT_FOUND,
     )?;
-    let mime = asset_type(&path).ok_or_else(|| fail(Code::NOT_FOUND))?;
-    let bytes = bounded(&root, FsPath::new(&path), ASSET_LIMIT).await?;
-    Ok(response(&headers, mime, bytes, version.v.as_deref())?)
+    let mime = asset_type(path).ok_or_else(|| fail(Code::NOT_FOUND))?;
+    let bytes = bounded(&root, FsPath::new(path), ASSET_LIMIT).await?;
+    Ok(response(headers, mime, bytes, version)?)
 }
 
 fn response(

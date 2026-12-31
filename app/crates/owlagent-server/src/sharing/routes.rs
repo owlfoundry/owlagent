@@ -268,7 +268,18 @@ async fn access(
                         )?;
                         (thread.title.or(excerpt), Some(thread.role))
                     }
-                    ShareScope::Project => (Some(grant.target_id.clone()), None),
+                    ShareScope::Project => {
+                        let title = auth
+                            .config
+                            .borrow()
+                            .resolved
+                            .root
+                            .projects
+                            .get(&grant.target_id)
+                            .and_then(|project| project.name.clone())
+                            .unwrap_or_else(|| grant.target_id.clone());
+                        (Some(title), None)
+                    }
                 };
                 Ok(GuestAccess {
                     grant,
@@ -464,14 +475,7 @@ async fn attachment(
         })
         .await?;
     let bytes = tokio::fs::read(path).await.map_err(anyhow::Error::from)?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::CONTENT_DISPOSITION, "attachment"),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(threads::attachment_response(bytes))
 }
 
 async fn run(

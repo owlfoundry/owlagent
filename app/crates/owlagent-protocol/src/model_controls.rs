@@ -1,20 +1,20 @@
 //! Sparse model-control layers and their resolved public projection.
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
-use utoipa::{
-    ToSchema,
-    openapi::{
-        RefOr, Schema,
-        schema::{ObjectBuilder, SchemaType, Type},
-    },
+#[cfg(feature = "openapi")]
+use utoipa::openapi::{
+    RefOr, Schema,
+    schema::{ObjectBuilder, SchemaType, Type},
 };
 
 macro_rules! control_values {
     ($name:ident, $axis_schema:ident { $($variant:ident = $wire:literal),+ $(,)? }) => {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
         #[serde(rename_all = "lowercase")]
         pub enum $name { $($variant),+ }
 
+        #[cfg(feature = "openapi")]
         fn $axis_schema() -> RefOr<Schema> {
             ObjectBuilder::new()
                 .schema_type([Type::String, Type::Null].into_iter().collect::<SchemaType>())
@@ -36,20 +36,21 @@ control_values!(ReasoningMode, reasoning_mode_schema { Standard = "standard", Pr
 
 /// An omitted axis is unchanged in a patch. Null or "default" removes the axis
 /// from that layer, allowing the next lower layer to supply it.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelControls {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
-    #[schema(schema_with = thinking_schema)]
+    #[cfg_attr(feature = "openapi", schema(schema_with = thinking_schema))]
     pub thinking: Option<Option<Thinking>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
-    #[schema(schema_with = fast_schema)]
+    #[cfg_attr(feature = "openapi", schema(schema_with = fast_schema))]
     pub fast: Option<Option<Fast>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
-    #[schema(schema_with = reasoning_mode_schema)]
+    #[cfg_attr(feature = "openapi", schema(schema_with = reasoning_mode_schema))]
     pub reasoning_mode: Option<Option<ReasoningMode>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
-    #[schema(example = "default")]
+    #[cfg_attr(feature = "openapi", schema(example = "default"))]
     pub service_tier: Option<Option<String>>,
 }
 
@@ -69,7 +70,8 @@ fn nullable<'de, D: Deserializer<'de>, T: DeserializeOwned>(
         .map_err(serde::de::Error::custom)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ControlSource {
     ModelPreset,
@@ -79,7 +81,8 @@ pub enum ControlSource {
     Run,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ModelControlAxis {
     pub available: bool,
     pub reason: Option<String>,
@@ -88,7 +91,8 @@ pub struct ModelControlAxis {
     pub choices: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ModelControlView {
     pub model_id: Option<String>,
     pub controls: BTreeMap<String, ModelControlAxis>,

@@ -17,7 +17,7 @@ Keep `daemon.lock` permanently. Its owner takes the OS lock non-blockingly and e
 
 Publish `runtime.json` using an exclusive sibling temporary file, Unix mode `0600`, file sync, close, rename and directory sync on Unix. Record schema, endpoint, bind mode, PID, start time, instance, protocol and binary versions and API key. Advertise wildcard binds through the corresponding loopback address. Local discovery rejects symlinks and, on Unix, incorrect ownership or permissions.
 
-Probe `/api/v1/status` directly without proxies or redirects. Check the instance and versions against discovery. A matching protocol permits different binary versions with a diagnostic. A protocol mismatch permits automatic replacement only for an idle local daemon. Remote clients, foreground instances and active Runs fail closed. Shutdown requires `expected_instance_id`; wait for lock release before replacement.
+Probe `/api/v1/status` directly without proxies or redirects. The response reports `share_computer`, `auth_required`, `sharing_enabled`, and `inbound_mcp_enabled` so clients can hide unavailable entry points. These flags do not authorize requests. Check the instance and versions against discovery. A matching protocol permits different binary versions with a diagnostic. A protocol mismatch permits automatic replacement only for an idle local daemon. Remote clients, foreground instances and active Runs fail closed. Shutdown requires `expected_instance_id`; wait for lock release before replacement.
 
 A shutdown request can mark a planned restart. The next daemon consumes this marker once and resumes eligible mailbox and Goal work under the [collaboration contract](04-http-ws-and-multi-surface-sync.md#thread-collaboration). A plain stop does not mark a planned restart.
 
@@ -33,7 +33,7 @@ Loopback uses an explicit key from `--api-key-file` or `OWLAGENT_API_KEY`, other
 
 Both Direct Local profiles bind shell execution to the normal tool approval policy. The `default` profile scopes file operations and shell working directories to the configured workspace roots. The `local` profile adds Host filesystem paths. Native shell commands run as the daemon account. Register [private paths](02-configuration-and-storage.md) before opening them. Shell access carries separate authority.
 
-`POST /api/v1/envd/start` starts the configured binary over SDK stdio. `GET /api/v1/envd` and `POST /api/v1/envd/check` report child liveness and connected devices. Stop releases the carrier and reaps the child, terminating it if the bounded wait expires.
+`POST /api/v1/envd/start` starts the configured binary over SDK stdio. `GET /api/v1/envd` and `POST /api/v1/envd/check` report child liveness and connected devices. Status also reports whether the selected binary is installed, the required version, and its managed or configured source even when the child is offline. A managed install reports its pinned version; status does not execute a configured binary to discover a version. Stop releases the carrier and reaps the child, terminating it if the bounded wait expires.
 
 A reverse EIP v1 carrier connects at `/api/v1/devices/ws` with the Device's bearer credential. The daemon matches one configured device and validates its identity and generation before binding a Run. Cookies and query strings are invalid on this transport. Each acquisition compares the durable binding and records the Device ID, generation, EIP session and reserved owner epoch before attach. A reconnect must advance the epoch; an older carrier cannot remove its replacement.
 

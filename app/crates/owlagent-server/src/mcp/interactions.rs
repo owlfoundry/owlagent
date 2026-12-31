@@ -356,7 +356,8 @@ pub fn pending(db: &Connection, thread: &str) -> Result<Vec<Value>> {
     sample_pending(db, thread)?.decode()
 }
 
-const FOCUS_COLUMNS: &str = "SELECT run_id,status,approval_revision,latest_cut_id,pending_approvals_json,goal_json FROM runs";
+const FOCUS_COLUMNS: &str = "SELECT run_id,status,approval_revision,latest_cut_id,pending_approvals_json,goal_json,
+    approval_soft_deadline,approval_hard_deadline,json_extract(safe_failure_json,'$.code') FROM runs";
 
 pub(crate) fn focus_sql(explicit_run: bool) -> String {
     if explicit_run {
@@ -377,6 +378,9 @@ pub(crate) struct FocusRun {
     cut: Option<String>,
     approvals: Option<String>,
     goal: Option<String>,
+    pub(crate) approval_soft_deadline: Option<i64>,
+    pub(crate) approval_hard_deadline: Option<i64>,
+    error_code: Option<String>,
 }
 
 impl FocusRun {
@@ -388,13 +392,17 @@ impl FocusRun {
             cut: r.get(3)?,
             approvals: r.get(4)?,
             goal: r.get(5)?,
+            approval_soft_deadline: r.get(6)?,
+            approval_hard_deadline: r.get(7)?,
+            error_code: r.get(8)?,
         })
     }
 
     pub(crate) fn view(&self, thread: &str) -> Result<Value> {
         Ok(
             json!({"run_id":self.id,"thread_id":thread,"status":self.status,"approval_revision":self.revision,
-            "latest_cut_id":self.cut,"goal":serde_json::from_str::<Value>(self.goal.as_deref().unwrap_or("null"))?}),
+            "latest_cut_id":self.cut,"approval_soft_deadline":self.approval_soft_deadline,
+            "approval_hard_deadline":self.approval_hard_deadline,"error_code":self.error_code,"goal":serde_json::from_str::<Value>(self.goal.as_deref().unwrap_or("null"))?}),
         )
     }
 
@@ -406,7 +414,8 @@ impl FocusRun {
 
     pub(crate) fn state(&self, approvals: &Value, interactions: &[Value]) -> Value {
         json!({"op":"focus.approval_state","run_id":self.id,"status":self.status,"approval_revision":self.revision,
-            "latest_cut_id":self.cut,"pending_approvals":approvals,"pending_interactions":interactions})
+            "latest_cut_id":self.cut,"pending_approvals":approvals,"pending_interactions":interactions,
+            "approval_soft_deadline":self.approval_soft_deadline,"approval_hard_deadline":self.approval_hard_deadline,"error_code":self.error_code})
     }
 }
 

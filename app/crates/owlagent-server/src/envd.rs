@@ -756,13 +756,38 @@ impl AcquisitionStore for Selected {
         })
     }
 }
-async fn status(State(app): State<Shared>) -> ApiResult<Json<Value>> {
-    let mut local = app.envd.local.lock().await;
-    if let Some(l) = local.as_mut()
-        && l.child.try_wait().context("envd")?.is_some()
-    {
-        *local = None;
-    }
+async fn status(State(app): State<Shared>) -> ApiResult<Json<owlagent_protocol::EnvdStatus>> {
+    use crate::upgrade::envd::{REQUIRED_ENVD_VERSION, path};
+    use owlagent_protocol::{EnvdBinarySource, EnvdStatus};
+    let device_id = {
+        let mut local = app.envd.local.lock().await;
+        if let Some(l) = local.as_mut()
+            && l.child.try_wait().context("envd")?.is_some()
+        {
+            *local = None;
+        }
+        local.as_ref().map(|l| l.device.identity().id.clone())
+    };
+    let configured = app
+        .config
+        .borrow()
+        .resolved
+        .root
+        .envd
+        .as_ref()
+        .and_then(|e| e.binary.clone());
+    let explicit = configured.is_some();
+    let managed = path(&app.root);
+    let installed = tokio::task::spawn_blocking(move || {
+        configured.as_deref().map_or_else(
+            || managed.symlink_metadata().is_ok_and(|m| m.is_file()),
+            |binary| {
+                std::path::Path::new(binary).is_file() || crate::acp::executable(binary).is_some()
+            },
+        )
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
     let mut remote = app
         .envd
         .remote
@@ -772,11 +797,21 @@ async fn status(State(app): State<Shared>) -> ApiResult<Json<Value>> {
         .cloned()
         .collect::<Vec<_>>();
     remote.sort();
-    Ok(Json(
-        json!({"running":local.is_some(),"device_id":local.as_ref().map(|l|&l.device.identity().id),"remote":remote}),
-    ))
+    Ok(Json(EnvdStatus {
+        running: device_id.is_some(),
+        device_id,
+        remote,
+        installed,
+        installed_version: (installed && !explicit).then(|| REQUIRED_ENVD_VERSION.to_owned()),
+        required_version: REQUIRED_ENVD_VERSION.to_owned(),
+        binary_source: if explicit {
+            EnvdBinarySource::Configured
+        } else {
+            EnvdBinarySource::Managed
+        },
+    }))
 }
-async fn start(State(app): State<Shared>) -> ApiResult<Json<Value>> {
+async fn start(State(app): State<Shared>) -> ApiResult<Json<owlagent_protocol::EnvdStatus>> {
     app.envd.local_device(&app, true).await?;
     status(State(app)).await
 }

@@ -2,7 +2,6 @@
 use super::Live;
 use super::LiveControl;
 use super::admission::Offer;
-use super::admission::input_text;
 use super::admission::spawn;
 use super::request::input;
 use super::request::reserved_run;
@@ -300,6 +299,7 @@ pub async fn steer_mailbox(
 async fn accept_steering(
     live: Live,
     prompt: RunInput,
+    display: crate::display::UserInput,
     submission: &str,
     mode: SteerMode,
 ) -> Result<Value> {
@@ -310,7 +310,6 @@ async fn accept_steering(
     else {
         unreachable!("ACP commits its own receipt before projecting the accepted text");
     };
-    let text = input_text(&prompt);
     let offer = SteeringAdmission {
         input: prompt,
         submission_id: SubmissionId::new(submission),
@@ -327,12 +326,10 @@ async fn accept_steering(
                 ..Default::default()
             },
             |record| {
-                if let Some(text) = text {
-                    steering_text
-                        .lock()
-                        .unwrap()
-                        .insert(record.receipt.position, text);
-                }
+                steering_text
+                    .lock()
+                    .unwrap()
+                    .insert(record.receipt.position, display);
                 Ok(())
             },
         )
@@ -381,7 +378,7 @@ async fn submit(
     } else {
         None
     };
-    let (prompt, _) = input(app, id.clone(), s.input_id, s.parts).await?;
+    let (prompt, display, _) = input(app, id.clone(), s.input_id, s.parts).await?;
     let rid = run.clone();
     let tid = id.clone();
     let submission = s.submission_id.clone();
@@ -408,10 +405,9 @@ async fn submit(
             matches!(s.mode, SteerMode::BestEffortPreempt),
             Code::CONFLICT,
         )?;
-        let text = input_text(&prompt);
-        (Some((acp::content(prompt)?, text)), None)
+        (Some((acp::content(prompt)?, Some(display))), None)
     } else {
-        (None, Some(prompt))
+        (None, Some((prompt, display)))
     };
     let can_offer = control.is_some();
     let gate = if capture.is_some() {
@@ -489,8 +485,8 @@ async fn submit(
         };
         return persist_acp_steering(app, id, run, s.submission_id, &receipt).await;
     }
-    let prompt = native_prompt.context("preflight Native steering")?;
-    let value = match accept_steering(live, prompt, &s.submission_id, s.mode).await {
+    let (prompt, display) = native_prompt.context("preflight Native steering")?;
+    let value = match accept_steering(live, prompt, display, &s.submission_id, s.mode).await {
         Ok(value) => value,
         Err(error) => {
             close_offer(app, run, s.submission_id, NoReceipt::NotAdmitted).await?;

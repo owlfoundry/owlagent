@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use owlagent_protocol::{self as api, Session, Shutdown, Status};
+use owlagent_protocol::{Session, Shutdown, Status};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -528,7 +528,7 @@ async fn owner_guard(State(app): State<Shared>, req: Request, next: Next) -> Res
     next.run(req).await
 }
 
-pub(crate) const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+pub(crate) const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; worker-src 'self'; manifest-src 'self'; font-src 'self'; form-action 'self'; object-src blob:; base-uri 'self'; frame-ancestors 'none'";
 
 async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
     let mut response = match common(&app, &req) {
@@ -667,6 +667,10 @@ async fn status(State(app): State<Shared>) -> Json<Status> {
     let mut status = app.status.clone();
     status.acp_instance_root = crate::acp_scope::root_id(&app.root).ok();
     status.active_runs = app.runs.count();
+    status.share_computer = app.share_computer;
+    status.auth_required = app.auth.key.is_some();
+    status.sharing_enabled = app.auth.sharing_enabled();
+    status.inbound_mcp_enabled = app.auth.key.is_some() || app.auth.automation_bypass;
     status
         .config_generation
         .clone_from(&app.config.borrow().status.generation);
@@ -689,7 +693,15 @@ async fn computer_sharing_guard(State(app): State<Shared>, req: Request, next: N
 pub(crate) fn owner_routes(app: &Shared) -> Router<Shared> {
     Router::new()
         .route("/api/v1/status", get(status))
-        .route("/api/v1/openapi.json", get(async || Json(api::openapi())))
+        .route(
+            "/api/v1/openapi.json",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    include_str!("../../../spec/openapi.json"),
+                )
+            }),
+        )
         .route(
             "/api/v1/config/status",
             get(async |State(s): State<Shared>| Json(s.config.borrow().status.clone())),

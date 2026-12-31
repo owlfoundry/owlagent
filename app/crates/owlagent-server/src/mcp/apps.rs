@@ -16,6 +16,7 @@ use owlagent::{
     core::{HistoryScope, LineageId, PrivateNetworkAccess, RunId, ThreadId},
     harness::mcp::{McpAppClient, McpAppToolCapture, McpLimits},
 };
+use owlagent_protocol::{McpAppList, McpAppReference};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -205,33 +206,52 @@ async fn app_ref(app: &Shared, thread: &str, id: &str) -> Result<AppRef> {
     })
 }
 
-async fn list(State(app): State<Shared>, Path(thread): Path<String>) -> ApiResult<Json<Value>> {
+async fn list(
+    State(app): State<Shared>,
+    Path(thread): Path<String>,
+) -> ApiResult<Json<McpAppList>> {
     let config = app.config.borrow().resolved.root.webui.mcp_apps.clone();
     let enabled = config.enabled;
     let rows = if enabled {
         let cas = app.db.cas.clone();
         let rows = app.db.read(move |db| {
             let mut sql = db.prepare(
-                "SELECT a.app_id,a.run_id,a.server_id,a.tool_name,a.created_at,a.snapshot_digest,t.lineage_id
+                "SELECT a.app_id,a.run_id,a.server_id,a.tool_name,a.created_at,a.snapshot_digest,t.lineage_id,a.call_key_json
                  FROM mcp_app_references a JOIN turn_display d ON d.run_id=a.run_id AND d.thread_id=a.thread_id
                  JOIN threads t ON t.thread_id=a.thread_id
                  WHERE a.thread_id=?1 AND d.active=1 AND a.resource_digest IS NOT NULL
                  ORDER BY a.created_at DESC LIMIT 64")?;
-            let rows = sql.query_map([thread],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?)))?;
+            let rows = sql.query_map([thread],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?)))?;
             rows.filter_map(|row| match row {
-                Ok((id,run,server,tool,created,digest,lineage)) if config.servers.contains(&server) => {
-                    Some(cas.lease(Kind::McpApp,digest).map(|snapshot| (json!({"app_id":id,"run_id":run,"server_id":server,"tool_name":tool,"created_at":created}),snapshot,lineage)))
+                Ok((id,run,server,tool,created,digest,lineage,call_key)) if config.servers.contains(&server) => {
+                    Some(cas.lease(Kind::McpApp,digest).map(|snapshot| ((id,run,server,tool,created,call_key),snapshot,lineage)))
                 }
                 Ok(_) => None,
                 Err(error) => Some(Err(error.into())),
             }).collect::<Result<Vec<_>>>()
         }).await?;
-        tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+        tokio::task::spawn_blocking(move || -> Result<Vec<McpAppReference>> {
             let mut visible = Vec::with_capacity(rows.len());
-            for (row, snapshot, lineage) in rows {
+            for ((app_id, run_id, server_id, tool_name, created_at, call_key), snapshot, lineage) in
+                rows
+            {
                 let snapshot: Snapshot = serde_json::from_slice(&snapshot.read()?)?;
                 if snapshot.lineage == lineage {
-                    visible.push(row);
+                    let title = snapshot.descriptor["title"]
+                        .as_str()
+                        .or_else(|| snapshot.descriptor["annotations"]["title"].as_str())
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or(&tool_name)
+                        .to_owned();
+                    visible.push(McpAppReference {
+                        app_id,
+                        run_id,
+                        server_id,
+                        tool_name,
+                        created_at,
+                        call_key: serde_json::from_str(&call_key)?,
+                        title,
+                    });
                 }
             }
             Ok(visible)
@@ -241,7 +261,10 @@ async fn list(State(app): State<Shared>, Path(thread): Path<String>) -> ApiResul
     } else {
         vec![]
     };
-    Ok(Json(json!({"enabled":enabled,"apps":rows})))
+    Ok(Json(McpAppList {
+        enabled,
+        apps: rows,
+    }))
 }
 
 fn host_origin(app: &Shared, headers: &HeaderMap) -> Result<Url> {

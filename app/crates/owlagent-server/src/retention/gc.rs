@@ -128,13 +128,18 @@ impl Collector {
             return Ok(());
         }
         for key in eligible {
-            let record = self.0.remove(&key).expect("known candidate");
+            let stamp = self.0[&key].stamp;
+            let candidate = key.clone();
             let cas = app.db.cas.clone();
             // One fresh read transaction per final check. Sharing a snapshot across
             // keys would miss a reference committed before a later lease check.
-            app.db
-                .collect_cas(move |db| unlink(db, &cas, &key, &record.stamp))
-                .await?;
+            if app
+                .db
+                .collect_cas(move |db| unlink(db, &cas, &candidate, &stamp))
+                .await?
+            {
+                self.0.remove(&key);
+            }
         }
         Ok(())
     }
@@ -188,20 +193,21 @@ impl Collector {
     }
 }
 
-fn unlink(db: &Connection, cas: &Cas, key: &Key, expected: &Stamp) -> Result<()> {
-    cas.when_unleased(key, || {
-        // A fresh query, not a sweep-wide snapshot. Writers hold their lease through commit.
-        let path = cas.path(key);
-        if !referenced(db, key)? && Stamp::read(&path)?.as_ref() == Some(expected) {
-            match std::fs::remove_file(path) {
-                Ok(()) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error.into()),
+fn unlink(db: &Connection, cas: &Cas, key: &Key, expected: &Stamp) -> Result<bool> {
+    Ok(cas
+        .when_unleased(key, || {
+            // A fresh query, not a sweep-wide snapshot. Writers hold their lease through commit.
+            let path = cas.path(key);
+            if !referenced(db, key)? && Stamp::read(&path)?.as_ref() == Some(expected) {
+                match std::fs::remove_file(path) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
             }
-        }
-        Ok(())
-    })?;
-    Ok(())
+            Ok(())
+        })?
+        .is_some())
 }
 
 pub(super) async fn prune_checkpoints(app: &Shared) -> Result<()> {
@@ -482,14 +488,14 @@ async fn cascades_and_collector_respect_a_reader_selecting_from_the_old_snapshot
         0
     );
     let attempt = |key: Key, cas: Cas| db.collect_cas(move |tx| unlink(tx, &cas, &key, &stamp));
-    attempt(key.clone(), cas.clone()).await?;
+    assert!(!attempt(key.clone(), cas.clone()).await?);
     assert!(path.exists());
     advance.send(())?;
     let leased = lease.await??;
-    attempt(key.clone(), cas.clone()).await?;
+    assert!(!attempt(key.clone(), cas.clone()).await?);
     assert_eq!(leased.read()?.as_slice(), payload);
     drop(leased);
-    attempt(key, cas).await?;
+    assert!(attempt(key, cas).await?);
     assert!(!path.exists());
     drop(db);
     writer.join().await

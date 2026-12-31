@@ -417,6 +417,7 @@ impl DraftSession {
             parts,
             (!steer).then_some(match mode {
                 Some(Out::Any(Any::String(s))) if s.as_ref() == "goal" => RunMode::Goal,
+                Some(Out::Any(Any::String(s))) if s.as_ref() == "worktree" => RunMode::Worktree,
                 _ => RunMode::Normal,
             }),
         ))

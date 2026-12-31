@@ -22,7 +22,7 @@ A Native model preset can select a named `subscription_group`. Codex and Grok gr
 
 ## Live quotas
 
-`GET /auth/quotas` returns cached summaries and offers a refresh. `POST /auth/quotas/refresh` requests refresh subject to the ten-second debounce. The daemon shares in-flight work and bounds refresh concurrency. Codex and Copilot use their SDK quota endpoints. The Copilot cache has a ten-minute refresh interval. For an Antigravity ACP preset, the daemon invokes the resolved executable with `--log-file <null-device> usage --json`, a 15-second timeout and a 256 KiB output limit; its cache interval is three minutes. Antigravity does not use Google OAuth. A transient failure preserves the last successful observation as stale. Logout and a credential proven invalid remove its quota from selection and display.
+`GET /auth/quotas` returns cached summaries and offers a refresh. `POST /auth/quotas/refresh` requests refresh subject to the ten-second debounce. The daemon shares in-flight work and bounds refresh concurrency. An asynchronous cache update emits `summary.invalidation` with `kind: quota`; refetch the quota list for the authoritative observation. Codex and Copilot use their SDK quota endpoints. The Copilot cache has a ten-minute refresh interval. For an Antigravity ACP preset, the daemon invokes the resolved executable with `--log-file <null-device> usage --json`, a 15-second timeout and a 256 KiB output limit; its cache interval is three minutes. Antigravity does not use Google OAuth. A transient failure preserves the last successful observation as stale. Logout and a credential proven invalid remove its quota from selection and display.
 
 ## Copilot CLI binding
 

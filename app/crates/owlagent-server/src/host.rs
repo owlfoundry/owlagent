@@ -5,6 +5,31 @@ pub(crate) mod snapshots;
 mod transfer;
 pub(crate) use transfer::TransferHeaders;
 
+pub(crate) async fn worktree_mode_available(
+    app: &Shared,
+    thread: &owlagent_protocol::Thread,
+    projects: &[owlagent_protocol::Project],
+    override_roots: Option<&[String]>,
+) -> bool {
+    if !app.share_computer
+        || !crate::acp::local_profile(&thread.config.environment_profile_id)
+        || thread.kind != owlagent_protocol::ThreadKind::Root
+        || thread.archived
+    {
+        return false;
+    }
+    let Some(path) = override_roots
+        .unwrap_or_else(|| crate::acp_scope::saved_roots(thread, projects))
+        .first()
+    else {
+        return false;
+    };
+    let Ok(roots) = AuthorizedHostRoots::load(app).await else {
+        return false;
+    };
+    git::resolve_worktree(&roots, path).await.is_ok()
+}
+
 use crate::http::{ApiResult, Shared, fail, require};
 use anyhow::{Context, Result};
 use axum::{

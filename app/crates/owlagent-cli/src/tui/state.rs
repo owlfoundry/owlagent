@@ -176,7 +176,7 @@ pub enum Action {
     Frame(Frame),
     Loaded(u64, DisplayWindow, bool),
     Created(u64, Thread),
-    Promoted(u64, Thread, Option<Run>, Option<String>),
+    Promoted(u64, Thread, Option<Box<Run>>, Option<String>),
     PromotionLookupFailed(u64, String, String),
     NewFailed(u64, String),
     LoadFailed(u64, String),
@@ -419,8 +419,8 @@ impl AppState {
                 self.view.pending = None;
                 self.draft_dirty = false;
                 self.switch(Some(thread), &mut effects);
-                if run.is_some() {
-                    self.view.run = run;
+                if let Some(run) = run {
+                    self.view.run = Some(*run);
                 }
                 self.toast = notice;
                 effects.push(Effect::Refresh);
@@ -608,6 +608,9 @@ impl AppState {
                 status,
                 latest_cut_id,
                 approval_revision,
+                approval_soft_deadline,
+                approval_hard_deadline,
+                error_code,
                 pending_approvals,
                 pending_interactions,
                 ..
@@ -626,6 +629,9 @@ impl AppState {
                         status,
                         latest_cut_id,
                         approval_revision,
+                        approval_soft_deadline,
+                        approval_hard_deadline,
+                        error_code,
                         goal: None,
                     };
                     self.index.runs.insert(id, run.clone());

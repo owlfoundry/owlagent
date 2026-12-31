@@ -365,9 +365,9 @@ impl Db {
     /// snapshot until they have registered their file leases.
     pub(crate) async fn collect_cas(
         &self,
-        f: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
-    ) -> Result<()> {
-        self.read_snapshot(true, f).await.map(|_| ())
+        f: impl FnOnce(&Connection) -> Result<bool> + Send + 'static,
+    ) -> Result<bool> {
+        Ok(self.read_snapshot(true, f).await?.unwrap_or(false))
     }
 
     fn read_snapshot<T: Send + 'static>(

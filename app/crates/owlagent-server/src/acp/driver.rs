@@ -68,7 +68,7 @@ pub struct Steer(mpsc::Sender<SteeringOffer>);
 
 struct SteeringOffer {
     content: Vec<Value>,
-    text: Option<String>,
+    text: Option<crate::display::UserInput>,
     submission: String,
     reply: oneshot::Sender<Result<Option<Value>>>,
 }
@@ -104,7 +104,7 @@ impl Steer {
     pub async fn send(
         &self,
         content: Vec<Value>,
-        text: Option<String>,
+        text: Option<crate::display::UserInput>,
         submission: String,
     ) -> Result<Option<Value>> {
         let (reply, answer) = oneshot::channel();
@@ -130,7 +130,7 @@ pub struct Turn {
     pub run: owlagent::RunId,
     pub epoch: u64,
     pub content: Vec<Value>,
-    pub initial: Option<String>,
+    pub initial: Option<crate::display::UserInput>,
     pub controls: PromptControls,
     pub steering: SteeringOffers,
     pub broker: Arc<AcpApprovalBroker>,
@@ -173,7 +173,7 @@ impl Turn {
             None,
         );
         let projecting = sink
-            .write(app, vec![start], &[], Vec::new(), self.initial.as_deref())
+            .write(app, vec![start], &[], Vec::new(), self.initial.as_ref())
             .await
             .is_ok();
         if !projecting {
@@ -632,7 +632,7 @@ async fn observe(
                         };
                         // The receipt and draft must commit before the accepted text becomes observable.
                         let value = crate::runs::persist_acp_steering(app, thread.clone(), run.clone(), offer.submission, &receipt).await?;
-                        if receipt.outcome() == owlagent_protocol::SteeringOutcome::Accepted && projecting && let Some(text) = offer.text.as_deref()
+                        if receipt.outcome() == owlagent_protocol::SteeringOutcome::Accepted && projecting && let Some(text) = offer.text.as_ref()
                             && sink.write(app, messages.interrupt(), &[], vec![], Some(text)).await.is_err()
                         {
                             projecting = false;

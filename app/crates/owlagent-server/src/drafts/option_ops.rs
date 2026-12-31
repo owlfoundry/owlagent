@@ -117,7 +117,7 @@ fn item_header(d: &mut DecoderV1<'_>, info: u8) -> Result<(u32, bool, [Option<ID
     let content = ItemContent::decode(d, info)?;
     let valid = match &content {
         ItemContent::Any(values) => {
-            matches!(values.as_slice(), [Any::String(v)] if matches!(v.as_ref(), "normal" | "goal"))
+            matches!(values.as_slice(), [Any::String(v)] if matches!(v.as_ref(), "normal" | "goal" | "worktree"))
         }
         ItemContent::Deleted(_) => true,
         _ => false,

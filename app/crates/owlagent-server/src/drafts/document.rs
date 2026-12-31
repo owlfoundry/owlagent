@@ -167,7 +167,7 @@ pub(super) fn content(doc: &Doc) -> Result<Content> {
         .find(|s| !s.is_empty())
         .unwrap_or_default();
     let attachments = registry.values().filter(|id| ready(id)).cloned().collect();
-    let unsent = !text.is_empty();
+    let unsent = count > 0 || !text.trim().is_empty();
     Ok(Content {
         text,
         registry,
@@ -241,6 +241,9 @@ pub(super) fn options(doc: &Doc) -> Result<(RunMode, Option<Prediction>)> {
         match (key, val) {
             ("mode", Out::Any(Any::String(s))) if s.as_ref() == "normal" => (),
             ("mode", Out::Any(Any::String(s))) if s.as_ref() == "goal" => mode = RunMode::Goal,
+            ("mode", Out::Any(Any::String(s))) if s.as_ref() == "worktree" => {
+                mode = RunMode::Worktree;
+            }
             ("prediction", Out::Any(v)) => prediction = Some(prediction_value(v)?),
             _ => return Err(fail(Code::UNPROCESSABLE_ENTITY)),
         }

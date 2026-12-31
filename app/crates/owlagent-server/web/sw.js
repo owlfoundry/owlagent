@@ -32,6 +32,13 @@ self.addEventListener('notificationclick', event => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const same = windows.find(client => client.url === url);
     if (same) { await same.focus(); return; }
+    for (const client of windows) {
+      if (destination(client.url) !== client.url) continue;
+      try {
+        const navigated = await client.navigate(url);
+        if (navigated) { await navigated.focus(); return; }
+      } catch (_) { /* A closed or busy client cannot be reused. */ }
+    }
     await self.clients.openWindow(url);
   })());
 });

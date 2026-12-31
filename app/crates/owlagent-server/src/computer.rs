@@ -55,7 +55,7 @@ use owlagent::{
         observer::AguiObserver,
     },
 };
-use owlagent_protocol::{ComputerCheckpoint, ComputerClear};
+use owlagent_protocol::{ComputerCheckpoint, ComputerClear, ComputerTargets};
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -147,12 +147,41 @@ async fn clear(
     Ok(Json(result))
 }
 
-async fn targets(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+async fn targets(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ComputerTargets>> {
     require(grant(&app, &id), Code::FORBIDDEN)?;
     let result = timeout(LIMIT, app.envd.desktop_targets(&app, &id))
         .await
         .map_err(|_| fail(Code::GATEWAY_TIMEOUT))??;
-    Ok(Json(result))
+    Ok(Json(describe_targets(result)?))
+}
+
+fn describe_targets(mut result: Value) -> Result<ComputerTargets> {
+    let fields = result
+        .as_object_mut()
+        .context("computer description must be an object")?;
+    fields.entry("targets").or_insert_with(|| json!([]));
+    fields
+        .entry("scroll_units")
+        .or_insert_with(|| json!(["pixels"]));
+    Ok(serde_json::from_value(result)?)
+}
+
+#[test]
+fn computer_targets_default_only_omitted_eip_fields() -> Result<()> {
+    let readiness = json!({"observe_ready":true,"input_ready":false});
+    let default = describe_targets(readiness.clone())?;
+    assert!(default.targets.is_empty());
+    assert_eq!(default.scroll_units, ["pixels"]);
+    let mut explicit = readiness;
+    explicit["scroll_units"] = json!([]);
+    assert_eq!(
+        describe_targets(explicit)?.scroll_units,
+        Vec::<String>::new()
+    );
+    Ok(())
 }
 
 async fn upgrade(State(app): State<Shared>, ws: WebSocketUpgrade) -> Response {

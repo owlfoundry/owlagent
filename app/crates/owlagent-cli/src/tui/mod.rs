@@ -756,7 +756,7 @@ async fn promote(
         Ok(thread) => {
             let (run, notice) = if let Some(input) = input {
                 match client.admit(&thread_id, &input).await {
-                    Ok(run) => (Some(run), None),
+                    Ok(run) => (Some(Box::new(run)), None),
                     Err(error) => (None, Some(error.to_string())),
                 }
             } else {

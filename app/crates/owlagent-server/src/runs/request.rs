@@ -2,9 +2,9 @@
 use super::Live;
 use super::LiveControl;
 use super::admission::Offer;
-use super::admission::input_text;
 use super::admission::spawn;
 use super::control::require_prompt_owner;
+use crate::display::UserInput;
 use crate::goal;
 use crate::http::ApiResult;
 use crate::http::Shared;
@@ -58,8 +58,9 @@ pub(super) async fn list(
                     (false, false) => "ORDER BY r.started_at DESC, r.run_id DESC LIMIT 200",
                 };
                 let mut q = db.prepare_cached(&format!(
-                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id, goal_json
-                     FROM runs r JOIN threads t USING(thread_id) WHERE t.kind IN ('root','async_child') AND t.memory_scope IS NULL AND r.purpose!='fork_projection' {filter_sql}"
+                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id, goal_json,
+                            approval_soft_deadline, approval_hard_deadline, json_extract(safe_failure_json,'$.code')
+                     FROM runs r JOIN threads t USING(thread_id) WHERE t.kind IN ('root','async_child','bot') AND t.memory_scope IS NULL AND r.purpose!='fork_projection' {filter_sql}"
                 ))?;
                 Ok(q.query_map(rusqlite::params_from_iter(filter.run_id), |r| {
                     Ok(Run {
@@ -69,6 +70,9 @@ pub(super) async fn list(
                         approval_revision: r.get(3)?,
                         latest_cut_id: r.get(4)?,
                         goal: threads::json_field(r, 5, "null")?,
+                        approval_soft_deadline: r.get(6)?,
+                        approval_hard_deadline: r.get(7)?,
+                        error_code: r.get(8)?,
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?)
@@ -76,12 +80,12 @@ pub(super) async fn list(
             .await?,
     ))
 }
-pub(super) async fn input(
+pub(crate) async fn input(
     app: &Shared,
     id: String,
     input_id: String,
     parts: Vec<Value>,
-) -> Result<(RunInput, Option<String>)> {
+) -> Result<(RunInput, UserInput, Option<String>)> {
     require(
         !parts.is_empty() && parts.len() <= 64 && !input_id.is_empty(),
         Code::BAD_REQUEST,
@@ -97,17 +101,7 @@ pub(super) async fn input(
                         require(!text.is_empty(), Code::BAD_REQUEST)?;
                         Ok(InputPart::Text(text.into()))
                     } else if let Some(att) = part["attachment_id"].as_str() {
-                        let meta = threads::attachment(db, &thread, att)?;
-                        Ok(InputPart::Attachment {
-                            id: att.to_owned(),
-                            media_type: meta
-                                .media_type
-                                .or_else(|| part["media_type"].as_str().map(str::to_owned))
-                                .unwrap_or_else(|| "application/octet-stream".into()),
-                            filename: meta
-                                .filename
-                                .or_else(|| part["name"].as_str().map(str::to_owned)),
-                        })
+                        attachment_input(db, &thread, att, &part).map(InputPart::Attachment)
                     } else {
                         Err(fail(Code::BAD_REQUEST))
                     }
@@ -121,17 +115,26 @@ pub(super) async fn input(
     tokio::task::spawn_blocking(move || {
         let mut content = Vec::new();
         let mut attachments = Vec::new();
+        let mut display = UserInput::default();
         let mut size = 0;
         let mut extracted_left = 16 * 1024 * 1024;
         for part in prepared {
             match part {
-                InputPart::Text(text) => content.push(Content::Text(text)),
-                InputPart::Attachment {
-                    id,
-                    media_type,
-                    filename,
-                } => {
-                    let bytes = std::fs::read(dir.join(id))?;
+                InputPart::Text(text) => {
+                    if !display.text.is_empty() {
+                        display.text.push('\n');
+                    }
+                    display.text.push_str(&text);
+                    content.push(Content::Text(text));
+                }
+                InputPart::Attachment(meta) => {
+                    let bytes = std::fs::read(dir.join(&meta.attachment_id))?;
+                    let media_type = meta
+                        .media_type
+                        .clone()
+                        .unwrap_or_else(|| "application/octet-stream".into());
+                    let filename = meta.filename.clone();
+                    display.attachments.push((display.text.len(), meta));
                     size += bytes.len();
                     require(size <= 20 * 1024 * 1024, Code::PAYLOAD_TOO_LARGE)?;
                     attachments.push(filename.clone().unwrap_or_else(|| media_type.clone()));
@@ -172,18 +175,41 @@ pub(super) async fn input(
             }
         }
         let excerpt = (!attachments.is_empty()).then(|| attachments.join(", "));
-        Ok((RunInput::keyed("owner", input_id, content), excerpt))
+        Ok((
+            RunInput::keyed("owner", input_id, content),
+            display,
+            excerpt,
+        ))
     })
     .await?
 }
 
+fn attachment_input(
+    db: &rusqlite::Connection,
+    thread: &str,
+    id: &str,
+    part: &Value,
+) -> Result<owlagent_protocol::Attachment> {
+    let mut meta = threads::attachment(db, thread, id)?;
+    // Raw uploads (including inbound ACP) may supply metadata when the
+    // attachment is sent. Staged metadata remains authoritative.
+    if let (None, Some(name)) = (&meta.filename, part["name"].as_str()) {
+        require(threads::valid_attachment_filename(name), Code::BAD_REQUEST)?;
+        meta.filename = Some(name.to_owned());
+    }
+    if let (None, Some(mime)) = (&meta.media_type, part["media_type"].as_str()) {
+        require(
+            threads::valid_attachment_media_type(mime),
+            Code::BAD_REQUEST,
+        )?;
+        meta.media_type = Some(mime.to_owned());
+    }
+    Ok(meta)
+}
+
 enum InputPart {
     Text(String),
-    Attachment {
-        id: String,
-        media_type: String,
-        filename: Option<String>,
-    },
+    Attachment(owlagent_protocol::Attachment),
 }
 
 pub(crate) fn reserved_run(headers: &HeaderMap) -> Result<Option<String>> {
@@ -274,6 +300,7 @@ async fn start_with_rewind(
             start.parts.is_empty()
                 && start.draft.is_none()
                 && start.mode.is_none()
+                && start.app_context.is_none()
                 && reserved.is_some(),
             Code::BAD_REQUEST,
         )?;
@@ -285,6 +312,13 @@ async fn start_with_rewind(
     require(
         start.max_iterations.is_none() || start.mode == Some(RunMode::Goal),
         Code::BAD_REQUEST,
+    )?;
+    require(
+        start
+            .app_context
+            .as_ref()
+            .is_none_or(|value| value.len() <= 64 * 1024),
+        Code::PAYLOAD_TOO_LARGE,
     )?;
     let workspace_roots = start
         .workspace_roots_override
@@ -314,9 +348,13 @@ async fn start_with_rewind(
     let organize = guest.is_none()
         && app.auth.owner_webui(&headers)
         && (!start.parts.is_empty() || draft.is_some());
-    let (prompt, excerpt) = input(&app, id.clone(), new_id("input"), start.parts.clone()).await?;
+    let (prompt, display, excerpt) =
+        input(&app, id.clone(), new_id("input"), start.parts.clone()).await?;
     let goal = if start.mode == Some(RunMode::Goal) {
-        let mut goal = goal::start(input_text(&prompt), start.max_iterations)?;
+        let mut goal = goal::start(
+            (!display.text.is_empty()).then(|| display.text.clone()),
+            start.max_iterations,
+        )?;
         if start.acp_ancestry.is_some()
             && workspace_roots.is_some()
             && let Some(root) = &reserved
@@ -346,6 +384,7 @@ async fn start_with_rewind(
         interactive_schedule,
         run_id: reserved,
         prompt: Some(prompt),
+        display: Some(display),
         rewind,
         patch: start.config_patch,
         workspace_roots,
@@ -357,6 +396,7 @@ async fn start_with_rewind(
         guest,
         authored: Some(AuthoredInput {
             parts: start.parts,
+            app_context: start.app_context,
             skills: start.skill_mentions,
             model_controls: start.model_controls.clone(),
             model: start.run_model_id,
@@ -407,11 +447,14 @@ pub(super) async fn retry(
             .await
             .context("read input")?
             .context("decode saved input")?;
-    let (prompt, excerpt) =
+    let (prompt, display, excerpt) =
         input(&app, id.clone(), new_id("input"), authored.parts.clone()).await?;
     authored.excerpt = excerpt;
     let goal = if authored.mode == Some(RunMode::Goal) {
-        Some(goal::start(input_text(&prompt), authored.max_iterations)?)
+        Some(goal::start(
+            (!display.text.is_empty()).then(|| display.text.clone()),
+            authored.max_iterations,
+        )?)
     } else {
         None
     };
@@ -425,6 +468,7 @@ pub(super) async fn retry(
         goal,
         mailbox,
         prompt: Some(prompt),
+        display: Some(display),
         ..Offer::default()
     };
     Ok((Code::ACCEPTED, Json(spawn(app, id, plan).await?)))
@@ -433,7 +477,7 @@ pub(super) async fn retry(
 pub(crate) async fn start_automation(
     app: &Shared,
     id: String,
-    text: String,
+    parts: Vec<Value>,
     schedule: Option<crate::schedules::Origin>,
     bot_input: Option<String>,
 ) -> Result<Run> {
@@ -448,11 +492,11 @@ pub(crate) async fn start_automation(
             require(!threads::find(db, &key)?.archived, Code::CONFLICT)
         })
         .await?;
-    let (prompt, _) = input(
+    let (prompt, display, _) = input(
         app,
         id.clone(),
         bot_input.clone().unwrap_or_else(|| new_id("input")),
-        vec![serde_json::json!(text)],
+        parts,
     )
     .await?;
     spawn(
@@ -460,6 +504,7 @@ pub(crate) async fn start_automation(
         id,
         Offer {
             prompt: Some(prompt),
+            display: bot_input.is_none().then_some(display),
             schedule,
             interactive_schedule: bot_input.is_some(),
             automatic: true,
@@ -539,6 +584,8 @@ pub(super) struct AuthoredInput {
     #[serde(default)]
     pub(super) model_controls: Option<owlagent_protocol::ModelControls>,
     pub(super) parts: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) app_context: Option<String>,
     pub(super) model: Option<String>,
     pub(super) mode: Option<RunMode>,
     pub(super) max_iterations: Option<u32>,
@@ -640,21 +687,23 @@ async fn extend_native(
     require((1..=900).contains(&seconds), Code::CONFLICT)?;
     let latest = input.expected_cut_id.ok_or_else(|| fail(Code::CONFLICT))?;
     let hub = app.hub.clone();
-    let (run, _, _, _) = app.db.publish(move |db| {
-        let (revision, deadline, public, goal) = db.query_row(
+    let (run, _, _) = app.db.publish(move |db| {
+        let (revision, soft, hard, public, goal) = db.query_row(
             "UPDATE runs SET approval_soft_deadline=approval_soft_deadline+?1,approval_revision=approval_revision+1
              WHERE thread_id=?2 AND run_id=?3 AND latest_cut_id=?4 AND status='waiting_approval' AND ended_at IS NULL AND approval_revision=?5
              AND approval_soft_deadline>unixepoch('now') AND approval_soft_deadline+?1<=approval_hard_deadline
              AND EXISTS(SELECT 1 FROM threads WHERE thread_id=?2 AND selected_cut_id=?4)
-             RETURNING approval_revision,approval_soft_deadline,pending_approvals_json,goal_json",
-            params![seconds,id,run,latest,input.expected_approval_revision], |r| Ok((r.get(0)?,r.get::<_, i64>(1)?,threads::json_field::<Value>(r,2,"[]")?, threads::json_field(r,3,"null")?)),
+             RETURNING approval_revision,approval_soft_deadline,approval_hard_deadline,pending_approvals_json,goal_json",
+            params![seconds,id,run,latest,input.expected_approval_revision], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,threads::json_field::<Value>(r,3,"[]")?, threads::json_field(r,4,"null")?)),
         ).optional()?.ok_or_else(|| fail(Code::CONFLICT))?;
         let interactions = crate::mcp::interactions::pending(db, &id)?;
-        Ok((Run { run_id:run,thread_id:id,status:"waiting_approval".to_owned(),latest_cut_id:Some(latest),approval_revision:revision,goal }, deadline, public, interactions))
-    }, move |(run, deadline, public, interactions)| {
+        Ok((Run { run_id:run,thread_id:id,status:"waiting_approval".to_owned(),latest_cut_id:Some(latest),approval_revision:revision,goal,
+            approval_soft_deadline:soft, approval_hard_deadline:hard, error_code:None }, public, interactions))
+    }, move |(run, public, interactions)| {
         hub.invalidate("run", &run.thread_id);
         hub.focus(&run.thread_id, serde_json::json!({"op":"focus.approval_state","run_id":run.run_id,"status":run.status,
-            "latest_cut_id":run.latest_cut_id,"approval_revision":run.approval_revision,"pending_approvals":public,"pending_interactions":interactions,"approval_soft_deadline":deadline}));
+            "latest_cut_id":run.latest_cut_id,"approval_revision":run.approval_revision,"pending_approvals":public,"pending_interactions":interactions,"approval_soft_deadline":run.approval_soft_deadline,
+            "approval_hard_deadline":run.approval_hard_deadline,"error_code":null}));
     }).await?;
     Ok(run)
 }

@@ -46,6 +46,13 @@ CREATE TABLE display_pages (
 
 CREATE INDEX idx_display_digest ON display_pages(digest_sha256, run_id);
 
+-- Index authored and steering attachments independently of page and journal retention.
+CREATE TABLE display_attachments (
+    run_id TEXT NOT NULL REFERENCES display_runs(run_id) ON DELETE CASCADE,
+    attachment_id TEXT NOT NULL,
+    PRIMARY KEY (run_id, attachment_id)
+);
+
 CREATE TABLE display_journal (
     run_id TEXT NOT NULL REFERENCES display_runs(run_id) ON DELETE CASCADE,
     position INTEGER NOT NULL,              -- 1-based FramePosition::Durable(position)
@@ -99,6 +106,8 @@ CREATE TABLE mcp_app_references (
     UNIQUE (run_id, call_key_json)
 );
 CREATE INDEX idx_mcp_apps_thread ON mcp_app_references(thread_id, run_id);
+CREATE INDEX idx_mcp_apps_snapshot ON mcp_app_references(snapshot_digest);
+CREATE INDEX idx_mcp_apps_resource ON mcp_app_references(resource_digest) WHERE resource_digest IS NOT NULL;
 
 CREATE TABLE mcp_app_requests (
     app_id TEXT NOT NULL REFERENCES mcp_app_references(app_id) ON DELETE CASCADE,

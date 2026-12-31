@@ -7,7 +7,7 @@ mod tests;
 
 use crate::{
     executions,
-    http::{Shared, fail, require},
+    http::{ApiError, Shared, fail, require},
     threads,
 };
 use anyhow::{Result, ensure};
@@ -17,11 +17,13 @@ use std::{num::NonZeroU32, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::OwnedMutexGuard;
 
+const ADMISSION_BUSY: ApiError = ApiError(Code::CONFLICT, Some("thread_admission_busy"));
 const BATCH: usize = 64;
 const INTERVAL: Duration = Duration::from_hours(1);
 
 pub(crate) const BUSY: &str = "SELECT EXISTS(
-    SELECT 1 FROM runs WHERE thread_id=?1 AND (ended_at IS NULL OR status='provider_suspended')
+    SELECT 1 FROM schedule_runs WHERE thread_id=?1 AND ended_at IS NULL
+    UNION ALL SELECT 1 FROM runs WHERE thread_id=?1 AND (ended_at IS NULL OR status='provider_suspended')
     UNION ALL SELECT 1 FROM runs r JOIN generation_admissions g USING(run_id)
       WHERE r.thread_id=?1 AND g.state IN ('held','suspended','uncertain')
     UNION ALL SELECT 1 FROM effects WHERE thread_id=?1 AND
@@ -55,6 +57,7 @@ fn active(db: &Connection, id: &str) -> Result<bool> {
         .prepare_cached(
             "SELECT EXISTS(
         SELECT 1 FROM runs WHERE thread_id=?1 AND ended_at IS NULL
+        UNION ALL SELECT 1 FROM schedule_runs WHERE thread_id=?1 AND ended_at IS NULL
         UNION ALL SELECT 1 FROM retained_executions WHERE thread_id=?1 AND kind='mcp_task'
           AND status IN ('admitted','running'))",
         )?
@@ -139,6 +142,10 @@ pub(crate) fn retire_turn_cuts(tx: &Transaction<'_>, id: &str) -> Result<()> {
 }
 
 fn delete_rows(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
+    require(
+        !crate::schedules::blocks_family_delete(tx, ids)?,
+        Code::CONFLICT,
+    )?;
     for id in ids {
         retire_pin(tx, id, None)?;
         retire_turn_cuts(tx, id)?;
@@ -187,6 +194,10 @@ fn check_family(
     cascade_workers: bool,
 ) -> Result<()> {
     require(family(db, id)? == ids, Code::CONFLICT)?;
+    require(
+        !crate::schedules::blocks_family_delete(db, ids)?,
+        Code::CONFLICT,
+    )?;
     require(db.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=?1 AND kind='root'
         AND metadata_version=?2 AND (?3 OR NOT EXISTS(SELECT 1 FROM threads w WHERE w.coordinator_thread_id=?1)))",
         params![id,version,cascade_workers],|r|r.get(0))?,Code::CONFLICT)
@@ -214,7 +225,7 @@ async fn remove_owned(
             family(db, &key)
         })
         .await?;
-    let gates_first = gates(app, &ids).ok_or_else(|| fail(Code::CONFLICT))?;
+    let gates_first = gates(app, &ids).ok_or(ADMISSION_BUSY)?;
     let closing = app.thread_bus.close_family(&ids)?;
     let (key, members) = (id.clone(), ids.clone());
     // A writer that entered before the closing fence must be observed before
@@ -238,10 +249,24 @@ async fn remove_owned(
     require(!outside_busy(app, &ids).await, Code::CONFLICT)?;
     let state = app.clone();
     let key = ids.clone();
+    let config = app.config.clone();
     app.db
         .publish(
             move |tx| {
                 check_family(tx, &id, &key, version, cascade_workers)?;
+                if scheduled {
+                    let limit = config
+                        .borrow()
+                        .resolved
+                        .root
+                        .webui
+                        .schedules
+                        .retention_limit;
+                    require(
+                        crate::schedules::outside_generated_cap(tx, &id, limit)?,
+                        Code::CONFLICT,
+                    )?;
+                }
                 let mut drafts = Vec::new();
                 for member in &key {
                     let blocked = if scheduled {
@@ -484,7 +509,12 @@ async fn apply_family(app: &Shared, root: String, policy: Policy) -> Result<()> 
                 return Ok(None);
             }
             match transition(tx, &ids, &policy)? {
-                Some(Transition::Delete) => delete_rows(tx, &ids)?,
+                Some(Transition::Delete) => {
+                    if crate::schedules::blocks_family_delete(tx, &ids)? {
+                        return Ok(None);
+                    }
+                    delete_rows(tx, &ids)?;
+                }
                 Some(Transition::Archive) => {
                     for id in &ids {
                         tx.execute(
@@ -625,13 +655,18 @@ async fn maintain(app: &Shared, collector: &mut gc::Collector, now: OffsetDateTi
     app.db
         .write(move |db| crate::push::expire(db, unix))
         .await?;
+    crate::schedules::prune_generated(app).await?;
     let policy = Policy::at(app, now)?;
     if policy.archive.is_some() || policy.delete.is_some() {
         let mut after = String::new();
         while !app.stop.is_cancelled() {
             let roots = page(
                 app,
-                "SELECT thread_id FROM ordinary_visible_roots WHERE thread_id>?1 AND coordinator_thread_id IS NULL ORDER BY thread_id LIMIT ?2",
+                "SELECT thread_id FROM threads WHERE thread_id>?1 AND kind='root'
+                   AND coordinator_thread_id IS NULL AND memory_scope IS NULL
+                   AND (schedule_id IS NULL OR NOT EXISTS(
+                     SELECT 1 FROM schedules s WHERE s.schedule_id=threads.schedule_id))
+                 ORDER BY thread_id LIMIT ?2",
                 &after,
             )
             .await?;

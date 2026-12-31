@@ -395,10 +395,18 @@ async fn refresh_one(app: &Shared, target: Target, manual: bool) -> Result<()> {
     let _capacity = refresh.capacity.acquire().await?;
     if target.reauth_required(app) {
         let generation = generation.to_owned();
+        let hub = app.hub.clone();
         return app
             .db
-            .write(move |db| revoke_cache(db, &key, login, &generation))
-            .await;
+            .publish(
+                move |db| {
+                    revoke_cache(db, &key, login, &generation)?;
+                    Ok(key)
+                },
+                move |key| hub.invalidate("quota", key),
+            )
+            .await
+            .map(|_| ());
     }
     let identity = (key.clone(), login, generation.to_owned());
     let checked: Option<i64> = app.db.read(move |db| Ok(db.query_row(
@@ -415,12 +423,14 @@ async fn refresh_one(app: &Shared, target: Target, manual: bool) -> Result<()> {
         () = app.stop.cancelled() => return Ok(()),
     };
     let state = app.clone();
+    let hub = app.hub.clone();
     let generation = generation.to_owned();
-    app.db.write(move |db| {
+    app.db.publish(move |db| {
         if target.reauth_required(&state) {
-            return revoke_cache(db, &key, login, &generation);
+            revoke_cache(db, &key, login, &generation)?;
+            return Ok(Some(key));
         }
-        if !target.current(&state) { return Ok(()); }
+        if !target.current(&state) { return Ok(None); }
         match result {
             Ok((snapshot, cooldown_until)) => {
                 db.execute("INSERT INTO quota_cache(source_key,login_revision,generation,checked_at,observed_at,snapshot_json,status,cooldown_until)
@@ -442,8 +452,10 @@ async fn refresh_one(app: &Shared, target: Target, manual: bool) -> Result<()> {
                     login_revision=excluded.login_revision,generation=excluded.generation", params![key,login,generation,now])?;
             }
         }
-        Ok(())
-    }).await
+        Ok(Some(key))
+    }, move |key| {
+        if let Some(key) = key { hub.invalidate("quota", key); }
+    }).await.map(|_| ())
 }
 
 async fn refresh(app: Shared, targets: Vec<Target>, manual: bool) -> Result<()> {

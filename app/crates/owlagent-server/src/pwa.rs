@@ -110,8 +110,13 @@ async fn shell(State(app): State<Shared>, headers: HeaderMap) -> impl IntoRespon
         .await
         .unwrap_or_default();
     let csp = HeaderValue::from_str(&format!(
-        "{}; frame-src 'self' {sandbox}",
-        crate::http::WEB_CSP
+        "{}; frame-src 'self' blob:{}",
+        crate::http::WEB_CSP,
+        if sandbox.is_empty() {
+            String::new()
+        } else {
+            format!(" {sandbox}")
+        }
     ))
     .unwrap_or_else(|_| HeaderValue::from_static(crate::http::WEB_CSP));
     (

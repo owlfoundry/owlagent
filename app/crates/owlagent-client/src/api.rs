@@ -930,6 +930,9 @@ impl Client {
         .await
     }
     pub async fn thread_links(&self, id: &str) -> Result<Vec<owlagent_protocol::ThreadLink>> {
+        Ok(self.thread_links_view(id).await?.links)
+    }
+    pub async fn thread_links_view(&self, id: &str) -> Result<owlagent_protocol::ThreadLinks> {
         read(self.endpoint(Method::GET, &["threads", id, "links"])?).await
     }
     pub async fn link_thread_resource(

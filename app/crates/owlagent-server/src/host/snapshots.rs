@@ -3,18 +3,22 @@ use super::{AuthorizedHostRoots, git};
 use crate::{http::Shared, now, threads};
 use anyhow::Result;
 use futures_util::{StreamExt, stream};
-use owlagent_protocol::{GitBranchSnapshot, LinkState, LinkStatusSnapshot};
+use owlagent_protocol::{LinkState, LinkStatusSnapshot};
 use reqwest::{Client, Url};
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
-use std::time::Duration;
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 use tokio::time::{MissedTickBehavior, interval};
 
 const SOURCE: &str = "(SELECT target FROM thread_links WHERE thread_id=t.thread_id
     AND kind='worktree' ORDER BY created_at DESC,link_id DESC LIMIT 1)";
 
 pub(crate) async fn drive(app: Shared) {
-    tokio::join!(git_loop(&app), link_loop(&app));
+    tokio::select! {
+        biased;
+        () = app.stop.cancelled() => (),
+        () = async { tokio::join!(git_loop(&app), link_loop(&app)); } => (),
+    }
 }
 
 async fn git_loop(app: &Shared) {
@@ -33,6 +37,11 @@ async fn git_loop(app: &Shared) {
 }
 
 async fn git_batch(app: &Shared, after: &str) -> Result<String> {
+    struct Target {
+        id: String,
+        version: u64,
+        attached: Option<String>,
+    }
     let cursor = after.to_owned();
     let candidates = app.db.read(move |db| {
         let mut query = db.prepare_cached(&format!("SELECT t.thread_id, c.project_id, c.config_version,
@@ -51,42 +60,70 @@ async fn git_batch(app: &Shared, after: &str) -> Result<String> {
     }
     let roots = AuthorizedHostRoots::load(app).await?;
     let config = app.config.borrow().resolved.clone();
-    let spec = &config.root.projects;
+    let mut paths = HashMap::<Option<String>, Vec<Target>>::new();
+    for (id, project, version, mounts, attached) in candidates {
+        let path = attached
+            .clone()
+            .or_else(|| mounts.into_iter().next())
+            .or_else(|| {
+                config
+                    .root
+                    .projects
+                    .get(project.as_ref()?)?
+                    .roots
+                    .first()
+                    .cloned()
+            });
+        paths.entry(path).or_default().push(Target {
+            id,
+            version,
+            attached,
+        });
+    }
     let roots = &roots;
-    stream::iter(candidates)
-        .map(|(id, project, version, mounts, attached)| async move {
-            let path = attached
-                .as_deref()
-                .or_else(|| mounts.first().map(String::as_str))
-                .or_else(|| {
-                    project
-                        .as_ref()
-                        .and_then(|id| spec.get(id))
-                        .and_then(|p| p.roots.first())
-                        .map(String::as_str)
-                });
-            let snap = async {
-                let root = git::resolve_worktree(roots, path?).await.ok()?;
-                let status = git::view(&root).await.ok()?;
-                let observed_at = now().ok()?;
-                serde_json::to_string(&GitBranchSnapshot {
-                    branch: status.branch,
-                    head_oid: status.head_oid,
-                    dirty: status.dirty,
-                    observed_at,
-                })
-                .ok()
-            }
-            .await;
-            let key = id.clone();
+    let mut groups = HashMap::<Option<PathBuf>, Vec<Target>>::new();
+    let mut resolutions = stream::iter(paths)
+        .map(|(path, targets)| async move {
+            let root = match path {
+                Some(path) => git::resolve_worktree(roots, &path).await.ok(),
+                None => None,
+            };
+            (root, targets)
+        })
+        .buffer_unordered(4);
+    while let Some((root, targets)) = resolutions.next().await {
+        groups.entry(root).or_default().extend(targets);
+    }
+    stream::iter(groups)
+        .map(|(root, targets)| async move {
+            let snap = match root {
+                Some(root) => git::branch_snapshot(&root)
+                    .await
+                    .ok()
+                    .and_then(|value| serde_json::to_string(&value).ok()),
+                None => None,
+            };
             let changed = app
                 .db
                 .write(move |db| {
-                    store_git_snapshot(db, &key, version, attached.as_deref(), snap.as_deref())
+                    let mut changed = Vec::new();
+                    for target in targets {
+                        if store_git_snapshot(
+                            db,
+                            &target.id,
+                            target.version,
+                            target.attached.as_deref(),
+                            snap.as_deref(),
+                        )? > 0
+                        {
+                            changed.push(target.id);
+                        }
+                    }
+                    Ok(changed)
                 })
                 .await
                 .unwrap_or_default();
-            if changed > 0 {
+            for id in changed {
                 app.hub.invalidate("thread", &id);
             }
         })

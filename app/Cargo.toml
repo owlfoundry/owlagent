@@ -47,8 +47,8 @@ incremental = false
 debug = false
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
-opt-level = "s"
+opt-level = "z"
 panic = "unwind"

@@ -15,6 +15,9 @@ fn run(id: &str, status: &str) -> Run {
         run_id: format!("run-{id}"),
         status: status.into(),
         approval_revision: 7,
+        approval_soft_deadline: None,
+        approval_hard_deadline: None,
+        error_code: None,
         latest_cut_id: Some("cut".into()),
         goal: None,
     }
@@ -24,7 +27,7 @@ fn sample() -> AppState {
     app.index.selectors.projects = ["OwlAgent", "OwlSpace"]
         .map(|name| Project {
             project_id: name.into(),
-            roots: vec![],
+            ..Project::default()
         })
         .into();
     app.index.threads = vec![
@@ -101,7 +104,7 @@ fn approval(app: &mut AppState) {
     app.index
         .runs
         .insert("two".into(), run("two", "waiting_approval"));
-    app.reduce(Action::Frame(Frame::ApprovalState{channel:"focus".into(),run_id:"run-one".into(),status:"waiting_approval".into(),latest_cut_id:Some("cut".into()),approval_revision:7,pending_approvals:vec![json!({"target":"shell","kind":{"approval":{"requested":{"command":"cargo test --workspace"}}}})],pending_interactions:vec![]})).unwrap();
+    app.reduce(Action::Frame(Frame::ApprovalState{channel:"focus".into(),run_id:"run-one".into(),status:"waiting_approval".into(),latest_cut_id:Some("cut".into()),approval_revision:7,pending_approvals:vec![json!({"target":"shell","kind":{"approval":{"requested":{"command":"cargo test --workspace"}}}})],pending_interactions:vec![],approval_soft_deadline:None,approval_hard_deadline:None,error_code:None})).unwrap();
 }
 fn screen(app: &mut AppState, w: u16, h: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -225,6 +228,9 @@ fn approval_decisions_use_the_observed_revision_and_clear_on_successor() {
         run_id: "next".into(),
         latest_cut_id: None,
         approval_revision: 0,
+        approval_soft_deadline: None,
+        approval_hard_deadline: None,
+        error_code: None,
         status: "running".into(),
         pending_approvals: vec![],
         pending_interactions: vec![],
@@ -497,6 +503,9 @@ fn immediate_http_results_and_late_context_responses_respect_focus() {
             status: "completed".into(),
             latest_cut_id: None,
             approval_revision: 0,
+            approval_soft_deadline: None,
+            approval_hard_deadline: None,
+            error_code: None,
             pending_approvals: vec![],
             pending_interactions: vec![],
         }))
@@ -618,7 +627,8 @@ fn mcp_elicitation_keeps_the_ordinary_draft_and_submits_the_exact_request() {
     app.reduce(Action::Frame(Frame::ApprovalState {
         channel: "focus".into(), run_id: "run-one".into(), status: "running".into(),
         latest_cut_id: None,
-        approval_revision: 0, pending_approvals: vec![],
+        approval_revision: 0,
+        approval_soft_deadline: None, approval_hard_deadline: None, error_code: None, pending_approvals: vec![],
         pending_interactions: vec![json!({"interaction_id":"interaction-original","message":"Choose a region","server_id":"fixture","prompt":{"kind":"form","schema":{"type":"object","properties":{"region":{"type":"string"}}}}})],
     })).unwrap();
     assert!(
@@ -652,6 +662,9 @@ fn question_and_acp_permission_docks_render_and_submit_distinct_decisions() {
             status: "waiting_approval".into(),
             latest_cut_id: Some("cut".into()),
             approval_revision: revision,
+            approval_soft_deadline: None,
+            approval_hard_deadline: None,
+            error_code: None,
             pending_approvals: vec![request],
             pending_interactions: vec![],
         })

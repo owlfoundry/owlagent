@@ -3,9 +3,9 @@ use super::{AgentRuntime, McpServer, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use utoipa::ToSchema;
 
-#[derive(Clone, Copy, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ModelAuthStatus {
     Authenticated,
@@ -13,7 +13,8 @@ pub enum ModelAuthStatus {
     Unknown,
 }
 
-#[derive(Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Selectors {
     #[serde(default)]
     pub default_model_id: Option<String>,
@@ -31,7 +32,8 @@ pub struct Selectors {
     pub browsers: Vec<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AgentSummary {
     pub id: String,
     pub name: String,
@@ -40,31 +42,36 @@ pub struct AgentSummary {
     pub preset: Option<super::AcpPreset>,
 }
 
-#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ProviderSummary {
     pub id: String,
     pub ready: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ModelPresetSummary {
     pub id: String,
     pub name: String,
     pub route: String,
 }
 
-#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ModelDiscovery {
     pub models: Vec<DiscoveredModel>,
 }
 
-#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DiscoveredModel {
     pub id: String,
     pub display_name: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DisplayHead {
     pub run_id: String,
     pub history_revision: u64,
@@ -76,14 +83,16 @@ pub struct DisplayHead {
     pub items: Vec<Value>,
 }
 
-#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TurnAnchor {
     pub run_id: String,
     pub ordinal: u64,
     pub input_excerpt: String,
 }
 
-#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DisplayWindow {
     #[serde(default)]
     pub history_revision: u64,
@@ -111,7 +120,8 @@ impl DisplayWindow {
     }
 }
 
-#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DisplayPage {
     pub page_index: usize,
     pub first_ordinal: u64,
@@ -122,7 +132,8 @@ pub struct DisplayPage {
 }
 
 /// Native admission and ACP wire acknowledgment carry different evidence.
-#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(untagged)]
 pub enum SteeringReceipt {
     Native {
@@ -171,7 +182,8 @@ impl SteeringReceipt {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SubscriptionKind {
     Codex,
@@ -206,7 +218,8 @@ impl SubscriptionKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AccountOrigin {
     #[default]
@@ -214,7 +227,8 @@ pub enum AccountOrigin {
     ImportedCli,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AccountHealth {
     Healthy,
@@ -223,7 +237,8 @@ pub enum AccountHealth {
     Disabled,
 }
 
-#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Account {
     pub account_id: String,
     pub provider: SubscriptionKind,
@@ -237,13 +252,15 @@ pub struct Account {
     pub updated_at: String,
 }
 
-#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Accounts {
     pub accounts: Vec<Account>,
     pub keys: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LoginChallenge {
     pub session_id: String,
     pub expires_in: u64,
@@ -253,7 +270,8 @@ pub struct LoginChallenge {
     pub verification_uri_complete: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LoginStatus {
     pub status: String,
     pub account_id: Option<String>,
@@ -261,19 +279,38 @@ pub struct LoginStatus {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EnvdStatus {
     pub running: bool,
     pub device_id: Option<String>,
     pub remote: Vec<String>,
+    #[serde(default)]
+    pub installed: bool,
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub required_version: String,
+    #[serde(default)]
+    pub binary_source: EnvdBinarySource,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EnvdBinarySource {
+    #[default]
+    Managed,
+    Configured,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct BranchPoints {
     pub head: crate::HeadFence,
     pub points: Vec<BranchPoint>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct BranchPoint {
     pub turn_key: String,
     pub input_run_id: String,
@@ -285,7 +322,8 @@ pub struct BranchPoint {
     pub authored_parts: Vec<Value>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ThreadContext {
     pub as_of_run: Option<String>,
     pub as_of_cut: Option<String>,
@@ -298,7 +336,8 @@ pub struct ThreadContext {
     pub stale: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ContextGroupUsage {
     pub key: String,
     pub characters: u64,

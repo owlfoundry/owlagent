@@ -413,15 +413,21 @@ fn authorize_link(db: &Connection, id: &str, source: Option<&Source>) -> Result<
 async fn list_links(
     State(app): State<Shared>,
     Path(id): Path<String>,
-) -> ApiResult<Json<Vec<ThreadLink>>> {
-    Ok(Json(
-        app.db
-            .read(move |db| {
-                threads::require_root(db, &id)?;
-                links(db, &id)
-            })
-            .await?,
-    ))
+) -> ApiResult<Json<owlagent_protocol::ThreadLinks>> {
+    let (thread, links) = app
+        .db
+        .read(move |db| {
+            threads::require_root(db, &id)?;
+            Ok((threads::find(db, &id)?, links(db, &id)?))
+        })
+        .await?;
+    let config = app.config.borrow().clone();
+    let available =
+        crate::host::worktree_mode_available(&app, &thread, &config.projects, None).await;
+    Ok(Json(owlagent_protocol::ThreadLinks {
+        links,
+        worktree_mode_available: available,
+    }))
 }
 
 async fn post_link(

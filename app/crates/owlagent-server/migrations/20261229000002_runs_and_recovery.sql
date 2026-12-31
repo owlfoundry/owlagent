@@ -61,7 +61,6 @@ CREATE TABLE turn_cuts (
     predecessor_id TEXT,
     digest TEXT,
     pin_id TEXT,
-    peer_ref TEXT,
     lineage_id TEXT NOT NULL,
     history_revision INTEGER NOT NULL,
     turn_key TEXT,
@@ -336,7 +335,8 @@ CREATE TABLE schedule_runs (
 CREATE UNIQUE INDEX idx_schedule_runs_one_active ON schedule_runs(schedule_id) WHERE ended_at IS NULL;
 CREATE UNIQUE INDEX idx_schedule_runs_timer_slot ON schedule_runs(schedule_id,scheduled_at) WHERE trigger='timer';
 CREATE INDEX idx_schedule_runs_recent ON schedule_runs(schedule_id,created_at DESC,occurrence_id DESC);
-CREATE INDEX idx_schedule_runs_active_run ON schedule_runs(run_id) WHERE ended_at IS NULL;
+CREATE INDEX idx_schedule_runs_run ON schedule_runs(run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX idx_schedule_runs_thread ON schedule_runs(thread_id) WHERE thread_id IS NOT NULL;
 
 CREATE TABLE bot_inputs (
     input_id TEXT PRIMARY KEY,
@@ -347,12 +347,14 @@ CREATE TABLE bot_inputs (
 CREATE INDEX idx_bot_inputs_run ON bot_inputs(run_id);
 
 CREATE TABLE bot_messages (
-    message_id TEXT PRIMARY KEY,
+    seq INTEGER PRIMARY KEY,
+    message_id TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL CHECK(role IN ('user','assistant')),
     run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL,
     text TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
-CREATE INDEX idx_bot_messages_recent ON bot_messages(created_at DESC,message_id DESC);
 CREATE INDEX idx_bot_messages_run ON bot_messages(run_id);
 
 -- Only Runs whose owner received (or could have received) a SEP-2663 task

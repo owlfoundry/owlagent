@@ -18,6 +18,11 @@ use tokio::{
 const BIN: &str = env!("CARGO_BIN_EXE_owlagent");
 const WAIT: Duration = Duration::from_secs(25);
 
+// Each scenario launches real daemons and stdio peers. Contended Windows CI
+// runs delayed independent process fixtures past their protocol deadlines.
+#[cfg(windows)]
+static PROCESS_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Daemon {
     client: Client,
     file: RuntimeFile,
@@ -231,6 +236,37 @@ impl Provider {
             .expect("native provider did not receive a request")
             .unwrap()
     }
+    async fn next_for(&mut self, daemon: &Daemon, stage: &str) -> (Value, oneshot::Sender<Value>) {
+        if let Ok(Some(request)) = timeout(WAIT, self.requests.recv()).await {
+            return request;
+        }
+        let runs = timeout(Duration::from_secs(2), async {
+            Ok::<_, anyhow::Error>(
+                daemon
+                    .client
+                    .runs()
+                    .await?
+                    .into_iter()
+                    .take(8)
+                    .map(|run| (run.status, run.error_code))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await;
+        panic!("native provider did not receive {stage}: {runs:?}");
+    }
+    async fn next_prompt(
+        &mut self,
+        daemon: &Daemon,
+        acp: &mut StdioAcp,
+        id: u64,
+        stage: &str,
+    ) -> (Value, oneshot::Sender<Value>) {
+        tokio::select! {
+            frame = acp.until(|frame| frame["id"] == id) => panic!("{stage} terminated before provider request: {frame}"),
+            request = self.next_for(daemon, stage) => request,
+        }
+    }
     async fn daemon(&self, dir: &Path) -> Daemon {
         let daemon = Daemon::start(dir, json!({"auto_chat_title":false,"pricing":{"auto_refresh":false},"defaults":{"model":"fixture/gpt-5-fixture"},
             "providers":{"fixture":{"kind":"openai_compatible","base_url":self.endpoint,"allow_loopback":true}},
@@ -263,6 +299,8 @@ fn text(tx: oneshot::Sender<Value>, text: &str) {
     reason = "one real ACP connection exercises replay and turn boundaries"
 )]
 async fn native_stdio_approval_replay_side_and_cancel() {
+    #[cfg(windows)]
+    let _process_fixture = PROCESS_FIXTURE.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let mut model = Provider::start().await;
     let daemon = model.daemon(dir.path()).await;
@@ -436,6 +474,8 @@ async fn native_stdio_approval_replay_side_and_cancel() {
 
 #[tokio::test]
 async fn session_load_replays_only_the_history_generation_after_clear() {
+    #[cfg(windows)]
+    let _process_fixture = PROCESS_FIXTURE.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let mut model = Provider::start().await;
     let daemon = model.daemon(dir.path()).await;
@@ -486,6 +526,8 @@ async fn session_load_replays_only_the_history_generation_after_clear() {
     reason = "two real daemon and stdio lifecycles share one ACP conversation"
 )]
 async fn nested_stdio_permission_reconnect_and_same_daemon_guard() {
+    #[cfg(windows)]
+    let _process_fixture = PROCESS_FIXTURE.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let outer_dir = dir.path().join("outer");
     let inner_dir = dir.path().join("inner");
@@ -593,7 +635,12 @@ async fn nested_stdio_permission_reconnect_and_same_daemon_guard() {
         .await;
     let (request, held) = tokio::select! {
         frame = reopened.until(|f| f["id"] == 25) => {
-            panic!("image prompt terminated before reaching the provider: {frame}");
+            let outcome = async |daemon: &Daemon| {
+                daemon.client.runs().await.unwrap().into_iter().take(3)
+                    .map(|run| (run.status, run.error_code)).collect::<Vec<_>>()
+            };
+            panic!("image prompt terminated before reaching the provider: {frame}; inner={:?}, outer={:?}",
+                outcome(&inner).await, outcome(&outer).await);
         },
         request = model.next() => request,
     };
@@ -680,6 +727,8 @@ async fn nested_stdio_permission_reconnect_and_same_daemon_guard() {
 
 #[tokio::test]
 async fn existing_daemons_propagate_recursive_ancestry() {
+    #[cfg(windows)]
+    let _process_fixture = PROCESS_FIXTURE.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let a_path = directory.path().join("a");
     let b_path = directory.path().join("b");
@@ -720,6 +769,8 @@ async fn existing_daemons_propagate_recursive_ancestry() {
 
 #[tokio::test]
 async fn workspace_input_and_saved_session_status() {
+    #[cfg(windows)]
+    let _process_fixture = PROCESS_FIXTURE.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let project_root = directory.path().canonicalize().unwrap();
     let daemon = Daemon::start(
@@ -808,6 +859,8 @@ async fn workspace_input_and_saved_session_status() {
 
 #[tokio::test]
 async fn lost_goal_owner_cancels_a_pending_approval() {
+    #[cfg(windows)]
+    let _process_fixture = PROCESS_FIXTURE.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let mut model = Provider::start().await;
     let daemon = model.daemon(dir.path()).await;
@@ -845,6 +898,8 @@ async fn lost_goal_owner_cancels_a_pending_approval() {
 
 #[tokio::test]
 async fn lost_goal_focus_stops_the_exact_completed_head() {
+    #[cfg(windows)]
+    let _process_fixture = PROCESS_FIXTURE.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let mut model = Provider::start().await;
     let daemon = model.daemon(dir.path()).await;
@@ -855,7 +910,6 @@ async fn lost_goal_focus_stops_the_exact_completed_head() {
     let root = "run_0123456789abcdef0123456789abcdef";
     let mut owner = daemon.client.realtime_for_goal(&id, root).await.unwrap();
     owner.focus(Some(&id)).unwrap();
-    let mut observer = daemon.client.realtime().await.unwrap();
     let input = StartRun {
         parts: vec![json!("keep verifying")],
         mode: Some(owlagent_protocol::RunMode::Goal),
@@ -867,26 +921,80 @@ async fn lost_goal_focus_stops_the_exact_completed_head() {
     };
     timeout(WAIT, async {
         while !matches!(owner.recv().await.unwrap(), Frame::Ready { .. }) {}
-        assert_eq!(daemon.client.admit_owned(&id, &input, root).await.unwrap().run_id, root);
-        text(model.next().await.1, "first iteration");
-        while !matches!(owner.recv().await.unwrap(), Frame::ApprovalState { status, .. } if status == "completed") {}
-        assert_eq!(daemon.client.thread(&id).await.unwrap().goal.unwrap().status, GoalStatus::Waiting);
-        owner.shutdown().await;
+    })
+    .await
+    .expect("Goal owner Focus did not become ready");
+    let admitted = timeout(WAIT, daemon.client.admit_owned(&id, &input, root))
+        .await
+        .expect("Goal Run admission timed out")
+        .unwrap();
+    assert_eq!(admitted.run_id, root);
+    text(
+        model.next_for(&daemon, "first Goal iteration").await.1,
+        "first iteration",
+    );
+    timeout(WAIT, async {
         loop {
-            let _ = observer.recv().await.unwrap();
-            if daemon.client.thread(&id).await.unwrap().goal.unwrap().status == GoalStatus::UnverifiedStop {
+            if let Frame::ApprovalState {
+                run_id,
+                status,
+                error_code,
+                ..
+            } = owner.recv().await.unwrap()
+                && run_id == root
+                && status != "running"
+            {
+                assert_eq!(
+                    status, "completed",
+                    "Goal Run stopped before completion: {error_code:?}"
+                );
                 break;
             }
         }
-    }).await.unwrap();
-    assert_eq!(daemon.client.runs().await.unwrap().len(), 1);
-    observer.shutdown().await;
+    })
+    .await
+    .expect("Goal Run did not publish completion");
+    assert_eq!(
+        daemon
+            .client
+            .thread(&id)
+            .await
+            .unwrap()
+            .goal
+            .unwrap()
+            .status,
+        GoalStatus::Waiting
+    );
+    owner.shutdown().await;
+    timeout(WAIT, async {
+        // Check durable state first: the shutdown invalidation may already
+        // have passed before the client starts waiting for it.
+        while daemon
+            .client
+            .thread(&id)
+            .await
+            .unwrap()
+            .goal
+            .unwrap()
+            .status
+            != GoalStatus::UnverifiedStop
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("released Goal owner did not stop the completed head");
+    let runs = daemon.client.runs().await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].run_id, root);
     daemon.stop().await;
     model.task.abort();
 }
 
 #[tokio::test]
 async fn ambiguous_workspace_does_not_create_a_session() {
+    #[cfg(windows)]
+    let _process_fixture = PROCESS_FIXTURE.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(
         dir.path(),
@@ -1038,6 +1146,8 @@ async fn mcp_fixture(Json(body): Json<Value>) -> Json<Value> {
 
 #[tokio::test]
 async fn mcp_form_and_eof_settlement() {
+    #[cfg(windows)]
+    let _process_fixture = PROCESS_FIXTURE.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/", listener.local_addr().unwrap());
@@ -1110,6 +1220,8 @@ async fn mcp_form_and_eof_settlement() {
     reason = "exercise workspace inheritance, ancestor rejection, and terminal delivery in one fixture"
 )]
 async fn native_async_child_retains_workspace_and_refuses_ancestor_peer() {
+    #[cfg(windows)]
+    let _process_fixture = PROCESS_FIXTURE.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let a_path = directory.path().join("a");
     let b_path = directory.path().join("b");
@@ -1234,8 +1346,27 @@ async fn native_async_child_retains_workspace_and_refuses_ancestor_peer() {
     model.task.abort();
 }
 
+async fn wait_for_child_mail(daemon: &Daemon, id: &str) {
+    timeout(WAIT, async {
+        while daemon
+            .client
+            .thread(id)
+            .await
+            .unwrap()
+            .pending_mailbox_count
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("child progress and terminal mail did not settle");
+}
+
 #[tokio::test]
 async fn empty_roster_spawns_a_task_only_child_and_delivers_parent_messages() {
+    #[cfg(windows)]
+    let _process_fixture = PROCESS_FIXTURE.lock().await;
     let root = tempfile::tempdir().unwrap();
     let mut model = Provider::start().await;
     let daemon = Daemon::start(root.path(), json!({
@@ -1264,7 +1395,9 @@ async fn empty_roster_spawns_a_task_only_child_and_delivers_parent_messages() {
         .unwrap()
         .to_owned();
     acp.prompt(3, &id, "private-parent-history").await;
-    let (body, parent) = model.next().await;
+    let (body, parent) = model
+        .next_prompt(&daemon, &mut acp, 3, "initial parent prompt")
+        .await;
     let tool_names = |body: &Value| body["tools"].to_string();
     assert!(tool_names(&body).contains("spawn_subagent"));
     assert!(!tool_names(&body).contains("delegate_async"));
@@ -1275,8 +1408,12 @@ async fn empty_roster_spawns_a_task_only_child_and_delivers_parent_messages() {
         ))
         .unwrap();
 
-    let first = model.next().await;
-    let second = model.next().await;
+    let first = model
+        .next_for(&daemon, "first request after spawning child")
+        .await;
+    let second = model
+        .next_for(&daemon, "second request after spawning child")
+        .await;
     let ((child_body, child), parent) = if tool_names(&first.0).contains("send_parent_message") {
         (first, second)
     } else {
@@ -1298,25 +1435,21 @@ async fn empty_roster_spawns_a_task_only_child_and_delivers_parent_messages() {
             &json!({"message":"child progress fixture"}),
         ))
         .unwrap();
-    let (child_body, child) = model.next().await;
+    let (child_body, child) = model
+        .next_for(&daemon, "child continuation after posting progress")
+        .await;
     assert!(tool_names(&child_body).contains("send_parent_message"));
     text(child, "child terminal fixture");
-    timeout(WAIT, async {
-        while daemon
-            .client
-            .thread(&id)
-            .await
-            .unwrap()
-            .pending_mailbox_count
-            < 2
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child progress and terminal mail did not settle");
+    wait_for_child_mail(&daemon, &id).await;
     acp.prompt(4, &id, "read the completed child report").await;
-    let (report, reply) = model.next().await;
+    let (report, reply) = model
+        .next_prompt(
+            &daemon,
+            &mut acp,
+            4,
+            "parent reading completed child report",
+        )
+        .await;
     let report = report.to_string();
     assert!(report.contains("subagent_progress") && report.contains("child progress fixture"));
     assert!(report.contains("subagent_terminal") && report.contains("child terminal fixture"));

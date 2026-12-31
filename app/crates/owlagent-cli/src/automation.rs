@@ -52,16 +52,30 @@ pub enum Schedule {
 #[derive(Subcommand)]
 pub enum Bot {
     Status,
-    Messages,
-    Send { message: String },
+    Messages {
+        #[arg(long)]
+        before: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    Send {
+        message: String,
+    },
     Pause,
     Resume,
     Heartbeat,
     Read,
     Notes,
-    GetNote { id: String },
-    WriteNote { id: String, text: String },
-    ClearNote { id: String },
+    GetNote {
+        id: String,
+    },
+    WriteNote {
+        id: String,
+        text: String,
+    },
+    ClearNote {
+        id: String,
+    },
 }
 
 fn bounded_file(path: &Path, bytes: u64) -> Result<Vec<u8>> {
@@ -105,7 +119,9 @@ pub async fn schedule(client: &Client, command: Schedule) -> Result<()> {
 pub async fn bot(client: &Client, command: Bot) -> Result<()> {
     match command {
         Bot::Status => print_json(&client.bot_status().await?),
-        Bot::Messages => print_json(&client.bot_messages().await?),
+        Bot::Messages { before, limit } => {
+            print_json(&client.bot_messages(before.as_deref(), limit).await?)
+        }
         Bot::Send { message } => print_json(&client.send_bot_message(message).await?),
         Bot::Pause => client.set_bot_paused(true).await,
         Bot::Resume => client.set_bot_paused(false).await,
