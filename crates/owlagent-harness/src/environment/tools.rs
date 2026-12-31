@@ -2257,6 +2257,19 @@ impl PinnedCall {
                 // publish an exec-* receipt; the provider cannot manufacture a second owner.
                 request.foreground_wait = (!self.runtime).then_some(FOREGROUND_WAIT);
                 let mut result = execution.shell_for(request, cancel, effect).await?;
+                if self.runtime
+                    && result.observation.as_ref().is_some_and(|observation| {
+                        observation.settled
+                            && observation.exit.is_some()
+                            && observation.process_tree_cleanup
+                                == crate::environment::ProcessTreeCleanup::Failed
+                    })
+                {
+                    // The provider still owns cleanup. Keep its terminal root evidence rather
+                    // than treating a cleanup failure as an uncertain shell invocation.
+                    self.view.record_process_cleanup(EnvironmentError::Cleanup);
+                    return Ok(process_value(first, &result, None));
+                }
                 let reference = if let Some(native) = result.process.take() {
                     if !self.runtime
                         && let Ok(id) = self.view.record_process(&first.route, native.clone())

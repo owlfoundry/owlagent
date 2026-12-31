@@ -541,7 +541,7 @@ fn raw_commands_reject_session_overrides_and_every_file_path_variant() {
     for args in [
         json!({"method":"DOM.setFileInputFiles","params":{"files":["/tmp/local"]}}),
         json!({"method":"DOM.getFileInfo","params":{"objectId":"a"}}),
-        json!({"method":"Page.handleFileChooser","params":{"paths":["/tmp/local"]}}),
+        json!({"method":"Target.attachToTarget","params":{"targetId":"other"}}),
         json!({"method":"Page.setDownloadBehavior","params":{"downloadPath":"/tmp/local"}}),
         json!({"method":"Runtime.disable"}),
         json!({"method":"Page.getFrameTree","sessionId":"other"}),
@@ -595,11 +595,12 @@ async fn chromium_observe_act_and_retire_references() {
     })
     .await
     .unwrap();
-    let runtime = BrowserRuntime::new(Arc::new(WebSocketBrowserSource::new_with_access(
+    let source = Arc::new(WebSocketBrowserSource::new_with_access(
         endpoint,
         owlagent_core::PrivateNetworkAccess::AllowLocal,
-    )));
-    let scope = BrowserScope::new(runtime, TabAccess::Owned, vec![]);
+    ));
+    let runtime = BrowserRuntime::new(source.clone());
+    let scope = BrowserScope::new(runtime.clone(), TabAccess::Owned, vec![]);
     let catalog =
         BrowserCatalog::new(vec![BrowserBinding::new("chromium", scope.clone())], None).unwrap();
     let run = BrowserRun::new(Arc::new(catalog), "fixture".into());
@@ -625,16 +626,16 @@ async fn chromium_observe_act_and_retire_references() {
         return true;
     })()"#})).await;
     assert_eq!(js.value["value"], true, "{}", js.value);
-    for expression in [
-        "({nested: {invalid: undefined}, valid: 1})",
-        "[0, [undefined]]",
+    for (expression, value) in [
+        ("undefined", Value::Null),
+        (
+            "({nested: {invalid: undefined}, valid: 1})",
+            json!({"nested":{"invalid":null},"valid":1}),
+        ),
+        ("[0, [undefined]]", json!([0, [null]])),
     ] {
         let result = execute(BrowserTool::Js, json!({"expression":expression})).await;
-        assert_eq!(
-            result.value["reason"], "browser_non_json_result",
-            "{}",
-            result.value
-        );
+        assert_eq!(result.value, json!({"ok":true,"value":value}));
         assert_eq!(result.dispatch, Dispatch::Dispatched);
     }
     for expression in [
@@ -719,6 +720,134 @@ async fn chromium_observe_act_and_retire_references() {
     )
     .await;
     assert_eq!(done.value["value"], "Done", "{}", done.value);
+
+    let installed = execute(BrowserTool::Js, json!({"expression":r#"(() => {
+        document.body.innerHTML = `
+            <div id="shadow"></div>
+            <input type="date" aria-label="Exact Date">
+            <button role="checkbox" aria-label="Choice" aria-checked="mixed" onclick="this.setAttribute('aria-checked','true')">toggle</button>
+            <select aria-label="Group Choices"><option value="a">One</option><optgroup disabled><option value="b">Two</option></optgroup><option value="c">Three</option></select>
+            <input hidden type="file"><input hidden aria-label="not exposed">
+            <div style="height:200vh"></div>`;
+        const shadow = document.getElementById('shadow').attachShadow({mode:'open'});
+        shadow.innerHTML = '<button onclick="this.textContent=`Shadow done`">Shadow go</button>';
+        return true;
+    })()"#})).await;
+    assert_eq!(installed.value["value"], true, "{}", installed.value);
+    let observed = execute(BrowserTool::Observe, json!({})).await;
+    let rows = observed.value["elements"].as_array().expect("observations");
+    assert_eq!(
+        rows.iter().filter(|row| row["upload_only"] == true).count(),
+        1,
+        "{}",
+        observed.value
+    );
+    assert!(!observed.value.to_string().contains("not exposed"));
+    for (action, target, role, options, verification) in [
+        ("click", "Shadow go", "button", json!({}), None),
+        (
+            "fill",
+            "Exact Date",
+            "Date",
+            json!({"text":"2026-12-31"}),
+            Some("passed"),
+        ),
+        (
+            "check",
+            "Choice",
+            "checkbox",
+            json!({"checked":true}),
+            Some("passed"),
+        ),
+        (
+            "select",
+            "Group Choices",
+            "combobox",
+            json!({"values":["c"]}),
+            Some("passed"),
+        ),
+    ] {
+        let mut command = options;
+        command["kind"] = json!(action);
+        command["target"] = json!({"kind":"locator","role":role,"name":target});
+        let acted = execute(BrowserTool::Act, json!({"action":command})).await;
+        assert_eq!(
+            acted.dispatch,
+            Dispatch::Dispatched,
+            "{action} on {target}: {} from {}",
+            acted.value,
+            observed.value
+        );
+        if let Some(verification) = verification {
+            assert_eq!(acted.value["verification"], verification, "{}", acted.value);
+        }
+    }
+    let disabled = execute(BrowserTool::Act, json!({"action":{"kind":"select","target":{"kind":"locator","name":"Group Choices"},"values":["b"]}})).await;
+    assert_eq!(
+        disabled.dispatch,
+        Dispatch::NotDispatched,
+        "{}",
+        disabled.value
+    );
+    let moved = execute(
+        BrowserTool::Act,
+        json!({"action":{"kind":"scroll","y":100}}),
+    )
+    .await;
+    assert_eq!(moved.value["verification"], "passed", "{}", moved.value);
+    assert_eq!(moved.value["moved"], true);
+
+    let dialog = execute(BrowserTool::Js, json!({"expression":"alert('one\\ntwo')"})).await;
+    assert_eq!(dialog.dispatch, Dispatch::Dispatched, "{}", dialog.value);
+    assert_eq!(dialog.value["dialog_pending"], true, "{}", dialog.value);
+    let inspected = execute(BrowserTool::Dialog, json!({"action":"inspect"})).await;
+    assert_eq!(inspected.value["dialog"]["message"], "one\ntwo");
+    let accepted = execute(BrowserTool::Dialog, json!({"action":"accept"})).await;
+    assert_eq!(
+        accepted.dispatch,
+        Dispatch::Dispatched,
+        "{}",
+        accepted.value
+    );
+
+    let tabs = execute(BrowserTool::Tabs, json!({"action":"list"})).await;
+    let old_ref = tabs.value["tabs"][0]["tab"]
+        .as_str()
+        .expect("tab reference");
+    assert_eq!(tabs.value["tabs"].as_array().unwrap().len(), 1);
+    let before = scope.snapshot();
+    let cancel = CancellationToken::new();
+    runtime
+        .ready(
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .retire();
+    runtime
+        .control
+        .subscribe()
+        .wait_for(|state| state.state == ControlState::Retired)
+        .await
+        .unwrap();
+    runtime
+        .replace_connection(source.ensure_ready().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(scope.snapshot(), before);
+    let stale_tab = execute(BrowserTool::Tabs, json!({"action":"select","tab":old_ref})).await;
+    assert_eq!(
+        stale_tab.value["reason"], "reference_unavailable",
+        "{}",
+        stale_tab.value
+    );
+    let resumed = execute(
+        BrowserTool::Js,
+        json!({"expression":"document.querySelector('input[type=date]').value"}),
+    )
+    .await;
+    assert_eq!(resumed.value["value"], "2026-12-31", "{}", resumed.value);
     scope.close().await.unwrap();
     process.kill().await.unwrap();
 }
@@ -1892,6 +2021,13 @@ async fn upload_responder(
                 continue;
             }
             "Runtime.evaluate" => json!({"result":{"objectId":"input"}}),
+            "Runtime.callFunctionOn"
+                if command["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|script| script.starts_with("async function(points")) =>
+            {
+                json!({"result":{"type":"object","value":{"points":[[15,25]]}}})
+            }
             "Runtime.callFunctionOn" => {
                 json!({"result":{"type":"object","value":{"file_input":true,"connected":true,"visible":true,"focused":true,"editable":true,"hit":true,"x":15,"y":25}}})
             }
@@ -2462,19 +2598,11 @@ async fn tab_select_and_close_reject_approval_after_epoch_or_document_changes() 
         finish.notify_one();
         let result = task.await.unwrap();
         assert_eq!(result.dispatch, Dispatch::NotDispatched, "{}", result.value);
-        if action == "select" {
-            assert_eq!(
-                result.value["reason"], "tab_unavailable",
-                "{}",
-                result.value
-            );
-        } else {
-            assert_eq!(
-                result.value["reason"], "reference_unavailable",
-                "{}",
-                result.value
-            );
-        }
+        assert_eq!(
+            result.value["reason"], "reference_unavailable",
+            "{}",
+            result.value
+        );
         assert!(dispatched.try_recv().is_err());
     }
     fixture.abort();

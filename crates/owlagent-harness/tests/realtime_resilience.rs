@@ -328,18 +328,39 @@ async fn gemini_settles_multiple_batches_inside_one_projected_live_turn() {
 
 #[tokio::test]
 async fn live_rejects_driver_actions_before_opening_the_socket() {
-    use owlagent_harness::{capability::builtin::DetectLoopsCapability, run::RunDisposition};
+    use owlagent_harness::{capability::builtin::HandoffCapability, run::RunDisposition};
+    struct HistoryMustNotRun(CapabilityId);
+    impl Capability for HistoryMustNotRun {
+        fn id(&self) -> &CapabilityId {
+            &self.0
+        }
+        fn bind(
+            self: Arc<Self>,
+            _: owlagent_harness::run::BindContext<'_>,
+        ) -> Result<Binding, owlagent_core::SafeFailure> {
+            Ok(Binding::default().with_hooks(self))
+        }
+    }
+    impl BoundCapability for HistoryMustNotRun {
+        fn process_history<'a>(
+            &'a self,
+            _: owlagent_harness::capability::RunView<'a>,
+        ) -> HookFuture<'a, Option<owlagent_harness::capability::HistoryPatch>> {
+            panic!("a graph-only run must be rejected before history processing");
+        }
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (host, realtime) = gemini(&listener);
     let agent = AgentBuilder::new("unsupported-action")
         .unpriced()
         .default_dependencies(|| ())
-        .capability(DetectLoopsCapability::default())
+        .capability(HistoryMustNotRun(CapabilityId::new("history-guard")))
+        .capability(HandoffCapability::default())
         .build()
         .unwrap();
     let session = agent
         .live("input", realtime)
-        .host(host.checkpoint_bindings().0);
+        .host(host.checkpoint_bindings().0.with_driver_actions(false));
     tokio::select! {
         _ = listener.accept() => panic!("connected before checking driver actions"),
         result = timeout(DEADLINE, session.collect()) => {
@@ -713,4 +734,178 @@ async fn live_chat_span_records_first_public_chunk_and_final_usage() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn live_refuses_unapproved_dispatch_and_checks_manual_media_without_closing() {
+    use owlagent_harness::{
+        capability::media::{ContentFilter, MediaProfileOverride, MediaProjection, MediaSupport},
+        run::RunDisposition,
+        testing::TestExecution,
+        tools::{PermissionMode, ToolPermissions},
+    };
+    use owlagent_model::realtime::RealtimeInput;
+    timeout(DEADLINE, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (host, realtime) = gemini(&listener);
+        let (seen, observed) = oneshot::channel();
+        let mut server = tokio::spawn(async move {
+            let (mut socket, _) = setup(&listener).await;
+            assert!(receive(&mut socket).await["realtimeInput"]["activityStart"].is_object());
+            assert_eq!(receive(&mut socket).await["realtimeInput"]["text"], "initial");
+            assert!(receive(&mut socket).await["realtimeInput"]["activityEnd"].is_object());
+            send(&mut socket, json!({"toolCall":{"functionCalls":[{"id":"permission","name":"guarded","args":{}}]}})).await;
+            let reply = receive(&mut socket).await;
+            let result = &reply["toolResponse"]["functionResponses"][0];
+            assert_eq!(result["id"], "permission");
+            assert!(result["response"].to_string().contains("realtime_deferred_unavailable"), "{reply}");
+            seen.send(()).unwrap();
+            let _ = socket.next().await;
+        });
+        let agent = AgentBuilder::new("live-approval-and-media")
+            .unpriced().default_dependencies(|| ())
+            .tool_no_args("guarded", "Requires approval", || async { panic!("unapproved tool executed"); #[allow(unreachable_code)] "not executed" })
+            .tool_permissions(ToolPermissions { default: PermissionMode::Ask, ..ToolPermissions::default() })
+            .build().unwrap();
+        let host = host.with_execution(Arc::new(TestExecution::default()), true);
+        let live = agent.live("initial", realtime).host(host.checkpoint_bindings().0.with_media_projection(MediaProjection {
+            profile: MediaProfileOverride { image: MediaSupport { support: Some(Support::Yes), mime_types: Some(["image/jpeg".to_owned()].into()) }, ..MediaProfileOverride::default() },
+            content: ContentFilter { max_binary_bytes: Some(4), ..ContentFilter::default() },
+            ..MediaProjection::default()
+        }));
+        let handle = live.handle();
+        let mut run = tokio::spawn(live.collect());
+        if let Err(error) = handle.ready().await {
+            panic!("Live did not open: {error:?}; outcome: {:?}", run.await.unwrap().unwrap().outcome.disposition());
+        }
+        for (mime, bytes, code) in [
+            ("image/png", bytes::Bytes::from_static(b"abcd"), "realtime_input_media_unsupported"),
+            ("image/jpeg", bytes::Bytes::from_static(b"abcde"), "realtime_input_media_limit"),
+        ] {
+            assert_eq!(handle.send(RealtimeInput::Image { mime: mime.into(), bytes }).await.unwrap_err().code, code);
+        }
+        handle.create_response().await.unwrap();
+        tokio::select! {
+            result = observed => result.unwrap(),
+            result = &mut run => panic!("Live ended before sending a tool result: {:?}", result.unwrap().unwrap().outcome.disposition()),
+            result = &mut server => panic!("peer ended before receiving a tool result: {result:?}"),
+        }
+        handle.close();
+        assert!(matches!(run.await.unwrap().unwrap().outcome.disposition(), RunDisposition::Completed));
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[cfg(feature = "codeact")]
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise both sides of the runner barrier over one Live session"
+)]
+async fn live_runner_drains_earlier_calls_before_dispatching_later_calls() {
+    use owlagent_core::{BoxFuture, Content};
+    use owlagent_harness::{
+        capability::codeact::{
+            CodeActCapability, CodeActFault, CodeActLimits, CodeActRequest, CodeActRunner,
+            CodeActRuntime, CodeActSession,
+        },
+        run::RunDisposition,
+        testing::TestExecution,
+        tools::{OrderingPolicy, Tool, ToolDeclaration},
+    };
+    use tokio::sync::{Notify, mpsc};
+
+    #[derive(Clone)]
+    struct Runner {
+        arrived: mpsc::UnboundedSender<&'static str>,
+        release: Arc<Notify>,
+    }
+    impl CodeActRuntime for Runner {
+        fn supports(&self, _: CodeActLimits) -> bool {
+            true
+        }
+        fn open(&self, _: CodeActLimits) -> Result<Arc<dyn CodeActSession>, CodeActFault> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+    impl CodeActSession for Runner {
+        fn evaluate(&self, _: CodeActRequest) -> BoxFuture<'static, Result<Value, CodeActFault>> {
+            let runner = self.clone();
+            Box::pin(async move {
+                runner.arrived.send("runner").unwrap();
+                runner.release.notified().await;
+                Ok(json!("runner ended"))
+            })
+        }
+        fn close(&self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    timeout(DEADLINE, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (host, realtime) = gemini(&listener);
+        let host = host.with_execution(Arc::new(TestExecution::default()), true);
+        let (arrived, mut events) = mpsc::unbounded_channel();
+        let (first_release, runner_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let independent = |name: &'static str, release: Option<Arc<Notify>>| {
+            let mut declaration = ToolDeclaration::new(name, json!({"type":"object"}));
+            declaration.ordering = OrderingPolicy::Independent;
+            let arrived = arrived.clone();
+            Tool::raw_standalone(declaration, Ok, None, move |_: Value, _| {
+                let (arrived, release) = (arrived.clone(), release.clone());
+                Box::pin(async move {
+                    arrived.send(name).unwrap();
+                    if let Some(release) = release { release.notified().await; }
+                    Ok(name)
+                })
+            }, |name| Ok(vec![Content::Text(name.into())]))
+        };
+        let agent = AgentBuilder::new("live-codeact-barrier").unpriced().default_dependencies(|| ())
+            .tool(independent("first", Some(first_release.clone())))
+            .tool(independent("last", None))
+            .capability(CodeActCapability::new([CodeActRunner::Inline]))
+            .build().unwrap();
+        let live = agent.live("initial", realtime).host(host.checkpoint_bindings().0.with_codeact_runtime(Arc::new(Runner {
+            arrived: arrived.clone(),
+            release: runner_release.clone(),
+        })));
+        let handle = live.handle();
+        let mut run = tokio::spawn(live.collect());
+        let peer = async {
+            let (mut socket, setup) = setup(&listener).await;
+            assert!(setup.to_string().contains("run_code"));
+            manual_turn(&mut socket, "initial").await;
+            send(&mut socket, json!({"toolCall":{"functionCalls":[
+                {"id":"first","name":"first","args":{}},
+                {"id":"runner","name":"run_code","args":{"code":"pass"}},
+                {"id":"last","name":"last","args":{}}
+            ]}})).await;
+            assert_eq!(events.recv().await, Some("first"));
+            assert!(timeout(Duration::from_millis(20), events.recv()).await.is_err());
+            first_release.notify_one();
+            assert_eq!(events.recv().await, Some("runner"));
+            assert!(timeout(Duration::from_millis(20), events.recv()).await.is_err());
+            runner_release.notify_one();
+            assert_eq!(events.recv().await, Some("last"));
+            for (id, value) in [("first", "first"), ("runner", "runner ended"), ("last", "last")] {
+                let reply = receive(&mut socket).await;
+                let result = &reply["toolResponse"]["functionResponses"][0];
+                assert_eq!(result["id"], id);
+                assert!(result["response"].to_string().contains(value), "{reply}");
+            }
+            socket
+        };
+        let start = async {
+            handle.ready().await.unwrap();
+            handle.create_response().await.unwrap();
+        };
+        let mut socket = tokio::select! {
+            (socket, ()) = async { tokio::join!(peer, start) } => socket,
+            result = &mut run => panic!("Live closed before the barrier settled: {:?}", result.unwrap().unwrap().outcome.disposition()),
+        };
+        handle.close();
+        assert!(matches!(run.await.unwrap().unwrap().outcome.disposition(), RunDisposition::Completed));
+        let _ = socket.next().await;
+    }).await.unwrap();
 }

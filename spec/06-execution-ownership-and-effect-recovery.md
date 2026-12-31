@@ -134,6 +134,10 @@ backgrounding require a bound runtime. Run-control and execution-control calls s
 | `cancel`            | Record one cancellation intent, route it to its owner and return the latest observation                  |
 | `close`             | Seal admission and drain or transfer owned resources; repeated close observes the same shutdown          |
 
+`acknowledge_delivery` is an idempotent notification from the trusted carrier after it writes a
+retained result. It grants no lookup authority, does not consume the result, and does not change
+the original `release_or_result` decision.
+
 Before `admit`, establish the lineage, original call, target occurrence and stable admission
 correlation. On acceptance the runtime binds its `ExecutionId` and takes the exact invocation
 scope, clients, permitted resources and cleanup obligation. The originating Run releases its

@@ -29,6 +29,7 @@ pub(crate) mod review;
 pub(crate) mod runtime;
 pub(crate) mod search;
 pub(crate) mod surface;
+pub use surface::{PreparedSurface, collect_host_toolset_instructions};
 mod typed;
 
 pub use typed::{IntoToolOutput, Json, ToolCallContext};

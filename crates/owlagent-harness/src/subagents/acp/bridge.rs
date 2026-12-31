@@ -168,10 +168,33 @@ impl DispatchTool {
     }
 }
 
+/// A projected result and optional acknowledgment owned by its transport writer.
+pub struct DispatchOutcome {
+    pub value: Value,
+    /// Run once after this exact value is written successfully to the peer.
+    pub on_written: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl From<Value> for DispatchOutcome {
+    fn from(value: Value) -> Self {
+        Self {
+            value,
+            on_written: None,
+        }
+    }
+}
+
 /// Recheck live authority, decode and validate arguments, and run permission and
 /// effect gates before dispatch. `approval unavailable` must deny, never suspend.
 pub trait ToolDispatcher: Send + Sync {
     fn dispatch(&self, tool: DispatchTool) -> BoxFuture<'_, Result<Value, CallbackError>>;
+
+    fn dispatch_with_ack(
+        &self,
+        tool: DispatchTool,
+    ) -> BoxFuture<'_, Result<DispatchOutcome, CallbackError>> {
+        Box::pin(async move { self.dispatch(tool).await.map(DispatchOutcome::from) })
+    }
 }
 
 struct ResolvedTool {
@@ -313,6 +336,21 @@ impl Bridge {
     /// Invalid or unknown routes map to JSON-RPC `-32602`; a missing live root
     /// denies dispatch. Previously visible withheld tools return an MCP error.
     pub async fn call(&self, root: &CallbackScope, call: ToolCall) -> Result<Value, CallbackError> {
+        self.call_with_ack(root, call)
+            .await
+            .map(|outcome| outcome.value)
+    }
+
+    /// Dispatch for a carrier that can confirm completion of its response write.
+    /// The carrier invokes `on_written` only after writing this value successfully.
+    ///
+    /// # Errors
+    /// Same routing and dispatch validation as [`Self::call`].
+    pub async fn call_with_ack(
+        &self,
+        root: &CallbackScope,
+        call: ToolCall,
+    ) -> Result<DispatchOutcome, CallbackError> {
         let Some(ResolvedTool {
             dispatcher,
             target,
@@ -321,7 +359,7 @@ impl Bridge {
         }) = self.resolve(root, &call.name)?
         else {
             return Ok(
-                json!({"isError":true,"content":[{"type":"text","text":"The tool is now withheld. Skip this call."}]}),
+                json!({"isError":true,"content":[{"type":"text","text":"The tool is now withheld. Skip this call."}]}).into(),
             );
         };
         if !call.arguments.is_object() {
@@ -343,13 +381,13 @@ impl Bridge {
                 if !tool.admit() {
                     return Err(CallbackError::Denied);
                 }
-                dispatcher.dispatch(tool).await
+                dispatcher.dispatch_with_ack(tool).await
             })
             .await;
         let result = result?;
-        if crate::json_size::compact_bytes(&result, MAX_RESULT).is_none() {
+        if crate::json_size::compact_bytes(&result.value, MAX_RESULT).is_none() {
             return Ok(
-                json!({"isError":true,"content":[{"type":"text","text":"The result exceeds the bridge projection limit."}]}),
+                json!({"isError":true,"content":[{"type":"text","text":"The result exceeds the bridge projection limit."}]}).into(),
             );
         }
         Ok(result)

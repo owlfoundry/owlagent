@@ -41,6 +41,23 @@ pub(super) enum PreparedCall {
     Deferred(Box<DeferredTarget>),
 }
 
+pub(super) enum CallSite {
+    Graph,
+    #[cfg(feature = "codeact")]
+    Inline,
+    Realtime,
+}
+
+impl CallSite {
+    pub(super) const fn batch(realtime: bool) -> Self {
+        if realtime {
+            Self::Realtime
+        } else {
+            Self::Graph
+        }
+    }
+}
+
 impl RunDriver {
     #[expect(
         clippy::too_many_lines,
@@ -60,9 +77,15 @@ impl RunDriver {
         outer: &ToolCallPart,
         requested: Option<Value>,
         occurrence: TargetOccurrence,
-        inline: bool,
+        site: CallSite,
         #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
     ) -> Result<PreparedCall, SafeFailure> {
+        #[cfg(feature = "codeact")]
+        let inline = matches!(site, CallSite::Inline);
+        #[cfg(not(feature = "codeact"))]
+        let inline = false;
+        let realtime = matches!(site, CallSite::Realtime);
+        let can_request_deferred = realtime || live.configuration.deferred_tools();
         let candidate = &target.candidate;
         let browser = candidate.tool.is_browser();
         let inline_child = live.configuration.mode() == super::RunMode::InlineChild;
@@ -102,7 +125,7 @@ impl RunDriver {
         if target.permission == PermissionMode::Ask
             && !browser
             && !local_approval
-            && !live.configuration.deferred_tools()
+            && !can_request_deferred
         {
             return Ok(denied(call, "approval_unsupported"));
         }
@@ -140,6 +163,7 @@ impl RunDriver {
                     None,
                     ApprovalReason::Permission,
                     environment,
+                    realtime,
                 )
                 .await;
         }
@@ -155,6 +179,7 @@ impl RunDriver {
                     freeze(requested),
                     None,
                     contract,
+                    realtime,
                 ),
                 ExternalDelivery::Asynchronous => super::execution::prepare_external(
                     live, target, outer, occurrence, &requested, contract,
@@ -177,7 +202,7 @@ impl RunDriver {
                 )
                 .await?;
             if let Err(action) = decision.apply(
-                local_approval || browser || live.configuration.deferred_tools(),
+                local_approval || browser || can_request_deferred,
                 &mut risk,
                 &mut approval,
             ) {
@@ -188,7 +213,7 @@ impl RunDriver {
             match candidate.tool.classify(&requested) {
                 DeferWhen::Continue => (),
                 DeferWhen::Ask if approval.is_some() => (),
-                DeferWhen::Ask if !local_approval && !live.configuration.deferred_tools() => {
+                DeferWhen::Ask if !local_approval && !can_request_deferred => {
                     return Ok(denied(call, "approval_unsupported"));
                 }
                 DeferWhen::Ask => approval = Some(ApprovalReason::Tool),
@@ -203,6 +228,7 @@ impl RunDriver {
                         freeze(requested),
                         None,
                         &contract,
+                        realtime,
                     );
                 }
             }
@@ -239,7 +265,7 @@ impl RunDriver {
                     )
                     .await?;
                 if let Err(action) = decision.apply(
-                    local_approval || browser || live.configuration.deferred_tools(),
+                    local_approval || browser || can_request_deferred,
                     &mut risk,
                     &mut approval,
                 ) {
@@ -251,7 +277,7 @@ impl RunDriver {
                     .unwrap_or_else(|| candidate.tool.classify(&validated.effective))
                 {
                     DeferWhen::Continue => (),
-                    DeferWhen::Ask if !local_approval && !live.configuration.deferred_tools() => {
+                    DeferWhen::Ask if !local_approval && !can_request_deferred => {
                         return Ok(denied(call, "approval_unsupported"));
                     }
                     DeferWhen::Ask => approval = Some(ApprovalReason::Tool),
@@ -266,6 +292,7 @@ impl RunDriver {
                             freeze(requested),
                             Some(validated.effective),
                             &contract,
+                            realtime,
                         );
                     }
                 }
@@ -304,6 +331,7 @@ impl RunDriver {
                     Some(validated),
                     reason,
                     environment,
+                    realtime,
                 )
                 .await;
         }

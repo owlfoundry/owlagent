@@ -278,7 +278,7 @@ async fn recovered_native_admission_is_lost_instead_of_reexecuted() {
         .save(Bytes::from(
             serde_json::to_vec(&Snapshot {
                 version: SNAPSHOT_VERSION,
-                records: BTreeMap::from([(execution.clone(), record)]),
+                records: BTreeMap::from([(execution.clone(), Arc::new(record))]),
             })
             .unwrap(),
         ))
@@ -413,4 +413,63 @@ async fn capability_projects_pending_and_controls_the_attached_owner() {
                 .contains_key(&owlagent_core::ContextGroup::RuntimeState)
         })
     }));
+}
+
+#[tokio::test]
+async fn delivery_acknowledgment_is_durable_and_idempotent() {
+    let store = Arc::new(InMemoryExecutionRecordStore::default());
+    let runtime = LocalToolExecutionRuntime::open(
+        store.clone(),
+        LocalExecutionLimits::default(),
+        allow(),
+        Arc::new(|_, _| Some(contract())),
+    )
+    .await
+    .unwrap();
+    let input = external(1);
+    let AdmissionStatus::Accepted(execution) = runtime.admit_external(&input).await else {
+        panic!("expected an execution");
+    };
+    assert!(
+        runtime
+            .acknowledge_delivery(execution.as_str())
+            .await
+            .is_err()
+    );
+    let control = ExecutionControl {
+        caller: input.admission.origin.clone(),
+        execution: execution.clone(),
+    };
+    runtime
+        .answer_external(
+            &control,
+            ExternalResult::Success {
+                value: json!("result"),
+                attachments: vec![],
+            },
+            |_| true,
+        )
+        .await
+        .unwrap();
+    let before = store.load().await.unwrap().unwrap();
+    let snapshot: Snapshot = serde_json::from_slice(&before).unwrap();
+    assert_eq!(snapshot.encode().unwrap(), before);
+    assert_eq!(serde_json::to_vec(&snapshot).unwrap(), before);
+    assert!(!snapshot.records[&execution].delivery_acknowledged);
+    runtime
+        .acknowledge_delivery(execution.as_str())
+        .await
+        .unwrap();
+    let acknowledged = store.load().await.unwrap().unwrap();
+    assert!(
+        serde_json::from_slice::<Snapshot>(&acknowledged)
+            .unwrap()
+            .records[&execution]
+            .delivery_acknowledged
+    );
+    runtime
+        .acknowledge_delivery(execution.as_str())
+        .await
+        .unwrap();
+    assert_eq!(store.load().await.unwrap().unwrap(), acknowledged);
 }

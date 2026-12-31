@@ -204,6 +204,8 @@ struct MemoryState {
     mounts: BTreeMap<String, String>,
     cursors: BTreeMap<String, String>,
     guards: BTreeMap<String, Guards>,
+    #[serde(skip)]
+    guard_first_reads: bool,
     input: Option<FirstInput>,
     next_input: Option<InputKey>,
 }
@@ -385,6 +387,7 @@ impl MemoryRuntime {
                 history: history.clone(),
                 compaction_generation: 0,
                 mounts: identities,
+                guard_first_reads: false,
                 cursors: BTreeMap::new(),
                 guards: BTreeMap::new(),
                 input: None,
@@ -515,6 +518,7 @@ impl MemoryRuntime {
         {
             return;
         }
+        let guard_first_reads = state.guard_first_reads;
         let guards = state.guards.entry(evidence.mount).or_default();
         if evidence.own_write {
             for (path, observed) in evidence.paths {
@@ -526,8 +530,21 @@ impl MemoryRuntime {
                 }
             }
         } else if guards.accepts(&evidence.paths) {
+            if guard_first_reads {
+                for (path, observed) in &evidence.paths {
+                    guards
+                        .active
+                        .entry(path.clone())
+                        .or_insert_with(|| observed.clone());
+                }
+            }
             guards.pending.extend(evidence.paths);
         }
+    }
+
+    #[cfg(feature = "realtime")]
+    pub fn guard_first_reads(&self) {
+        self.lock().guard_first_reads = true;
     }
 
     pub fn select(&self, delivered: BTreeSet<usize>) {
@@ -726,6 +743,52 @@ pub(crate) fn escape(text: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "realtime")]
+    #[test]
+    fn live_opening_commit_and_first_read_guards_do_not_promote_rereads() {
+        use owlagent_core::{LineageId, ThreadId};
+        let memory = MemoryRuntime::from_mounts(
+            CapabilityId::new(FILE_OWNER),
+            &HistoryScope {
+                thread_id: ThreadId::new("thread"),
+                lineage_id: LineageId::new("lineage"),
+            },
+            None,
+            None,
+            [("notes", "cursor-key", MemoryEgress::LocalOnly)].into_iter(),
+        )
+        .unwrap();
+        let observation = |path: &str, char: &str| {
+            FileDependencies::from([(path.to_owned(), ExpectedFile::Version(char.repeat(64)))])
+        };
+        let opening = FrozenBlock {
+            mount: "notes".into(),
+            status: MemoryStatus::Full,
+            text: Some("entry".into()),
+            cursor: Some("current".into()),
+            paths: observation("always.md", "a"),
+            digests: BTreeMap::new(),
+            truncated: false,
+        };
+        assert_eq!(memory.cursor("notes"), None);
+        assert!(memory.guards("notes").active.is_empty());
+        memory.accept_detached(vec![opening], &BTreeSet::from([0]));
+        memory.guard_first_reads();
+        memory.fold(memory.evidence("notes", observation("first.md", "a"), false));
+        memory.fold(memory.evidence("notes", observation("first.md", "b"), false));
+        assert_eq!(memory.cursor("notes").as_deref(), Some("current"));
+        let guards = memory.guards("notes");
+        assert_eq!(
+            guards.active["first.md"],
+            ExpectedFile::Version("a".repeat(64))
+        );
+        assert_eq!(
+            guards.pending["first.md"],
+            ExpectedFile::Version("b".repeat(64))
+        );
+        assert!(guards.active.contains_key("always.md"));
+    }
+
     #[test]
     fn queued_input_preserves_frozen_resume_until_it_reaches_the_request() {
         use owlagent_core::{InputId, InputSource, LineageId, ThreadId};
@@ -739,6 +802,7 @@ mod tests {
                     lineage_id: LineageId::new("lineage"),
                 },
                 mounts: BTreeMap::new(),
+                guard_first_reads: false,
                 cursors: BTreeMap::new(),
                 guards: BTreeMap::new(),
                 input: None,

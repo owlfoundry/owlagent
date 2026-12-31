@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use futures_util::future::BoxFuture;
@@ -21,6 +24,18 @@ use super::{
 /// be inert; only `ensure_ready` may provision or attach to a browser.
 pub trait BrowserSource: Send + Sync + 'static {
     fn ensure_ready(&self) -> BoxFuture<'_, Result<Arc<dyn CdpTransport>, BrowserError>>;
+    fn ensure_ready_with_cancel(
+        &self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Arc<dyn CdpTransport>, BrowserError>> {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(BrowserError::refused("browser_disconnected")),
+                result = self.ensure_ready() => result,
+            }
+        })
+    }
     fn supports(&self, tool: BrowserTool) -> bool {
         tool != BrowserTool::Resize
     }
@@ -78,7 +93,33 @@ pub struct BrowserRuntime {
     pub(super) discovery: tokio::sync::OnceCell<()>,
     ready: watch::Sender<Option<Ready>>,
     started: Mutex<bool>,
+    reconnect: tokio::sync::Mutex<()>,
     pub(super) retired: CancellationToken,
+}
+
+enum RecoveryStage {
+    AwaitingSnapshot,
+    Buffering(Vec<(String, Value)>),
+    Overflow,
+    Installed,
+}
+
+impl RecoveryStage {
+    fn buffer(&mut self, session: Option<&str>, method: &str, args: Value) {
+        if let Self::Buffering(events) = self
+            && session.is_none()
+            && matches!(
+                method,
+                "Target.targetCreated" | "Target.targetDestroyed" | "Target.targetInfoChanged"
+            )
+        {
+            if events.len() == 4096 {
+                *self = Self::Overflow;
+            } else {
+                events.push((method.to_owned(), args));
+            }
+        }
+    }
 }
 
 impl BrowserRuntime {
@@ -93,6 +134,7 @@ impl BrowserRuntime {
             discovery: tokio::sync::OnceCell::new(),
             ready: watch::Sender::new(None),
             started: Mutex::new(false),
+            reconnect: tokio::sync::Mutex::new(()),
             retired: CancellationToken::new(),
         })
     }
@@ -125,6 +167,22 @@ impl BrowserRuntime {
         self.control.handback()
     }
 
+    /// Confirm the Host resolved held input on the exact native target during human control.
+    /// No input is sent by this method. Call it before handback.
+    ///
+    /// # Errors
+    /// The runtime is not under human control or the target no longer exists.
+    /// # Panics
+    /// Panics if an internal browser state lock is poisoned.
+    pub fn confirm_input_reconciled(&self, target_id: &str) -> Result<(), BrowserError> {
+        self.control.while_human(|| {
+            self.pages
+                .lock()
+                .expect("browser pages lock")
+                .confirm_input_reconciled(target_id)
+        })
+    }
+
     /// Register once per Host thread and current closed control epoch. The callback
     /// runs outside the control lock on handback and should queue work without blocking.
     #[must_use]
@@ -136,7 +194,12 @@ impl BrowserRuntime {
         self.control.register_current(thread_id, notify)
     }
 
+    /// Irreversibly close admission and cancel pending readiness.
+    ///
+    /// # Panics
+    /// Panics if the readiness lock is poisoned.
     pub fn retire(&self) {
+        let _connection = self.started.lock().expect("browser readiness lock");
         self.control.retire();
         self.retired.cancel();
         if let Some(Ok(client)) = self.ready.borrow().as_ref() {
@@ -152,9 +215,10 @@ impl BrowserRuntime {
         *started = true;
         let source = self.source.clone();
         let runtime = Arc::downgrade(self);
+        let cancel = self.retired.clone();
         tokio::spawn(async move {
             // The flight owns cleanup even if the first or last waiter leaves.
-            let result = source.ensure_ready().await;
+            let result = source.ensure_ready_with_cancel(cancel).await;
             let Some(runtime) = runtime
                 .upgrade()
                 .filter(|runtime| !runtime.retired.is_cancelled())
@@ -164,30 +228,9 @@ impl BrowserRuntime {
                 }
                 return;
             };
-            let result = result.map(|transport| {
-                let owner = Arc::downgrade(&runtime);
-                let control = runtime.control.clone();
-                let retire = runtime.retired.clone();
-                CdpClient::new(
-                    transport,
-                    Arc::new(move |session, method, args| {
-                        if let Some(runtime) = owner.upgrade() {
-                            let over_limit = {
-                                let mut pages = runtime.pages.lock().expect("browser pages lock");
-                                pages.event(session, method, &args);
-                                pages.over_limit(session)
-                            };
-                            if over_limit {
-                                runtime.retire();
-                            }
-                        }
-                    }),
-                    move || {
-                        control.retire();
-                        retire.cancel();
-                    },
-                )
-            });
+            let _connection = runtime.started.lock().expect("browser readiness lock");
+            let result = result
+                .map(|transport| runtime.client(transport, None, Arc::new(AtomicBool::new(true))));
             if runtime.retired.is_cancelled()
                 && let Ok(client) = &result
             {
@@ -195,6 +238,126 @@ impl BrowserRuntime {
             }
             runtime.ready.send_replace(Some(result));
         });
+    }
+
+    fn client(
+        self: &Arc<Self>,
+        transport: Arc<dyn CdpTransport>,
+        recovery: Option<Arc<Mutex<RecoveryStage>>>,
+        published: Arc<AtomicBool>,
+    ) -> Arc<CdpClient> {
+        let owner = Arc::downgrade(self);
+        let disconnected = owner.clone();
+        CdpClient::new(
+            transport,
+            Arc::new(move |session, method, args| {
+                if let Some(recovery) = &recovery {
+                    let mut stage = recovery.lock().expect("browser recovery lock");
+                    if !matches!(*stage, RecoveryStage::Installed) {
+                        stage.buffer(session, method, args);
+                        return;
+                    }
+                }
+                if let Some(runtime) = owner.upgrade() {
+                    let over_limit = {
+                        let mut pages = runtime.pages.lock().expect("browser pages lock");
+                        pages.event(session, method, &args);
+                        pages.over_limit(session)
+                    };
+                    if over_limit {
+                        runtime.retire();
+                    }
+                }
+            }),
+            move || {
+                if let Some(runtime) = disconnected.upgrade() {
+                    let _connection = runtime.started.lock().expect("browser readiness lock");
+                    if published.load(Ordering::Acquire) {
+                        runtime.control.retire();
+                        runtime
+                            .ready
+                            .send_replace(Some(Err(BrowserError::refused("browser_disconnected"))));
+                    }
+                }
+            },
+        )
+    }
+
+    /// Recover a disconnected runtime using a fresh Host-authorized connection to the same browser.
+    /// Surviving targets keep their ownership. This resets CDP sessions and expires all old refs.
+    ///
+    /// # Errors
+    /// An explicitly retired or still-connected runtime cannot recover. The supplied carrier
+    /// must respond to discovery and target enumeration before automated admission reopens.
+    ///
+    /// # Panics
+    /// Panics if an internal browser state lock is poisoned.
+    pub async fn replace_connection(
+        self: &Arc<Self>,
+        transport: Arc<dyn CdpTransport>,
+    ) -> Result<(), BrowserError> {
+        let _reconnect = self.reconnect.lock().await;
+        let disconnected = || BrowserError::refused("browser_disconnected");
+        if self.retired.is_cancelled() || self.control_state() != ControlState::Retired {
+            return Err(BrowserError::refused("browser_recovery_unavailable"));
+        }
+        let recovery = Arc::new(Mutex::new(RecoveryStage::AwaitingSnapshot));
+        let snapshot_boundary = recovery.clone();
+        let installed = Arc::new(AtomicBool::new(false));
+        let client = self.client(transport, Some(recovery.clone()), installed.clone());
+        let deadline = Instant::now() + super::COMMAND_TIMEOUT;
+        let command = |method, params, late| Command {
+            session: None,
+            method,
+            params,
+            deadline,
+            cancel: &self.retired,
+            dialog: None,
+            admission: Box::new(|commit| commit()),
+            late,
+        };
+        client
+            .command(command(
+                "Target.setDiscoverTargets",
+                json!({"discover":true,"filter":[{"type":"page"}]}),
+                None,
+            ))
+            .await?;
+        let result = client
+            .command(command(
+                "Target.getTargets",
+                json!({}),
+                Some(Box::new(move |result: &super::cdp::ResultValue| {
+                    if result.is_ok() {
+                        *snapshot_boundary.lock().expect("browser recovery lock") =
+                            RecoveryStage::Buffering(Vec::new());
+                    }
+                })),
+            ))
+            .await?;
+        let infos = result["targetInfos"]
+            .as_array()
+            .filter(|infos| infos.len() <= 4096)
+            .ok_or_else(|| BrowserError::refused("browser_cdp_invalid_message"))?;
+        let _connection = self.started.lock().expect("browser readiness lock");
+        if self.retired.is_cancelled() || client.is_retired() {
+            return Err(disconnected());
+        }
+        {
+            let mut stage = recovery.lock().expect("browser recovery lock");
+            let RecoveryStage::Buffering(events) = &mut *stage else {
+                return Err(BrowserError::refused("browser_recovery_unavailable"));
+            };
+            let mut pages = self.pages.lock().expect("browser pages lock");
+            pages.reconcile(infos);
+            for (method, args) in events.drain(..) {
+                pages.event(None, &method, &args);
+            }
+            *stage = RecoveryStage::Installed;
+        }
+        self.ready.send_replace(Some(Ok(client)));
+        installed.store(true, Ordering::Release);
+        self.control.reconnect()
     }
 
     pub(super) async fn ready(
@@ -329,10 +492,13 @@ impl DispatchScope {
     ) -> Result<T, BrowserError> {
         self.runtime.control.local(self.epoch, || {
             self.scope.activity.local(|| {
-                if self.cancel.is_cancelled()
-                    || Instant::now() >= self.deadline
-                    || !self.authorized()
-                {
+                if self.cancel.is_cancelled() {
+                    return Err(BrowserError::refused("browser_cancelled"));
+                }
+                if Instant::now() >= self.deadline {
+                    return Err(BrowserError::refused("browser_deadline"));
+                }
+                if !self.authorized() {
                     return Err(BrowserError::refused("browser_permission_denied"));
                 }
                 work()
@@ -375,12 +541,29 @@ impl DispatchScope {
         let late = target.late.take();
         let mut permit = target.permit.take();
         let cleanup = target.cleanup;
-        let inflight = Inflight {
+        let mut inflight = Some(Inflight {
             control: control.clone(),
             activity: activity.clone(),
             admitted: count.clone(),
             cleanup,
-        };
+        });
+        // Creation and a committed input release still need a correlated reply for cleanup.
+        let drain_reply = (method == "Target.createTarget"
+            || cleanup == CleanupMode::Input
+            || (method.starts_with("Input.")
+                && matches!(
+                    params["type"].as_str(),
+                    Some("keyDown" | "rawKeyDown" | "mousePressed")
+                )))
+        .then(|| inflight.take().expect("command activity"));
+        let late = (drain_reply.is_some() || late.is_some()).then(|| {
+            Box::new(move |result: &super::cdp::ResultValue| {
+                let _drain_reply = drain_reply;
+                if let Some(late) = late {
+                    late(result);
+                }
+            }) as super::cdp::LateReply
+        });
         // A target can disappear before its browser-level close reply. Its
         // page-local signal is not evidence of an interrupted close command.
         let dialog = if target.dialog_reply.is_some() || target.close_page {
@@ -390,10 +573,7 @@ impl DispatchScope {
         };
         let result = cdp.command(Command {
             session: session.as_ref(), method, params, deadline: self.deadline, cancel: &self.cancel, dialog: dialog.as_ref(),
-            late: Some(Box::new(move |result| {
-                let _inflight = inflight;
-                if let Some(late) = late { late(result); }
-            })),
+            late,
             admission: Box::new(move |commit| {
                 control.admit(epoch, cleanup == CleanupMode::Input, || {
                     if yielded.as_ref().is_some_and(|yielded| yielded()) {

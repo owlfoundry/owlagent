@@ -560,8 +560,8 @@ async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child()
     };
 
     use super::{
-        AtomicUsize, CallDisposition, FinishReason, ToolDeclaration, call, close, codeact::Runtime,
-        counting_tool, disposition, finish, reply_group,
+        AtomicUsize, CallDisposition, ToolDeclaration, argument_turn, codeact::Runtime,
+        counting_tool, disposition, reply_group,
     };
 
     let directory = tempfile::tempdir().unwrap();
@@ -571,13 +571,8 @@ async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child()
         {"op":"call","name":"local_child"}
     ]);
     let model = model([
-        vec![
-            call(0, "run_code", false),
-            close(0, &json!({"code":instructions.to_string()})),
-            call(1, "local_native_tool", false),
-            close(1, &json!({})),
-            finish(FinishReason::ToolRequest),
-        ],
+        argument_turn("run_code", &json!({"code":instructions.to_string()})),
+        argument_turn("local_native_tool", &json!({})),
         text("done"),
     ]);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -600,13 +595,11 @@ async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child()
     let result = Box::pin(agent.run(input()).host(bindings)).await.unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let replies = reply_group(&result, 0);
-    assert_eq!(replies.len(), 2);
-    assert!(
-        replies
-            .iter()
-            .all(|reply| disposition(reply) == &CallDisposition::Returned)
-    );
+    for batch in 0..2 {
+        let replies = reply_group(&result, batch);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(disposition(&replies[0]), &CallDisposition::Returned);
+    }
     assert!(model.received()[0].0.tools().iter().any(|tool| {
         tool.name() == "local_native_tool"
             && matches!(

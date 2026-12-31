@@ -105,7 +105,14 @@ impl RunDriver {
         validated: Option<ValidatedInvocation>,
         reason: ApprovalReason,
         environment: Option<ReviewedOperation>,
+        realtime: bool,
     ) -> Result<PreparedCall, SafeFailure> {
+        if realtime {
+            return Ok(PreparedCall::Reply(failed(
+                &occurrence.call,
+                "realtime_deferred_unavailable",
+            )));
+        }
         if !live.configuration.deferred_tools() {
             return Ok(denied(&occurrence.call, "approval_unsupported"));
         }
@@ -186,6 +193,10 @@ impl RunDriver {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "project the external proposal for the current driver"
+    )]
     pub(super) fn prepare_external(
         &self,
         live: &LiveRun,
@@ -194,7 +205,14 @@ impl RunDriver {
         input: DeferredInput,
         effective: Option<Value>,
         contract: &ExternalContract,
+        realtime: bool,
     ) -> Result<PreparedCall, SafeFailure> {
+        if realtime {
+            return Ok(PreparedCall::Reply(failed(
+                &occurrence.call,
+                "realtime_deferred_unavailable",
+            )));
+        }
         if !live.configuration.deferred_tools() {
             return Ok(PreparedCall::Reply(failed(
                 &occurrence.call,

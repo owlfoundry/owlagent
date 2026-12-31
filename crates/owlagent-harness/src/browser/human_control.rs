@@ -55,6 +55,7 @@ type Notice = Arc<dyn Fn(HandbackNotice) + Send + Sync>;
 struct State {
     snapshot: ControlSnapshot,
     active: usize,
+    recover_human: bool,
     // Entries remain through handback to deduplicate refusals registered at its boundary.
     notices: HashMap<(String, u64), Option<Notice>>,
 }
@@ -80,6 +81,7 @@ impl Control {
             state: Mutex::new(State {
                 snapshot: ControlSnapshot::default(),
                 active: 0,
+                recover_human: false,
                 notices: HashMap::new(),
             }),
             changed: watch::Sender::new(ControlSnapshot::default()),
@@ -133,6 +135,21 @@ impl Control {
         if !matches!(result, Err(error) if error.dispatch == super::Dispatch::NotDispatched) {
             state.active += 1;
         }
+        result
+    }
+
+    pub fn while_human<T>(
+        &self,
+        work: impl FnOnce() -> Result<T, BrowserError>,
+    ) -> Result<T, BrowserError> {
+        let state = self.state.lock().expect("browser control lock");
+        if state.snapshot.state != ControlState::Human {
+            return Err(BrowserError::refused(
+                "browser_control_transition_unavailable",
+            ));
+        }
+        let result = work();
+        drop(state);
         result
     }
 
@@ -270,10 +287,61 @@ impl Control {
         });
     }
 
+    pub fn reconnect(&self) -> Result<(), BrowserError> {
+        let mut state = self.state.lock().expect("browser control lock");
+        if state.snapshot.state != ControlState::Retired {
+            return Err(BrowserError::refused("browser_recovery_unavailable"));
+        }
+        state.snapshot.epoch += 1;
+        state.snapshot.state = match (std::mem::take(&mut state.recover_human), state.active) {
+            (false, _) => ControlState::Automated,
+            (true, 0) => ControlState::Human,
+            (true, _) => ControlState::Draining,
+        };
+        self.changed.send_replace(state.snapshot);
+        Ok(())
+    }
+
     pub fn retire(&self) {
         let mut state = self.state.lock().expect("browser control lock");
         state.notices.clear();
+        state.recover_human |= matches!(
+            state.snapshot.state,
+            ControlState::Human | ControlState::Draining
+        );
         state.snapshot.state = ControlState::Retired;
         self.changed.send_replace(state.snapshot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn replacement_never_transfers_human_control_to_automation() {
+        for active in [false, true] {
+            let control = Control::new(Uuid::new_v4());
+            let held = active.then(|| control.hold(control.current().epoch).unwrap());
+            {
+                let mut takeover = std::pin::pin!(control.takeover());
+                if active {
+                    assert!(futures_util::poll!(&mut takeover).is_pending());
+                    assert_eq!(control.current().state, ControlState::Draining);
+                } else {
+                    takeover.await.unwrap();
+                }
+            }
+            control.retire();
+            let old_epoch = control.current().epoch;
+            control.reconnect().unwrap();
+            let current = control.current();
+            assert!(current.epoch > old_epoch);
+            assert!(control.local(current.epoch, || Ok(())).is_err());
+            drop(held);
+            assert_eq!(control.current().state, ControlState::Human);
+            control.handback().unwrap();
+            assert_eq!(control.current().state, ControlState::Automated);
+        }
     }
 }

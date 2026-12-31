@@ -42,12 +42,12 @@ pub use owlagent_harness::{
     },
     run::{
         BindContext, CheckpointBinding, CompactionBinding, CompactionOperator, CompactionTarget,
-        ContextBlock, ContextBudget, ContextContribution, ContextRecoveryOptions, ContextRetention,
-        EmbeddedHost, EnvironmentSkillSource, InstructionBlock, InstructionPlacement,
-        IntoOutputError, ManualCompaction, ModelRecoveryPolicy, ModelSettingsPatch,
-        OmittedMediaKind, PublicResultPart, RequestContext, RunAuthority, RunBindings, RunBuilder,
-        RunDisposition, RunIdentity, RunLimits, RunOverrides, RunResultView, RunUse,
-        SettledTextPrefix, StepFacts, TextReplayBindings, TextReplayResult,
+        ContextBlock, ContextBudget, ContextContribution, ContextPosition, ContextRecoveryOptions,
+        ContextRetention, EmbeddedHost, EnvironmentSkillSource, InstructionBlock,
+        InstructionPlacement, IntoOutputError, ManualCompaction, ModelRecoveryPolicy,
+        ModelSettingsPatch, OmittedMediaKind, PublicResultPart, RequestContext, RunAuthority,
+        RunBindings, RunBuilder, RunDisposition, RunIdentity, RunLimits, RunOverrides,
+        RunResultView, RunUse, SettledTextPrefix, StepFacts, TextReplayBindings, TextReplayResult,
     },
     subagents::{
         ExecutionInfo, ExecutionPage, Info, Query, SubagentOperator, SubagentWaitMode, WaitRequest,

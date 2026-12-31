@@ -199,7 +199,7 @@ async fn websocket_window_pipelines_and_preserves_control_progress_until_pong_ti
         let _ = batch(&mut socket, 9, &selectors).await;
         let _ = batch(&mut socket, 10, &selectors).await;
         // The delayed Pong halves the window to two, leaving queued chunk 11 blocked.
-        tokio::time::advance(Duration::from_secs(19)).await;
+        tokio::time::advance(Duration::from_secs(59)).await;
         keepalive(&client, &b, &mut socket).await;
         let (failed, ()) = tokio::join!(
             client.call(Some(&b), "session.keepalive", json!({})),

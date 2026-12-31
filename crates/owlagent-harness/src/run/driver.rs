@@ -1592,7 +1592,7 @@ impl RunDriver {
                     parts,
                     blocked,
                     #[cfg(feature = "realtime")]
-                    &[],
+                    None,
                 )
                 .await
                 .map_err(StepFailure::Run);

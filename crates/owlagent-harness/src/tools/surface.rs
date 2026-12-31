@@ -38,7 +38,7 @@ pub(crate) struct Target {
 
 /// Frozen resolution and provider projection for one issuing response. The directory and
 /// direct routes point to the same candidate, preserving its owner and policy identity.
-pub(crate) struct PreparedSurface {
+pub struct PreparedSurface {
     targets: Vec<Target>,
     direct: BTreeMap<String, usize>,
     gated: BTreeMap<String, usize>,
@@ -96,6 +96,10 @@ impl PreparedSurface {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "freeze guidance and route ownership together"
+    )]
     pub(crate) fn freeze(
         candidates: Vec<Candidate>,
         permissions: &ToolPermissions,
@@ -129,6 +133,8 @@ impl PreparedSurface {
             outputs,
         };
         let mut entries = Vec::new();
+        #[cfg(feature = "browser")]
+        let mut browser_guidance = false;
         let mut surviving_groups = BTreeMap::new();
         for (index, target) in targets.into_iter().enumerate() {
             if superseded.contains(&index) {
@@ -157,6 +163,22 @@ impl PreparedSurface {
                 return Err(binding("tool_execution_binding_required"));
             }
             let index = surface.targets.len();
+            let guidance = d.presentation.instructions.as_ref();
+            #[cfg(feature = "browser")]
+            let guidance = if candidate.tool.is_browser()
+                && d.authority == super::DefinitionAuthority::Operator
+            {
+                if !browser_guidance {
+                    surface.instructions.push(TransientInstruction::text(
+                        crate::capability::browser::OPERATION_GUIDANCE,
+                    ));
+                    browser_guidance = true;
+                }
+                // One instruction for the surface, not one copy in every directory entry.
+                None
+            } else {
+                guidance
+            };
             if d.authority != super::DefinitionAuthority::Operator {
                 #[cfg(feature = "codeact")]
                 if candidate.tool.codeact_runner().is_some() {
@@ -188,12 +210,12 @@ impl PreparedSurface {
                     version: d.version.clone(),
                     definition: d.schema.clone(),
                     description: d.description.clone(),
-                    guidance: d.presentation.instructions.clone(),
+                    guidance: guidance.cloned(),
                 });
             } else {
                 surface.direct.insert(target.name.clone(), index);
                 surface.tools.push(d.projection(target.name.clone()));
-                if let Some(guidance) = &d.presentation.instructions {
+                if let Some(guidance) = guidance {
                     surface
                         .instructions
                         .push(TransientInstruction::text(guidance));
@@ -364,6 +386,28 @@ impl PreparedSurface {
     pub(crate) fn directory(&self) -> &Directory {
         &self.directory
     }
+}
+
+/// Collect operator-authored guidance for an outbound Host tool session. Prepared routes
+/// can be direct or grouped; external MCP servers never contribute instructions here.
+#[must_use]
+pub fn collect_host_toolset_instructions(surface: &PreparedSurface) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    surface
+        .targets
+        .iter()
+        .filter_map(|target| {
+            let d = &target.candidate.tool.declaration;
+            (target.permission != PermissionMode::Deny
+                && d.authority == super::DefinitionAuthority::Operator
+                && !matches!(d.source, ToolSource::Mcp(_)))
+            .then_some(d.presentation.instructions.as_deref())
+            .flatten()
+        })
+        .chain((!surface.controls.is_empty()).then_some(INSTRUCTION))
+        .filter(|text| !text.is_empty() && seen.insert(*text))
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(feature = "codeact")]
@@ -781,6 +825,31 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn host_guidance_deduplicates_operator_routes_and_excludes_mcp() {
+        let mut direct = candidate("direct", None);
+        direct.tool.declaration.presentation.instructions = Some("shared".into());
+        let mut grouped = candidate("grouped", None);
+        grouped.tool.declaration.presentation.instructions = Some("shared".into());
+        grouped.tool.declaration.presentation.group = Some(ToolGroup {
+            name: "some_group".into(),
+            description: "Group".into(),
+        });
+        let mut external = candidate("external", None);
+        external.tool.declaration.source = ToolSource::Mcp("peer".into());
+        external.tool.declaration.managed_id = None;
+        external.tool.declaration.presentation.instructions = Some("peer guidance".into());
+        let surface = freeze(vec![direct, grouped.clone(), external]).unwrap();
+        assert_eq!(
+            collect_host_toolset_instructions(&surface),
+            ["shared", INSTRUCTION]
+        );
+        assert_eq!(
+            collect_host_toolset_instructions(&freeze(vec![grouped]).unwrap()),
+            ["shared", INSTRUCTION]
+        );
     }
 
     #[test]

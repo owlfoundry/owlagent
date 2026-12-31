@@ -58,6 +58,7 @@ pub enum ProcessTreeCleanup {
     Verified,
     Unverified,
     Unknown,
+    Failed,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

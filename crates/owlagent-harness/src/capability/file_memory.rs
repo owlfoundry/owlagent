@@ -197,10 +197,7 @@ impl FileMemorySession {
 
     /// Project current memory. Commit only after the peer accepts the corresponding turn.
     pub async fn project_context(&mut self) -> FileMemoryProjection<'_> {
-        FileMemoryProjection {
-            blocks: self.0.context().await,
-            state: &self.0.state,
-        }
+        self.0.project_context().await
     }
 
     /// Clear cursors and guards when the peer replaces its context or loses it.
@@ -263,6 +260,12 @@ impl FileMemoryProjection<'_> {
     #[must_use]
     pub fn confirm_delivery(self, delivered: &BTreeSet<usize>) -> Vec<crate::run::MemoryDelivery> {
         self.state.accept_detached(self.blocks, delivered)
+    }
+
+    #[cfg(feature = "realtime")]
+    pub(crate) fn confirm_live_opening(self, delivered: &BTreeSet<usize>) {
+        self.state.accept_detached(self.blocks, delivered);
+        self.state.guard_first_reads();
     }
 }
 
@@ -389,6 +392,13 @@ impl Operation {
 }
 
 impl BoundFiles {
+    pub(crate) async fn project_context(&self) -> FileMemoryProjection<'_> {
+        FileMemoryProjection {
+            blocks: self.context().await,
+            state: &self.state,
+        }
+    }
+
     fn operations(&self) -> impl Iterator<Item = Operation> {
         let writable = self
             .mounts

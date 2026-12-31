@@ -13,8 +13,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use super::{
-    AcpError, Client, ClientCapabilities, check_envelope, error, peer_id, reply, request, response,
-    transport::QUEUE, valid_id,
+    AcpError, Client, ClientCapabilities, bridge::DispatchOutcome, check_envelope, error, peer_id,
+    reply, request, response, transport::QUEUE, valid_id,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -171,7 +171,7 @@ impl Steer {
 }
 
 type Permissions<'a> = FuturesUnordered<BoxFuture<'a, (Value, Value)>>;
-type Actions<'a> = FuturesUnordered<BoxFuture<'a, (Value, Result<Value, CallbackError>)>>;
+type Actions<'a> = FuturesUnordered<BoxFuture<'a, (Value, Result<DispatchOutcome, CallbackError>)>>;
 
 #[derive(Clone)]
 pub(super) struct ActionOwners(watch::Sender<usize>);
@@ -187,11 +187,11 @@ impl ActionOwners {
         let _ = self.0.subscribe().wait_for(|active| *active == 0).await;
     }
 
-    pub(super) fn spawn(
+    pub(super) fn spawn<T: Send + 'static>(
         &self,
         id: Value,
-        operation: impl Future<Output = Result<Value, CallbackError>> + Send + 'static,
-    ) -> BoxFuture<'static, (Value, Result<Value, CallbackError>)> {
+        operation: impl Future<Output = Result<T, CallbackError>> + Send + 'static,
+    ) -> BoxFuture<'static, (Value, Result<T, CallbackError>)> {
         self.0.send_modify(|active| *active += 1);
         let owner = Owner(self.clone());
         let task = tokio::spawn(async move {
@@ -359,14 +359,7 @@ impl Client {
                 }
                 Some((id, outcome)) = turn.actions.next() => {
                     turn.action_ids.remove(&id.to_string());
-                    let frame = match outcome {
-                        Ok(value) => reply(id, value),
-                        Err(CallbackError::InvalidParameters) => error(id, -32602, "invalid parameters"),
-                        Err(CallbackError::Denied) => error(id, -32000, "callback denied"),
-                        Err(CallbackError::Unsupported) => error(id, -32601, "callback unavailable"),
-                        Err(CallbackError::Unknown) => return Err(AcpError::Unknown),
-                    };
-                    self.write_before(deadline, frame).await?;
+                    self.write_action(deadline, &controls.cancellation, id, outcome).await?;
                 }
                 steer = controls.steer.recv(), if steering_open => {
                     if let Some(steer) = steer {
@@ -430,6 +423,31 @@ impl Client {
             }
         }
         Err(AcpError::Unknown)
+    }
+
+    async fn write_action(
+        &mut self,
+        deadline: tokio::time::Instant,
+        cancellation: &CancellationToken,
+        id: Value,
+        outcome: Result<DispatchOutcome, CallbackError>,
+    ) -> Result<(), AcpError> {
+        let (frame, on_written) = match outcome {
+            Ok(DispatchOutcome { value, on_written }) => (reply(id, value), on_written),
+            Err(CallbackError::InvalidParameters) => {
+                (error(id, -32602, "invalid parameters"), None)
+            }
+            Err(CallbackError::Denied) => (error(id, -32000, "callback denied"), None),
+            Err(CallbackError::Unsupported) => (error(id, -32601, "callback unavailable"), None),
+            Err(CallbackError::Unknown) => return Err(AcpError::Unknown),
+        };
+        self.write_before(deadline, frame).await?;
+        if !cancellation.is_cancelled()
+            && let Some(on_written) = on_written
+        {
+            on_written();
+        }
+        Ok(())
     }
 
     async fn write_before(
@@ -584,7 +602,7 @@ impl Turn<'_> {
                     self.actions.push(
                         client
                             .action_owners
-                            .spawn(id, async move { bridge.call(&scope, call).await }),
+                            .spawn(id, async move { bridge.call_with_ack(&scope, call).await }),
                     );
                     return None;
                 }
@@ -646,7 +664,7 @@ impl Turn<'_> {
                     if !callback.admit() {
                         return Err(CallbackError::Denied);
                     }
-                    host.dispatch(callback).await
+                    host.dispatch(callback).await.map(DispatchOutcome::from)
                 }));
         }
         None
@@ -699,4 +717,53 @@ fn cancelled_outcome() -> Value {
 }
 fn cancel_permission(id: Value) -> Value {
     reply(id, cancelled_outcome())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn action_acknowledges_only_a_successful_uncancelled_transport_write() {
+        use tokio::io::BufReader;
+
+        for (disconnect, cancelled) in [(false, false), (true, false), (false, true)] {
+            let (host, peer) = tokio::io::duplex(128);
+            let mut client = Client::connected(host, super::super::Limits::default());
+            let token = CancellationToken::new();
+            if cancelled {
+                token.cancel();
+            }
+            let delivered = Arc::new(AtomicBool::new(false));
+            let observed = delivered.clone();
+            let write = client.write_action(
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                &token,
+                json!(1),
+                Ok(DispatchOutcome {
+                    value: json!("x".repeat(1024)),
+                    on_written: Some(Box::new(move || observed.store(true, Ordering::Release))),
+                }),
+            );
+            let mut write = std::pin::pin!(write);
+            assert!(futures_util::poll!(&mut write).is_pending());
+            assert!(!delivered.load(Ordering::Acquire));
+            if disconnect {
+                drop(peer);
+                assert!(write.await.is_err());
+            } else {
+                let receive = async {
+                    crate::rpc_stdio::read_frame(&mut BufReader::new(peer), 2048)
+                        .await
+                        .unwrap()
+                };
+                let (result, frame) = tokio::join!(write, receive);
+                result.unwrap();
+                assert_eq!(frame["result"], json!("x".repeat(1024)));
+            }
+            assert_eq!(delivered.load(Ordering::Acquire), !disconnect && !cancelled);
+        }
+    }
 }
