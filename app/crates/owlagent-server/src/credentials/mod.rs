@@ -782,6 +782,43 @@ impl CredentialRegistry {
         None
     }
 
+    /// Inspect the SDK route without assigning a subscription to a Thread.
+    pub(crate) fn model_profile(&self, root: &RootConfig, spec: &str) -> Result<ModelProfile> {
+        #[cfg(test)]
+        if let Some(model) = self.fixture.lock().unwrap().as_ref() {
+            return Ok(model.profile().clone());
+        }
+        let (id, name, preset) = root.route(spec).map_err(|_| invalid())?;
+        let config = &root.providers[id];
+        if let Some((kind, pool)) = pool(config) {
+            let accounts = if let Some(group) = preset.and_then(|p| p.subscription_group.as_deref())
+            {
+                self.grouped_subscriptions(
+                    group,
+                    name,
+                    root.subscription_groups.get(group).ok_or_else(invalid)?,
+                )
+            } else {
+                self.subscriptions(id, kind, pool, None)
+            };
+            let (_, sub) = accounts
+                .into_iter()
+                .next()
+                .ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
+            let binding = subscription_binding(sub, kind, name, root.auto_prompt_cache)?;
+            let profile = binding.adapter().profile();
+            return Ok(metadata::enrich(
+                profile.clone(),
+                &profile.route.origin.api_family,
+                preset,
+            ));
+        }
+        let (provider, config) = api_provider(config).ok_or_else(invalid)?;
+        let binding =
+            self.static_model(id, provider, config, preset, name, root.auto_prompt_cache)?;
+        Ok(binding.adapter().profile().clone())
+    }
+
     pub fn model(
         &self,
         root: &RootConfig,
@@ -810,7 +847,6 @@ impl CredentialRegistry {
         }
         let (id, name, preset) = root.route(spec).map_err(|_| invalid())?;
         let config = &root.providers[id];
-        let limits = TransportLimits::default();
         if let Some((kind, pool)) = pool(config) {
             let group = preset
                 .and_then(|preset| preset.subscription_group.as_deref())
@@ -842,28 +878,7 @@ impl CredentialRegistry {
             return candidates
                 .into_iter()
                 .map(|(account, sub)| {
-                    let sub = match kind {
-                        CODEX | CHATGPT => {
-                            sub.with_prompt_cache_policy(cache_key(root.auto_prompt_cache))
-                        }
-                        COPILOT | GROK if !root.auto_prompt_cache.enabled(false) => {
-                            sub.with_prompt_cache_policy(PromptCacheKeyPolicy::Disabled)
-                        }
-                        _ => sub,
-                    };
-                    let binding = match kind {
-                        CODEX | CHATGPT => sub
-                            .responses(name, limits)
-                            .map(OpenAiResponses::into_binding),
-                        COPILOT | GROK => sub
-                            .chat_completions(name, limits)
-                            .map(OpenAiChatCompletions::into_binding),
-                        GOOGLE => sub
-                            .interactions(name, limits)
-                            .map(owlagent::model::adapters::google::GoogleAiPlan::into_binding),
-                        _ => return Err(invalid()),
-                    }
-                    .map_err(|_| invalid())?;
+                    let binding = subscription_binding(sub, kind, name, root.auto_prompt_cache)?;
                     self.scheduler
                         .candidate(&binding, scope.clone(), account, preset)
                 })
@@ -995,6 +1010,35 @@ impl CredentialRegistry {
             headers,
         })
     }
+}
+
+fn subscription_binding(
+    sub: Subscription,
+    kind: &str,
+    name: &str,
+    cache: AutoPromptCache,
+) -> Result<ModelBinding<'static>> {
+    let limits = TransportLimits::default();
+    let sub = match kind {
+        CODEX | CHATGPT => sub.with_prompt_cache_policy(cache_key(cache)),
+        COPILOT | GROK if !cache.enabled(false) => {
+            sub.with_prompt_cache_policy(PromptCacheKeyPolicy::Disabled)
+        }
+        _ => sub,
+    };
+    match kind {
+        CODEX | CHATGPT => sub
+            .responses(name, limits)
+            .map(OpenAiResponses::into_binding),
+        COPILOT | GROK => sub
+            .chat_completions(name, limits)
+            .map(OpenAiChatCompletions::into_binding),
+        GOOGLE => sub
+            .interactions(name, limits)
+            .map(owlagent::model::adapters::google::GoogleAiPlan::into_binding),
+        _ => return Err(invalid()),
+    }
+    .map_err(|_| invalid())
 }
 
 const fn cache_key(cache: AutoPromptCache) -> PromptCacheKeyPolicy {

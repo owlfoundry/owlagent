@@ -609,7 +609,7 @@ function ModelPicker({
           thread_id: id || undefined,
           model_id: model || undefined,
           agent_id: agent || undefined,
-          project_id: project || undefined,
+          project_id: id ? undefined : project,
         },
       },
     }),

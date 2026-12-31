@@ -129,7 +129,7 @@ async fn management_transport_requires_owner_bearer_and_public_pwa_survives_rest
         .unwrap();
     assert_eq!(notify.status(), StatusCode::ACCEPTED);
     assert!(notify.bytes().await.unwrap().is_empty());
-    for path in ["schedules", "bot", "push/configuration"] {
+    for path in ["schedules", "bot", "push/configuration", "models/controls"] {
         assert_eq!(
             server
                 .client

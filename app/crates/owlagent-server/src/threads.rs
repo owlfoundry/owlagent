@@ -515,6 +515,18 @@ async fn create_worker(
     Ok((Code::CREATED, Json(thread)))
 }
 
+pub(crate) fn initial_project(
+    root: &RootConfig,
+    requested: Option<String>,
+    explicit_scope: bool,
+) -> Option<String> {
+    match requested {
+        Some(id) => (!id.is_empty()).then_some(id),
+        None if explicit_scope => None,
+        None => root.defaults.project.clone(),
+    }
+}
+
 pub(crate) async fn create_root(
     app: &Shared,
     input: CreateThread,
@@ -576,15 +588,12 @@ pub(crate) async fn create_root_origin(
                         )?;
                         Some(owner.project_id.ok_or_else(|| fail(Code::CONFLICT))?)
                     } else {
-                        input.project_id.or_else(|| {
-                            (!explicit_project && input.workspace.is_none()
-                                && input
-                                    .consume_draft_scope
-                                    .as_ref()
-                                    .is_none_or(|draft| draft.scope_key != "new:"))
-                            .then(|| cfg.defaults.project.clone())
-                            .flatten()
-                        })
+                        initial_project(
+                            cfg,
+                            input.project_id,
+                            explicit_project || input.workspace.is_some()
+                                || input.consume_draft_scope.as_ref().is_some_and(|draft| draft.scope_key == "new:"),
+                        )
                     };
                     if let Some(guest) = guest {
                         let grant = guest.grant(tx, &authorize, true)?;
@@ -687,7 +696,10 @@ pub(crate) async fn create_root_origin(
                         let thread = find(tx, &id)?;
                         let mut controls = thread.config.model_controls.clone();
                         crate::model_controls::patch(&mut controls, &update)?;
-                        crate::model_controls::validate_thread_patch(&authorize, tx, &snapshot, &thread, &thread.config, &update)?;
+                        // A new ACP session advertises its supported values before the first prompt.
+                        if thread.config.agent_runtime == AgentRuntime::Native {
+                            crate::model_controls::validate_native_patch(&authorize, &snapshot, &thread, &thread.config, &update)?;
+                        }
                         tx.execute("UPDATE thread_configs SET model_controls_json=? WHERE thread_id=?",params![serde_json::to_string(&controls)?,id])?;
                     }
                     // An independent chat's first prompt has neutral attribution.

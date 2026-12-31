@@ -876,6 +876,7 @@ async fn http_directory_replaces_stale_generation_without_evicting_a_concurrent_
                     json!({"server":{"name":"a13n-envd","version":"1.0"},"descriptor":device})
                 }
                 "device.describe" => json!({"descriptor":device}),
+                "device.metrics" => json!({"device_id":device_id,"generation":generation,"sample_interval_ms":1000}),
                 "directory.list" => {
                     assert_eq!(request["params"]["expected_generation"], generation);
                     json!({"path":"/test","entries":[]})

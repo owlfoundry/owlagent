@@ -408,21 +408,10 @@ pub(crate) fn validate_native_patch(
         .or_else(|| snapshot.default_model(&next.agent_id, thread.project_id.as_deref()))
         .or_else(|| app.credentials.fixture_model_id())
         .ok_or_else(|| crate::http::fail(Code::UNPROCESSABLE_ENTITY))?;
-    let binding = app
+    let profile = app
         .credentials
-        .model(
-            &snapshot.resolved.root,
-            model,
-            &owlagent::ThreadId::new(&thread.thread_id),
-        )?
-        .into_iter()
-        .next()
-        .ok_or_else(|| crate::http::fail(Code::SERVICE_UNAVAILABLE))?;
-    lower(
-        binding.adapter().profile(),
-        &edited,
-        &mut ModelSettingsPatch::default(),
-    )
+        .model_profile(&snapshot.resolved.root, model)?;
+    lower(&profile, &edited, &mut ModelSettingsPatch::default())
 }
 
 pub(crate) fn advertised(db: &rusqlite::Connection, id: &str) -> Result<Vec<Value>> {
@@ -478,8 +467,8 @@ async fn control_context(
             })
             .await?
     } else {
-        let project = query
-            .project_id
+        let project_id = threads::initial_project(root, query.project_id.clone(), false);
+        let project = project_id
             .as_ref()
             .map(|id| {
                 root.projects
@@ -504,7 +493,7 @@ async fn control_context(
                 default_model_id: project.and_then(|p| p.model.clone()),
                 ..Default::default()
             },
-            query.project_id.clone(),
+            project_id,
             Vec::new(),
             false,
         )
@@ -532,25 +521,12 @@ pub(crate) async fn get(
     } else {
         None
     };
-    let binding = model_id
-        .as_ref()
-        .map(|id| {
-            app.credentials.model(
-                root,
-                id,
-                &owlagent::ThreadId::new(query.thread_id.as_deref().unwrap_or("new")),
-            )
-        })
-        .transpose()?
-        .and_then(|models| models.into_iter().next());
-    let selected = match &binding {
-        Some(binding) if child => resolve_child(
-            root,
-            &config,
-            model_id.as_deref(),
-            None,
-            binding.adapter().profile(),
-        )?,
+    let profile = model_id
+        .as_deref()
+        .map(|id| app.credentials.model_profile(root, id))
+        .transpose()?;
+    let selected = match &profile {
+        Some(profile) if child => resolve_child(root, &config, model_id.as_deref(), None, profile)?,
         _ => resolve(root, &config, model_id.as_deref(), None)?,
     };
     let controls = AXES
@@ -558,8 +534,8 @@ pub(crate) async fn get(
         .map(|axis| {
             let peer = peer_axis(&specs, axis);
             let choices = if native {
-                binding.as_ref().map_or_default(|b| {
-                    choices(b.adapter().profile(), axis)
+                profile.as_ref().map_or_default(|profile| {
+                    choices(profile, axis)
                         .iter()
                         .map(|v| (*v).to_owned())
                         .collect()

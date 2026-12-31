@@ -459,6 +459,7 @@ fn computer_sharing_path(path: &str) -> bool {
 fn guest_forbidden_resource(path: &str) -> bool {
     [
         "/api/v1/usage",
+        "/api/v1/models/controls",
         "/api/v1/auth/quotas",
         "/api/v1/auth/accounts/copilot",
         "/api/v1/subagents/import",

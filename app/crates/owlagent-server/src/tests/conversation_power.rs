@@ -774,6 +774,56 @@ async fn restart_settles_a_compaction_whose_cut_was_already_selected() {
 }
 
 #[tokio::test]
+async fn preview_and_create_agree_on_default_explicit_and_personal_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::from_steps([text("No dispatch")]));
+    let (server, _, app) = configured(
+        dir.path(),
+        json!({
+            "defaults":{"project":"work","model":"openai/personal"},
+            "projects":{
+                "work":{"roots":[dir.path()],"model":"openai/work"},
+                "other":{"roots":[dir.path()],"model":"openai/other"}
+            }
+        }),
+        model,
+    )
+    .await;
+    let draft = super::drafts::Editor::open(&server, "new:").await;
+    for (query, body, project, model) in [
+        ("", json!({}), Some("work"), "openai/work"),
+        (
+            "?project_id=other",
+            json!({"project_id":"other"}),
+            Some("other"),
+            "openai/other",
+        ),
+        (
+            "?project_id=",
+            json!({"project_id":""}),
+            None,
+            "openai/personal",
+        ),
+        (
+            "?project_id=",
+            json!({"consume_draft_scope":{"scope_key":"new:","draft_id":draft.id}}),
+            None,
+            "openai/personal",
+        ),
+    ] {
+        let preview = data(server.get(&format!("models/controls{query}"))).await;
+        let created = root(&server, body).await;
+        assert_eq!(created.project_id.as_deref(), project);
+        assert_eq!(preview["model_id"], model);
+        let actual =
+            data(server.get(&format!("models/controls?thread_id={}", created.thread_id))).await;
+        assert_eq!(preview, actual);
+    }
+    drop((draft, app));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn preview_and_create_use_the_same_sticky_controls() {
     let dir = tempfile::tempdir().unwrap();
     let mut profile = owlagent::model::testing::fixture_profile();

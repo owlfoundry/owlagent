@@ -144,6 +144,81 @@ pub(super) fn chat_reply(
 }
 
 #[tokio::test]
+async fn control_preview_and_rolled_back_creation_do_not_assign_pool_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = CredentialRegistry::with_client(
+        &dir.path().join("data"),
+        OAuthClient::loopback("127.0.0.1:1".parse().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let alice = registry.fixture_copilot("alice").unwrap();
+    let bob = registry.fixture_copilot("bob").unwrap();
+    fs::write(dir.path().join("owlagent.yaml"), json!({
+        "pricing":{"auto_refresh":false},
+        "defaults":{"model":"copilot/example"},
+        "providers":{"copilot":{"kind":"copilot","strategy":"round_robin","accounts":[alice,bob]}}
+    }).to_string()).unwrap();
+    let (server, app) = Server::inspected_with(dir.path(), move |_| Ok(registry)).await;
+    let snapshot = app.config.borrow().clone();
+    let bind = |id: &str| {
+        app.credentials
+            .model(
+                &snapshot.resolved.root,
+                "copilot/example",
+                &owlagent::ThreadId::new(id),
+            )
+            .unwrap()[0]
+            .adapter()
+            .profile()
+            .route
+            .origin
+            .account
+            .clone()
+            .unwrap()
+    };
+    // After each operation a fresh Thread must still get Alice, and the inspected
+    // identity must get Bob, not a sticky assignment left behind by validation.
+    let preview = data(server.get("models/controls")).await;
+    assert_eq!(preview["controls"]["thinking"]["available"], true);
+    assert_eq!(bind("first"), "alice");
+    assert_eq!(bind("new"), "bob");
+
+    let invalid = "thread_11111111111111111111111111111111";
+    let rejected = server
+        .post(
+            "threads",
+            &json!({
+                "thread_id": invalid, "config_patch":{"model_controls":{"fast":"on"}}
+            }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 422);
+    assert_eq!(bind("second"), "alice");
+    assert_eq!(bind(invalid), "bob");
+
+    let stale = "thread_22222222222222222222222222222222";
+    let conflict = server
+        .post(
+            "threads",
+            &json!({
+                "thread_id": stale, "config_patch":{"model_controls":{"thinking":"medium"}},
+                "consume_draft_scope":{"scope_key":"new:","draft_id":"stale"}
+            }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(bind("third"), "alice");
+    assert_eq!(bind(stale), "bob");
+    assert_eq!(bind("first"), "alice");
+    drop(app);
+    server.stop().await;
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "one provider fixture verifies both approval and offline cancellation"

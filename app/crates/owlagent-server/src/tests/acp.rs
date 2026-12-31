@@ -1251,7 +1251,7 @@ async fn fresh_acp_controls_apply_before_prompt_and_a_projection_can_be_forked_a
     fs::write(dir.path().join("owlagent.yaml"), serde_json::to_vec(&json!({
         "pricing":{"auto_refresh":false}, "auto_chat_title":false,
         "defaults":{"agent":"peer","model_controls":{"thinking":"low"}},
-        "agents":{"peer":{"runtime":"acp","command":"/bin/sh","args":[script,log],"model_controls":{"thinking":"medium"}}},
+        "agents":{"peer":{"runtime":"acp","command":"/bin/sh","args":[script,log],"model_controls":{"thinking":"low"}}},
     })).unwrap()).unwrap();
     let server = Server::start(dir.path(), CredentialRegistry::open).await;
     let api = super::AppClient::remote(&server.file.url, server.file.api_key.clone())
@@ -1265,9 +1265,19 @@ async fn fresh_acp_controls_apply_before_prompt_and_a_projection_can_be_forked_a
             .unwrap()
             .success()
     );
+    let invalid = server
+        .post(
+            "threads",
+            &json!({"config_patch":{"model_controls":{"fast":"on","service_tier":"auto"}}}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 422);
     let created = data(server.post(
         "threads",
         &json!({
+            "config_patch":{"model_controls":{"thinking":"medium"}},
             "workspace":{"roots":[workspace],"environment_profile_id":"local"}
         }),
     ))
