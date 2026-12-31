@@ -19,8 +19,8 @@ mod config;
 mod content_plugins;
 mod presence;
 mod push;
-mod pwa;
 mod web_extensions;
+mod webui;
 pub use config::{
     validate_file as validate_configuration, validate_file_at as validate_configuration_at,
 };

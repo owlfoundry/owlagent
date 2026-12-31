@@ -124,3 +124,71 @@ async fn owner_plugins_serve_versioned_assets_and_fence_settings() {
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn embedded_webui_negotiation_and_spa_boundaries() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let get = |path: &str| server.client.get(format!("{}{path}", server.file.url));
+    let shell = response(get("/settings/appearance")).await;
+    assert_eq!(shell.headers()["cache-control"], "no-cache");
+    assert_eq!(shell.headers()["referrer-policy"], "no-referrer");
+    assert!(
+        shell.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-src 'self' blob:")
+    );
+    let tag = shell.headers()["etag"].clone();
+    let html = shell.text().await.unwrap();
+    let entry = html
+        .split("src=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(entry.starts_with("/assets/index-"));
+    let script = response(get(entry)).await;
+    assert_eq!(
+        script.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(
+        get("/")
+            .header("if-none-match", tag)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        304
+    );
+    for coding in ["br", "gzip"] {
+        let res = response(get("/share/example").header("accept-encoding", coding)).await;
+        assert_eq!(res.headers()["vary"], "Accept-Encoding");
+        assert_eq!(res.headers()["content-encoding"], coding);
+        let data = res.bytes().await.unwrap();
+        let mut decoded = String::new();
+        if coding == "br" {
+            brotli_decompressor::Decompressor::new(&data[..], 4096)
+                .read_to_string(&mut decoded)
+                .unwrap();
+        } else {
+            flate2::read::GzDecoder::new(&data[..])
+                .read_to_string(&mut decoded)
+                .unwrap();
+        }
+        assert_eq!(decoded, html);
+    }
+    for (path, status) in [
+        ("/assets/not-found", 404),
+        ("/api/v1/missing", 404),
+        ("/icons/missing.png", 404),
+        ("/inbox?api_key=x", 400),
+        ("/share/example?token=x", 400),
+    ] {
+        assert_eq!(get(path).send().await.unwrap().status(), status);
+    }
+    server.stop().await;
+}

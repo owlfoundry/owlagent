@@ -1,0 +1,53 @@
+{
+  "name": "owlagent-webui",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.30.3",
+  "scripts": {
+    "generate": "openapi-typescript ../../spec/openapi.json -o src/transport/api.generated.ts",
+    "generate:check": "pnpm generate --check",
+    "lint": "oxlint src scripts --ignore-pattern '**/api.generated.ts' --deny-warnings",
+    "check": "pnpm generate:check && tsc && pnpm lint && node --test tests/*.test.mjs && node scripts/check-licenses.mjs",
+    "build": "node scripts/pack-dist.mjs"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.10.0",
+    "@mermaid-js/diagram-flowchart": "13.0.0",
+    "@mermaid-js/diagram-sequence": "13.0.0",
+    "@mermaid-js/mermaid-base": "13.0.0",
+    "@phosphor-icons/react": "^2.1.10",
+    "@tanstack/react-query": "^5.109.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-search": "^0.16.0",
+    "@xterm/addon-web-links": "^0.12.0",
+    "@xterm/xterm": "^6.0.0",
+    "clsx": "^2.1.1",
+    "diff": "^8.0.4",
+    "lib0": "^0.2.121",
+    "lowlight": "^3.3.0",
+    "openapi-fetch": "^0.17.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "react-router": "^8.5.5",
+    "remark-cjk-friendly": "^2.3.6",
+    "remark-gfm": "^4.0.1",
+    "y-protocols": "^1.0.7",
+    "yaml": "^2.9.1",
+    "yjs": "13.6.32"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "openapi-typescript": "^7.13.0",
+    "oxlint": "^1.100.0",
+    "prettier": "^3.10.3",
+    "typescript": "5.9.3",
+    "vite": "^7.3.8"
+  },
+  "pnpm": {
+    "overrides": {
+      "vite>lightningcss": "-"
+    }
+  }
+}

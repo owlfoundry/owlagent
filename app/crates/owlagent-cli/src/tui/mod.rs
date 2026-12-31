@@ -743,6 +743,7 @@ async fn promote(
 ) -> Result<Action> {
     let thread_id = format!("thread_{}", uuid::Uuid::new_v4().simple());
     let request = CreateThread {
+        config_patch: None,
         thread_id: Some(thread_id.clone()),
         consume_draft_scope: Some(owlagent_protocol::DraftTransfer {
             scope_key,
@@ -901,6 +902,7 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
         Effect::NewConfigured(project_id, kind, id) => {
             let t = client
                 .create(&CreateThread {
+                    config_patch: None,
                     thread_id: None,
                     consume_draft_scope: None,
                     workspace: None,

@@ -185,3 +185,13 @@ app-test: ## Test the application and its release tool
 
 app-deny: ## Check the application dependency graph
 	cargo deny --manifest-path app/Cargo.toml --config app/deny.toml --locked check
+
+.PHONY: app-webui-install app-webui-check app-webui-build
+app-webui-install: ## Install locked application WebUI dependencies
+	cd app/frontend/webui && $(PNPM) install --frozen-lockfile
+
+app-webui-check: ## Check the browser contract, types, lint, tests and licenses
+	cd app/frontend/webui && $(PNPM) check
+
+app-webui-build: ## Build and precompress the embedded application WebUI
+	cd app/frontend/webui && $(PNPM) build

@@ -101,12 +101,13 @@ async fn cancel_exact(
         live.cancel.cancel();
         return Ok(None);
     }
-    if orphaned || reserved.is_some() {
+    {
+        let prompt_owned = orphaned || reserved.is_some();
         let key = id.clone();
         let prior = run.clone();
         let stopped = app.db.write(move |tx| {
             let thread = threads::find(tx, &key)?;
-            if !goal::prompt_head(tx, &thread, &prior)? {
+            if !goal::waiting_head(tx, &thread, &prior, prompt_owned)? {
                 return Ok(false);
             }
             tx.execute("UPDATE runs SET goal_json=json_set(goal_json,'$.status','unverified_stop') WHERE run_id=?", [&prior])?;

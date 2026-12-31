@@ -150,6 +150,9 @@ pub struct ProjectEnvironmentBinding {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateThread {
+    /// Optional initial overrides, committed before draft promotion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_patch: Option<InitialConfig>,
     /// Reserve a create-only Thread identity.
     pub thread_id: Option<String>,
     /// Move the matching pre-Thread draft incarnation into the new Thread.
@@ -157,6 +160,15 @@ pub struct CreateThread {
     pub title: Option<String>,
     pub project_id: Option<String>,
     pub workspace: Option<SessionWorkspace>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct InitialConfig {
+    pub agent_id: Option<String>,
+    pub default_model_id: Option<String>,
+    pub model_controls: Option<ModelControls>,
 }
 
 /// A host-local workspace and its initial choices, committed with the Thread.
@@ -1083,7 +1095,8 @@ fn delete_key() {}
 #[cfg(feature = "openapi")]
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/models/controls",
-    params(("thread_id" = String, Query), ("model_id" = Option<String>, Query)),
+    params(("thread_id" = Option<String>, Query), ("model_id" = Option<String>, Query),
+        ("agent_id" = Option<String>, Query), ("project_id" = Option<String>, Query)),
     responses((status = 200, body = ModelControlView), (status = 404), (status = 422)))]
 fn controls() {}
 #[cfg(feature = "openapi")]
@@ -1492,9 +1505,9 @@ fn side_delete() {}
         host::write,
         host::offer_download,
         host::offer_upload,
-        host::download,
+        host::transfer_download,
         host::download_meta,
-        host::upload,
+        host::transfer_upload,
         host::git_status,
         host::git_diff,
         host::git_mutate,
@@ -1624,6 +1637,8 @@ fn side_delete() {}
         Position,
         BrowserAction,
         BrowserAttach,
+        host::GitDiffAxis,
+        InboxState,
         host::PtyCommand,
         host::PtyEvent,
         BindMode,

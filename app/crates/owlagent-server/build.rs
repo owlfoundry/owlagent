@@ -1,4 +1,5 @@
 //! Embed the ordered application schema without a separate SQL runtime.
+mod build_webui;
 use sha2::{Digest, Sha256};
 use std::{env, fmt::Write, fs, path::PathBuf};
 use time::{Date, Month, Time};
@@ -33,6 +34,7 @@ fn version(name: &str) -> Option<i64> {
 }
 
 fn main() -> std::io::Result<()> {
+    build_webui::prepare()?;
     println!("cargo:rerun-if-changed=migrations");
     println!(
         "cargo:rustc-env=OWLAGENT_TARGET={}",

@@ -4189,13 +4189,29 @@
           {
             "name": "thread_id",
             "in": "query",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string"
             }
           },
           {
             "name": "model_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "agent_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
             "in": "query",
             "required": false,
             "schema": {
@@ -7887,7 +7903,7 @@
         "tags": [
           "host"
         ],
-        "operationId": "download",
+        "operationId": "transfer_download",
         "parameters": [
           {
             "name": "token",
@@ -7945,7 +7961,7 @@
         "tags": [
           "host"
         ],
-        "operationId": "upload",
+        "operationId": "transfer_upload",
         "parameters": [
           {
             "name": "token",
@@ -9823,6 +9839,17 @@
       "CreateThread": {
         "type": "object",
         "properties": {
+          "config_patch": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InitialConfig",
+                "description": "Optional initial overrides, committed before draft promotion."
+              }
+            ]
+          },
           "consume_draft_scope": {
             "oneOf": [
               {
@@ -11259,6 +11286,15 @@
           }
         }
       },
+      "GitDiffAxis": {
+        "type": "string",
+        "enum": [
+          "staged",
+          "unstaged",
+          "untracked",
+          "committed"
+        ]
+      },
       "GitMutation": {
         "type": "object",
         "required": [
@@ -12190,6 +12226,41 @@
           "needs_human",
           "updates"
         ]
+      },
+      "InboxState": {
+        "type": "string",
+        "enum": [
+          "open",
+          "done"
+        ]
+      },
+      "InitialConfig": {
+        "type": "object",
+        "properties": {
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_model_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model_controls": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ModelControls"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "InstallContentPlugin": {
         "type": "object",
@@ -13278,9 +13349,7 @@
             "type": [
               "string",
               "null"
-            ],
-            "default": null,
-            "example": "default"
+            ]
           },
           "thinking": {
             "type": [

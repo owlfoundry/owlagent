@@ -408,21 +408,10 @@ pub(crate) fn validate_native_patch(
         .or_else(|| snapshot.default_model(&next.agent_id, thread.project_id.as_deref()))
         .or_else(|| app.credentials.fixture_model_id())
         .ok_or_else(|| crate::http::fail(Code::UNPROCESSABLE_ENTITY))?;
-    let binding = app
+    let profile = app
         .credentials
-        .model(
-            &snapshot.resolved.root,
-            model,
-            &owlagent::ThreadId::new(&thread.thread_id),
-        )?
-        .into_iter()
-        .next()
-        .ok_or_else(|| crate::http::fail(Code::SERVICE_UNAVAILABLE))?;
-    lower(
-        binding.adapter().profile(),
-        &edited,
-        &mut ModelSettingsPatch::default(),
-    )
+        .model_profile(&snapshot.resolved.root, model)?;
+    lower(&profile, &edited, &mut ModelSettingsPatch::default())
 }
 
 pub(crate) fn advertised(db: &rusqlite::Connection, id: &str) -> Result<Vec<Value>> {
@@ -442,69 +431,111 @@ pub(crate) fn advertisement(db: &rusqlite::Connection, id: &str) -> Result<Optio
 }
 
 #[derive(Deserialize)]
+#[expect(clippy::struct_field_names, reason = "wire query identifiers")]
 pub(crate) struct QueryControls {
-    thread_id: String,
+    thread_id: Option<String>,
+    agent_id: Option<String>,
+    project_id: Option<String>,
     model_id: Option<String>,
+}
+
+async fn control_context(
+    app: &Shared,
+    root: &RootConfig,
+    query: &QueryControls,
+) -> Result<(
+    owlagent_protocol::ThreadConfig,
+    Option<String>,
+    Vec<Value>,
+    bool,
+)> {
+    Ok(if let Some(id) = query.thread_id.clone() {
+        app.db
+            .read(move |db| {
+                let thread = threads::find_visible(db, &id)?;
+                let specs = if thread.config.agent_runtime == AgentRuntime::Acp {
+                    advertised(db, &id)?
+                } else {
+                    Vec::new()
+                };
+                Ok((
+                    thread.config,
+                    thread.project_id,
+                    specs,
+                    thread.kind == owlagent_protocol::ThreadKind::AsyncChild,
+                ))
+            })
+            .await?
+    } else {
+        let project_id = threads::initial_project(root, query.project_id.clone(), false);
+        let project = project_id
+            .as_ref()
+            .map(|id| {
+                root.projects
+                    .get(id)
+                    .ok_or_else(|| crate::http::fail(Code::UNPROCESSABLE_ENTITY))
+            })
+            .transpose()?;
+        let agent_id = query
+            .agent_id
+            .clone()
+            .or_else(|| project.and_then(|p| p.agent.clone()))
+            .unwrap_or_else(|| root.defaults.agent.clone());
+        let agent_runtime = root
+            .agents
+            .get(&agent_id)
+            .ok_or_else(|| crate::http::fail(Code::UNPROCESSABLE_ENTITY))?
+            .runtime();
+        (
+            owlagent_protocol::ThreadConfig {
+                agent_id,
+                agent_runtime,
+                default_model_id: project.and_then(|p| p.model.clone()),
+                ..Default::default()
+            },
+            project_id,
+            Vec::new(),
+            false,
+        )
+    })
 }
 
 pub(crate) async fn get(
     State(app): State<Shared>,
     Query(query): Query<QueryControls>,
 ) -> ApiResult<Json<ModelControlView>> {
-    let id = query.thread_id;
-    let (thread, specs) = app
-        .db
-        .read(move |db| {
-            let thread = threads::find_visible(db, &id)?;
-            let specs = if thread.config.agent_runtime == AgentRuntime::Acp {
-                advertised(db, &id)?
-            } else {
-                Vec::new()
-            };
-            Ok((thread, specs))
-        })
-        .await?;
     let snapshot = app.config.borrow().clone();
     let root = &snapshot.resolved.root;
-    let native = thread.config.agent_runtime == AgentRuntime::Native;
+    let (config, project_id, specs, child) = control_context(&app, root, &query).await?;
+    let native = config.agent_runtime == AgentRuntime::Native;
     let model_id = if native {
         query
             .model_id
-            .or(thread.config.default_model_id.clone())
+            .or(config.default_model_id.clone())
             .or_else(|| {
                 snapshot
-                    .default_model(&thread.config.agent_id, thread.project_id.as_deref())
+                    .default_model(&config.agent_id, project_id.as_deref())
                     .map(str::to_owned)
             })
             .or_else(|| app.credentials.fixture_model_id().map(str::to_owned))
     } else {
         None
     };
-    let binding = model_id
-        .as_ref()
-        .map(|id| {
-            app.credentials
-                .model(root, id, &owlagent::ThreadId::new(&thread.thread_id))
-        })
-        .transpose()?
-        .and_then(|models| models.into_iter().next());
-    let selected = match &binding {
-        Some(binding) if thread.kind == owlagent_protocol::ThreadKind::AsyncChild => resolve_child(
-            root,
-            &thread.config,
-            model_id.as_deref(),
-            None,
-            binding.adapter().profile(),
-        )?,
-        _ => resolve(root, &thread.config, model_id.as_deref(), None)?,
+    let profile = model_id
+        .as_deref()
+        .map(|id| app.credentials.model_profile(root, id))
+        .transpose()?;
+    let selected = match &profile {
+        Some(profile) if child => resolve_child(root, &config, model_id.as_deref(), None, profile)?,
+        _ => resolve(root, &config, model_id.as_deref(), None)?,
     };
     let controls = AXES
         .into_iter()
         .map(|axis| {
             let peer = peer_axis(&specs, axis);
             let choices = if native {
-                binding.as_ref().map_or_default(|b| {
-                    choices(b.adapter().profile(), axis)
+                profile.as_ref().map_or_default(|profile| {
+                    choices(profile, axis)
                         .iter()
                         .map(|v| (*v).to_owned())
                         .collect()
