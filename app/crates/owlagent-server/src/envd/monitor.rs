@@ -164,6 +164,7 @@ async fn schedule<T, F: Future<Output = (String, T)>>(
 ) {
     let mut samples = FuturesUnordered::<F>::new();
     let mut in_flight = HashSet::new();
+    let mut active = HashSet::new();
     let mut queued = VecDeque::new();
     let mut next_tick = Instant::now();
     loop {
@@ -174,7 +175,8 @@ async fn schedule<T, F: Future<Output = (String, T)>>(
             () = sleep_until(next_tick) => {
                 let (cadence, ids) = targets();
                 next_tick = (next_tick + cadence).max(Instant::now() + Duration::from_millis(1));
-                queued.retain(|id| ids.contains(id));
+                active = ids.iter().cloned().collect();
+                queued.retain(|id| active.contains(id));
                 for id in ids {
                     if !in_flight.contains(&id) && !queued.contains(&id) {
                         queued.push_back(id);
@@ -183,7 +185,9 @@ async fn schedule<T, F: Future<Output = (String, T)>>(
             }
             Some(outcome) = samples.next(), if !samples.is_empty() => {
                 in_flight.remove(&outcome.0);
-                observe(outcome);
+                if active.contains(&outcome.0) {
+                    observe(outcome);
+                }
             }
         }
         while samples.len() < CONCURRENCY
@@ -313,4 +317,70 @@ async fn scheduler_bounds_overlapping_samples_and_drops_them_on_stop() {
     assert_eq!(peak.load(Ordering::SeqCst), 4);
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert!(arrivals.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn late_probe_cannot_reinsert_an_evicted_target() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::sync::{Notify, mpsc};
+
+    let stop = CancellationToken::new();
+    let changed = Arc::new(AtomicBool::new(false));
+    let history = Arc::new(Mutex::new(HashSet::new()));
+    let release = Arc::new(Notify::new());
+    let (events, mut seen) = mpsc::unbounded_channel();
+    let driver = tokio::spawn({
+        let (stop, changed, history, release) = (
+            stop.clone(),
+            changed.clone(),
+            history.clone(),
+            release.clone(),
+        );
+        async move {
+            schedule(
+                &stop,
+                || {
+                    let shifted = usize::from(changed.load(Ordering::SeqCst));
+                    let ids: Vec<String> = std::iter::once("envd".into())
+                        .chain((1 - shifted..TARGETS - shifted).map(|n| format!("device_{n:02}")))
+                        .collect();
+                    history.lock().unwrap().retain(|id| ids.contains(id));
+                    (Duration::from_millis(5), ids)
+                },
+                |id| async {
+                    if id == "device_63" {
+                        events.send("old-started").unwrap();
+                        release.notified().await;
+                        events.send("old-completed").unwrap();
+                    }
+                    (id, ())
+                },
+                |(id, ())| {
+                    if id == "device_00" {
+                        events.send("new-observed").unwrap();
+                    }
+                    let mut history = history.lock().unwrap();
+                    history.insert(id);
+                    assert!(history.len() <= TARGETS);
+                },
+            )
+            .await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert_eq!(seen.recv().await, Some("old-started"));
+        changed.store(true, Ordering::SeqCst);
+        while seen.recv().await != Some("new-observed") {}
+        release.notify_one();
+        while seen.recv().await != Some("old-completed") {}
+        while seen.recv().await != Some("new-observed") {}
+        assert!(!history.lock().unwrap().contains("device_63"));
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    driver.await.unwrap();
 }

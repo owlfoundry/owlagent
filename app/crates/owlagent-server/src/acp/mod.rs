@@ -10,7 +10,8 @@ pub(crate) use driver::{CompactionSession, SetupStop};
 pub use driver::{Steer, Turn};
 pub use plan::{OptionConfiguration, Plan};
 pub(crate) use plan::{
-    clean_environment, executable, local_profile, preserve_association, valid_env_name,
+    clean_environment, executable, local_profile, prepare_association, preserve_association,
+    valid_env_name,
 };
 pub use pool::AcpSessionPool;
 pub(crate) use routes::fork_workspace;

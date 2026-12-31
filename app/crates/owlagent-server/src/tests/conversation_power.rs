@@ -74,6 +74,10 @@ async fn ledger_status(app: &crate::http::Shared, run: &str, purpose: &'static s
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise the same fork before and after source deletion"
+)]
 async fn historical_branch_and_edit_select_only_the_retained_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let mut profile = owlagent::model::testing::fixture_profile();
@@ -157,13 +161,26 @@ async fn historical_branch_and_edit_select_only_the_retained_prefix() {
     let attachment = inherited["authored_parts"][1]["attachment_id"]
         .as_str()
         .unwrap();
-    assert_ne!(attachment, original);
-    let remapped = super::response(server.get(&format!(
-        "threads/{}/attachments/{attachment}",
-        fork.thread_id
-    )))
-    .await;
-    assert_eq!(remapped.text().await.unwrap(), "retained attachment bytes");
+    assert_eq!(attachment, original);
+    let path = format!("threads/{}", fork.thread_id);
+    let guest = super::sharing::Guest::new(&server, "thread", &fork.thread_id, "view").await;
+    let shared =
+        data(guest.request(&server, reqwest::Method::GET, &format!("{path}/display"))).await;
+    let user = shared["runs"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["role"] == "user")
+        .unwrap();
+    assert_eq!(user["attachments"][0]["attachment_id"], attachment);
+    let route = format!("{path}/attachments/{attachment}");
+    for get in [
+        server.get(&route),
+        guest.request(&server, reqwest::Method::GET, &route),
+    ] {
+        let copy = super::response(get).await;
+        assert_eq!(copy.text().await.unwrap(), "retained attachment bytes");
+    }
     chat(&server, &fork.thread_id, "ForkQuestion").await;
     for idx in [2, 3] {
         let received = model.received();

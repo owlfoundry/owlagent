@@ -175,6 +175,10 @@ impl AcpApprovalBroker {
         .await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep approval persistence, publication and wait together"
+    )]
     async fn offer(
         &self,
         request_id: Value,
@@ -228,6 +232,11 @@ impl AcpApprovalBroker {
             .get();
         let soft_deadline =
             (now + std::time::Duration::from_secs(u64::from(timeout))).min(hard_deadline);
+        let wall = time::OffsetDateTime::now_utc().unix_timestamp();
+        let to_unix = |deadline: Instant| {
+            wall + i64::try_from(deadline.saturating_duration_since(now).as_secs()).unwrap_or(0)
+        };
+        let (soft_at, hard_at) = (to_unix(soft_deadline), to_unix(hard_deadline));
         let (deadline, mut changes) = watch::channel(soft_deadline);
         let mut pending = self.pending.lock().await;
         let thread = self.thread.clone();
@@ -240,10 +249,10 @@ impl AcpApprovalBroker {
         app.db.publish(move |tx| {
             require(!current.is_cancelled() && !cancel.is_cancelled(), Code::CONFLICT)?;
             let revision = tx.query_row(
-                "UPDATE runs SET status='waiting_approval',approval_revision=approval_revision+1,pending_approvals_json=?
-                 WHERE run_id=? AND thread_id=? AND writer_epoch=? AND status='running' AND ended_at IS NULL
+                "UPDATE runs SET status='waiting_approval',approval_revision=approval_revision+1,pending_approvals_json=?,
+                 approval_soft_deadline=?,approval_hard_deadline=? WHERE run_id=? AND thread_id=? AND writer_epoch=? AND status='running' AND ended_at IS NULL
                  RETURNING approval_revision",
-                params![raw,run,thread,epoch], |r| r.get::<_, u64>(0),
+                params![raw,soft_at,hard_at,run,thread,epoch], |r| r.get::<_, u64>(0),
             ).optional()?.ok_or_else(|| fail(Code::CONFLICT))?;
             let interactions = crate::mcp::interactions::pending(tx, &thread)?;
             let push = crate::push::human_eligible(tx, &thread)?;
@@ -252,7 +261,8 @@ impl AcpApprovalBroker {
             if *push { state.push.offer(crate::push::Event::human(thread, run, &format!("approval:{revision}"))); }
             state.hub.invalidate("run", thread);
             state.hub.focus(thread, json!({"op":"focus.approval_state", "run_id":run, "status":"waiting_approval",
-                "latest_cut_id":null,"approval_revision":revision,"pending_approvals":public,"pending_interactions":interactions}));
+                "latest_cut_id":null,"approval_revision":revision,"pending_approvals":public,"pending_interactions":interactions,
+                "approval_soft_deadline":soft_at,"approval_hard_deadline":hard_at,"error_code":null}));
         }).await?;
         *pending = Some(Pending {
             options: choices,
@@ -290,7 +300,7 @@ impl AcpApprovalBroker {
         let hub = app.hub.clone();
         app.db.publish(move |db| {
             let revision = db.query_row(
-                "UPDATE runs SET status='running',pending_approvals_json=NULL WHERE run_id=? AND ended_at IS NULL AND status='waiting_approval' RETURNING approval_revision",
+                "UPDATE runs SET status='running',pending_approvals_json=NULL,approval_soft_deadline=NULL,approval_hard_deadline=NULL WHERE run_id=? AND ended_at IS NULL AND status='waiting_approval' RETURNING approval_revision",
                 [&id], |row| row.get::<_, u64>(0),
             ).optional()?;
             let interactions = crate::mcp::interactions::pending(db, &thread)?;
@@ -299,7 +309,8 @@ impl AcpApprovalBroker {
             if let Some(revision) = revision {
                 hub.invalidate("run", thread);
                 hub.focus(thread, json!({"op":"focus.approval_state","run_id":id,"status":"running","latest_cut_id":null,
-                    "approval_revision":revision,"pending_approvals":[],"pending_interactions":interactions}));
+                    "approval_revision":revision,"pending_approvals":[],"pending_interactions":interactions,
+                    "approval_soft_deadline":null,"approval_hard_deadline":null,"error_code":null}));
             }
         }).await?;
         Ok(())
@@ -323,23 +334,29 @@ impl AcpApprovalBroker {
         let epoch = self.epoch;
         let hub = app.hub.clone();
         let (run, _, _) = app.db.publish(move |db| {
-            let (approval_revision, approvals, goal) = db.query_row(
-                "UPDATE runs SET approval_revision=approval_revision+1 WHERE run_id=? AND thread_id=? AND writer_epoch=?
+            let (approval_revision, approvals, goal, soft, hard) = db.query_row(
+                "UPDATE runs SET approval_revision=approval_revision+1,approval_soft_deadline=approval_soft_deadline+? WHERE run_id=? AND thread_id=? AND writer_epoch=?
                  AND approval_revision=? AND ended_at IS NULL AND status='waiting_approval'
-                 RETURNING approval_revision,pending_approvals_json,goal_json",
-                params![id,thread,epoch,expected], |r| Ok((r.get(0)?,crate::threads::json_field::<Value>(r,1,"[]")?,crate::threads::json_field(r,2,"null")?)),
+                 RETURNING approval_revision,pending_approvals_json,goal_json,approval_soft_deadline,approval_hard_deadline",
+                params![seconds,id,thread,epoch,expected], |r| Ok((r.get(0)?,crate::threads::json_field::<Value>(r,1,"[]")?,crate::threads::json_field(r,2,"null")?,r.get(3)?,r.get(4)?)),
             ).optional()?.ok_or_else(|| fail(Code::CONFLICT))?;
             let interactions = crate::mcp::interactions::pending(db, &thread)?;
-            Ok((Run { run_id:id,thread_id:thread,status:"waiting_approval".to_owned(),latest_cut_id:None,approval_revision,goal }, approvals, interactions))
+            Ok((Run { run_id:id,thread_id:thread,status:"waiting_approval".to_owned(),latest_cut_id:None,approval_revision,goal,
+                approval_soft_deadline:soft,approval_hard_deadline:hard,error_code:None }, approvals, interactions))
         }, move |(run, approvals, interactions)| {
             hub.invalidate("run", &run.thread_id);
             hub.focus(&run.thread_id, json!({"op":"focus.approval_state","run_id":run.run_id,"status":run.status,
-                "latest_cut_id":null,"approval_revision":run.approval_revision,"pending_approvals":approvals,"pending_interactions":interactions}));
+                "latest_cut_id":null,"approval_revision":run.approval_revision,"pending_approvals":approvals,"pending_interactions":interactions,
+                "approval_soft_deadline":run.approval_soft_deadline,"approval_hard_deadline":run.approval_hard_deadline,"error_code":null}));
         }).await?;
         current.deadline.send_replace(next);
         Ok(run)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the approval response fences and effects together"
+    )]
     pub async fn respond(&self, a: Approval) -> Result<Run> {
         require(
             a.expected_cut_id.is_none() && !self.cancel.is_cancelled(),
@@ -421,18 +438,20 @@ impl AcpApprovalBroker {
         let output = app.db.publish(move |tx| {
             require(!revocation.is_cancelled() && !cancel.is_cancelled(), Code::CONFLICT)?;
             require(tx.execute(
-                "UPDATE runs SET status='running',pending_approvals_json=NULL
+                "UPDATE runs SET status='running',pending_approvals_json=NULL,approval_soft_deadline=NULL,approval_hard_deadline=NULL
                  WHERE run_id=? AND thread_id=? AND writer_epoch=? AND status='waiting_approval'
                  AND approval_revision=? AND ended_at IS NULL",
                 params![run,thread,epoch,revision],
             )? == 1, Code::CONFLICT)?;
             let interactions = crate::mcp::interactions::pending(tx, &thread)?;
             let goal = tx.query_row("SELECT goal_json FROM runs WHERE run_id=?", [&run], |r| crate::threads::json_field(r, 0, "null"))?;
-            Ok((Run { run_id: run, thread_id: thread, approval_revision: revision, latest_cut_id: None, goal, status: "running".into() }, interactions))
+            Ok((Run { run_id: run, thread_id: thread, approval_revision: revision, latest_cut_id: None, goal, status: "running".into(),
+                approval_soft_deadline:None,approval_hard_deadline:None,error_code:None }, interactions))
         }, move |(run,interactions)| {
             hub.invalidate("run", &run.thread_id);
             hub.focus(&run.thread_id, json!({"op":"focus.approval_state","run_id":run.run_id, "status":run.status,
-                "latest_cut_id":null,"approval_revision":run.approval_revision,"pending_approvals":[],"pending_interactions":interactions}));
+                "latest_cut_id":null,"approval_revision":run.approval_revision,"pending_approvals":[],"pending_interactions":interactions,
+                "approval_soft_deadline":null,"approval_hard_deadline":null,"error_code":null}));
         }).await?;
         let current = pending
             .take()

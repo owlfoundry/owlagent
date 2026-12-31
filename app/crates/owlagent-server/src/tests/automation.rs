@@ -498,6 +498,120 @@ async fn scheduled_approval_remains_actionable_after_restart() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise the cross-family fence and restart/approval against real SQLite"
+)]
+async fn deleting_a_schedule_creator_cannot_strand_another_threads_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = super::approval_fixture(dir.path());
+    let (server, app) = Server::inspected_with(dir.path(), fixture.clone()).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let schedule = data(server.post(
+        "schedules",
+        &json!({
+            "name":"Needs approval","prompt":"Write a note","target":{"mode":"new_thread"},
+            "rule":{"kind":"interval","seconds":3600}
+        }),
+    ))
+    .await;
+    let sid = schedule["schedule_id"].as_str().unwrap();
+    let (creator, schedule_id) = (id.to_owned(), sid.to_owned());
+    app.db
+        .write(move |db| {
+            db.execute(
+                "UPDATE schedules SET created_by_thread_id=?1 WHERE schedule_id=?2",
+                [&creator, &schedule_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let running = await_occurrence(&server, &app, sid).await;
+    let occ = running["occurrence_id"].as_str().unwrap();
+    let run = running["run_id"].as_str().unwrap();
+    assert_ne!(running["thread_id"], id);
+    let info = tool(&server, "wait_run", json!({"run_id":run,"timeout_ms":5000})).await;
+    assert_eq!(info["run"]["human_input"], true);
+    assert_eq!(info["timed_out"], false);
+    assert_eq!(
+        server
+            .post(&format!("schedules/{sid}/run"), &json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let delete = |server: &Server| {
+        server
+            .client
+            .delete(server.url(&format!("threads/{id}?expected_metadata_version=1")))
+            .bearer_auth(&server.file.api_key)
+    };
+    assert_eq!(
+        delete(&server).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    drop(app);
+    server.stop().await;
+
+    let server = Server::start(dir.path(), fixture).await;
+    let snapshot = tool(
+        &server,
+        "manage_run",
+        json!({"action":"inspect","run_id":run}),
+    )
+    .await;
+    let active = &snapshot["run"];
+    assert_eq!(active["run_id"], run);
+    let occurrence = format!("schedules/{sid}/occurrences/{occ}");
+    let recovered = data(server.get(&occurrence)).await;
+    assert_eq!(recovered["run_id"], run);
+    assert_eq!(recovered["status"], "running");
+    let generated = recovered["thread_id"].as_str().unwrap();
+    let (focus, state) = server.focus_snapshot(generated).await;
+    let run_view = data(server.get(&format!("runs?active=true&run_id={run}"))).await;
+    for field in ["approval_soft_deadline", "approval_hard_deadline"] {
+        assert!(run_view[0][field].is_i64());
+        assert_eq!(state["active_run"][field], run_view[0][field]);
+    }
+    drop(focus);
+    let successor = tool(
+        &server,
+        "respond_to_run",
+        json!({
+            "action":"approval","run_id":run,"input":{"expected_cut_id":active["latest_cut_id"],
+            "expected_approval_revision":active["approval_revision"],"decision":"deny"}
+        }),
+    )
+    .await;
+    let next = successor["data"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{successor}"));
+    assert_ne!(next, run);
+    let done = tool(
+        &server,
+        "wait_run",
+        json!({"run_id":next,"timeout_ms":5000}),
+    )
+    .await;
+    assert_eq!(done["run"]["status"], "completed", "{done}");
+    let settled = data(server.get(&occurrence)).await;
+    assert_eq!(settled["run_id"], next);
+    assert_eq!(settled["status"], "succeeded");
+    let old = tool(&server, "wait_run", json!({"run_id":run})).await;
+    assert_eq!(old["run"]["human_input"], false);
+    assert_eq!(old["run"]["pending_approvals"], json!([]));
+    assert_eq!(
+        delete(&server).send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn dictation_preserves_raw_speech_and_respects_thread_and_project_grants() {
     use axum::{Json, Router, body::Bytes, http::HeaderMap, routing::post};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -674,6 +788,13 @@ async fn bot_introduces_once_and_mounts_a_target_in_a_quiet_heartbeat() {
         .unwrap(),
         "input-workspace-introduction"
     );
+    assert_eq!(data(server.get("threads/thread_bot")).await["kind"], "bot");
+    assert_eq!(data(server.get("threads")).await, json!([]));
+    assert_eq!(
+        data(server.get("runs?active=true")).await[0]["thread_id"],
+        "thread_bot"
+    );
+    drop(server.focus("thread_bot").await);
     assert!(intro_gate.release());
     let intro = tool(
         &server,
@@ -685,6 +806,10 @@ async fn bot_introduces_once_and_mounts_a_target_in_a_quiet_heartbeat() {
     let status = tool(&server, "manage_bot", json!({"action":"status"})).await;
     assert_eq!(status["data"]["introduced"], true);
     assert_eq!(status["data"]["unread"], 1);
+    assert_eq!(
+        data(server.get("bot/messages")).await["messages"][0]["role"],
+        "assistant"
+    );
     let fresh = "Fresh heartbeat checklist after first admission";
     fs::write(workspace.join("HEARTBEAT.md"), fresh).unwrap();
     assert_eq!(
@@ -734,6 +859,56 @@ async fn bot_introduces_once_and_mounts_a_target_in_a_quiet_heartbeat() {
         .unwrap(),
         1
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn bot_inbox_pages_owner_receipts_and_bars_thread_shares() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("owlagent.yaml"),
+        "webui:\n  bot:\n    enabled: true\n    heartbeat_enabled: false\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    assert_eq!(
+        server
+            .post("bot/pause", &json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let a = data(server.post("bot/messages", &json!({"text":"first owner message"}))).await;
+    let b = data(server.post("bot/messages", &json!({"text":"second owner message"}))).await;
+    // A backwards wall clock does not reorder messages already accepted by the writer.
+    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    db.execute(
+        "UPDATE bot_messages SET created_at=CASE WHEN message_id=? THEN 2 ELSE 1 END",
+        [a["input_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let page = data(server.get("bot/messages?limit=1")).await;
+    let cursor = page["next_cursor"].as_str().unwrap();
+    assert_eq!(page["messages"][0]["message_id"], cursor);
+    let older = data(server.get(&format!("bot/messages?limit=1&before={cursor}"))).await;
+    assert!(older["next_cursor"].is_null());
+    assert_eq!(page["messages"][0]["message_id"], b["input_id"]);
+    assert_eq!(older["messages"][0]["message_id"], a["input_id"]);
+    assert_eq!(page["messages"][0]["role"], "user");
+    assert_eq!(older["messages"][0]["role"], "user");
+    let denied = server
+        .post(
+            "shares",
+            &json!({"scope":"thread","target_id":"thread_bot","permission":"view"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 404);
     server.stop().await;
 }
 
@@ -968,22 +1143,52 @@ async fn scheduled_ready_handoff_keeps_its_occurrence_and_generated_chat_is_sepa
 #[tokio::test]
 async fn schedule_retention_preserves_a_generated_family_with_a_suspended_child() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("owlagent.yaml"),
+        json!({"projects":{"sample":{"roots":[dir.path()]}}}).to_string(),
+    )
+    .unwrap();
     let (server, app) = Server::inspected(dir.path()).await;
-    let thread = data(server.post("threads", &json!({}))).await;
+    let thread = data(server.post("threads", &json!({"project_id":"sample"}))).await;
     let id = thread["thread_id"].as_str().unwrap().to_owned();
+    let schedule = data(server.post(
+        "schedules",
+        &json!({
+            "name":"Retention fixture","prompt":"Check something","target":{"mode":"new_thread"},
+            "rule":{"kind":"interval","seconds":3600}
+        }),
+    ))
+    .await;
+    let sid = schedule["schedule_id"].as_str().unwrap().to_owned();
     let key = id.clone();
     app.db.write(move |tx| {
-        tx.execute("UPDATE threads SET schedule_id='fixture',schedule_occurrence_id='fixture' WHERE thread_id=?", [&key])?;
+        tx.execute("UPDATE threads SET schedule_id=?1,schedule_occurrence_id='fixture', touched_at='2026-01-01T00:00:00Z' WHERE thread_id=?2", rusqlite::params![sid,key])?;
+        // The target is on a later cap page, not the prefix of newer protected roots.
+        for n in 0..90 {
+            let id = format!("thread_{n:032x}");
+            tx.execute("INSERT INTO threads(thread_id,lineage_id,kind,pinned_at,schedule_id,schedule_occurrence_id,
+                created_at,updated_at,activity_at,touched_at) VALUES(?1,?1,'root','2026-02-01',?2,?1,
+                '2026-02-01','2026-02-01','2026-02-01','2026-02-01')", rusqlite::params![id,sid])?;
+        }
         tx.execute("INSERT INTO threads(thread_id,lineage_id,kind,parent_thread_id,title,auto_followup,created_at,updated_at,activity_at,touched_at)
-            VALUES('thread_00000000000000000000000000000001','child-lineage','async_child',?,'Protected child',0,'now','now','now','now')", [&key])?;
+            VALUES('thread_ffffffffffffffffffffffffffffffff','child-lineage','async_child',?,'Protected child',0,'now','now','now','now')", [&key])?;
         tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at)
-            VALUES('suspended','thread_00000000000000000000000000000001','prior',1,'composition','provider_suspended','now','now')", [])?;
+            VALUES('suspended','thread_ffffffffffffffffffffffffffffffff','prior',1,'composition','provider_suspended','now','now')", [])?;
         Ok(())
     }).await.unwrap();
+    let promotion = server
+        .client
+        .patch(server.url(&format!("threads/{id}")))
+        .bearer_auth(&server.file.api_key)
+        .json(&json!({"expected_metadata_version":thread["metadata_version"],"role":"coordinator"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(promotion.status(), StatusCode::NOT_FOUND);
     let present = || {
-        app.db.read(|db| Ok(db.query_row("SELECT count(*) FROM threads WHERE schedule_id='fixture' OR thread_id='thread_00000000000000000000000000000001'", [], |r| r.get::<_,usize>(0))?))
+        app.db.read(|db| Ok(db.query_row("SELECT count(*) FROM threads WHERE schedule_occurrence_id='fixture' OR thread_id='thread_ffffffffffffffffffffffffffffffff'", [], |r| r.get::<_,usize>(0))?))
     };
-    crate::retention::prune_scheduled(&app, id.clone(), 1).await;
+    crate::schedules::prune_generated(&app).await.unwrap();
     assert_eq!(present().await.unwrap(), 2);
     app.db
         .write(|tx| {
@@ -995,7 +1200,7 @@ async fn schedule_retention_preserves_a_generated_family_with_a_suspended_child(
         })
         .await
         .unwrap();
-    crate::retention::prune_scheduled(&app, id, 1).await;
+    crate::schedules::prune_generated(&app).await.unwrap();
     assert_eq!(present().await.unwrap(), 0);
     drop(app);
     server.stop().await;
@@ -1145,35 +1350,37 @@ async fn bot_schedule_rechecks_pause_at_dispatch_and_steering_then_disable_after
     .await;
     // Settlement can be observed before the mailbox drain releases the Thread gate.
     // Require the named writer rejection, not the drain's unqualified conflict.
-    let blocked = tokio::time::timeout(LIMIT, async {
-        loop {
-            let admission = crate::runs::start_automation(
-                &app,
-                "thread_bot".into(),
-                "No delivery".into(),
-                Some(crate::schedules::Origin {
-                    occurrence: skipped["occurrence_id"].as_str().unwrap().into(),
-                    schedule: sid.into(),
-                    name: "Bot schedule".into(),
-                }),
-                None,
-            )
-            .await
-            .err()
-            .expect("paused Bot admission must fail");
-            let crate::http::ApiError(code, detail) = admission.into();
-            if (code, detail) != (StatusCode::CONFLICT, None) {
-                break (code, detail);
+    for bot_input in [None, Some("paused-input")] {
+        let blocked = tokio::time::timeout(LIMIT, async {
+            loop {
+                let admission = crate::runs::start_automation(
+                    &app,
+                    "thread_bot".into(),
+                    "No delivery".into(),
+                    bot_input.is_none().then(|| crate::schedules::Origin {
+                        occurrence: skipped["occurrence_id"].as_str().unwrap().into(),
+                        schedule: sid.into(),
+                        name: "Bot schedule".into(),
+                    }),
+                    bot_input.map(str::to_owned),
+                )
+                .await
+                .err()
+                .expect("paused Bot admission must fail");
+                let crate::http::ApiError(code, detail) = admission.into();
+                if (code, detail) != (StatusCode::CONFLICT, None) {
+                    break (code, detail);
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("scheduled Bot admission should reach the writer fence");
-    assert_eq!(
-        blocked,
-        (StatusCode::CONFLICT, Some(crate::bot::NOT_DISPATCHABLE))
-    );
+        })
+        .await
+        .expect("scheduled Bot admission should reach the writer fence");
+        assert_eq!(
+            blocked,
+            (StatusCode::CONFLICT, Some(crate::bot::NOT_DISPATCHABLE))
+        );
+    }
     assert_eq!(
         server
             .post("bot/resume", &json!({}))

@@ -122,15 +122,15 @@ CREATE TABLE project_mcp_trust (
     PRIMARY KEY (project_id, server_id)
 );
 
+-- Attachment identities are local to a Thread, including immutable display forks.
 CREATE TABLE attachments (
-    attachment_id TEXT NOT NULL PRIMARY KEY,
+    attachment_id TEXT NOT NULL,
     thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE,
     size INTEGER NOT NULL,
     filename TEXT,
-    media_type TEXT
+    media_type TEXT,
+    PRIMARY KEY (thread_id, attachment_id)
 );
-
-CREATE INDEX idx_attachments_thread ON attachments(thread_id);
 
 CREATE TABLE composer_drafts (
     scope_key TEXT PRIMARY KEY NOT NULL,

@@ -125,6 +125,47 @@ fn repo_path(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(root.join(path))
 }
 
+pub(super) async fn branch_snapshot(root: &Path) -> Result<owlagent_protocol::GitBranchSnapshot> {
+    let raw = command(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=normal",
+            "--no-renames",
+        ],
+        false,
+        None,
+        false,
+    )
+    .await?;
+    let mut snapshot = owlagent_protocol::GitBranchSnapshot {
+        branch: None,
+        head_oid: None,
+        dirty: false,
+        observed_at: crate::now()?,
+    };
+    for item in raw.split(|byte| *byte == 0).filter(|item| !item.is_empty()) {
+        if let Some(head) = item
+            .strip_prefix(b"# branch.oid ")
+            .filter(|oid| *oid != b"(initial)")
+        {
+            snapshot.head_oid = Some(std::str::from_utf8(head)?.to_owned());
+        } else if let Some(branch) = item
+            .strip_prefix(b"# branch.head ")
+            .filter(|branch| *branch != b"(detached)")
+        {
+            snapshot.branch = Some(std::str::from_utf8(branch)?.to_owned());
+        } else if !item.starts_with(b"# ") {
+            snapshot.dirty = true;
+            break;
+        }
+    }
+    Ok(snapshot)
+}
+
 pub(super) async fn view(root: &Path) -> Result<GitStatus> {
     let raw = command(
         root,

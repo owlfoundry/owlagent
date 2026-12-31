@@ -236,7 +236,14 @@ pub fn source_extension(kind: &str, extension: Option<&str>) -> bool {
 
 pub fn text_source(key: &str, path: &Path, text: &str) -> Result<()> {
     match key.split('/').next().unwrap_or_default() {
-        "AGENTS.md" | "skills" => (),
+        "AGENTS.md" | "skills" | "computer" | "bot" => {
+            if key == "bot/HEARTBEAT.md" {
+                ensure!(
+                    serde_json::to_vec(&serde_json::json!({"text":text}))?.len() <= 16 * 1024,
+                    "heartbeat exceeds the Bot payload limit"
+                );
+            }
+        }
         "providers" => {
             typed::<ProviderConfig>(path, text)?;
         }
@@ -961,6 +968,28 @@ pub(crate) fn finish(mut resolved: ResolvedConfig) -> Result<Config> {
         .map(|(id, config)| Project {
             project_id: id.clone(),
             roots: config.roots.clone(),
+            name: config.name.clone(),
+            environment_bindings: config
+                .remote_roots
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, binding)| owlagent_protocol::ProjectEnvironmentBinding {
+                        device_id: binding.device_id.clone(),
+                        working_directory: binding.working_directory.clone(),
+                        alias: binding
+                            .alias
+                            .clone()
+                            .unwrap_or_else(|| format!("device_{i}")),
+                    },
+                )
+                .collect(),
+            default_mount: config.default_environment.clone(),
+            browsers: config.browsers.clone(),
+            agent: config.agent.clone(),
+            model: config.model.clone(),
+            environment_profile: config.environment_profile.clone(),
+            mcp_servers: config.mcp_servers.clone(),
         })
         .collect();
     // Validate the rule shape and provider references independently of stored OAuth accounts.

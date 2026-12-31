@@ -132,6 +132,7 @@ pub(crate) struct Store {
     dir: PathBuf,
     scope: String,
     db: Db,
+    hub: Arc<crate::realtime::LiveThreadHub>,
 }
 
 impl Store {
@@ -146,6 +147,7 @@ impl Store {
             dir,
             scope: key,
             db: app.db.clone(),
+            hub: app.hub.clone(),
         }))
     }
 
@@ -231,11 +233,14 @@ impl Store {
 
     async fn close_intent(&self, applied: Option<Intent>) -> Result<(), StoreError> {
         let scope = self.scope.clone();
-        self.db.write(move |tx| {
+        let hub = self.hub.clone();
+        self.db.publish(move |tx| {
+            let mut changed = false;
             if let Some(intent) = applied {
                 let time = now()?;
                 for change in intent.changes {
                     if change.before == change.after { continue; }
+                    changed = true;
                     let previous = change.before.as_ref().map(|image| image.version.as_str());
                     if let Some(image) = &change.before {
                         let latest = tx.query_row("SELECT version FROM memory_revisions WHERE scope=?1 AND path=?2 ORDER BY seq DESC LIMIT 1",
@@ -250,9 +255,11 @@ impl Store {
                         params![scope,change.path,after.map(|i| &i.version),previous,after.map(|i| &i.content),intent.operation,time])?;
                 }
             }
-            tx.execute("DELETE FROM memory_mutation_intents WHERE scope=?", [scope])?;
-            Ok(())
-        }).await.map_err(|_| StoreError::OutcomeUnknown)
+            tx.execute("DELETE FROM memory_mutation_intents WHERE scope=?", [&scope])?;
+            Ok((changed,scope))
+        }, move |(changed,scope)| {
+            if *changed { hub.invalidate("memory", scope); }
+        }).await.map(|_| ()).map_err(|_| StoreError::OutcomeUnknown)
     }
 
     async fn intent(&self, mutation: &FileMutation, operation: &str) -> Result<Intent, StoreError> {
@@ -382,7 +389,10 @@ impl FileMemoryStore for Store {
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
         .route("/memory/scopes", get(scopes))
-        .route("/memory/{scope}/files", get(files).put(write))
+        .route(
+            "/memory/{scope}/files",
+            get(files).put(write).delete(delete_file),
+        )
         .route("/memory/{scope}/history", get(history))
         .route("/memory/{scope}/revisions", get(revisions))
         .route("/memory/{scope}/restore", axum::routing::post(restore))
@@ -464,8 +474,8 @@ struct HistoryQuery {
 #[derive(Deserialize)]
 struct RevisionQuery {
     path: String,
-    #[serde(flatten)]
-    page: HistoryQuery,
+    before: Option<i64>,
+    limit: Option<usize>,
 }
 
 pub(crate) const PATH_HISTORY_SQL: &str =
@@ -498,7 +508,16 @@ async fn revisions(
     Query(query): Query<RevisionQuery>,
 ) -> ApiResult<Json<MemoryRevisionPage>> {
     validate_path(&query.path).map_err(store_failure)?;
-    page(app, scope, Some(query.path), query.page).await
+    page(
+        app,
+        scope,
+        Some(query.path),
+        HistoryQuery {
+            before: query.before,
+            limit: query.limit,
+        },
+    )
+    .await
 }
 
 async fn page(
@@ -610,6 +629,53 @@ async fn write_file(
     )))
 }
 
+#[derive(Deserialize)]
+struct DeleteFile {
+    path: String,
+    expected_version: Option<String>,
+}
+
+async fn delete_file(
+    State(app): State<Shared>,
+    Path(scope): Path<String>,
+    Query(input): Query<DeleteFile>,
+) -> ApiResult<Code> {
+    validate_path(&input.path).map_err(store_failure)?;
+    let store = Store::open(&app, &Scope::parse(&app, &scope)?).await?;
+    let version = match input.expected_version {
+        Some(version) => version,
+        None => {
+            store
+                .read(&input.path, DEFAULT_WRITE_BYTES)
+                .await
+                .map_err(store_failure)?
+                .ok_or_else(|| fail(Code::NOT_FOUND))?
+                .entry
+                .version
+        }
+    };
+    remove(&store, input.path, version).await?;
+    Ok(Code::NO_CONTENT)
+}
+
+async fn remove(store: &Store, path: String, version: String) -> Result<()> {
+    let outcome = store
+        .mutate(
+            MutationOrigin {
+                conversation: "owner",
+                operation: "owner_delete",
+            },
+            &FileDependencies::new(),
+            FileMutation::Delete { path, version },
+        )
+        .await
+        .map_err(store_failure)?;
+    require(
+        matches!(outcome, FileMutationOutcome::Applied { .. }),
+        Code::CONFLICT,
+    )
+}
+
 pub(crate) async fn automation(
     app: &Shared,
     scope: &str,
@@ -626,24 +692,7 @@ pub(crate) async fn automation(
             .as_str()
             .ok_or_else(|| fail(Code::BAD_REQUEST))?;
         validate_path(path).map_err(store_failure)?;
-        let outcome = store
-            .mutate(
-                MutationOrigin {
-                    conversation: "owner",
-                    operation: "owner_delete",
-                },
-                &FileDependencies::new(),
-                FileMutation::Delete {
-                    path: path.into(),
-                    version: version.into(),
-                },
-            )
-            .await
-            .map_err(store_failure)?;
-        require(
-            matches!(outcome, FileMutationOutcome::Applied { .. }),
-            Code::CONFLICT,
-        )?;
+        remove(&store, path.into(), version.into()).await?;
         return Ok(serde_json::Value::Null);
     }
     let query = input["query"]

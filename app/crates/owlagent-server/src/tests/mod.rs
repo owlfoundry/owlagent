@@ -25,6 +25,21 @@ use tokio_tungstenite::{
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[tokio::test]
+async fn openapi_route_serves_the_exported_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let response = server.get("openapi.json").send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let generated = serde_json::to_string_pretty(&owlagent_protocol::openapi()).unwrap() + "\n";
+    assert_eq!(
+        response.text().await.unwrap().replace("\r\n", "\n"),
+        generated
+    );
+    server.stop().await;
+}
 const LIMIT: Duration = Duration::from_secs(30);
 pub(super) struct Server {
     file: RuntimeFile,
@@ -639,6 +654,135 @@ async fn restart_before_claim_reopens_the_slot_and_cancel_preserves_history() {
 }
 
 #[tokio::test]
+async fn config_source_queries_round_trip_an_allowed_nested_path() {
+    use reqwest::Method;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let key = "bot/HEARTBEAT.md";
+    let endpoint = "config/sources/file";
+    let source = |method| {
+        server
+            .client
+            .request(method, server.url(endpoint))
+            .bearer_auth(&server.file.api_key)
+            .query(&[("path", key)])
+    };
+    let original = data(source(Method::PUT).json(&json!({"content":"Review the Inbox."}))).await;
+    assert_eq!(data(source(Method::GET)).await, original);
+    assert!(
+        data(server.get("config/sources"))
+            .await
+            .as_array()
+            .unwrap()
+            .contains(&json!(key))
+    );
+    assert_eq!(
+        data(server.get(&format!("config/sources/{key}"))).await,
+        original
+    );
+    assert_eq!(
+        source(Method::PUT)
+            .json(&json!({"content":"replace", "expected_source_digest":"stale"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    for path in ["bot/../owlagent.yaml", "auth/keys.json", "bot/arbitrary.md"] {
+        assert_eq!(
+            server
+                .get(endpoint)
+                .query(&[("path", path)])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sidebar_filters_and_config_placement_keep_independent_fences() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        dir.path().join("owlagent.yaml"),
+        json!({"projects":{"demo":{
+            "name":"Project label", "roots":[root]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let root = root.canonicalize().unwrap();
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let patch = |section, body: Value| {
+        server
+            .client
+            .patch(server.url(&format!("threads/{id}/{section}")))
+            .bearer_auth(&server.file.api_key)
+            .json(&body)
+    };
+    let moved = data(patch(
+        "config",
+        json!({"expected_config_version":1,"project_id":"demo","workspace_roots":[root]}),
+    ))
+    .await;
+    assert_eq!(moved["project_id"], "demo");
+    assert_eq!(moved["config"]["workspace_roots"], json!([root]));
+    assert_eq!(
+        patch(
+            "config",
+            json!({"expected_config_version":1,"clear_project":true})
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        409
+    );
+    let pinned = data(patch(
+        "metadata",
+        json!({"expected_metadata_version":1,"pinned":true}),
+    ))
+    .await;
+    assert!(pinned["pinned_at"].is_string());
+    assert_eq!(
+        data(server.get("threads?project_id=demo&pinned=true&independent_only=true")).await[0]["thread_id"],
+        id
+    );
+    assert_eq!(data(server.get("threads?pinned=false")).await, json!([]));
+    assert_eq!(
+        data(server.get("threads?coordinator_thread_id=other")).await,
+        json!([])
+    );
+    let guest = sharing::Guest::new(&server, "project", "demo", "view").await;
+    assert_eq!(
+        data(guest.request(&server, reqwest::Method::GET, "access")).await["title"],
+        "Project label"
+    );
+    let cleared = data(patch(
+        "config",
+        json!({"expected_config_version":2,"clear_project":true,"workspace_roots":[]}),
+    ))
+    .await;
+    assert!(cleared["project_id"].is_null());
+    assert!(
+        !cleared["config"]
+            .as_object()
+            .unwrap()
+            .contains_key("workspace_roots")
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn metadata_and_config_have_independent_fences_and_attachments_are_private() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), CredentialRegistry::open).await;
@@ -1033,9 +1177,9 @@ async fn ordinary_role_does_not_grant_root_privileges_to_other_kinds() {
                 );
             }
         }
-        if kind == "async_child" {
+        if matches!(kind, "async_child" | "bot") {
             let thread: Value = response.error_for_status().unwrap().json().await.unwrap();
-            assert_eq!(thread["kind"], "async_child");
+            assert_eq!(thread["kind"], kind);
             assert_eq!(thread["role"], "ordinary");
         } else {
             assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);

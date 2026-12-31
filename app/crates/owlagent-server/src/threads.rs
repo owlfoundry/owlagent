@@ -21,6 +21,7 @@ use owlagent_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, de::DeserializeOwned};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub fn routes() -> Router<Shared> {
@@ -77,7 +78,15 @@ pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_v
     (SELECT r.goal_json FROM runs r WHERE r.thread_id=threads.thread_id
         AND r.history_revision=threads.history_revision AND r.purpose!='manual_compact' ORDER BY r.writer_epoch DESC LIMIT 1), mounts_json,
     threads.kind, pinned_at IS NOT NULL, last_primary_input_tokens, context_limit,
-    unread, read_state_version, completion_version, model_controls_json, default_mount_alias, git_branch_snapshot_json
+    unread, read_state_version, completion_version, model_controls_json, default_mount_alias, git_branch_snapshot_json,
+    pinned_at,
+    (SELECT count(*) FROM threads w WHERE w.coordinator_thread_id=threads.thread_id AND w.role='worker'),
+    (SELECT count(*) FROM threads w WHERE w.coordinator_thread_id=threads.thread_id AND w.role='worker'
+       AND EXISTS(SELECT 1 FROM runs r WHERE r.thread_id=w.thread_id AND r.ended_at IS NULL)),
+    (SELECT json_object('link_count',count(*),
+        'pull_request_count',count(status_snapshot_json),
+        'open_pull_request_count',count(*) FILTER (WHERE json_extract(status_snapshot_json,'$.state') IN ('open','draft')))
+     FROM thread_links l WHERE l.thread_id=threads.thread_id)
     FROM threads JOIN
     thread_configs USING(thread_id)";
 pub(crate) fn json_field<T: DeserializeOwned>(
@@ -188,6 +197,10 @@ fn sample_row(r: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
                 _ => return Err(rusqlite::Error::InvalidQuery),
             },
             pinned: r.get(29)?,
+            pinned_at: r.get(38)?,
+            worker_count: r.get(39)?,
+            active_worker_count: r.get(40)?,
+            link_badges: json_field(r, 41, "{}")?,
             last_primary_input_tokens: r.get(30)?,
             context_limit: r.get(31)?,
             unread: r.get(32)?,
@@ -211,7 +224,7 @@ pub(crate) fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
 
 pub(crate) fn sample_visible(c: &Connection, id: &str) -> Result<ThreadRow> {
     c.prepare_cached(&format!(
-        "{SELECT} WHERE thread_id=? AND kind IN ('root','async_child') AND memory_scope IS NULL"
+        "{SELECT} WHERE thread_id=? AND kind IN ('root','async_child','bot') AND memory_scope IS NULL"
     ))?
     .query_row([id], sample_row)
     .optional()?
@@ -229,7 +242,10 @@ pub fn find(c: &Connection, id: &str) -> Result<Thread> {
 
 pub(crate) fn find_visible(c: &Connection, id: &str) -> Result<Thread> {
     let thread = find(c, id)?;
-    require(thread.kind.human_visible(), Code::NOT_FOUND)?;
+    require(
+        thread.kind.human_visible() || thread.kind == ThreadKind::Bot,
+        Code::NOT_FOUND,
+    )?;
     Ok(thread)
 }
 pub fn idle(c: &Connection, id: &str) -> Result<()> {
@@ -244,10 +260,19 @@ pub fn idle(c: &Connection, id: &str) -> Result<()> {
         Code::CONFLICT,
     )
 }
+pub(crate) fn require_composer(db: &Connection, id: &str) -> Result<()> {
+    if id == crate::bot::ID {
+        find_visible(db, id)?;
+        Ok(())
+    } else {
+        require_root(db, id)
+    }
+}
+
 pub(crate) fn require_root(db: &Connection, id: &str) -> Result<()> {
     require(
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ordinary_visible_roots WHERE thread_id=?)",
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND kind='root' AND memory_scope IS NULL)",
             [id],
             |row| row.get(0),
         )?,
@@ -315,6 +340,10 @@ struct Filter {
     archived: bool,
     #[serde(default)]
     include_archived: bool,
+    #[serde(default)]
+    independent_only: bool,
+    coordinator_thread_id: Option<String>,
+    pinned: Option<bool>,
     q: Option<String>,
     sort: Option<String>,
     before: Option<String>,
@@ -322,13 +351,16 @@ struct Filter {
 }
 pub(crate) fn list_sql(order: &str, archive_filter: &str, cursor: bool) -> String {
     let seek = if cursor {
-        format!("AND ({order}, threads.thread_id)<(?4,?5)")
+        format!("AND ({order}, threads.thread_id)<(?7,?8)")
     } else {
         String::new()
     };
     let select = ordinary_select();
     format!("{select} WHERE 1=1 {archive_filter} AND (?1 IS NULL OR project_id=?1)
         AND (?2 IS NULL OR instr(lower(coalesce(title, '')||' '||coalesce(latest_input_excerpt, '')), lower(?2))>0)
+        AND (NOT ?4 OR coordinator_thread_id IS NULL)
+        AND (?5 IS NULL OR coordinator_thread_id=?5)
+        AND (?6 IS NULL OR (pinned_at IS NOT NULL)=?6)
         {seek} ORDER BY {order} DESC, threads.thread_id DESC LIMIT ?3")
 }
 
@@ -364,14 +396,33 @@ async fn list(
                     let mut query = db.prepare_cached(&list_sql(order, archive_filter, true))?;
                     Ok(query
                         .query_map(
-                            params![filter.project_id, filter.q, limit, time, before],
+                            params![
+                                filter.project_id,
+                                filter.q,
+                                limit,
+                                filter.independent_only,
+                                filter.coordinator_thread_id,
+                                filter.pinned,
+                                time,
+                                before
+                            ],
                             row,
                         )?
                         .collect::<rusqlite::Result<_>>()?)
                 } else {
                     let mut query = db.prepare_cached(&list_sql(order, archive_filter, false))?;
                     Ok(query
-                        .query_map(params![filter.project_id, filter.q, limit], row)?
+                        .query_map(
+                            params![
+                                filter.project_id,
+                                filter.q,
+                                limit,
+                                filter.independent_only,
+                                filter.coordinator_thread_id,
+                                filter.pinned
+                            ],
+                            row,
+                        )?
                         .collect::<rusqlite::Result<_>>()?)
                 }
             })
@@ -387,7 +438,7 @@ async fn lookup(
         app.db
             .read(move |c| {
                 let mut q = c.prepare_cached(&format!(
-                    "{SELECT} WHERE thread_id=? AND kind IN ('root','async_child') AND memory_scope IS NULL"
+                    "{SELECT} WHERE thread_id=? AND kind IN ('root','async_child','bot') AND memory_scope IS NULL"
                 ))?;
                 Ok(input
                     .thread_ids
@@ -665,7 +716,14 @@ async fn coordination(
     let thread = app
         .db
         .write(move |tx| {
-            require_root(tx, &id)?;
+            require(
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ordinary_visible_roots WHERE thread_id=?)",
+                    [&id],
+                    |row| row.get(0),
+                )?,
+                Code::NOT_FOUND,
+            )?;
             let thread = find(tx, &id)?;
             require(
                 u64::try_from(thread.metadata_version) == Ok(patch.expected_metadata_version),
@@ -831,6 +889,10 @@ pub fn preview_config(
             || patch.clear_default_mount && patch.default_mount_alias.is_some()),
         Code::UNPROCESSABLE_ENTITY,
     )?;
+    require(
+        patch.project_id.is_none() && !patch.clear_project && patch.workspace_roots.is_none(),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
     let mut config = thread.config.clone();
     if let Some(controls) = &patch.model_controls {
         crate::model_controls::patch(&mut config.model_controls, controls)?;
@@ -874,18 +936,10 @@ pub fn preview_config(
         config.default_mount_alias = None;
     }
     if let Some(alias) = &patch.default_mount_alias {
-        let allowed = if matches!(config.environment_profile_id.as_str(), "default" | "local")
-            && config.workspace_roots.is_empty()
-        {
-            thread
-                .project_id
-                .as_ref()
-                .and_then(|id| root.projects.get(id))
-                .is_some_and(|project| project.mount_aliases().contains(alias))
-        } else {
-            alias == "workspace"
-        };
-        require(allowed, Code::UNPROCESSABLE_ENTITY)?;
+        require(
+            valid_default_mount(root, thread, &config, alias),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
         config.default_mount_alias = Some(alias.clone());
     }
     if let Some(browsers) = &patch.browser_bindings {
@@ -916,6 +970,25 @@ pub fn preview_config(
     Ok(config)
 }
 
+fn valid_default_mount(
+    root: &RootConfig,
+    thread: &Thread,
+    config: &ThreadConfig,
+    alias: &str,
+) -> bool {
+    if matches!(config.environment_profile_id.as_str(), "default" | "local")
+        && config.workspace_roots.is_empty()
+    {
+        thread
+            .project_id
+            .as_ref()
+            .and_then(|id| root.projects.get(id))
+            .is_some_and(|project| project.mount_aliases().iter().any(|mount| mount == alias))
+    } else {
+        alias == "workspace"
+    }
+}
+
 pub fn patch_config(tx: &Transaction, id: &str, expected: u64, next: &ThreadConfig) -> Result<()> {
     require_root(tx, id)?;
     let previous = find(tx, id)?;
@@ -935,7 +1008,7 @@ pub fn patch_config(tx: &Transaction, id: &str, expected: u64, next: &ThreadConf
     }
     let n = tx.execute(
         "UPDATE thread_configs SET agent_runtime=?, agent_id=?, default_model_id=?,
-         environment_profile_id=?, browser_bindings_json=?, mcp_servers_json=?, acp_options_json=?, model_controls_json=?, default_mount_alias=?,
+         environment_profile_id=?, browser_bindings_json=?, mcp_servers_json=?, acp_options_json=?, model_controls_json=?, default_mount_alias=?, mounts_json=?,
          config_version=config_version+1 WHERE thread_id=? AND config_version=?",
         params![
             runtime_name(next.agent_runtime),
@@ -950,6 +1023,7 @@ pub fn patch_config(tx: &Transaction, id: &str, expected: u64, next: &ThreadConf
             serde_json::to_string(&next.acp_options)?,
             serde_json::to_string(&next.model_controls)?,
             next.default_mount_alias,
+            serde_json::to_string(&next.workspace_roots)?,
             id,
             expected
         ],
@@ -985,26 +1059,97 @@ pub(crate) fn workspace_rebind(
     Ok(changed)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "prepare and commit one version-fenced configuration edit"
+)]
 async fn config(
     State(app): State<Shared>,
     Path(id): Path<String>,
     Query(scope): Query<ConfigScope>,
-    Json(m): Json<ConfigPatch>,
+    Json(mut m): Json<ConfigPatch>,
 ) -> ApiResult<Json<Thread>> {
     let _admission = app.thread_bus.lock(&id).await;
     let _guard = app.acp.lock(&id).await;
     let snapshot = app.config.borrow().clone();
-    let root = app.root.clone();
+    let key = id.clone();
+    let prior = app.db.read(move |db| find(db, &key)).await?;
+    require(
+        u64::try_from(prior.config_version).ok() == Some(m.expected_config_version),
+        Code::CONFLICT,
+    )?;
+    let root = &snapshot.resolved.root;
+    require(
+        !(m.clear_project && m.project_id.is_some()),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
+    let mut proposed = prior.clone();
+    if let Some(project) = m.project_id.take() {
+        require(
+            root.projects.contains_key(&project),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
+        proposed.project_id = Some(project);
+    } else if std::mem::take(&mut m.clear_project) {
+        proposed.project_id = None;
+    }
+    if let Some(roots) = m.workspace_roots.take() {
+        proposed.config.workspace_roots = if roots.is_empty() {
+            roots
+        } else {
+            tokio::task::spawn_blocking(move || crate::acp_scope::workspace(roots))
+                .await
+                .map_err(anyhow::Error::from)??
+        };
+    }
+    let next = preview_config(root, &proposed, &m)?;
+    let placement_changed = proposed.project_id != prior.project_id
+        || next.workspace_roots != prior.config.workspace_roots;
+    if placement_changed && let Some(alias) = &next.default_mount_alias {
+        require(
+            valid_default_mount(root, &proposed, &next, alias),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
+    }
+    let association = if scope.workspace_session {
+        None
+    } else {
+        crate::acp::prepare_association(
+            app.root.clone(),
+            snapshot.clone(),
+            proposed.clone(),
+            next.clone(),
+        )
+        .await?
+    };
     let state = app.clone();
     let t = app
         .db
         .write(move |tx| {
             let thread = find(tx, &id)?;
-            let next = preview_config(&snapshot.resolved.root, &thread, &m)?;
+            require(
+                thread.config_version == prior.config_version
+                    && thread.project_id == prior.project_id,
+                Code::CONFLICT,
+            )?;
+            if placement_changed {
+                require(Arc::ptr_eq(&state.config.borrow().resolved, &snapshot.resolved), Code::CONFLICT)?;
+                idle_tree(tx, &id)?;
+                if proposed.project_id != thread.project_id {
+                    require(
+                        thread.role != ThreadRole::Worker
+                            && (thread.role != ThreadRole::Coordinator || proposed.project_id.is_some())
+                            && !tx.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE coordinator_thread_id=?1 OR parent_thread_id=?1)", [&id], |r| r.get::<_, bool>(0))?,
+                        Code::CONFLICT,
+                    )?;
+                }
+                tx.execute("UPDATE thread_configs SET project_id=? WHERE thread_id=?", params![proposed.project_id, id])?;
+                tx.execute("UPDATE threads SET git_branch_snapshot_json=NULL WHERE thread_id=?", [&id])?;
+            }
             if let Some(controls) = &m.model_controls {
                 idle(tx, &id)?;
                 crate::model_controls::validate_thread_patch(
-                    &state, tx, &snapshot, &thread, &next, controls,
+                    &state, tx, &snapshot, &proposed, &next, controls,
                 )?;
             }
             if scope.workspace_session {
@@ -1024,7 +1169,7 @@ async fn config(
                     tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [&id])?;
                 }
             } else {
-                crate::acp::preserve_association(tx, &root, &snapshot, &thread, &next)?;
+                crate::acp::preserve_association(tx, &id, association.as_ref())?;
             }
             patch_config(tx, &id, m.expected_config_version, &next)?;
             find(tx, &id)
@@ -1116,6 +1261,17 @@ async fn upload(
     upload_authorized(app, id, meta, bytes, None).await
 }
 
+pub(crate) fn valid_attachment_filename(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 255 && !value.contains(char::is_control)
+}
+
+pub(crate) fn valid_attachment_media_type(value: &str) -> bool {
+    value.len() <= 255
+        && value.contains('/')
+        && !value.contains(char::is_whitespace)
+        && !value.contains(char::is_control)
+}
+
 pub(crate) async fn upload_authorized(
     app: Shared,
     id: String,
@@ -1124,18 +1280,15 @@ pub(crate) async fn upload_authorized(
     guest: Option<crate::sharing::GuestSession>,
 ) -> ApiResult<(Code, Json<Attachment>)> {
     require(
-        meta.filename.as_ref().is_none_or(|value| {
-            !value.is_empty() && value.len() <= 255 && !value.contains(char::is_control)
-        }),
+        meta.filename
+            .as_deref()
+            .is_none_or(valid_attachment_filename),
         Code::BAD_REQUEST,
     )?;
     require(
-        meta.media_type.as_ref().is_none_or(|value| {
-            value.len() <= 255
-                && value.contains('/')
-                && !value.contains(char::is_whitespace)
-                && !value.contains(char::is_control)
-        }),
+        meta.media_type
+            .as_deref()
+            .is_none_or(valid_attachment_media_type),
         Code::BAD_REQUEST,
     )?;
     let state = app.clone();
@@ -1156,7 +1309,7 @@ async fn upload_owned(
     let tid = id.clone();
     app.db
         .read(move |c| {
-            require_root(c, &tid)?;
+            require_composer(c, &tid)?;
             require(!find(c, &tid)?.archived, Code::CONFLICT)
         })
         .await?;
@@ -1182,7 +1335,7 @@ async fn upload_owned(
     let authority = app.clone();
     let result = app.db.write(move |tx| {
         if let Some(guest) = guest { guest.thread(tx, &authority, &id, true, true)?; }
-        require_root(tx, &id)?;
+        require_composer(tx, &id)?;
         require(!find(tx, &id)?.archived, Code::CONFLICT)?;
         tx.execute(
             "INSERT INTO attachments(attachment_id,thread_id,size,filename,media_type) VALUES(?,?,?,?,?)",
@@ -1233,11 +1386,38 @@ async fn download(
         .await
         .context("attachment")?
         .context("read")?;
-    Ok((
+    Ok(attachment_response(bytes))
+}
+
+pub(crate) fn attachment_response(bytes: Vec<u8>) -> axum::response::Response {
+    let image = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    };
+    (
         [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::CONTENT_DISPOSITION, "attachment"),
+            (
+                header::CONTENT_TYPE,
+                image.unwrap_or("application/octet-stream"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                if image.is_some() {
+                    "inline"
+                } else {
+                    "attachment"
+                },
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         bytes,
-    ))
+    )
+        .into_response()
 }

@@ -346,7 +346,7 @@ fn office_text(bytes: &[u8], out: &mut Text, token: &CancellationToken) -> Resul
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
@@ -419,9 +419,13 @@ mod tests {
         ])
     }
 
+    pub(crate) fn sample_workbook() -> Vec<u8> {
+        workbook(RELS, FIRST)
+    }
+
     #[tokio::test]
     async fn xlsx_uses_workbook_order_and_projects_only_cell_values() {
-        let bytes = workbook(RELS, FIRST);
+        let bytes = sample_workbook();
         let cancel = CancellationToken::new();
         let expected = "## Sheet: First & Main\n4\t\tsnow&ice\tTRUE\t\t6\n\n## Sheet: Second\n1\tone\\ttwo\\nthree";
         assert_eq!(xlsx_text(&bytes, 2048, &cancel).unwrap(), expected);

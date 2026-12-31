@@ -10,10 +10,10 @@ use axum::{
     },
     http::StatusCode as Code,
     response::Response,
-    routing::{get, post},
+    routing::get,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use owlagent_protocol::host::{PtyAttach, PtyCommand, PtyEvent, PtyOpen, PtyStarted};
+use owlagent_protocol::host::{PtyAttach, PtyCommand, PtyEvent, PtyOpen, PtySession, PtyStarted};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     collections::{HashMap, VecDeque},
@@ -34,7 +34,7 @@ const SYNC_END: &[u8] = b"\x1b[?2026l";
 
 pub(super) fn routes() -> Router<Shared> {
     Router::new()
-        .route("/host/pty", post(open))
+        .route("/host/pty", get(list).post(open))
         .route("/host/pty/{id}", axum::routing::delete(close))
         .route("/host/pty/{id}/ws", get(attach))
 }
@@ -64,6 +64,7 @@ impl Registry {
 }
 
 struct Session {
+    cwd: String,
     inner: Mutex<Terminal>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     // On Unix the PTY child becomes its own session and process-group leader.
@@ -201,6 +202,7 @@ impl Session {
             .map(nix::unistd::Pid::from_raw);
         let (input, mut accepted) = mpsc::channel::<WriteInput>(32);
         let session = Arc::new(Self {
+            cwd: path.to_string_lossy().into_owned(),
             inner: Mutex::default(),
             master: Mutex::new(Some(pair.master)),
             #[cfg(unix)]
@@ -339,9 +341,25 @@ async fn open(
     ))
 }
 
+async fn list(State(app): State<Shared>) -> Json<Vec<PtySession>> {
+    let registry = app.host.pty.0.lock().unwrap();
+    let mut sessions = registry
+        .iter()
+        .map(|(id, session)| PtySession {
+            id: id.to_string(),
+            cwd: session.cwd.clone(),
+            exit_code: session.inner.lock().unwrap().exit,
+        })
+        .collect::<Vec<_>>();
+    sessions.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    Json(sessions)
+}
+
 async fn close(State(app): State<Shared>, Path(id): Path<Uuid>) -> ApiResult<Code> {
     let session = app.host.pty.get(id)?;
+    // A dropped request must leave the session available to retry or shut down.
     session.close().await;
+    app.host.pty.0.lock().unwrap().remove(&id);
     Ok(Code::NO_CONTENT)
 }
 

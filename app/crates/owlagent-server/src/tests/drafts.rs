@@ -372,7 +372,18 @@ async fn saturated_attachment_registry_survives_send_steer_and_checkpoint_recove
     let mut editor = Editor::open(&server, &scope).await;
     assert_eq!(editor.text(), "");
     assert_eq!(editor.registry_len(), 64);
-    let steer = editor.saturated_attachment(att).await;
+    let steering_upload = data(
+        server
+            .post(
+                &format!("threads/{id}/attachments?filename=steering.txt&media_type=text%2Fplain"),
+                &json!(null),
+            )
+            .body("steering attachment"),
+    )
+    .await;
+    let steering_id = steering_upload["attachment_id"].as_str().unwrap();
+    let parts = vec![json!({"attachment_id": steering_id})];
+    let steer = editor.saturated_attachment(steering_id).await;
     let saved = STANDARD.decode(&steer.update_base64).unwrap();
     let frozen = crate::drafts::capture(steer.clone(), &parts, None, false).unwrap();
     let (draft_id, clear) = crate::drafts::steering_delta(&frozen);
@@ -394,6 +405,14 @@ async fn saturated_attachment_registry_survives_send_steer_and_checkpoint_recove
     // steering admission, but before the daemon committed the receipt and clear.
     {
         let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+        for attachment in [att, steering_id] {
+            assert!(
+                db.prepare("SELECT 1 FROM display_attachments WHERE run_id=? AND attachment_id=?")
+                    .unwrap()
+                    .exists(rusqlite::params![rid, attachment])
+                    .unwrap()
+            );
+        }
         assert_eq!(db.execute("UPDATE steering_submissions SET state='pending', receipt_json=NULL,draft_id=?1,clear_v1=?2 WHERE run_id=?3 AND submission_id='saturated' AND state='accepted'",
             rusqlite::params![draft_id, clear, rid]).unwrap(), 1);
         assert_eq!(

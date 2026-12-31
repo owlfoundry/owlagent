@@ -84,7 +84,7 @@ pub async fn recover(app: &Shared) -> Result<()> {
         }
         tx.execute(
             "UPDATE runs SET status='failed', ended_at=?, pending_approvals_json=NULL,
-             safe_failure_json=json_object('code','daemon_restarted'),
+             safe_failure_json=json_object('code','daemon_restarted'),approval_soft_deadline=NULL,approval_hard_deadline=NULL,
              goal_json=CASE WHEN goal_json IS NOT NULL THEN json_set(goal_json,'$.status','waiting','$.needs_restore_audit',json('true')) END
              WHERE ended_at IS NULL AND (status IN ('running', 'preparing') OR
                 (status='waiting_approval' AND latest_cut_id IS NULL))",

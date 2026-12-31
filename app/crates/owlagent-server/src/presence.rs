@@ -194,7 +194,7 @@ async fn session(
                         }
                         if let Some(Page::Thread { id }) = &page {
                             let id = id.clone();
-                            app.db.read(move |db| threads::require_root(db, &id)).await?;
+                            app.db.read(move |db| threads::require_composer(db, &id)).await?;
                         }
                     }
                     let name = update.name.chars().filter(|c| !c.is_control() && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect();

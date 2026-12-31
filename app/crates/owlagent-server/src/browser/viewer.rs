@@ -7,16 +7,54 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Number;
 use std::{collections::BTreeMap, time::Duration};
-use tokio::time::{Instant, interval, timeout};
+use tokio::{
+    sync::watch,
+    time::{Instant, interval, timeout},
+};
 use uuid::Uuid;
 
 const LEASE: Duration = Duration::from_secs(300);
 
-#[derive(Default)]
 pub(super) struct View {
     stream: Option<Stream>,
     writer: Option<Writer>,
     epoch: u64,
+    released: watch::Sender<()>,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            stream: None,
+            writer: None,
+            epoch: 0,
+            released: watch::channel(()).0,
+        }
+    }
+}
+
+impl View {
+    fn state(&self, viewer: Uuid, mut frame: Value) -> Value {
+        let writer = self
+            .writer
+            .as_ref()
+            .filter(|writer| writer.ends > Instant::now());
+        let controlling = writer.is_some_and(|writer| writer.owner == viewer);
+        let expires = writer.map(|writer| {
+            time::OffsetDateTime::now_utc().unix_timestamp()
+                + i64::try_from(
+                    writer
+                        .ends
+                        .saturating_duration_since(Instant::now())
+                        .as_secs(),
+                )
+                .unwrap_or(0)
+        });
+        frame["controlling"] = json!(controlling);
+        frame["epoch"] = json!(controlling.then_some(self.epoch));
+        frame["lease_expires_at"] = json!(expires);
+        frame
+    }
 }
 
 struct Stream {
@@ -42,7 +80,11 @@ impl Slot {
     }
 
     async fn release(&self, view: &mut View, note: Option<String>) -> Result<()> {
-        if let Some(writer) = view.writer.take()
+        let writer = view.writer.take();
+        if writer.is_some() {
+            view.released.send_replace(());
+        }
+        if let Some(writer) = writer
             && let Some(stream) = &view.stream
         {
             let released = timeout(Duration::from_secs(3), async {
@@ -137,12 +179,13 @@ async fn capture(channel: &Arc<Channel>, target: String, watchers: usize) -> Res
     Ok(stream)
 }
 
-async fn initial(slot: &Slot, channel: &Arc<Channel>) -> Result<Value> {
+async fn initial(slot: &Slot, channel: &Arc<Channel>, id: Uuid) -> Result<Value> {
     let mut view = slot.viewer.lock().await;
     let targets = tabs(channel).await?;
     if let Some(stream) = view.stream.as_mut() {
         stream.watchers += 1;
-        return Ok(json!({"type":"state","target":stream.target,"tabs":targets}));
+        let target = stream.target.clone();
+        return Ok(view.state(id, json!({"type":"state","target":target,"tabs":targets})));
     }
     if targets.is_empty() {
         // Creating a new tab is a write; a passive viewer does not create one.
@@ -150,7 +193,7 @@ async fn initial(slot: &Slot, channel: &Arc<Channel>) -> Result<Value> {
     }
     let target = targets[0]["id"].as_str().context("page id")?.to_owned();
     view.stream = Some(capture(channel, target.clone(), 1).await?);
-    Ok(json!({"type":"state","target":target,"tabs":targets}))
+    Ok(view.state(id, json!({"type":"state","target":target,"tabs":targets})))
 }
 
 async fn transmit(socket: &mut WebSocket, message: Message) -> bool {
@@ -175,7 +218,8 @@ async fn serve(app: &Shared, key: &str, slot: Arc<Slot>, mut socket: WebSocket) 
     };
     let id = Uuid::new_v4();
     let mut frames = channel.frames.subscribe();
-    let Ok(state) = initial(&slot, &channel).await else {
+    let mut released = slot.viewer.lock().await.released.subscribe();
+    let Ok(state) = initial(&slot, &channel, id).await else {
         send(
             &mut socket,
             json!({"type":"error","code":"viewer_unavailable"}),
@@ -193,6 +237,11 @@ async fn serve(app: &Shared, key: &str, slot: Arc<Slot>, mut socket: WebSocket) 
                 () = app.stop.cancelled() => break,
                 () = channel.stop.cancelled() => break,
                 _ = clock.tick() => expire(app,key,&slot).await,
+                change = released.changed() => {
+                    if change.is_err() { break; }
+                    let state = slot.viewer.lock().await.state(id, json!({"type":"control"}));
+                    if !send(&mut socket, state).await { break; }
+                }
                 message = socket.recv() => match message {
                     Some(Ok(Message::Text(text))) => {
                         let result = match serde_json::from_str(&text) {
@@ -256,6 +305,9 @@ async fn expire(app: &Shared, key: &str, slot: &Slot) {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Input {
     Takeover,
+    Renew {
+        epoch: Option<u64>,
+    },
     Handback {
         epoch: u64,
         note: Option<String>,
@@ -317,6 +369,7 @@ impl Input {
             | Self::Text { epoch, .. }
             | Self::Key { epoch, .. }
             | Self::Pointer { epoch, .. } => Some(*epoch),
+            Self::Renew { epoch } => *epoch,
             Self::Takeover | Self::Tabs => None,
         }
     }
@@ -357,18 +410,21 @@ async fn input_action(
                 keys: BTreeMap::new(),
                 mouse: None,
             });
+        } else if let Some(writer) = &mut view.writer {
+            writer.ends = Instant::now() + LEASE;
         }
         app.hub.invalidate("browser", key);
-        return Ok(json!({"type":"control","epoch":view.epoch}));
+        return Ok(view.state(id, json!({"type":"control"})));
     }
     if matches!(input, Input::Tabs) {
         let stream = view.stream.as_ref().context("viewer stream")?;
-        return Ok(
+        return Ok(view.state(
+            id,
             json!({"type":"state","tabs":tabs(&stream.channel).await?,"target":stream.target}),
-        );
+        ));
     }
     require(
-        input.epoch() == Some(view.epoch)
+        (input.epoch() == Some(view.epoch) || matches!(input, Input::Renew { epoch: None }))
             && slot.runtime.control_state() == ControlState::Human
             && view
                 .writer
@@ -383,7 +439,11 @@ async fn input_action(
         )?;
         slot.release(&mut view, note).await?;
         app.hub.invalidate("browser", key);
-        return Ok(json!({"type":"control","epoch":null}));
+        return Ok(view.state(id, json!({"type":"control"})));
+    }
+    if matches!(input, Input::Renew { .. }) {
+        view.writer.as_mut().context("viewer writer")?.ends = Instant::now() + LEASE;
+        return Ok(view.state(id, json!({"type":"control"})));
     }
     let View { writer, stream, .. } = &mut *view;
     let writer = writer.as_mut().context("viewer writer")?;
@@ -429,7 +489,8 @@ async fn input_action(
             old.channel.detach(&old.session).await;
         }
         let current = stream.as_ref().context("viewer stream")?;
-        return Ok(json!({"type":"state","target":target,"tabs":tabs(&current.channel).await?}));
+        let tabs = tabs(&current.channel).await?;
+        return Ok(view.state(id, json!({"type":"state","target":target,"tabs":tabs})));
     }
     dispatch(current, writer, input, current.dimensions()).await?;
     Ok(json!({"type":"ack"}))

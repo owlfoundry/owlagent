@@ -23,6 +23,11 @@ use std::{
 
 pub fn routes() -> Router<Shared> {
     Router::new()
+        .route("/config/sources", get(list))
+        .route(
+            "/config/sources/file",
+            get(read_query).put(put_query).delete(remove_query),
+        )
         .route("/config/sources/{*path}", get(read).put(put).delete(remove))
         .route("/projects/resolve-cwd", post(resolve))
         .route("/projects/workspace", post(workspace))
@@ -186,7 +191,10 @@ pub(crate) fn path(config: &FsPath, relative: &str) -> Result<PathBuf> {
     }
     let ok = match parts.as_slice() {
         ["owlagent.yaml"] => return Ok(config.into()),
-        ["AGENTS.md"] | ["skills", _, "SKILL.md"] => true,
+        ["AGENTS.md"]
+        | ["skills", _, "SKILL.md"]
+        | ["bot", "AGENTS.md" | "HEARTBEAT.md"]
+        | ["computer", "AGENTS.md"] => true,
         [kind, name] => crate::config::source_extension(kind, ext(name)),
         _ => false,
     };
@@ -255,6 +263,95 @@ async fn edit(app: Shared, key: String, edit: Edit) -> ApiResult<Source> {
     .await
     .context("configuration")??)
 }
+async fn list(State(app): State<Shared>) -> ApiResult<Json<Vec<String>>> {
+    Ok(Json(
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let config = app
+                .sources
+                .lock()
+                .map_err(|_| fail(Code::INTERNAL_SERVER_ERROR))?;
+            let root = config.parent().context("config directory")?;
+            let mut sources = Vec::new();
+            let mut add = |key: String| {
+                if path(&config, &key).is_ok_and(|file| file.is_file() && !file.is_symlink()) {
+                    sources.push(key);
+                }
+            };
+            for key in [
+                "owlagent.yaml",
+                "AGENTS.md",
+                "bot/HEARTBEAT.md",
+                "bot/AGENTS.md",
+                "computer/AGENTS.md",
+            ] {
+                add(key.to_owned());
+            }
+            for kind in [
+                "providers",
+                "agents",
+                "mcp",
+                "projects",
+                "subscription_groups",
+                "devices",
+                "skills",
+            ] {
+                let dir = root.join(kind);
+                if dir.is_symlink() {
+                    continue;
+                }
+                let entries = match fs::read_dir(dir) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                for entry in entries {
+                    let entry = entry?;
+                    if let Ok(name) = entry.file_name().into_string() {
+                        add(if kind == "skills" {
+                            format!("skills/{name}/SKILL.md")
+                        } else {
+                            format!("{kind}/{name}")
+                        });
+                    }
+                }
+            }
+            sources.sort_unstable();
+            Ok(sources)
+        })
+        .await
+        .context("configuration sources")??,
+    ))
+}
+
+#[derive(Deserialize)]
+struct SourceQuery {
+    path: String,
+    expected_source_digest: Option<String>,
+}
+
+async fn read_query(
+    State(app): State<Shared>,
+    Query(query): Query<SourceQuery>,
+) -> ApiResult<Json<Source>> {
+    edit(app, query.path, Edit::Read).await.map(Json)
+}
+
+async fn put_query(
+    State(app): State<Shared>,
+    Query(query): Query<SourceQuery>,
+    Json(input): Json<PutSource>,
+) -> ApiResult<Json<Source>> {
+    edit(app, query.path, Edit::Put(input)).await.map(Json)
+}
+
+async fn remove_query(
+    State(app): State<Shared>,
+    Query(query): Query<SourceQuery>,
+) -> ApiResult<Code> {
+    edit(app, query.path, Edit::Delete(query.expected_source_digest)).await?;
+    Ok(Code::NO_CONTENT)
+}
+
 async fn read(State(app): State<Shared>, Path(key): Path<String>) -> ApiResult<Json<Source>> {
     edit(app, key, Edit::Read).await.map(Json)
 }

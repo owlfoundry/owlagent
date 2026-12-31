@@ -1218,6 +1218,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":%s}}\n' "$id" "$session" "$(options)" ;;
     *'"method":"session/prompt"'*'"sessionId":"first-session"'*)
       [ "$thinking" = high ] || exit 22
+      case "$line" in *'Work in an isolated linked Git worktree.'*) ;; *) exit 24 ;; esac
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Applied fresh ACP controls"}}}}\n' "$session"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
     *) exit 23 ;;
@@ -1230,6 +1231,8 @@ async fn fresh_acp_controls_apply_before_prompt_and_a_projection_can_be_forked_a
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("peer.sh");
     let log = dir.path().join("peer.log");
+    let workspace = dir.path().join("source");
+    fs::create_dir(&workspace).unwrap();
     fs::write(&script, FRESH_CONTROLS_PEER).unwrap();
     fs::write(dir.path().join("owlagent.yaml"), serde_json::to_vec(&json!({
         "pricing":{"auto_refresh":false}, "auto_chat_title":false,
@@ -1240,13 +1243,31 @@ async fn fresh_acp_controls_apply_before_prompt_and_a_projection_can_be_forked_a
     let api = super::AppClient::remote(&server.file.url, server.file.api_key.clone())
         .await
         .unwrap();
-    let created = data(server.post("threads", &json!({}))).await;
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&workspace)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let created = data(server.post(
+        "threads",
+        &json!({
+            "workspace":{"roots":[workspace],"environment_profile_id":"local"}
+        }),
+    ))
+    .await;
     let id = created["thread_id"].as_str().unwrap();
+    assert_eq!(
+        data(server.get(&format!("threads/{id}/links"))).await["worktree_mode_available"],
+        true
+    );
     let path = format!("threads/{id}/runs");
     let mut focus = server.focus(id).await;
     let run = data(server.post(
         &path,
-        &json!({"parts":["Fork this conversation"],"model_controls":{"thinking":"high"}}),
+        &json!({"parts":["Fork this conversation"],"mode":"worktree","model_controls":{"thinking":"high"}}),
     ))
     .await;
     let (_, terminal) = segment(&mut focus, "completed").await;
@@ -1271,7 +1292,9 @@ async fn fresh_acp_controls_apply_before_prompt_and_a_projection_can_be_forked_a
         descendant.thread_id
     )))
     .await;
-    assert!(display.to_string().contains("Applied fresh ACP controls"));
+    let display = display.to_string();
+    assert!(display.contains("Applied fresh ACP controls"));
+    assert!(!display.contains("Work in an isolated linked Git worktree."));
     assert!(
         fs::read_to_string(&log)
             .unwrap()

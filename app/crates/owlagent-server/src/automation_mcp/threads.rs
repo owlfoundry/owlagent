@@ -90,9 +90,9 @@ async fn list(mcp: &Mcp, a: &Value) -> Result<Value> {
         let mut statement=db.prepare_cached(&sql)?;
         let mut rows:Vec<Thread>=if let Some(id)=before {
             let time:String=db.query_row("SELECT touched_at FROM ordinary_visible_roots WHERE thread_id=?",[&id],|r|r.get(0)).optional()?.ok_or_else(||fail(Code::BAD_REQUEST))?;
-            statement.query_map(params![project,filter,limit+1,time,id],threads::row)?.collect::<rusqlite::Result<_>>()?
+            statement.query_map(params![project,filter,limit+1,false,Option::<String>::None,Option::<bool>::None,time,id],threads::row)?.collect::<rusqlite::Result<_>>()?
         } else {
-            statement.query_map(params![project,filter,limit+1],threads::row)?.collect::<rusqlite::Result<_>>()?
+            statement.query_map(params![project,filter,limit+1,false,Option::<String>::None,Option::<bool>::None],threads::row)?.collect::<rusqlite::Result<_>>()?
         };
         let next = if rows.len() as u64 > limit {
             rows.pop();

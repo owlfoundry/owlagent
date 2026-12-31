@@ -450,13 +450,23 @@ async fn viewer_multiplexes_cdp_and_notifies_one_registered_thread_after_handbac
     let state = recv(&mut observer).await;
     assert_eq!(state["target"], "tab");
     assert_eq!(state["tabs"][0]["id"], "tab");
+    assert_eq!(state["controlling"], false);
+    assert!(state["epoch"].is_null());
+    assert!(state["lease_expires_at"].is_null());
     assert_eq!(recv(&mut observer).await["width"], 640);
     assert!(matches!(
         observer.next().await,
         Some(Ok(Message::Binary(_)))
     ));
     send(&mut owner, json!({"type":"takeover"})).await;
-    let epoch = recv(&mut owner).await["epoch"].clone();
+    let control = recv(&mut owner).await;
+    let epoch = control["epoch"].clone();
+    assert_eq!(control["controlling"], true);
+    send(&mut owner, json!({"type":"renew","epoch":epoch})).await;
+    let renewed = recv(&mut owner).await;
+    assert_eq!(renewed["epoch"], epoch);
+    let expiry = |frame: &Value| frame["lease_expires_at"].as_u64().unwrap();
+    assert!(expiry(&renewed) >= expiry(&control));
     send(&mut observer, json!({"type":"takeover"})).await;
     assert_eq!(recv(&mut observer).await["code"], "viewer_action_rejected");
     assert_eq!(
@@ -488,6 +498,11 @@ async fn viewer_multiplexes_cdp_and_notifies_one_registered_thread_after_handbac
         .unwrap()
         .unwrap();
     assert_eq!(up["type"], "mouseReleased");
+    for viewer in [&mut owner, &mut observer] {
+        let released = recv(viewer).await;
+        assert_eq!(released["type"], "control");
+        assert!(released["epoch"].is_null());
+    }
     send(
         &mut owner,
         json!({"type":"pointer","epoch":epoch,"event":"move","x":0.1,"y":0.1,"modifiers":0}),

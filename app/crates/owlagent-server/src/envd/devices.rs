@@ -176,8 +176,9 @@ async fn pair(State(app): State<Shared>, request: Request) -> ApiResult<Json<Val
         Code::TOO_MANY_REQUESTS,
     )?;
     let code = verification_code(&digest, &input.device_id);
+    let id = input.device_id;
     queue.insert(
-        input.device_id,
+        id.clone(),
         Pending {
             name: input.name,
             digest: stored,
@@ -185,6 +186,8 @@ async fn pair(State(app): State<Shared>, request: Request) -> ApiResult<Json<Val
             created: Instant::now(),
         },
     );
+    drop(queue);
+    app.hub.invalidate("device", &id);
     Ok(challenge(&code))
 }
 

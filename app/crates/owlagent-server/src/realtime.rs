@@ -230,6 +230,8 @@ impl FocusSnapshot {
             vec![json!({
                 "op":"focus.snapshot", "thread":self.thread.decode()?,
                 "active_run":self.active.as_ref().map(|run| run.view(&self.id)).transpose()?,
+                "approval_soft_deadline":self.active.as_ref().and_then(|run| run.approval_soft_deadline),
+                "approval_hard_deadline":self.active.as_ref().and_then(|run| run.approval_hard_deadline),
                 "pending_approvals":approvals, "pending_interactions":interactions,
                 "display":self.head.as_ref().map(display::HeadRow::json).transpose()?,
                 "resume_cursor":self.cursor,

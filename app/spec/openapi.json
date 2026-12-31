@@ -291,7 +291,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialKeyStatus"
+                }
               }
             }
           },
@@ -718,16 +720,32 @@
           "automation_openapi"
         ],
         "operationId": "bot_messages",
+        "parameters": [
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/BotMessage"
-                  }
+                  "$ref": "#/components/schemas/BotMessagePage"
                 }
               }
             }
@@ -945,7 +963,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserInventory"
+                }
               }
             }
           },
@@ -1082,7 +1102,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ComputerStatus"
+                }
               }
             }
           },
@@ -1111,7 +1133,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ComputerHead"
+                }
               }
             }
           },
@@ -1133,7 +1157,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ComputerConfigView"
+                }
               }
             }
           }
@@ -1161,7 +1187,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ComputerTargets"
+                }
               }
             }
           },
@@ -1193,14 +1221,35 @@
         }
       }
     },
-    "/api/v1/config/sources/{path}": {
+    "/api/v1/config/sources": {
+      "get": {
+        "tags": [],
+        "operationId": "list_sources",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/sources/file": {
       "get": {
         "tags": [],
         "operationId": "source",
         "parameters": [
           {
             "name": "path",
-            "in": "path",
+            "in": "query",
             "required": true,
             "schema": {
               "type": "string"
@@ -1229,7 +1278,7 @@
         "parameters": [
           {
             "name": "path",
-            "in": "path",
+            "in": "query",
             "required": true,
             "schema": {
               "type": "string"
@@ -1268,7 +1317,7 @@
         "parameters": [
           {
             "name": "path",
-            "in": "path",
+            "in": "query",
             "required": true,
             "schema": {
               "type": "string"
@@ -1443,7 +1492,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceInventory"
+                }
               }
             }
           },
@@ -1519,7 +1570,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceDirectory"
+                }
               }
             }
           },
@@ -1696,7 +1749,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/EnvdStatus"
+                }
               }
             }
           }
@@ -1712,7 +1767,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/EnvdStatus"
+                }
               }
             }
           },
@@ -1733,7 +1790,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/PairingRequests"
+                }
               }
             }
           },
@@ -1750,7 +1809,9 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/DevicePair"
+              }
             }
           },
           "required": true
@@ -1760,7 +1821,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/PairingState"
+                }
               }
             }
           },
@@ -1795,7 +1858,9 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/PairingChallenge"
+              }
             }
           },
           "required": true
@@ -1805,7 +1870,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceApproved"
+                }
               }
             }
           },
@@ -1875,7 +1942,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxReady"
+                }
               }
             }
           },
@@ -1897,7 +1966,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/EnvdStatus"
+                }
               }
             }
           },
@@ -2618,7 +2689,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/GuestSteeringReceipt"
+                }
               }
             }
           },
@@ -2679,7 +2752,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/GuestSteeringReceipt"
+                }
               }
             }
           },
@@ -2785,7 +2860,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/GuestWorkingState"
+                }
               }
             }
           },
@@ -3288,6 +3365,30 @@
       }
     },
     "/api/v1/host/pty": {
+      "get": {
+        "tags": [
+          "host"
+        ],
+        "operationId": "pty_list",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PtySession"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      },
       "post": {
         "tags": [
           "host"
@@ -3885,6 +3986,50 @@
             "description": ""
           }
         }
+      },
+      "delete": {
+        "tags": [],
+        "operationId": "memory_delete",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "expected_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "422": {
+            "description": ""
+          }
+        }
       }
     },
     "/api/v1/memory/{scope}/history": {
@@ -4134,7 +4279,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ModelProbe"
+                }
               }
             }
           },
@@ -4155,7 +4302,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentInventory"
+                }
               }
             }
           },
@@ -4186,7 +4335,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentHistory"
+                }
               }
             }
           },
@@ -4210,7 +4361,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/PluginList"
+                }
               }
             }
           },
@@ -4220,7 +4373,7 @@
         }
       }
     },
-    "/api/v1/plugins/{id}/assets/{path}": {
+    "/api/v1/plugins/{id}/assets": {
       "get": {
         "tags": [
           "control_openapi"
@@ -4237,7 +4390,7 @@
           },
           {
             "name": "path",
-            "in": "path",
+            "in": "query",
             "required": true,
             "schema": {
               "type": "string"
@@ -4289,7 +4442,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/PluginSettings"
+                }
               }
             }
           },
@@ -4319,7 +4474,9 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePluginSettings"
+              }
             }
           },
           "required": true
@@ -4329,7 +4486,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/PluginRevision"
+                }
               }
             }
           },
@@ -5461,7 +5620,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ThemeList"
+                }
               }
             }
           },
@@ -5525,6 +5686,30 @@
           },
           {
             "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "independent_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "coordinator_thread_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pinned",
             "in": "query",
             "required": false,
             "schema": {
@@ -5679,7 +5864,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ComputerHead"
+                }
               }
             }
           },
@@ -5969,7 +6156,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/McpAppList"
+                }
               }
             }
           },
@@ -6008,7 +6197,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/McpAppOpen"
+                }
               }
             }
           },
@@ -6056,7 +6247,9 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/McpAppDecision"
+              }
             }
           },
           "required": true
@@ -6066,7 +6259,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/McpAppRequestOutcome"
+                }
               }
             }
           },
@@ -6109,7 +6304,9 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/McpAppRpc"
+              }
             }
           },
           "required": true
@@ -6119,7 +6316,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/McpAppRpcResult"
+                }
               }
             }
           },
@@ -6621,7 +6820,12 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ExecutionSummary"
+                  }
+                }
               }
             }
           },
@@ -6658,7 +6862,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionChange"
+                }
               }
             }
           },
@@ -6693,7 +6899,9 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/ExecutionAnswer"
+              }
             }
           },
           "required": true
@@ -6703,7 +6911,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionChange"
+                }
               }
             }
           },
@@ -6886,10 +7096,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/ThreadLink"
-                  }
+                  "$ref": "#/components/schemas/ThreadLinks"
                 }
               }
             }
@@ -7393,7 +7600,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/SteeringReceipt"
+                }
               }
             }
           },
@@ -7614,7 +7823,9 @@
             "description": "",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/WorkingState"
+                }
               }
             }
           },
@@ -7989,7 +8200,9 @@
               "application/json": {
                 "schema": {
                   "type": "array",
-                  "items": {}
+                  "items": {
+                    "$ref": "#/components/schemas/RecentRunUsage"
+                  }
                 }
               }
             }
@@ -8534,6 +8747,7 @@
         "type": "object",
         "required": [
           "message_id",
+          "role",
           "text",
           "created_at"
         ],
@@ -8545,6 +8759,9 @@
           "message_id": {
             "type": "string"
           },
+          "role": {
+            "$ref": "#/components/schemas/BotMessageRole"
+          },
           "run_id": {
             "type": [
               "string",
@@ -8555,6 +8772,33 @@
             "type": "string"
           }
         }
+      },
+      "BotMessagePage": {
+        "type": "object",
+        "required": [
+          "messages"
+        ],
+        "properties": {
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BotMessage"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "BotMessageRole": {
+        "type": "string",
+        "enum": [
+          "user",
+          "assistant"
+        ]
       },
       "BotNote": {
         "type": "object",
@@ -8749,6 +8993,16 @@
           }
         ]
       },
+      "BrowserControl": {
+        "type": "string",
+        "enum": [
+          "automated",
+          "draining",
+          "human",
+          "handback",
+          "retired"
+        ]
+      },
       "BrowserHandback": {
         "type": "object",
         "properties": {
@@ -8758,6 +9012,39 @@
               "null"
             ],
             "maxLength": 4096
+          }
+        }
+      },
+      "BrowserInventory": {
+        "type": "object",
+        "required": [
+          "browsers",
+          "host_desktop"
+        ],
+        "properties": {
+          "browsers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrowserInventoryItem"
+            }
+          },
+          "host_desktop": {
+            "$ref": "#/components/schemas/DesktopAvailability"
+          }
+        }
+      },
+      "BrowserInventoryItem": {
+        "type": "object",
+        "required": [
+          "browser_id",
+          "control"
+        ],
+        "properties": {
+          "browser_id": {
+            "type": "string"
+          },
+          "control": {
+            "$ref": "#/components/schemas/BrowserControl"
           }
         }
       },
@@ -8856,6 +9143,171 @@
         },
         "additionalProperties": false
       },
+      "ComputerConfigView": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "writer_epoch"
+        ],
+        "properties": {
+          "cut_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "writer_epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ComputerHead": {
+        "type": "object",
+        "required": [
+          "writer_epoch"
+        ],
+        "properties": {
+          "cut_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "writer_epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ComputerMode": {
+        "type": "string",
+        "enum": [
+          "guide",
+          "control"
+        ]
+      },
+      "ComputerStatus": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "writer_epoch",
+          "active",
+          "devices",
+          "enabled"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "cut_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComputerMode"
+              }
+            ]
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "model_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "writer_epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ComputerTarget": {
+        "type": "object",
+        "required": [
+          "target_id",
+          "name",
+          "width",
+          "height"
+        ],
+        "properties": {
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "ComputerTargets": {
+        "type": "object",
+        "required": [
+          "targets",
+          "observe_ready",
+          "input_ready",
+          "scroll_units"
+        ],
+        "properties": {
+          "input_ready": {
+            "type": "boolean"
+          },
+          "observe_ready": {
+            "type": "boolean"
+          },
+          "scroll_units": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComputerTarget"
+            }
+          }
+        }
+      },
       "ConfigPatch": {
         "type": "object",
         "required": [
@@ -8887,6 +9339,9 @@
           "clear_mcp_servers": {
             "type": "boolean",
             "description": "Clear the Thread override and resume inheriting MCP servers."
+          },
+          "clear_project": {
+            "type": "boolean"
           },
           "default_model_id": {
             "type": [
@@ -8929,6 +9384,23 @@
                 "$ref": "#/components/schemas/ModelControls"
               }
             ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Move an independent root to a configured Project (standalone config PATCH only)."
+          },
+          "workspace_roots": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Replace host-local workspace roots; an empty list clears the override."
           }
         },
         "additionalProperties": false
@@ -9376,6 +9848,17 @@
         },
         "additionalProperties": false
       },
+      "CredentialKeyStatus": {
+        "type": "object",
+        "required": [
+          "configured"
+        ],
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          }
+        }
+      },
       "DailyUsage": {
         "type": "object",
         "required": [
@@ -9439,6 +9922,171 @@
             }
           }
         ]
+      },
+      "DesktopAvailability": {
+        "type": "string",
+        "enum": [
+          "configured",
+          "unavailable"
+        ]
+      },
+      "DeviceApproved": {
+        "type": "object",
+        "required": [
+          "device_id"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string"
+          }
+        }
+      },
+      "DeviceConnection": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "reverse_ws"
+            ]
+          },
+          {
+            "type": "object",
+            "required": [
+              "http"
+            ],
+            "properties": {
+              "http": {
+                "type": "object",
+                "required": [
+                  "url"
+                ],
+                "properties": {
+                  "url": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "DeviceDirectory": {
+        "type": "object",
+        "required": [
+          "path",
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeviceDirectoryEntry"
+            }
+          },
+          "next_offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "parent_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "DeviceDirectoryEntry": {
+        "type": "object",
+        "required": [
+          "name",
+          "path"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "DeviceInventory": {
+        "type": "object",
+        "required": [
+          "devices"
+        ],
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeviceInventoryItem"
+            }
+          }
+        }
+      },
+      "DeviceInventoryItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "device_id",
+          "online",
+          "revoked",
+          "transport"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "transport": {
+            "$ref": "#/components/schemas/DeviceConnection"
+          }
+        }
+      },
+      "DevicePair": {
+        "type": "object",
+        "required": [
+          "device_id",
+          "name"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "DictationRequest": {
         "type": "object",
@@ -9836,7 +10484,15 @@
           "unsent_since"
         ],
         "properties": {
+          "attachment_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
           "draft_id": {
+            "type": "string"
+          },
+          "preview_text": {
             "type": "string"
           },
           "scope_key": {
@@ -9849,6 +10505,9 @@
             ]
           },
           "unsent_since": {
+            "type": "string"
+          },
+          "updated_at": {
             "type": "string"
           }
         }
@@ -9941,6 +10600,13 @@
         },
         "additionalProperties": false
       },
+      "EnvdBinarySource": {
+        "type": "string",
+        "enum": [
+          "managed",
+          "configured"
+        ]
+      },
       "EnvdInstallation": {
         "type": "object",
         "required": [
@@ -9953,6 +10619,172 @@
           },
           "version": {
             "type": "string"
+          }
+        }
+      },
+      "EnvdStatus": {
+        "type": "object",
+        "required": [
+          "running",
+          "remote"
+        ],
+        "properties": {
+          "binary_source": {
+            "$ref": "#/components/schemas/EnvdBinarySource"
+          },
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "installed": {
+            "type": "boolean"
+          },
+          "installed_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "required_version": {
+            "type": "string"
+          },
+          "running": {
+            "type": "boolean"
+          }
+        }
+      },
+      "EnvironmentHistory": {
+        "type": "object",
+        "required": [
+          "id",
+          "online",
+          "samples"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentSample"
+            }
+          }
+        }
+      },
+      "EnvironmentInventory": {
+        "type": "object",
+        "required": [
+          "environments"
+        ],
+        "properties": {
+          "environments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MonitoredEnvironment"
+            }
+          }
+        }
+      },
+      "EnvironmentSample": {
+        "type": "object",
+        "required": [
+          "minute",
+          "gap"
+        ],
+        "properties": {
+          "gap": {
+            "type": "boolean"
+          },
+          "generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "minute": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "report": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ExecutionAnswer": {
+        "type": "object",
+        "properties": {
+          "choices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExecutionChange": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/ExecutionStatus"
+          }
+        }
+      },
+      "ExecutionStatus": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "running",
+          "succeeded",
+          "failed",
+          "cancelled",
+          "lost",
+          "expired",
+          "unknown"
+        ]
+      },
+      "ExecutionSummary": {
+        "type": "object",
+        "required": [
+          "execution",
+          "status"
+        ],
+        "properties": {
+          "execution": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExecutionStatus"
           }
         }
       },
@@ -10116,6 +10948,20 @@
                   }
                 ]
               },
+              "approval_hard_deadline": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              },
+              "approval_soft_deadline": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              },
               "channel": {
                 "type": "string"
               },
@@ -10209,13 +11055,33 @@
               "op"
             ],
             "properties": {
+              "approval_hard_deadline": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              },
               "approval_revision": {
                 "type": "integer",
                 "format": "int64",
                 "minimum": 0
               },
+              "approval_soft_deadline": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              },
               "channel": {
                 "type": "string"
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "latest_cut_id": {
                 "type": [
@@ -10600,6 +11466,12 @@
               "kind"
             ],
             "properties": {
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MessageAttachment"
+                }
+              },
               "kind": {
                 "type": "string",
                 "enum": [
@@ -10729,6 +11601,29 @@
         },
         "additionalProperties": false
       },
+      "GuestSteeringReceipt": {
+        "type": "object",
+        "required": [
+          "submission_id",
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/GuestSteeringState"
+          },
+          "submission_id": {
+            "type": "string"
+          }
+        }
+      },
+      "GuestSteeringState": {
+        "type": "string",
+        "enum": [
+          "accepted",
+          "rejected",
+          "unconfirmed"
+        ]
+      },
       "GuestSubagentItem": {
         "type": "object",
         "required": [
@@ -10838,6 +11733,52 @@
           },
           "touched_at": {
             "type": "string"
+          }
+        }
+      },
+      "GuestWorkTask": {
+        "type": "object",
+        "required": [
+          "subject",
+          "description",
+          "status"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkStatus"
+          },
+          "subject": {
+            "type": "string"
+          }
+        }
+      },
+      "GuestWorkingState": {
+        "type": "object",
+        "required": [
+          "tasks",
+          "notes"
+        ],
+        "properties": {
+          "notes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "tasks": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/GuestWorkTask"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -11429,6 +12370,317 @@
           "run"
         ]
       },
+      "McpAppCallKey": {
+        "type": "object",
+        "required": [
+          "response_id",
+          "ordinal"
+        ],
+        "properties": {
+          "ordinal": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "response_id": {
+            "type": "string"
+          }
+        }
+      },
+      "McpAppDecision": {
+        "type": "object",
+        "required": [
+          "approve"
+        ],
+        "properties": {
+          "approve": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpAppHostContext": {
+        "type": "object",
+        "required": [
+          "toolInfo"
+        ],
+        "properties": {
+          "toolInfo": {
+            "$ref": "#/components/schemas/McpAppToolInfo"
+          }
+        }
+      },
+      "McpAppHostInfo": {
+        "type": "object",
+        "required": [
+          "name",
+          "version"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "McpAppInitialized": {
+        "type": "object",
+        "required": [
+          "protocolVersion",
+          "hostInfo",
+          "hostCapabilities",
+          "hostContext"
+        ],
+        "properties": {
+          "hostCapabilities": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "hostContext": {
+            "$ref": "#/components/schemas/McpAppHostContext"
+          },
+          "hostInfo": {
+            "$ref": "#/components/schemas/McpAppHostInfo"
+          },
+          "protocolVersion": {
+            "type": "string"
+          }
+        }
+      },
+      "McpAppList": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "apps"
+        ],
+        "properties": {
+          "apps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpAppReference"
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
+      "McpAppOpen": {
+        "type": "object",
+        "required": [
+          "url",
+          "origin"
+        ],
+        "properties": {
+          "origin": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "McpAppReference": {
+        "type": "object",
+        "required": [
+          "app_id",
+          "run_id",
+          "server_id",
+          "tool_name",
+          "created_at",
+          "call_key",
+          "title"
+        ],
+        "properties": {
+          "app_id": {
+            "type": "string"
+          },
+          "call_key": {
+            "$ref": "#/components/schemas/McpAppCallKey"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "server_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tool_name": {
+            "type": "string"
+          }
+        }
+      },
+      "McpAppRequestOutcome": {
+        "type": "object",
+        "required": [
+          "request_key",
+          "state"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_key": {
+            "type": "string"
+          },
+          "result": {},
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "McpAppResource": {
+        "type": "object",
+        "required": [
+          "uri"
+        ],
+        "properties": {
+          "blob": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mimeType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "uri": {
+            "type": "string"
+          }
+        }
+      },
+      "McpAppRpc": {
+        "type": "object",
+        "required": [
+          "method"
+        ],
+        "properties": {
+          "method": {
+            "type": "string"
+          },
+          "params": {},
+          "request_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpAppRpcResult": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/McpAppInitialized"
+          },
+          {
+            "type": "object",
+            "required": [
+              "arguments"
+            ],
+            "properties": {
+              "arguments": {}
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "contents"
+            ],
+            "properties": {
+              "contents": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/McpAppResource"
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "state",
+              "context"
+            ],
+            "properties": {
+              "context": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/McpAppRequestOutcome"
+          },
+          {
+            "$ref": "#/components/schemas/McpAppToolResult"
+          }
+        ]
+      },
+      "McpAppToolInfo": {
+        "type": "object",
+        "required": [
+          "tool"
+        ],
+        "properties": {
+          "tool": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "McpAppToolResult": {
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              }
+            }
+          },
+          "isError": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "structuredContent": {}
+        }
+      },
       "McpHealth": {
         "type": "string",
         "enum": [
@@ -11809,6 +13061,26 @@
         },
         "additionalProperties": false
       },
+      "MessageAttachment": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Attachment"
+          },
+          {
+            "type": "object",
+            "required": [
+              "text_offset"
+            ],
+            "properties": {
+              "text_offset": {
+                "type": "integer",
+                "description": "Unicode scalar offset in the displayed text, relative to this item.",
+                "minimum": 0
+              }
+            }
+          }
+        ]
+      },
       "MetadataPatch": {
         "type": "object",
         "required": [
@@ -12007,6 +13279,17 @@
           }
         }
       },
+      "ModelProbe": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
       "ModelRequest": {
         "type": "object",
         "properties": {
@@ -12041,6 +13324,29 @@
           },
           "totals": {
             "$ref": "#/components/schemas/UsageTotals"
+          }
+        }
+      },
+      "MonitoredEnvironment": {
+        "type": "object",
+        "required": [
+          "id",
+          "online"
+        ],
+        "properties": {
+          "generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "online": {
+            "type": "boolean"
           }
         }
       },
@@ -12082,6 +13388,161 @@
           "skipped",
           "cancelled"
         ]
+      },
+      "PairingChallenge": {
+        "type": "object",
+        "required": [
+          "verification_code"
+        ],
+        "properties": {
+          "verification_code": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PairingRequests": {
+        "type": "object",
+        "required": [
+          "pending"
+        ],
+        "properties": {
+          "pending": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DevicePair"
+            }
+          }
+        }
+      },
+      "PairingState": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "challenge",
+              "poll_after_seconds",
+              "state"
+            ],
+            "properties": {
+              "challenge": {
+                "$ref": "#/components/schemas/PairingChallenge"
+              },
+              "poll_after_seconds": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "pending"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "resource_id",
+              "websocket_url",
+              "state"
+            ],
+            "properties": {
+              "resource_id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "approved"
+                ]
+              },
+              "websocket_url": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "PluginList": {
+        "type": "object",
+        "required": [
+          "plugins"
+        ],
+        "properties": {
+          "plugins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PluginSummary"
+            }
+          }
+        }
+      },
+      "PluginRevision": {
+        "type": "object",
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "PluginSettings": {
+        "type": "object",
+        "required": [
+          "revision",
+          "settings",
+          "schema"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "schema": {},
+          "settings": {}
+        }
+      },
+      "PluginSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "version",
+          "entry_url",
+          "slots",
+          "has_settings"
+        ],
+        "properties": {
+          "entry_url": {
+            "type": "string"
+          },
+          "has_settings": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "slots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "version": {
+            "type": "string"
+          }
+        }
       },
       "Position": {
         "oneOf": [
@@ -12148,6 +13609,60 @@
           "roots"
         ],
         "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "browsers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "default_mount": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environment_bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectEnvironmentBinding"
+            }
+          },
+          "environment_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mcp_servers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "project_id": {
             "type": "string"
           },
@@ -12156,6 +13671,25 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ProjectEnvironmentBinding": {
+        "type": "object",
+        "required": [
+          "device_id",
+          "working_directory",
+          "alias"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "working_directory": {
+            "type": "string"
           }
         }
       },
@@ -12398,6 +13932,29 @@
           }
         },
         "additionalProperties": false
+      },
+      "PtySession": {
+        "type": "object",
+        "required": [
+          "id",
+          "cwd"
+        ],
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          }
+        }
       },
       "PtyStarted": {
         "type": "object",
@@ -12648,6 +14205,29 @@
           "unavailable"
         ]
       },
+      "RecentRunUsage": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "run_id",
+          "started_at",
+          "usage"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/RunUsageSummary"
+          }
+        }
+      },
       "ResolveCwd": {
         "type": "object",
         "required": [
@@ -12668,10 +14248,30 @@
           "approval_revision"
         ],
         "properties": {
+          "approval_hard_deadline": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "approval_revision": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "approval_soft_deadline": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "goal": {
             "oneOf": [
@@ -12704,8 +14304,175 @@
         "type": "string",
         "enum": [
           "normal",
-          "goal"
+          "goal",
+          "worktree"
         ]
+      },
+      "RunUsageIntersections": {
+        "type": "object",
+        "properties": {
+          "cache_read_audio": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_read_other": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_write_audio": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_write_other": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "reasoning_audio": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "reasoning_other": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "RunUsageModalities": {
+        "type": "object",
+        "properties": {
+          "audio_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "other_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "RunUsageSummary": {
+        "type": "object",
+        "required": [
+          "requests",
+          "tokens"
+        ],
+        "properties": {
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "tokens": {
+            "$ref": "#/components/schemas/RunUsageTokens"
+          }
+        }
+      },
+      "RunUsageTokens": {
+        "type": "object",
+        "required": [
+          "input_modalities",
+          "output_modalities",
+          "intersections"
+        ],
+        "properties": {
+          "cache_read_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_write_1h_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_write_5m_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_write_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "input_modalities": {
+            "$ref": "#/components/schemas/RunUsageModalities"
+          },
+          "input_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "intersections": {
+            "$ref": "#/components/schemas/RunUsageIntersections"
+          },
+          "output_modalities": {
+            "$ref": "#/components/schemas/RunUsageModalities"
+          },
+          "output_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "reasoning_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
       },
       "SandboxCheck": {
         "type": "object",
@@ -12718,6 +14485,21 @@
           }
         },
         "additionalProperties": false
+      },
+      "SandboxReady": {
+        "type": "object",
+        "required": [
+          "ready",
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          }
+        }
       },
       "Schedule": {
         "type": "object",
@@ -13424,6 +15206,13 @@
               "type": "string"
             }
           },
+          "app_context": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Model-only context supplied by an MCP App (up to 64 KiB of UTF-8)."
+          },
           "config_patch": {
             "oneOf": [
               {
@@ -13559,6 +15348,9 @@
             "format": "int32",
             "minimum": 0
           },
+          "auth_required": {
+            "type": "boolean"
+          },
           "binary_version": {
             "type": "string"
           },
@@ -13571,6 +15363,9 @@
               "null"
             ]
           },
+          "inbound_mcp_enabled": {
+            "type": "boolean"
+          },
           "instance_id": {
             "type": "string"
           },
@@ -13578,6 +15373,12 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "share_computer": {
+            "type": "boolean"
+          },
+          "sharing_enabled": {
+            "type": "boolean"
           }
         }
       },
@@ -13809,6 +15610,43 @@
           }
         }
       },
+      "ThemeList": {
+        "type": "object",
+        "required": [
+          "themes"
+        ],
+        "properties": {
+          "default": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "themes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ThemeSummary"
+            }
+          }
+        }
+      },
+      "ThemeSummary": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "stylesheet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "Thread": {
         "type": "object",
         "required": [
@@ -13819,6 +15657,11 @@
           "kind"
         ],
         "properties": {
+          "active_worker_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "archived": {
             "type": "boolean"
           },
@@ -13902,6 +15745,9 @@
               "null"
             ]
           },
+          "link_badges": {
+            "$ref": "#/components/schemas/ThreadLinkBadges"
+          },
           "metadata_version": {
             "type": "integer",
             "format": "int64"
@@ -13913,6 +15759,12 @@
           },
           "pinned": {
             "type": "boolean"
+          },
+          "pinned_at": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "project_id": {
             "type": [
@@ -13957,6 +15809,11 @@
           },
           "unread": {
             "type": "boolean"
+          },
+          "worker_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "writer_epoch": {
             "type": "integer",
@@ -14141,6 +15998,49 @@
           }
         ]
       },
+      "ThreadLinkBadges": {
+        "type": "object",
+        "required": [
+          "link_count",
+          "pull_request_count",
+          "open_pull_request_count"
+        ],
+        "properties": {
+          "link_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "open_pull_request_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pull_request_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ThreadLinks": {
+        "type": "object",
+        "required": [
+          "links",
+          "worktree_mode_available"
+        ],
+        "properties": {
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ThreadLink"
+            }
+          },
+          "worktree_mode_available": {
+            "type": "boolean"
+          }
+        }
+      },
       "ThreadReadFence": {
         "type": "object",
         "required": [
@@ -14260,6 +16160,22 @@
           "rollback_committed",
           "aborted"
         ]
+      },
+      "UpdatePluginSettings": {
+        "type": "object",
+        "required": [
+          "expected_revision",
+          "settings"
+        ],
+        "properties": {
+          "expected_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "settings": {}
+        },
+        "additionalProperties": false
       },
       "UpdateSelection": {
         "type": "object",
@@ -14432,6 +16348,77 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "WorkStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "in_progress",
+          "completed"
+        ]
+      },
+      "WorkTask": {
+        "type": "object",
+        "required": [
+          "subject",
+          "description",
+          "status"
+        ],
+        "properties": {
+          "blocked_by": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkStatus"
+          },
+          "subject": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkingState": {
+        "type": "object",
+        "required": [
+          "tasks",
+          "notes"
+        ],
+        "properties": {
+          "next": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "notes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "tasks": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/WorkTask"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       }

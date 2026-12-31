@@ -90,7 +90,7 @@ fn read(db: &Connection, scope: &str) -> Result<Option<Row>> {
 
 fn ensure_scope(db: &Connection, app: &Shared, scope: &str) -> Result<()> {
     if let Some(id) = scope.strip_prefix("thread:") {
-        threads::require_root(db, id)
+        threads::require_composer(db, id)
     } else if let Some(project) = scope.strip_prefix("new:") {
         require(
             project.is_empty()
@@ -152,7 +152,7 @@ async fn list(State(app): State<Shared>) -> ApiResult<Json<Vec<DraftSummary>>> {
         app.db
             .read(|db| {
                 let mut stmt = db.prepare(
-                    "SELECT scope_key,thread_id,draft_id,unsent_since FROM composer_drafts
+                    "SELECT scope_key,thread_id,draft_id,unsent_since,preview_text,attachment_count,updated_at FROM composer_drafts
             WHERE unsent_since IS NOT NULL ORDER BY unsent_since DESC,scope_key",
                 )?;
                 Ok(stmt
@@ -162,6 +162,9 @@ async fn list(State(app): State<Shared>) -> ApiResult<Json<Vec<DraftSummary>>> {
                             thread_id: r.get(1)?,
                             draft_id: r.get(2)?,
                             unsent_since: r.get(3)?,
+                            preview_text: r.get(4)?,
+                            attachment_count: r.get(5)?,
+                            updated_at: r.get(6)?,
                         })
                     })?
                     .collect::<rusqlite::Result<_>>()?)

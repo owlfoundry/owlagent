@@ -2,6 +2,10 @@ use super::{CredentialRegistry, Server, data, json};
 use reqwest::{Method, StatusCode};
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise one file across its CAS, restore, and delete lifecycle"
+)]
 async fn memory_owner_cas_restores_and_guest_cannot_observe_hidden_threads() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), CredentialRegistry::open).await;
@@ -96,6 +100,29 @@ async fn memory_owner_cas_restores_and_guest_cannot_observe_hidden_threads() {
     let history = data(server.get("memory/global/history?limit=1")).await;
     assert_eq!(history["items"][0]["operation"], "owner_restore");
     assert!(history["next_cursor"].is_i64());
+    let mut summary = server.summary().await;
+    let remove = || {
+        server
+            .client
+            .delete(server.url("memory/global/files"))
+            .bearer_auth(&server.file.api_key)
+            .query(&[("path", "topic.md")])
+    };
+    assert_eq!(
+        remove()
+            .query(&[("expected_version", current["version"].as_str().unwrap())])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(remove().send().await.unwrap().status(), 204);
+    assert_eq!(super::invalidation(&mut summary, "memory").await, "global");
+    let deleted = data(server.get("memory/global/revisions?path=topic.md&limit=1")).await;
+    assert_eq!(deleted["items"][0]["prior_version"], original["version"]);
+    assert!(deleted["items"][0]["version"].is_null());
+    drop(summary);
     server.stop().await;
 }
 

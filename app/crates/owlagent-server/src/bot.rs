@@ -7,11 +7,13 @@ use crate::{
 use anyhow::Result;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode as Code,
     routing::{get, post},
 };
-use owlagent_protocol::automation::{BotMessage, BotStatus, BotText};
+use owlagent_protocol::automation::{
+    BotInputReceipt, BotMessage, BotMessagePage, BotMessageRole, BotStatus, BotText,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf, time::Duration};
@@ -115,7 +117,7 @@ fn status(db: &Connection, enabled: bool) -> Result<BotStatus> {
 
 fn message(tx: &Connection, run: &str, text: &str, id: &str) -> Result<bool> {
     let written = tx.execute(
-        "INSERT OR IGNORE INTO bot_messages(message_id,run_id,text,created_at) VALUES(?1,?2,?3,?4)",
+        "INSERT OR IGNORE INTO bot_messages(message_id,run_id,text,created_at,role) VALUES(?1,?2,?3,?4,'assistant')",
         params![id, run, text, timestamp()],
     )?;
     if written > 0 {
@@ -132,7 +134,7 @@ pub(crate) fn record(tx: &Connection, run: &str, reply: Option<&str>) -> Result<
         return Ok(false);
     };
     let duplicate = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE run_id=?1 AND text=?2)",
+        "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE run_id=?1 AND text=?2 AND role='assistant')",
         params![run, text],
         |r| r.get::<_, bool>(0),
     )?;
@@ -169,6 +171,7 @@ pub(crate) fn admit(db: &Connection, input: &str, run: &str) -> Result<()> {
     if input == INTRO {
         db.execute("UPDATE bot_state SET introduced=1 WHERE singleton=1", [])?;
     }
+    db.execute("UPDATE bot_messages SET run_id=?2 WHERE role='user' AND message_id IN (SELECT value FROM json_each(?1))", params![ids, run])?;
     db.execute(
         "DELETE FROM bot_inbox WHERE envelope_id IN (SELECT value FROM json_each(?1))",
         [ids],
@@ -346,14 +349,70 @@ async fn get_status(State(app): State<Shared>) -> ApiResult<Json<BotStatus>> {
     let enabled = app.config.borrow().resolved.root.webui.bot.enabled;
     Ok(Json(app.db.read(move |db| status(db, enabled)).await?))
 }
-async fn messages(State(app): State<Shared>) -> ApiResult<Json<Vec<BotMessage>>> {
-    Ok(Json(app.db.read(|db|Ok(db.prepare("SELECT message_id,run_id,text,created_at FROM bot_messages ORDER BY created_at DESC,message_id DESC LIMIT 200")?
-        .query_map([],|r|Ok(BotMessage {message_id:r.get(0)?,run_id:r.get(1)?,text:r.get(2)?,created_at:r.get(3)?}))?.collect::<rusqlite::Result<_>>()?)).await?))
+#[derive(serde::Deserialize)]
+struct MessageQuery {
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn messages(
+    State(app): State<Shared>,
+    Query(query): Query<MessageQuery>,
+) -> ApiResult<Json<BotMessagePage>> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    Ok(Json(
+        app.db
+            .read(move |db| {
+                let fields = "SELECT message_id,run_id,text,created_at,role FROM bot_messages";
+                let mut args = vec![i64::try_from(limit + 1)?];
+                let seek = if let Some(id) = query.before {
+                    let seq: i64 = db
+                        .query_row(
+                            "SELECT seq FROM bot_messages WHERE message_id=?",
+                            [&id],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .ok_or_else(|| fail(Code::BAD_REQUEST))?;
+                    args.push(seq);
+                    " WHERE seq<?2"
+                } else {
+                    ""
+                };
+                let mut messages = db
+                    .prepare_cached(&format!("{fields}{seek} ORDER BY seq DESC LIMIT ?1"))?
+                    .query_map(rusqlite::params_from_iter(args), |r| {
+                        Ok(BotMessage {
+                            message_id: r.get(0)?,
+                            run_id: r.get(1)?,
+                            text: r.get(2)?,
+                            created_at: r.get(3)?,
+                            role: if r.get_ref(4)?.as_str()? == "user" {
+                                BotMessageRole::User
+                            } else {
+                                BotMessageRole::Assistant
+                            },
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let next_cursor = if messages.len() > limit {
+                    messages.pop();
+                    messages.last().map(|m| m.message_id.clone())
+                } else {
+                    None
+                };
+                Ok(BotMessagePage {
+                    messages,
+                    next_cursor,
+                })
+            })
+            .await?,
+    ))
 }
 async fn send(
     State(app): State<Shared>,
     Json(input): Json<BotText>,
-) -> ApiResult<(Code, Json<Value>)> {
+) -> ApiResult<(Code, Json<BotInputReceipt>)> {
     require(
         app.config.borrow().resolved.root.webui.bot.enabled,
         Code::CONFLICT,
@@ -369,12 +428,13 @@ async fn send(
             move |db| {
                 let id = new_id("input");
                 enqueue(db, &id, "message", &json!({"text":input.text}))?;
+                db.execute("INSERT INTO bot_messages(message_id,role,text,created_at) VALUES(?1,'user',?2,?3)", params![id,input.text,timestamp()])?;
                 Ok(id)
             },
             move |_| changed(&state),
         )
         .await?;
-    Ok((Code::ACCEPTED, Json(json!({"input_id":id}))))
+    Ok((Code::ACCEPTED, Json(BotInputReceipt { input_id: id })))
 }
 async fn paused(app: &Shared, pause: bool) -> ApiResult<Code> {
     let state = app.clone();

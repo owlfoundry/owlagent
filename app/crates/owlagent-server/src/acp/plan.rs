@@ -118,28 +118,41 @@ impl Launch {
     }
 }
 
+pub(crate) async fn prepare_association(
+    root: PathBuf,
+    snapshot: Config,
+    mut thread: Thread,
+    next: ThreadConfig,
+) -> Result<Option<AssociationKey>> {
+    if next.agent_runtime != AgentRuntime::Acp {
+        return Ok(None);
+    }
+    thread.config = next;
+    Ok(tokio::task::spawn_blocking(move || {
+        Launch::select(&root, &snapshot, &thread, &thread.config)
+            .ok()
+            .map(|launch| launch.key)
+    })
+    .await?)
+}
+
 pub(crate) fn preserve_association(
     tx: &rusqlite::Transaction<'_>,
-    root: &Path,
-    snapshot: &Config,
-    thread: &Thread,
-    next: &ThreadConfig,
+    thread_id: &str,
+    key: Option<&AssociationKey>,
 ) -> Result<()> {
     let stored: Option<(String, String)> = tx
         .query_row(
             "SELECT agent_id,config_digest FROM acp_sessions WHERE thread_id=?",
-            [&thread.thread_id],
+            [thread_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
     if let Some((peer, digest)) = stored {
         require(
-            next.agent_runtime == AgentRuntime::Acp && next.agent_id == peer,
+            key.is_some_and(|key| key.peer == peer && key.configuration == digest),
             Code::CONFLICT,
         )?;
-        let next =
-            Launch::select(root, snapshot, thread, next).map_err(|_| fail(Code::CONFLICT))?;
-        require(next.key.configuration == digest, Code::CONFLICT)?;
     }
     Ok(())
 }

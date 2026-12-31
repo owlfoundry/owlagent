@@ -11,4 +11,7 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-utoipa = "5"
+utoipa = { version = "5", optional = true }
+
+[features]
+openapi = ["dep:utoipa"]

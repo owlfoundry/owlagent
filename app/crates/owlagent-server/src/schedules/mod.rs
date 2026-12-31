@@ -216,6 +216,19 @@ pub(crate) fn pause_on_archive(db: &Connection, thread: &str) -> Result<()> {
         WHERE target_thread_id=?1 AND enabled=1", params![thread,timestamp()])?;
     Ok(())
 }
+/// Deleting an owning Thread cascades through its schedules. An occurrence
+/// outside the deletion family (or still resolving its target) must survive.
+pub(crate) fn blocks_family_delete(db: &Connection, ids: &[String]) -> Result<bool> {
+    let members = serde_json::to_string(ids)?;
+    Ok(db.prepare_cached("WITH members AS (SELECT value AS id FROM json_each(?1))
+        SELECT EXISTS(SELECT 1 FROM schedule_runs o WHERE o.ended_at IS NULL
+          AND o.schedule_id IN (
+            SELECT schedule_id FROM schedules WHERE target_thread_id IN (SELECT id FROM members)
+            UNION SELECT schedule_id FROM schedules WHERE created_by_thread_id IN (SELECT id FROM members)
+          ) AND (o.thread_id IS NULL OR o.thread_id NOT IN (SELECT id FROM members)))")?
+        .query_row([members], |row| row.get(0))?)
+}
+
 pub(crate) fn changed(app: &Shared, id: &str) {
     app.scheduler.notify_one();
     app.hub.invalidate("schedule", id);
@@ -466,18 +479,78 @@ async fn retain(app: &Shared) -> Result<()> {
         .webui
         .schedules
         .retention_limit;
-    let stale=app.db.write(move |db| {
+    app.db.write(move |db| {
         db.execute("DELETE FROM schedules WHERE delete_requested_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=schedules.schedule_id AND ended_at IS NULL)",[])?;
         db.execute("DELETE FROM schedule_runs WHERE occurrence_id IN (SELECT occurrence_id FROM
             (SELECT occurrence_id,row_number() OVER(PARTITION BY schedule_id ORDER BY created_at DESC,occurrence_id DESC) n
              FROM schedule_runs WHERE ended_at IS NOT NULL) WHERE n>?1)", [limit.max(200)])?;
-        Ok(db.prepare("SELECT thread_id,metadata_version FROM (SELECT thread_id,metadata_version,
-            row_number() OVER(PARTITION BY schedule_id ORDER BY touched_at DESC,thread_id DESC) n
-            FROM threads INDEXED BY idx_threads_schedule WHERE schedule_id IS NOT NULL)
-            WHERE n>?1 LIMIT 100")?.query_map([limit],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
-    }).await?;
-    for (id, version) in stale {
-        crate::retention::prune_scheduled(app, id, version).await;
+        Ok(())
+    }).await
+}
+
+pub(crate) fn outside_generated_cap(db: &Connection, id: &str, limit: u16) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT EXISTS(SELECT 1 FROM threads t JOIN schedules s USING(schedule_id)
+        WHERE t.thread_id=?1 AND EXISTS(SELECT 1 FROM threads newer
+          WHERE newer.schedule_id=t.schedule_id AND (newer.touched_at,newer.thread_id)>(t.touched_at,t.thread_id)
+          ORDER BY newer.touched_at DESC,newer.thread_id DESC LIMIT 1 OFFSET ?2))")?
+        .query_row(params![id,limit.saturating_sub(1)], |r| r.get(0))?)
+}
+
+pub(crate) async fn prune_generated(app: &Shared) -> Result<()> {
+    let limit = app
+        .config
+        .borrow()
+        .resolved
+        .root
+        .webui
+        .schedules
+        .retention_limit;
+    let mut after = String::new();
+    while !app.stop.is_cancelled() {
+        let schedules = app.db.read(move |db| {
+            Ok(db.prepare_cached("SELECT s.schedule_id FROM schedules s WHERE s.schedule_id>?1
+                AND EXISTS(SELECT 1 FROM threads t WHERE t.schedule_id=s.schedule_id LIMIT 1 OFFSET ?2)
+                ORDER BY s.schedule_id LIMIT 64")?.query_map(params![after,limit], |r| r.get::<_,String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        }).await?;
+        let Some(last) = schedules.last() else { break };
+        after = last.clone();
+        for schedule in schedules {
+            prune_generated_schedule(app, &schedule, limit).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn prune_generated_schedule(app: &Shared, schedule: &str, limit: u16) -> Result<()> {
+    let mut after = None;
+    while !app.stop.is_cancelled() {
+        let schedule = schedule.to_owned();
+        let page = app.db.read(move |db| {
+            let row = |r: &rusqlite::Row<'_>| Ok((r.get::<_,String>(0)?, r.get::<_,u64>(1)?, r.get::<_,String>(2)?));
+            let items = if let Some((touched, id)) = after {
+                db.prepare_cached("SELECT thread_id,metadata_version,touched_at FROM threads
+                    WHERE schedule_id=?1 AND (touched_at,thread_id)<(?2,?3)
+                    ORDER BY touched_at DESC,thread_id DESC LIMIT 64")?
+                    .query_map(params![schedule,touched,id], row)?.collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                db.prepare_cached("SELECT thread_id,metadata_version,touched_at FROM threads WHERE schedule_id=?1
+                    ORDER BY touched_at DESC,thread_id DESC LIMIT 64 OFFSET ?2")?
+                    .query_map(params![schedule,limit], row)?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            Ok(items)
+        }).await?;
+        let Some((id, _, touched)) = page.last() else {
+            break;
+        };
+        after = Some((touched.clone(), id.clone()));
+        for (id, version, _) in page {
+            if app.stop.is_cancelled() {
+                return Ok(());
+            }
+            crate::retention::prune_scheduled(app, id, version).await;
+        }
+        tokio::task::yield_now().await;
     }
     Ok(())
 }

@@ -318,6 +318,7 @@ async fn frame(socket: &mut Socket, condition: impl Fn(&Value) -> bool) -> Value
 #[tokio::test]
 async fn host_pty_has_one_fenced_writer_and_retains_output_after_disconnect() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let dir = tempfile::tempdir().unwrap();
     let root = workspace(dir.path());
     let server = Server::start(dir.path(), CredentialRegistry::open).await;
@@ -358,5 +359,31 @@ async fn host_pty_has_one_fenced_writer_and_retains_output_after_disconnect() {
     let mut observer = server.ws(&path).await;
     frame(&mut observer, output).await;
     drop(observer);
+    let pty = data(server.get("host/pty")).await;
+    assert_eq!(pty[0]["id"], opened["id"]);
+    let id = opened["id"].as_str().unwrap();
+    assert_eq!(
+        server
+            .client
+            .delete(server.url(&format!("host/pty/{id}")))
+            .bearer_auth(&server.file.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(data(server.get("host/pty")).await, json!([]));
+    let mut upgrade = server
+        .url(&path)
+        .replacen("http:", "ws:", 1)
+        .into_client_request()
+        .unwrap();
+    upgrade.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", server.file.api_key).parse().unwrap(),
+    );
+    assert!(matches!(tokio_tungstenite::connect_async(upgrade).await,
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 404));
     server.stop().await;
 }

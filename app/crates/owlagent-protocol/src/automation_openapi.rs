@@ -1,8 +1,8 @@
 //! HTTP descriptions for the automation surfaces.
 use crate::automation::{
-    BotInputReceipt, BotMessage, BotNote, BotStatus, BotText, DictationRequest, DictationResponse,
-    PushConfiguration, PushSubscriptionId, PushSubscriptionInput, Schedule, ScheduleInput,
-    ScheduleOccurrence, SchedulePreview, ScheduleUpdate,
+    BotInputReceipt, BotMessagePage, BotNote, BotStatus, BotText, DictationRequest,
+    DictationResponse, PushConfiguration, PushSubscriptionId, PushSubscriptionInput, Schedule,
+    ScheduleInput, ScheduleOccurrence, SchedulePreview, ScheduleUpdate,
 };
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -58,7 +58,7 @@ pub(crate) fn read_occurrence() {}
 pub(crate) fn bot() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(get, path = "/api/v1/bot/messages", responses((status = 200, body = [BotMessage]), (status = 403)))]
+#[utoipa::path(get, path = "/api/v1/bot/messages", params(("before" = Option<String>, Query), ("limit" = Option<usize>, Query)), responses((status = 200, body = BotMessagePage), (status = 403)))]
 pub(crate) fn bot_messages() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

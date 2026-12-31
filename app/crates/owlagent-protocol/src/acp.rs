@@ -2,9 +2,9 @@ use crate::AcpOptionValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use utoipa::ToSchema;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AcpPreset {
     Antigravity,
@@ -32,14 +32,16 @@ impl AcpPreset {
     ];
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AcpPresetStatus {
     pub preset: AcpPreset,
     pub installed: bool,
     pub detected_path: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AcpAuthMethod {
     pub id: String,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
@@ -50,28 +52,32 @@ pub struct AcpAuthMethod {
     pub description: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize, ToSchema)]
+#[derive(Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AcpProbe {
     pub available: bool,
     pub config_options: Vec<Value>,
     pub auth_methods: Vec<AcpAuthMethod>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AcpOptions {
     pub config_version: u64,
     pub overrides: BTreeMap<String, AcpOptionValue>,
     pub config_options: Vec<Value>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AcpOptionsUpdate {
     pub expected_config_version: u64,
     pub options: BTreeMap<String, AcpOptionValue>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AcpSessionSetup {
     pub expected_config_version: u64,

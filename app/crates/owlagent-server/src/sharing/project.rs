@@ -52,6 +52,11 @@ fn private_value(value: &Value) -> bool {
 }
 
 fn private_metadata(item: &Item, key: &str, value: &ItemValue) -> bool {
+    if key == crate::display::ATTACHMENTS_FIELD {
+        return item.id.kind != ItemKind::TextMessage
+            || item.shape.role.as_deref() != Some("user")
+            || item.owner.is_some();
+    }
     let lower = key.to_ascii_lowercase();
     if lower.contains("acp") {
         return !(key == "metadata.owlagent.acp"
@@ -93,13 +98,22 @@ pub(crate) fn item(item: &Item) -> Option<GuestItem> {
             if !matches!(role, "user" | "assistant") {
                 return None;
             }
-            let ItemValue::Inline(text) = item.data.get("content")? else {
-                return None;
+            let attachments = match item.data.get(crate::display::ATTACHMENTS_FIELD) {
+                Some(ItemValue::Json(value)) if role == "user" => {
+                    serde_json::from_value(value.clone()).ok()?
+                }
+                _ => Vec::new(),
+            };
+            let text = match item.data.get("content") {
+                Some(ItemValue::Inline(text)) => text.clone(),
+                _ if !attachments.is_empty() => String::new(),
+                _ => return None,
             };
             Some(GuestItem::Message {
                 ordinal: item.ordinal,
                 role: role.to_owned(),
-                text: text.clone(),
+                text,
+                attachments,
                 status,
             })
         }

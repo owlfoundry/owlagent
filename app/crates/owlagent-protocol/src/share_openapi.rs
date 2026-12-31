@@ -90,7 +90,7 @@ pub(crate) fn guest_display() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/guest/{share_id}/threads/{id}/work",
     params(("share_id" = String, Path), ("id" = String, Path)),
-    responses((status = 200, body = Value), (status = 403), (status = 404)))]
+    responses((status = 200, body = crate::GuestWorkingState), (status = 403), (status = 404)))]
 pub(crate) fn guest_work() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -123,13 +123,13 @@ pub(crate) fn guest_run() {}
 #[utoipa::path(post, path = "/api/v1/guest/{share_id}/threads/{id}/runs/{run}/steer",
     params(("share_id" = String, Path), ("id" = String, Path), ("run" = String, Path)),
     request_body = GuestSteer,
-    responses((status = 200, body = Value), (status = 403), (status = 409), (status = 422)))]
+    responses((status = 200, body = crate::GuestSteeringReceipt), (status = 403), (status = 409), (status = 422)))]
 pub(crate) fn guest_steer() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/guest/{share_id}/threads/{id}/runs/{run}/steering/{submission}",
     params(("share_id" = String, Path), ("id" = String, Path), ("run" = String, Path), ("submission" = String, Path)),
-    responses((status = 200, body = Value), (status = 403), (status = 404), (status = 409)))]
+    responses((status = 200, body = crate::GuestSteeringReceipt), (status = 403), (status = 404), (status = 409)))]
 pub(crate) fn guest_receipt() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

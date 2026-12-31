@@ -1,7 +1,6 @@
 //! Transport framing and authored attachment token syntax, independent of the replica engine.
 
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::Prediction;
 
@@ -11,7 +10,8 @@ pub const MAX_BYTES: usize = 512 * 1024;
 pub const MAX_CHARS: usize = 256 * 1024;
 pub const TOKEN_MARKER: char = '\u{fffc}';
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DraftFrame {
     Hello {
@@ -44,7 +44,8 @@ pub enum DraftFrame {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct EditorPresence {
     pub name: String,

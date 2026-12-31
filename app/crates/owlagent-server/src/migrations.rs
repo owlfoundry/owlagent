@@ -274,7 +274,16 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
     let nav = details(
         &db,
         &crate::threads::list_sql("touched_at", "AND archived=0", true),
-        params![absent, absent, 100, "2026-12-30T00:00:00Z", "thread_deep"],
+        params![
+            absent,
+            absent,
+            100,
+            false,
+            absent,
+            Option::<bool>::None,
+            "2026-12-30T00:00:00Z",
+            "thread_deep"
+        ],
     )?;
     assert!(
         nav.contains("idx_threads_nav") && nav.contains("(touched_at,thread_id)<(?,?)"),
@@ -320,6 +329,10 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
         ),
         (Kind::Composition, &["idx_runs_composition"][..]),
         (Kind::DisplayPage, &["idx_display_digest"][..]),
+        (
+            Kind::McpApp,
+            &["idx_mcp_apps_snapshot", "idx_mcp_apps_resource"][..],
+        ),
     ] {
         let roots = details(&db, cas_root_sql(kind), ["digest"])?;
         for index in indexes {
@@ -342,7 +355,7 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
         ["thread_root"],
     )?;
     for index in [
-        "idx_attachments_thread",
+        "sqlite_autoindex_attachments_1",
         "idx_inline_parent",
         "idx_drafts_thread",
         "idx_share_thread",
@@ -351,9 +364,12 @@ fn production_queries_seek_deep_pages_and_index_cascades() -> Result<()> {
         "idx_inbox_thread",
         "idx_threads_parent",
         "idx_threads_coordinator",
+        "idx_schedule_runs_thread",
     ] {
         assert!(delete.contains(index), "missing {index}: {delete}");
     }
+    let delete = details(&db, "DELETE FROM runs WHERE run_id=?", ["run_old"])?;
+    assert!(delete.contains("idx_schedule_runs_run"), "{delete}");
     let drafts = details(
         &db,
         "SELECT scope_key, thread_id, draft_id, unsent_since FROM composer_drafts
@@ -514,7 +530,7 @@ fn automation_hot_queries_use_the_baseline_indexes() -> Result<()> {
         ),
         (
             "SELECT occurrence_id FROM schedule_runs WHERE run_id='run_a' AND ended_at IS NULL",
-            "idx_schedule_runs_active_run",
+            "idx_schedule_runs_run",
         ),
         (
             "SELECT thread_id FROM threads WHERE schedule_id='sch_a' ORDER BY touched_at DESC,thread_id DESC LIMIT 20",

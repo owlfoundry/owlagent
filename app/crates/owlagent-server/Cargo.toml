@@ -63,6 +63,7 @@ tar = { version = "0.4", default-features = false }
 windows-spawn = "0.1.0"
 
 [dev-dependencies]
+owlagent-protocol = { workspace = true, features = ["openapi"] }
 tokio = { workspace = true, features = ["test-util"] }
 owlagent-client = { path = "../owlagent-client" }
 owlagent = { workspace = true, features = ["testing"] }

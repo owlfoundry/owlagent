@@ -593,7 +593,12 @@ async fn nested_stdio_permission_reconnect_and_same_daemon_guard() {
         .await;
     let (request, held) = tokio::select! {
         frame = reopened.until(|f| f["id"] == 25) => {
-            panic!("image prompt terminated before reaching the provider: {frame}");
+            let outcome = async |daemon: &Daemon| {
+                daemon.client.runs().await.unwrap().into_iter().take(3)
+                    .map(|run| (run.status, run.error_code)).collect::<Vec<_>>()
+            };
+            panic!("image prompt terminated before reaching the provider: {frame}; inner={:?}, outer={:?}",
+                outcome(&inner).await, outcome(&outer).await);
         },
         request = model.next() => request,
     };

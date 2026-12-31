@@ -78,6 +78,7 @@ pub(super) struct Offer {
     pub(super) child: Option<subagents::Admission>,
     pub(super) snapshot: Option<crate::config::Config>,
     pub(super) authored: Option<AuthoredInput>,
+    pub(super) display: Option<crate::display::UserInput>,
     pub(super) retry: Option<String>,
     pub(super) rewind: Option<Rewind>,
     pub(super) mailbox: Vec<thread_bus::Pending>,
@@ -402,12 +403,49 @@ pub(super) fn input_text(input: &RunInput) -> Option<String> {
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
+const WORKTREE_PRESET: &str = "Work in an isolated linked Git worktree. Follow the repository's conventions for its location, branch name, base revision, and setup. Register it as a worktree Thread link when available. Keep task changes in that worktree.";
+
 #[expect(
     clippy::too_many_lines,
     reason = "admission resolves the authored input and chooses its runtime before reserve"
 )]
 async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     let mut prepared = prepare(&app, id.clone(), &offer).await?;
+    if let Some(authored) = &offer.authored {
+        if authored.mode == Some(owlagent_protocol::RunMode::Worktree) {
+            require(offer.guest.is_none(), Code::FORBIDDEN)?;
+            require(
+                !prepared.thread.goal.as_ref().is_some_and(goal::active),
+                Code::CONFLICT,
+            )?;
+            require(
+                crate::host::worktree_mode_available(
+                    &app,
+                    &prepared.thread,
+                    &prepared.snapshot.projects,
+                    prepared.workspace_roots.as_deref(),
+                )
+                .await,
+                Code::UNPROCESSABLE_ENTITY,
+            )?;
+            if prepared.thread.config.agent_runtime == AgentRuntime::Native {
+                let instruction = prepared
+                    .system_prompt_append
+                    .get_or_insert_with(String::new);
+                if !instruction.is_empty() {
+                    instruction.push_str("\n\n");
+                }
+                instruction.push_str(WORKTREE_PRESET);
+            }
+        }
+        if let Some(context) = &authored.app_context
+            && let Some(prompt) = &mut offer.prompt
+        {
+            prompt
+                .content
+                .push(Content::Text(format!("MCP App context:\n{context}")));
+        }
+    }
     prepared.skills = crate::skills::resolve(
         &app,
         &prepared.snapshot,
@@ -427,11 +465,22 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
             }
         }
     }
-    let initial = offer.prompt.as_ref().and_then(input_text);
+    let initial = offer.display.take().or_else(|| {
+        if offer.bot_input.is_some() {
+            return None;
+        }
+        offer
+            .prompt
+            .as_ref()
+            .and_then(input_text)
+            .map(crate::display::UserInput::from)
+    });
     let excerpt = (!offer.automatic)
         .then(|| {
             initial
-                .as_deref()
+                .as_ref()
+                .map(|input| input.text.as_str())
+                .filter(|text| !text.is_empty())
                 .or_else(|| {
                     offer
                         .authored
@@ -637,7 +686,7 @@ async fn admit_acp(
     id: String,
     prepared: Prepared,
     mut offer: Offer,
-    initial: Option<String>,
+    initial: Option<crate::display::UserInput>,
     excerpt: Option<String>,
 ) -> Result<Run> {
     require(
@@ -688,6 +737,14 @@ async fn admit_acp(
             .and_then(|a| a.skills.as_deref())
             .unwrap_or_default(),
     );
+    if offer
+        .authored
+        .as_ref()
+        .is_some_and(|input| input.mode == Some(owlagent_protocol::RunMode::Worktree))
+    {
+        // Ordinary ACP peers need not implement the optional session system prompt.
+        guidance.push(WORKTREE_PRESET.to_owned());
+    }
     let allow_silent = offer.automatic && offer.goal.is_none();
     if let Some(guide) = collaboration::guidance(
         prepared.thread.role,
@@ -821,6 +878,9 @@ pub(super) fn running(id: String, run: String, goal: Option<owlagent_protocol::G
         status: "running".into(),
         latest_cut_id: None,
         approval_revision: 0,
+        approval_soft_deadline: None,
+        approval_hard_deadline: None,
+        error_code: None,
         goal,
     }
 }
@@ -903,7 +963,17 @@ async fn reserve(
         .await;
     let supervisor = app.clone();
     let auxiliary = app.clone();
-    let root = app.root.clone();
+    let association = if offer.patch.is_some() {
+        acp::prepare_association(
+            app.root.clone(),
+            prepared.snapshot.clone(),
+            prepared.thread.clone(),
+            prepared.thread.config.clone(),
+        )
+        .await?
+    } else {
+        None
+    };
     #[cfg(test)]
     let queued = tokio::time::Instant::now();
     app.db
@@ -934,7 +1004,7 @@ async fn reserve(
                     "SELECT schedule_authority,schedule_id,schedule_occurrence_id,schedule_name_snapshot FROM runs WHERE thread_id=?1 AND run_id=?2",
                     params![id,source], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?.zip(r.get::<_,Option<String>>(2)?).zip(r.get::<_,Option<String>>(3)?)))
                 )).transpose()?;
-                if id == crate::bot::ID && offer.schedule.is_some() {
+                if id == crate::bot::ID && (offer.schedule.is_some() || offer.bot_input.is_some()) {
                     crate::bot::require_dispatchable(&supervisor, tx)?;
                 }
                 let authority = if offer.schedule.is_some() {"scheduled"} else if let Some((authority,_))=&inherited { authority.as_str() } else if offer.interactive_schedule {"interactive"} else {"none"};
@@ -975,7 +1045,8 @@ async fn reserve(
                     }
                 }
                 if let Some(patch) = offer.patch {
-                    acp::preserve_association(tx, &root, &prepared.snapshot, &current, &prepared.thread.config)?;
+                    require(current.project_id == prepared.thread.project_id, Code::CONFLICT)?;
+                    acp::preserve_association(tx, id, association.as_ref())?;
                     threads::patch_config(tx, id, patch.expected_config_version, &prepared.thread.config)?;
                 }
                 if let Some(guest) = &offer.guest { guest.thread(tx, &supervisor, id, true, true)?; }

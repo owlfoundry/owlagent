@@ -300,7 +300,8 @@ async fn organize(app: &Shared, scope: Scope, agent: String, source_run: String)
         Err(_) => "failed",
     };
     let snapshot = result.ok().flatten();
-    app.db.write(move |tx| {
+    let hub = app.hub.clone();
+    app.db.publish(move |tx| {
         tx.execute("UPDATE auxiliary_jobs SET status=?1,ended_at=?2 WHERE job_id=?3", params![status,crate::now()?,id])?;
         if let Some(snapshot) = snapshot {
             tx.execute("UPDATE memory_organizer SET last_outcome='completed',successful_snapshot=?1,manifest_json=?1,next_attempt_at=?2+3600 WHERE scope=?3 AND last_run_id=?4",
@@ -308,8 +309,8 @@ async fn organize(app: &Shared, scope: Scope, agent: String, source_run: String)
         } else {
             tx.execute("UPDATE memory_organizer SET last_outcome=?1 WHERE scope=?2 AND last_run_id=?3", params![status,key,id])?;
         }
-        Ok(())
-    }).await
+        Ok(key)
+    }, move |key| hub.invalidate("memory", key)).await.map(|_| ())
 }
 
 async fn infer(

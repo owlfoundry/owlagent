@@ -1,8 +1,8 @@
 use super::{Client, Method, Result, Value, read, submit};
 use owlagent_protocol::automation::{
-    BotInputReceipt, BotMessage, BotNote, BotStatus, BotText, DictationRequest, DictationResponse,
-    PushConfiguration, PushSubscriptionId, PushSubscriptionInput, Schedule, ScheduleInput,
-    ScheduleOccurrence, SchedulePreview, ScheduleUpdate,
+    BotInputReceipt, BotMessagePage, BotNote, BotStatus, BotText, DictationRequest,
+    DictationResponse, PushConfiguration, PushSubscriptionId, PushSubscriptionInput, Schedule,
+    ScheduleInput, ScheduleOccurrence, SchedulePreview, ScheduleUpdate,
 };
 
 #[allow(
@@ -55,8 +55,19 @@ impl Client {
     pub async fn bot_status(&self) -> Result<BotStatus> {
         read(self.endpoint(Method::GET, &["bot"])?).await
     }
-    pub async fn bot_messages(&self) -> Result<Vec<BotMessage>> {
-        read(self.endpoint(Method::GET, &["bot", "messages"])?).await
+    pub async fn bot_messages(
+        &self,
+        before: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<BotMessagePage> {
+        let mut request = self.endpoint(Method::GET, &["bot", "messages"])?;
+        if let Some(before) = before {
+            request = request.query(&[("before", before)]);
+        }
+        if let Some(limit) = limit {
+            request = request.query(&[("limit", limit)]);
+        }
+        read(request).await
     }
     pub async fn send_bot_message(&self, text: String) -> Result<BotInputReceipt> {
         read(

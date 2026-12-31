@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use utoipa::ToSchema;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ThreadConfig {
     #[serde(default)]
     pub agent_runtime: AgentRuntime,
@@ -22,7 +22,8 @@ pub struct ThreadConfig {
     pub model_controls: crate::ModelControls,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AgentRuntime {
     #[default]
@@ -30,14 +31,16 @@ pub enum AgentRuntime {
     Acp,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(untagged)]
 pub enum AcpOptionValue {
     Select(String),
     Boolean(bool),
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct MetadataPatch {
     pub expected_metadata_version: u64,
@@ -46,10 +49,21 @@ pub struct MetadataPatch {
     pub starred: Option<bool>,
     pub pinned: Option<bool>,
 }
-#[derive(Default, Serialize, Deserialize, ToSchema)]
+#[derive(Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent clear operations on the wire"
+)]
 pub struct ConfigPatch {
     pub expected_config_version: u64,
+    /// Move an independent root to a configured Project (standalone config PATCH only).
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub clear_project: bool,
+    /// Replace host-local workspace roots; an empty list clears the override.
+    pub workspace_roots: Option<Vec<String>>,
     pub agent_id: Option<String>,
     pub default_model_id: Option<String>,
     pub environment_profile_id: Option<String>,
@@ -66,14 +80,16 @@ pub struct ConfigPatch {
     pub clear_mcp_servers: bool,
     pub model_controls: Option<crate::ModelControls>,
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct HeadFence {
     pub expected_cut_id: Option<String>,
     pub writer_epoch: u64,
     pub history_revision: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EditMessage {
     pub head: HeadFence,
     pub turn_key: String,
@@ -81,7 +97,8 @@ pub struct EditMessage {
     #[serde(flatten)]
     pub start: crate::StartRun,
 }
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CompactThread {
     pub instruction: Option<String>,
@@ -101,7 +118,8 @@ fn compact_cut<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(input).map(Some)
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(try_from = "ForkRequest")]
 pub struct ForkThread {
     pub head: HeadFence,
@@ -153,25 +171,30 @@ impl TryFrom<ForkRequest> for ForkThread {
         })
     }
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Lookup {
     pub thread_ids: Vec<String>,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ResolveCwd {
     pub cwd: String,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Source {
     pub content: String,
     pub digest: String,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PutSource {
     pub content: String,
     pub expected_source_digest: Option<String>,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Steer {
     pub submission_id: String,
     pub input_id: String,
@@ -179,13 +202,15 @@ pub struct Steer {
     pub mode: SteerMode,
     pub draft: Option<DraftCapture>,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SteerMode {
     BestEffortPreempt,
     Queued,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Approval {
     pub expected_cut_id: Option<String>,
     pub expected_approval_revision: u64,
@@ -193,7 +218,8 @@ pub struct Approval {
     pub entries: Option<Vec<ApprovalEntry>>,
     pub extend_seconds: Option<u32>,
 }
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalEntry {
     pub request_id: String,
@@ -201,13 +227,15 @@ pub struct ApprovalEntry {
     pub edited_arguments: Option<Value>,
     pub deny_reason: Option<String>,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalChoice {
     Approve,
     Deny,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Approve,
@@ -216,7 +244,8 @@ pub enum Decision {
     Answer(Value),
     Batch(BTreeMap<String, bool>),
 }
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DraftCapture {
     pub draft_id: String,
@@ -224,22 +253,31 @@ pub struct DraftCapture {
     pub options_update_base64: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DraftTransfer {
     pub scope_key: String,
     pub draft_id: String,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DraftSummary {
     pub scope_key: String,
     pub thread_id: Option<String>,
     pub draft_id: String,
     pub unsent_since: String,
+    #[serde(default)]
+    pub preview_text: String,
+    #[serde(default)]
+    pub attachment_count: u8,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct NewDraftMetadata {
     pub draft_id: String,
     pub preview_text: String,
@@ -247,61 +285,80 @@ pub struct NewDraftMetadata {
     pub unsent_since: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Prediction {
     pub continuation_id: String,
     pub text: String,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Attachment {
     pub attachment_id: String,
     pub size: usize,
     pub filename: Option<String>,
     pub media_type: Option<String>,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MessageAttachment {
+    /// Unicode scalar offset in the displayed text, relative to this item.
+    pub text_offset: usize,
+    #[serde(flatten)]
+    pub attachment: Attachment,
+}
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct BrowserHandback {
-    #[schema(max_length = 4096)]
+    #[cfg_attr(feature = "openapi", schema(max_length = 4096))]
     pub note: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SandboxCheck {
     pub project_id: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ComputerClear {
     pub expected_cut_id: Option<String>,
     pub writer_epoch: u64,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ComputerCheckpoint {
     pub expected_cut_id: Option<String>,
     pub writer_epoch: u64,
     pub checkpoint: Value,
     pub display: Value,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct KeyInput {
     pub api_key: String,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Callback {
     pub url: String,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Login {
     pub flow: String,
     pub client_id: Option<String>,
     pub client_secret_ref: Option<String>,
 }
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ModelRequest {
     pub provider_id: Option<String>,
@@ -309,14 +366,16 @@ pub struct ModelRequest {
     pub model_spec: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AccountPatch {
     pub label: Option<String>,
     pub enabled: Option<bool>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SkillInfo {
     pub id: String,
     pub name: String,
@@ -327,7 +386,8 @@ pub struct SkillInfo {
 }
 
 /// An exact UTF-8 byte range in one original text part, including the dollar sign.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SkillMention {
     pub part: usize,
@@ -338,7 +398,8 @@ pub struct SkillMention {
     pub revision: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateWorker {
     pub expected_metadata_version: i64,

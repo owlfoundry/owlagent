@@ -545,18 +545,19 @@ async fn open_loop_http(
         };
         offer(&mut jobs, at, "sidebar_us", server.get(&sidebar));
         offer(&mut jobs, at, "draft_index_us", server.get("drafts"));
+        // The seeded history never rewinds. Cursor reads must include its revision.
         let (class, url) = match tick % 5 {
             0 => (
                 "raw_us",
                 format!(
-                    "threads/{HISTORY}/display?view=raw&limit=20&before={}",
+                    "threads/{HISTORY}/display?view=raw&limit=20&history_revision=0&before={}",
                     700 + tick
                 ),
             ),
             1 => (
                 "conversation_us",
                 format!(
-                    "threads/{HISTORY}/display?view=conversation&limit=20&before={}",
+                    "threads/{HISTORY}/display?view=conversation&limit=20&history_revision=0&before={}",
                     700 + tick
                 ),
             ),

@@ -335,7 +335,7 @@ async fn settle(
     } else {
         None
     };
-    let (settled_thread, settled_run, _, _, _, _, coordinator, deferred, _, deadline, _, auxiliary, reopened, _, _, _) = app.db
+    let (settled_thread, settled_run, _, _, _, _, _, coordinator, deferred, _, deadline, _, auxiliary, reopened, _, _, _) = app.db
         .publish(
             move |tx| {
                 let timestamp = now()?;
@@ -423,25 +423,24 @@ async fn settle(
                         params![timestamp, id])?;
                 }
                 tx.execute(SETTLE_HANDOFFS, params![run, id])?;
-                let (latest, revision): (Option<String>, u64) = tx.query_row(
-                    "SELECT latest_cut_id,approval_revision FROM runs WHERE run_id=?",
+                let (latest, revision, error_code): (Option<String>, u64, Option<String>) = tx.query_row(
+                    "SELECT latest_cut_id,approval_revision,json_extract(safe_failure_json,'$.code') FROM runs WHERE run_id=?",
                     [&run],
-                    |r| Ok((r.get(0)?,r.get(1)?)),
+                    |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
                 )?;
                 let interactions = crate::mcp::interactions::pending(tx, &id)?;
                 let notify:bool=(!maintenance && (waiting || !matches!(status,"cancelled") && !quiet && reply.as_deref().is_none_or(|text| text.trim()!="[FINISH_SILENTLY]")))
                     && tx.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=?1 AND archived=0 AND (kind='root' AND role!='worker' AND memory_scope IS NULL OR kind='bot' AND ?2))",params![id,waiting],|r|r.get(0))?;
                 let schedule=crate::schedules::settle(tx,&run,status)?;
                 let bot=if id==crate::bot::ID && status=="completed" && !quiet { crate::bot::record(tx,&run,reply.as_deref())? } else { false };
-                Ok((id, run, approvals, latest, revision, interactions, coordinator, deferred, completed.then(|| crate::inbox::summary(tx)).transpose()?, deadlines.map(|(soft, _)| soft), prediction, auxiliary, reopened_approval, schedule, bot, notify))
+                Ok((id, run, approvals, latest, revision, error_code, interactions, coordinator, deferred, completed.then(|| crate::inbox::summary(tx)).transpose()?, deadlines.map(|(soft, _)| soft), prediction, auxiliary, reopened_approval, schedule, bot, notify))
             },
-            move |(id, run, approvals, latest, revision, interactions, coordinator, _, counts, deadline, prediction, _, _, schedule, bot, notify)| {
+            move |(id, run, approvals, latest, revision, error_code, interactions, coordinator, _, counts, deadline, prediction, _, _, schedule, bot, notify)| {
                 if let Some(prediction) = prediction { prediction.publish(&state.hub); }
                 drop(draft_guard);
                 state.runs.remove(id, run);
                 state.interactions.clear_run(run);
-                state.scheduler.notify_one();
-                if let Some(id)=schedule { state.hub.invalidate("schedule",id); }
+                if let Some(id)=schedule { crate::schedules::changed(&state,id); }
                 if id==crate::bot::ID { state.bot.notify_one(); }
                 if *bot { state.hub.invalidate("bot",crate::bot::ID); state.push.offer(crate::push::Event::bot(run)); }
                 if *notify {
@@ -458,6 +457,7 @@ async fn settle(
                     json!({
                         "op":"focus.approval_state", "run_id":run, "latest_cut_id":latest,
                         "approval_revision":revision, "pending_approvals":approvals, "approval_soft_deadline":deadline,
+                        "approval_hard_deadline":deadlines.map(|(_, hard)| hard), "error_code":error_code,
                         "pending_interactions":interactions, "status":status
                     }),
                 );
