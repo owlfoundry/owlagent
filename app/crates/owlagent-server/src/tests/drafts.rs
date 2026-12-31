@@ -82,7 +82,7 @@ impl Editor {
         let ack = control(&mut self.socket, "ack").await;
         assert_eq!(ack["seq"], self.sequence);
     }
-    async fn saturated_attachment(&mut self, attachment: &str) -> DraftCapture {
+    pub(super) async fn saturated_attachment(&mut self, attachment: &str) -> DraftCapture {
         let text = self.doc.get_or_insert_text("text");
         let map = self.doc.get_or_insert_map("attachments");
         let key = |n| format!("inline-00000000-0000-0000-0000-{n:012x}");

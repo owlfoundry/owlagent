@@ -80,7 +80,7 @@ pub(super) async fn list(
             .await?,
     ))
 }
-pub(super) async fn input(
+pub(crate) async fn input(
     app: &Shared,
     id: String,
     input_id: String,
@@ -477,7 +477,7 @@ pub(super) async fn retry(
 pub(crate) async fn start_automation(
     app: &Shared,
     id: String,
-    text: String,
+    parts: Vec<Value>,
     schedule: Option<crate::schedules::Origin>,
     bot_input: Option<String>,
 ) -> Result<Run> {
@@ -496,7 +496,7 @@ pub(crate) async fn start_automation(
         app,
         id.clone(),
         bot_input.clone().unwrap_or_else(|| new_id("input")),
-        vec![serde_json::json!(text)],
+        parts,
     )
     .await?;
     spawn(

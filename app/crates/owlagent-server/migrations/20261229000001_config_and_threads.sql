@@ -239,13 +239,14 @@ CREATE TABLE bot_state (
 INSERT INTO bot_state(singleton) VALUES(1);
 
 CREATE TABLE bot_inbox (
-    envelope_id TEXT PRIMARY KEY,
+    seq INTEGER PRIMARY KEY,
+    envelope_id TEXT NOT NULL UNIQUE,
     kind TEXT NOT NULL CHECK(kind IN ('heartbeat','message','intro','inbox')),
     payload_json TEXT NOT NULL,
     created_at INTEGER NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX idx_bot_heartbeat ON bot_inbox(kind) WHERE kind='heartbeat';
-CREATE INDEX idx_bot_inbox_order ON bot_inbox(created_at,envelope_id);
+CREATE INDEX idx_bot_inbox_order ON bot_inbox((kind='intro') DESC,(kind='heartbeat') DESC,seq);
 
 CREATE TABLE bot_notes (
     thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,

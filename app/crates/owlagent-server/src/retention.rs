@@ -7,7 +7,7 @@ mod tests;
 
 use crate::{
     executions,
-    http::{Shared, fail, require},
+    http::{ApiError, Shared, fail, require},
     threads,
 };
 use anyhow::{Result, ensure};
@@ -17,6 +17,7 @@ use std::{num::NonZeroU32, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::OwnedMutexGuard;
 
+const ADMISSION_BUSY: ApiError = ApiError(Code::CONFLICT, Some("thread_admission_busy"));
 const BATCH: usize = 64;
 const INTERVAL: Duration = Duration::from_hours(1);
 
@@ -224,7 +225,7 @@ async fn remove_owned(
             family(db, &key)
         })
         .await?;
-    let gates_first = gates(app, &ids).ok_or_else(|| fail(Code::CONFLICT))?;
+    let gates_first = gates(app, &ids).ok_or(ADMISSION_BUSY)?;
     let closing = app.thread_bus.close_family(&ids)?;
     let (key, members) = (id.clone(), ids.clone());
     // A writer that entered before the closing fence must be observed before

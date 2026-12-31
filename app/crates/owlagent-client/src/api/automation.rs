@@ -1,6 +1,6 @@
 use super::{Client, Method, Result, Value, read, submit};
 use owlagent_protocol::automation::{
-    BotInputReceipt, BotMessagePage, BotNote, BotStatus, BotText, DictationRequest,
+    BotInputReceipt, BotMessagePage, BotNote, BotSend, BotStatus, BotText, DictationRequest,
     DictationResponse, PushConfiguration, PushSubscriptionId, PushSubscriptionInput, Schedule,
     ScheduleInput, ScheduleOccurrence, SchedulePreview, ScheduleUpdate,
 };
@@ -70,9 +70,16 @@ impl Client {
         read(request).await
     }
     pub async fn send_bot_message(&self, text: String) -> Result<BotInputReceipt> {
+        self.send_bot_input(&BotSend {
+            text: Some(text),
+            ..BotSend::default()
+        })
+        .await
+    }
+    pub async fn send_bot_input(&self, input: &BotSend) -> Result<BotInputReceipt> {
         read(
             self.endpoint(Method::POST, &["bot", "messages"])?
-                .json(&BotText { text }),
+                .json(input),
         )
         .await
     }

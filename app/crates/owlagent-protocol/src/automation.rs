@@ -120,6 +120,8 @@ pub struct BotMessage {
     pub run_id: Option<String>,
     pub text: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::MessageAttachment>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -156,6 +158,27 @@ pub struct BotNote {
 #[serde(deny_unknown_fields)]
 pub struct BotText {
     pub text: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BotSend {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<BotMessagePart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<crate::DraftCapture>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(untagged, deny_unknown_fields)]
+pub enum BotMessagePart {
+    Text(String),
+    TextObject(BotText),
+    Attachment { attachment_id: String },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]

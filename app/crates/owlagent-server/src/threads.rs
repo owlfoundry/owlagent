@@ -1103,8 +1103,8 @@ async fn config(
         };
     }
     let next = preview_config(root, &proposed, &m)?;
-    let placement_changed = proposed.project_id != prior.project_id
-        || next.workspace_roots != prior.config.workspace_roots;
+    let project_changed = proposed.project_id != prior.project_id;
+    let placement_changed = project_changed || next.workspace_roots != prior.config.workspace_roots;
     if placement_changed && let Some(alias) = &next.default_mount_alias {
         require(
             valid_default_mount(root, &proposed, &next, alias),
@@ -1122,10 +1122,16 @@ async fn config(
         )
         .await?
     };
+    let draft = if project_changed {
+        Some(app.runs.lock_draft(&format!("thread:{id}")).await)
+    } else {
+        None
+    };
     let state = app.clone();
-    let t = app
+    let commit_state = state.clone();
+    let (t, _) = app
         .db
-        .write(move |tx| {
+        .publish(move |tx| {
             let thread = find(tx, &id)?;
             require(
                 thread.config_version == prior.config_version
@@ -1135,7 +1141,7 @@ async fn config(
             if placement_changed {
                 require(Arc::ptr_eq(&state.config.borrow().resolved, &snapshot.resolved), Code::CONFLICT)?;
                 idle_tree(tx, &id)?;
-                if proposed.project_id != thread.project_id {
+                if project_changed {
                     require(
                         thread.role != ThreadRole::Worker
                             && (thread.role != ThreadRole::Coordinator || proposed.project_id.is_some())
@@ -1172,7 +1178,28 @@ async fn config(
                 crate::acp::preserve_association(tx, &id, association.as_ref())?;
             }
             patch_config(tx, &id, m.expected_config_version, &next)?;
-            find(tx, &id)
+            let prediction = if project_changed {
+                let generation = tx.query_row(
+                    "UPDATE threads SET prediction_generation=prediction_generation+1
+                    WHERE thread_id=? RETURNING prediction_generation",
+                    [&id],
+                    |row| row.get(0),
+                )?;
+                let effect = crate::drafts::clear_prediction(tx, format!("thread:{id}"))?;
+                Some((generation, effect))
+            } else {
+                None
+            };
+            Ok((find(tx, &id)?, prediction))
+        }, move |(thread, prediction)| {
+            if let Some((generation, effect)) = prediction {
+                commit_state.auxiliary.cancel_before(&thread.thread_id, *generation);
+                commit_state.hub.guest_authority_changed();
+                if let Some(effect) = effect {
+                    effect.publish(&commit_state.hub);
+                }
+            }
+            drop(draft);
         })
         .await?;
     if scope.workspace_session {

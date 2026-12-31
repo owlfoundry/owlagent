@@ -1,4 +1,4 @@
-use super::{CredentialRegistry, Server, data, recv, segment, until};
+use super::{CredentialRegistry, LIMIT, Server, data, recv, segment, until};
 use owlagent_protocol::{AcpOptionValue, AcpOptionsUpdate};
 use serde_json::json;
 use std::fs;
@@ -1159,17 +1159,31 @@ done
                 .unwrap();
         }
         let current = data(server.get(&format!("threads/{id}"))).await;
-        let response = server
+        let delete = server
             .client
             .delete(server.url(&format!(
                 "threads/{id}?expected_metadata_version={}",
                 current["metadata_version"]
             )))
-            .bearer_auth(&server.file.api_key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+            .bearer_auth(&server.file.api_key);
+        // Terminal observation proves settlement, not that the following
+        // mailbox drain has released its admission gate.
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                let response = delete.try_clone().unwrap().send().await.unwrap();
+                if response.status() == reqwest::StatusCode::NO_CONTENT {
+                    break;
+                }
+                assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+                assert_eq!(
+                    response.json::<serde_json::Value>().await.unwrap()["code"],
+                    "thread_admission_busy"
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("settled ACP Thread remained busy");
         let tombstones: u32 = db
             .query_row(
                 "SELECT count(*) FROM thread_cleanup WHERE thread_id=?",

@@ -392,7 +392,14 @@ async fn dispatch_run(
             return Ok(());
         }
     }
-    let _: Run = crate::runs::start_automation(app, id, prompt, Some(origin), None).await?;
+    let _: Run = crate::runs::start_automation(
+        app,
+        id,
+        vec![serde_json::Value::String(prompt)],
+        Some(origin),
+        None,
+    )
+    .await?;
     Ok(())
 }
 

@@ -352,7 +352,8 @@ CREATE TABLE bot_messages (
     role TEXT NOT NULL CHECK(role IN ('user','assistant')),
     run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL,
     text TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 CREATE INDEX idx_bot_messages_run ON bot_messages(run_id);
 

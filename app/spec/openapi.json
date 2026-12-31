@@ -764,7 +764,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/BotText"
+                "$ref": "#/components/schemas/BotSend"
               }
             }
           },
@@ -8752,6 +8752,12 @@
           "created_at"
         ],
         "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageAttachment"
+            }
+          },
           "created_at": {
             "type": "integer",
             "format": "int64"
@@ -8793,6 +8799,27 @@
           }
         }
       },
+      "BotMessagePart": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/components/schemas/BotText"
+          },
+          {
+            "type": "object",
+            "required": [
+              "attachment_id"
+            ],
+            "properties": {
+              "attachment_id": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
       "BotMessageRole": {
         "type": "string",
         "enum": [
@@ -8819,6 +8846,34 @@
             "format": "int64"
           }
         }
+      },
+      "BotSend": {
+        "type": "object",
+        "properties": {
+          "draft": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DraftCapture"
+              }
+            ]
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BotMessagePart"
+            }
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "BotStatus": {
         "type": "object",

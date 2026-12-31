@@ -359,6 +359,78 @@ async fn prompt_activation_prediction_is_host_only_and_downgrade_closes_editors(
     server.stop().await;
 }
 
+#[tokio::test]
+async fn project_move_clears_private_prediction_and_revokes_live_guest_draft() {
+    use super::{CredentialRegistry, ScriptedModel, done, segment};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("owlagent.yaml"),
+        json!({
+            "auto_chat_title":false,"projects":{"shared":{"roots":[dir.path()]}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (server, app) = Server::inspected_with(dir.path(), |root| {
+        let registry = CredentialRegistry::open(root)?;
+        *registry.fixture.lock().unwrap() = Some(Arc::new(ScriptedModel::from_steps([done()])));
+        Ok(registry)
+    })
+    .await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(id).await;
+    let run = data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Private request"]}),
+    ))
+    .await;
+    segment(&mut focus, "completed").await;
+    let thread = data(server.get(&format!("threads/{id}"))).await;
+    let head = thread["selected_cut_id"].as_str().unwrap().to_owned();
+    assert!(
+        crate::drafts::publish_prediction(
+            &app,
+            id.into(),
+            run["run_id"].as_str().unwrap().into(),
+            Some(head),
+            "private prediction".into()
+        )
+        .await
+        .unwrap()
+    );
+    let guest = Guest::new(&server, "project", "shared", "prompt").await;
+    let path = format!("ws/drafts/{id}");
+    ws_denied(guest.socket(&server, &path).await, 403);
+    let update_config = |body: Value| {
+        server
+            .client
+            .patch(server.url(&format!("threads/{id}/config")))
+            .bearer_auth(&server.file.api_key)
+            .json(&body)
+    };
+    let moved = data(update_config(
+        json!({"project_id":"shared","expected_config_version":thread["config_version"]}),
+    ))
+    .await;
+    let mut socket = guest.socket(&server, &path).await.unwrap();
+    assert_eq!(until(&mut socket, "hello").await["prediction"], Value::Null);
+    let authority = app.hub.guest_authority();
+    data(update_config(
+        json!({"clear_project":true,"expected_config_version":moved["config_version"]}),
+    ))
+    .await;
+    assert!(authority.has_changed().unwrap());
+    timeout(std::time::Duration::from_secs(2), closed(&mut socket))
+        .await
+        .unwrap();
+    ws_denied(guest.socket(&server, &path).await, 403);
+    drop((focus, app));
+    server.stop().await;
+}
+
 fn malicious_options_update() -> Vec<u8> {
     let doc = Doc::with_options(Options {
         offset_kind: OffsetKind::Utf16,

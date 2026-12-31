@@ -913,6 +913,177 @@ async fn bot_inbox_pages_owner_receipts_and_bars_thread_shares() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one Bot conversation covers enqueue, draft rollback, and model delivery"
+)]
+async fn bot_send_consumes_draft_with_owned_attachment_and_delivers_fifo() {
+    use super::{ScriptedModel, done, segment};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("owlagent.yaml"),
+        "webui:\n  bot:\n    enabled: true\n    heartbeat_enabled: false\n",
+    )
+    .unwrap();
+    let (server, app) = Server::inspected(dir.path()).await;
+    assert_eq!(
+        server
+            .post("bot/pause", &json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    app.db
+        .write(|db| {
+            db.execute("UPDATE bot_state SET introduced=1 WHERE singleton=1", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let model = Arc::new(ScriptedModel::from_steps([done()]));
+    *app.credentials.fixture.lock().unwrap() = Some(model.clone());
+    let id = crate::bot::ID;
+    tokio::time::timeout(LIMIT, async {
+        while !server
+            .get(&format!("threads/{id}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let send = |body| server.post("bot/messages", &body);
+    let a = data(send(json!({"text":"first FIFO marker"}))).await;
+    let b = data(send(json!({"parts":["second FIFO marker"]}))).await;
+    let first = a["input_id"].as_str().unwrap().to_owned();
+    let second = b["input_id"].as_str().unwrap().to_owned();
+    app.db
+        .write(move |db| {
+            for (old, new) in [(first, "zz-first"), (second, "aa-second")] {
+                db.execute(
+                    "UPDATE bot_inbox SET envelope_id=?1,created_at=0 WHERE envelope_id=?2",
+                    rusqlite::params![new, old],
+                )?;
+                db.execute(
+                    "UPDATE bot_messages SET message_id=?1,created_at=0 WHERE message_id=?2",
+                    rusqlite::params![new, old],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let other = data(server.post("threads", &json!({}))).await;
+    let upload = |thread: &str| {
+        server
+            .client
+            .post(server.url(&format!("threads/{thread}/attachments")))
+            .bearer_auth(&server.file.api_key)
+            .query(&[
+                ("filename", "bot-cells.xlsx"),
+                ("media_type", crate::native_documents::XLSX_MEDIA_TYPE),
+            ])
+            .body(crate::native_documents::tests::sample_workbook())
+    };
+    let foreign = data(upload(other["thread_id"].as_str().unwrap())).await;
+    assert_eq!(
+        send(json!({"parts":[{"attachment_id":foreign["attachment_id"]}]}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let sheet = data(upload(id)).await;
+    let att = sheet["attachment_id"].as_str().unwrap();
+    let scope = format!("thread:{id}");
+    let mut editor = super::drafts::Editor::open(&server, &scope).await;
+    let capture = editor.saturated_attachment(att).await;
+    let parts = json!([{"attachment_id":att}]);
+    let mut wrong = capture.clone();
+    wrong.draft_id = crate::threads::new_id("draft");
+    assert_eq!(
+        send(json!({"parts":parts,"draft":wrong}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let pending = data(server.get("bot/messages")).await;
+    assert_eq!(pending["messages"].as_array().unwrap().len(), 2);
+    assert_ne!(
+        super::drafts::Editor::open(&server, &scope).await.text(),
+        ""
+    );
+    let accepted = data(send(json!({"parts":parts,"draft":capture}))).await;
+    assert_eq!(
+        super::drafts::Editor::open(&server, &scope).await.text(),
+        ""
+    );
+    let messages = data(server.get("bot/messages")).await;
+    let message = &messages["messages"][0];
+    assert_eq!(message["message_id"], accepted["input_id"]);
+    assert_eq!(message["text"], "");
+    assert_eq!(message["attachments"][0]["attachment_id"], att);
+    assert_eq!(message["attachments"][0]["text_offset"], 0);
+    assert_eq!(messages["messages"][1]["message_id"], "aa-second");
+    assert_eq!(messages["messages"][2]["message_id"], "zz-first");
+    app.db
+        .write(|db| {
+            crate::bot::enqueue(
+                db,
+                "heartbeat-fixture",
+                "heartbeat",
+                &json!({"text":"heartbeat marker"}),
+            )
+        })
+        .await
+        .unwrap();
+    let mut focus = server.focus(id).await;
+    assert_eq!(
+        server
+            .post("bot/resume", &json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let (_, terminal) = segment(&mut focus, "completed").await;
+    let calls = model.received();
+    assert_eq!(calls.len(), 1);
+    let prompt = serde_json::to_string(&calls[0].0.history().messages).unwrap();
+    let heartbeat = prompt.find("heartbeat marker").unwrap();
+    let first = prompt.find("first FIFO marker").unwrap();
+    let second = prompt.find("second FIFO marker").unwrap();
+    assert!(heartbeat < first && first < second, "{prompt}");
+    assert!(prompt.contains("snow&ice"), "{prompt}");
+    let messages = data(server.get("bot/messages")).await;
+    let attached = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["message_id"] == accepted["input_id"])
+        .unwrap();
+    assert_eq!(attached["run_id"], terminal["run_id"]);
+    let display = data(server.get(&format!("threads/{id}/display"))).await;
+    assert!(!display.to_string().contains("snow&ice"));
+    assert!(!messages.to_string().contains("snow&ice"));
+    drop((editor, focus, app));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn management_mcp_preserves_nested_query_fences_and_scope() {
     let (endpoint, _, peer_task) = super::mcp::peer().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1356,7 +1527,7 @@ async fn bot_schedule_rechecks_pause_at_dispatch_and_steering_then_disable_after
                 let admission = crate::runs::start_automation(
                     &app,
                     "thread_bot".into(),
-                    "No delivery".into(),
+                    vec![json!("No delivery")],
                     bot_input.is_none().then(|| crate::schedules::Origin {
                         occurrence: skipped["occurrence_id"].as_str().unwrap().into(),
                         schedule: sid.into(),
