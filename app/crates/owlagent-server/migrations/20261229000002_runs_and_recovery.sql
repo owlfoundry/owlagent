@@ -271,12 +271,15 @@ CREATE TABLE restart_handoffs (
     updated_at TEXT NOT NULL
 );
 
+-- An empty Computer head still owns its monotonic writer fence.
 CREATE TABLE computer_head (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-    cut_id TEXT NOT NULL,
+    cut_id TEXT,
     writer_epoch INTEGER NOT NULL,
-    checkpoint_digest TEXT NOT NULL,
-    display_digest TEXT NOT NULL
+    checkpoint_digest TEXT,
+    display_digest TEXT,
+    CHECK ((cut_id IS NULL) = (checkpoint_digest IS NULL)),
+    CHECK ((cut_id IS NULL) = (display_digest IS NULL))
 );
 
 -- An accepted receipt and captured draft deletion commit together.

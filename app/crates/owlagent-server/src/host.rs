@@ -317,6 +317,7 @@ async fn read(
     ))
 }
 
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))] // Only Unix copies permission bits.
 fn preserve_host_mode(stage: &File, existing: Option<File>) -> io::Result<()> {
     #[cfg(unix)]
     if let Some(file) = existing {
@@ -340,17 +341,20 @@ async fn write(
         tokio::task::spawn_blocking(move || -> Result<_> {
             let path = roots.destination(Path::new(&input.path))?;
             let _lock = app.host.mutation.lock().unwrap();
-            roots.require_revision(&path, input.expected_revision.as_deref())?;
+            let expected = input.expected_revision.as_deref();
+            let existing = roots.checked_destination(&path, expected)?;
             let mut rejected = None;
-            let result = crate::files::publish_prepared(&path, input.text.as_bytes(), |stage| {
-                match roots.checked_destination(&path, input.expected_revision.as_deref()) {
-                    Ok(existing) => preserve_host_mode(stage, existing),
-                    Err(error) => {
+            let result = crate::files::publish_prepared(
+                &path,
+                input.text.as_bytes(),
+                |stage| preserve_host_mode(stage, existing),
+                || {
+                    roots.require_revision(&path, expected).map_err(|error| {
                         rejected = Some(error);
-                        Err(io::ErrorKind::PermissionDenied.into())
-                    }
-                }
-            });
+                        io::ErrorKind::PermissionDenied.into()
+                    })
+                },
+            );
             if let Some(error) = rejected {
                 return Err(error);
             }

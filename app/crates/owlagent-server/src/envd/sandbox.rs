@@ -73,7 +73,10 @@ pub(super) async fn mounts(
         [LocalEnvdManager::remote_entry(
             app.db.clone(),
             &thread.thread_id,
-            local,
+            super::http_access::Access {
+                device: local,
+                http: None,
+            },
             &settings,
             "workspace".into(),
             false,

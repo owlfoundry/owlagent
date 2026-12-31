@@ -11,7 +11,7 @@ use axum::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 
 const PAIR_TTL: Duration = Duration::from_secs(600);
 const PROBE_LIMIT: Duration = Duration::from_secs(5);
@@ -413,9 +413,12 @@ async fn directory(
         .cloned()
         .ok_or_else(|| fail(Code::NOT_FOUND))?;
     require(!config.revoked(), Code::FORBIDDEN)?;
-    let result = timeout(PROBE_LIMIT, async {
-        let device = app.envd.device(&app.credentials, &id, &config).await?;
-        let description = device
+    let deadline = Instant::now() + PROBE_LIMIT;
+    let access = timeout_at(deadline, app.envd.device_access(&app, &id, &config))
+        .await
+        .map_err(|_| fail(Code::GATEWAY_TIMEOUT))??;
+    let result = timeout_at(deadline, async {
+        let description = access
             .describe()
             .await
             .map_err(|_| fail(Code::BAD_GATEWAY))?;
@@ -430,12 +433,17 @@ async fn directory(
             mount.path_style = Some(config::RemotePathStyle::Windows);
         }
         require(config::device_directory(&mount, path), Code::FORBIDDEN)?;
-        device
+        access
+            .device
             .list_directory(path, query.offset, query.limit)
             .await
+            .inspect_err(|error| access.failed(error))
             .map_err(|_| fail(Code::BAD_GATEWAY))
     })
     .await
-    .map_err(|_| fail(Code::GATEWAY_TIMEOUT))??;
+    .map_err(|_| {
+        access.evict();
+        fail(Code::GATEWAY_TIMEOUT)
+    })??;
     Ok(Json(result))
 }

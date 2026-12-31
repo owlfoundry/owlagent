@@ -135,6 +135,31 @@ async fn file_fences_upload_download_headers_and_guest_authority() {
     assert_eq!(req.try_clone().unwrap().send().await.unwrap().status(), 200);
     assert_eq!(req.send().await.unwrap().status(), 409);
     assert_eq!(fs::read(upload).unwrap(), [0, 1, 2]);
+    let current = data(server.get("host/files/content").query(&[("path", &file)])).await;
+    let offer = data(server.post(
+        "host/files/upload",
+        &json!({"path":file,"expected_revision":current["revision"]}),
+    ))
+    .await;
+    let overwrite_url = format!("{}{}", server.file.url, offer["url"].as_str().unwrap());
+    let uploaded = server
+        .client
+        .put(overwrite_url)
+        .bearer_auth(&server.file.api_key)
+        .body(vec![3, 4, 5])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status(), 200);
+    assert_eq!(fs::read(&file).unwrap(), [3, 4, 5]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
     let guest = Guest::new(&server, "project", "host", "prompt").await;
     for (method, suffix) in [
         (Method::GET, "host/files"),

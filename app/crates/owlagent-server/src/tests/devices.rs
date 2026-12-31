@@ -817,3 +817,106 @@ async fn computer_websocket_restores_desktop_and_rebinds_across_model_and_instru
     carrier.abort();
     provider.abort();
 }
+
+#[tokio::test]
+async fn http_directory_replaces_stale_generation_without_evicting_a_concurrent_replacement() {
+    use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tokio::{sync::Notify, time::timeout};
+
+    struct Peer {
+        generation: AtomicU64,
+        initializations: AtomicU64,
+        hold: AtomicBool,
+        parked: Notify,
+        release: Notify,
+    }
+    let peer = Arc::new(Peer {
+        generation: AtomicU64::new(7),
+        initializations: AtomicU64::default(),
+        hold: AtomicBool::default(),
+        parked: Notify::new(),
+        release: Notify::new(),
+    });
+    let router = Router::new().route("/eip/control", post(
+        async |State(peer): State<Arc<Peer>>, headers: HeaderMap, Json(request): Json<Value>| {
+            let device_id = match headers["authorization"].to_str().unwrap() {
+                "Bearer device-secret" => "fixture",
+                "Bearer pinned-secret" => "pinned",
+                _ => panic!("unexpected test credential"),
+            };
+            let method = request["method"].as_str().unwrap();
+            if method == "device.describe" && peer.hold.swap(false, Ordering::AcqRel) {
+                peer.parked.notify_one();
+                peer.release.notified().await;
+            }
+            let generation = peer.generation.load(Ordering::Acquire);
+            let mut device = descriptor(None);
+            device["device_id"] = json!(device_id);
+            device["generation"] = json!(generation);
+            device["directory_discovery"] = json!(true);
+            let mut result = match method {
+                "initialize" => {
+                    peer.initializations.fetch_add(1, Ordering::AcqRel);
+                    json!({"server":{"name":"a13n-envd","version":"1.0"},"descriptor":device})
+                }
+                "device.describe" => json!({"descriptor":device}),
+                "directory.list" => {
+                    assert_eq!(request["params"]["expected_generation"], generation);
+                    json!({"path":"/test","entries":[]})
+                }
+                other => panic!("unexpected method {other}"),
+            };
+            Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result.take()}))
+        },
+    )).with_state(peer.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let loopback = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = "https://device-fixture.example";
+    let listener = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("devices")).unwrap();
+    for (alias, id, pin) in [
+        ("remote", "fixture", ""),
+        ("pinned", "pinned", "generation: 7\n"),
+    ] {
+        fs::write(dir.path().join(format!("devices/{alias}.yaml")), format!(
+            "transport: !http\n  url: {endpoint}\ndevice_id: {id}\ncredential_ref: {alias}\npath_style: posix\nroot: /test\n{pin}"
+        )).unwrap();
+    }
+    let (server, app) = Server::inspected(dir.path()).await;
+    app.envd.use_http_fixture(endpoint.into(), loopback);
+    server.vault("remote", "device-secret").await;
+    server.vault("pinned", "pinned-secret").await;
+    assert_eq!(app.config.borrow().resolved.root.devices.len(), 2);
+    let listing = || server.get("devices/remote/ls");
+    assert_eq!(data(listing()).await["path"], "/test");
+    assert_eq!(peer.initializations.load(Ordering::Acquire), 1);
+    peer.generation.store(8, Ordering::Release);
+    peer.hold.store(true, Ordering::Release);
+    let pending = listing();
+    let late = tokio::spawn(async move { pending.send().await.unwrap().status() });
+    timeout(super::LIMIT, peer.parked.notified()).await.unwrap();
+    assert_eq!(listing().send().await.unwrap().status(), 502);
+    assert_eq!(data(listing()).await["path"], "/test");
+    let admitted = peer.initializations.load(Ordering::Acquire);
+    assert_eq!(admitted, 2);
+    peer.release.notify_one();
+    assert_eq!(late.await.unwrap(), 502);
+    assert_eq!(data(listing()).await["path"], "/test");
+    assert_eq!(peer.initializations.load(Ordering::Acquire), admitted);
+    assert_eq!(
+        server
+            .get("devices/pinned/ls")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        502
+    );
+    drop(app);
+    server.stop().await;
+    listener.abort();
+}

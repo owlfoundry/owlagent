@@ -1,6 +1,7 @@
 //! Envd owns Session execution. The application owns the child, carrier and
 //! durable acquisition CAS (including uncertain opening and reserved epochs).
 pub(crate) mod devices;
+mod http_access;
 pub(crate) mod monitor;
 mod sandbox;
 mod shared;
@@ -8,7 +9,6 @@ mod shared;
 use crate::{
     checkpoint::hash,
     config::{DeviceConfig, DeviceTransport},
-    credentials::CredentialRegistry,
     db::Db,
     http::{ApiResult, Shared, fail, require},
     now,
@@ -75,9 +75,11 @@ struct Local {
 pub struct LocalEnvdManager {
     local: AsyncMutex<Option<Local>>,
     installation: AsyncMutex<()>,
-    remote: Mutex<HashMap<String, Carrier>>,
+    remote: http_access::Registry,
     enrollment: devices::Enrollment,
     monitor: monitor::Monitor,
+    #[cfg(test)]
+    http_fixture: Mutex<Option<(String, String)>>,
     direct: Mutex<HashMap<String, Arc<LocalEnvironmentSource>>>,
 }
 struct Carrier {
@@ -109,47 +111,106 @@ impl LocalEnvdManager {
             .map(|carrier| (carrier.id, carrier.device.clone()))
     }
 
-    fn evict_failed_http(&self, id: &str, attempted: uuid::Uuid) {
-        let mut remote = self.remote.lock().unwrap();
-        if remote.get(id).is_some_and(|carrier| {
-            carrier.id == attempted
-                && matches!(carrier.config.transport, DeviceTransport::Http { .. })
-        }) {
-            remote.remove(id);
-        }
-    }
-
-    pub(crate) async fn device(
+    async fn device_access(
         &self,
-        credentials: &CredentialRegistry,
+        app: &Shared,
         id: &str,
         config: &DeviceConfig,
-    ) -> Result<Device> {
-        Ok(self.device_carrier(credentials, id, config).await?.1)
+    ) -> Result<http_access::Access> {
+        let (carrier, device) = self.device_carrier(app, id, config).await?;
+        let http = matches!(config.transport, DeviceTransport::Http { .. })
+            .then(|| http_access::Current::new(&self.remote, id, carrier));
+        Ok(http_access::Access { device, http })
+    }
+
+    async fn mount_device(
+        &self,
+        app: &Shared,
+        id: &str,
+        config: &DeviceConfig,
+    ) -> Result<http_access::Access> {
+        let access = self.device_access(app, id, config).await?;
+        if access.http.is_some() {
+            // Bind the mount to the current incarnation before building its generation fence.
+            access
+                .describe()
+                .await
+                .map_err(|_| fail(Code::BAD_GATEWAY))?;
+        }
+        Ok(access)
     }
 
     async fn device_carrier(
         &self,
-        credentials: &CredentialRegistry,
+        app: &Shared,
         id: &str,
         config: &DeviceConfig,
     ) -> Result<(uuid::Uuid, Device)> {
         require(!config.revoked(), Code::FORBIDDEN)?;
-        if let Some(carrier) = self.online_carrier(id, config) {
-            return Ok(carrier);
+        {
+            let current = app.config.borrow();
+            require(
+                current.resolved.root.devices.get(id) == Some(config),
+                Code::CONFLICT,
+            )?;
+            if let Some(carrier) = self.online_carrier(id, config) {
+                return Ok(carrier);
+            }
         }
         let DeviceTransport::Http { url } = &config.transport else {
             return Err(fail(Code::SERVICE_UNAVAILABLE));
         };
-        let key = credentials
+        let key = app
+            .credentials
             .key(config.key_ref().context("device credential reference")?)
             .map_err(|_| fail(Code::SERVICE_UNAVAILABLE))?;
-        let client = transport::http::connect(url, &key, false, transport::Config::default())
+        let client = self
+            .http_client(url, &key)
             .map_err(|_| fail(Code::BAD_GATEWAY))?;
         let device = register(client, id, config).await?;
+        let current = app.config.borrow();
+        require(
+            current.resolved.root.devices.get(id) == Some(config),
+            Code::CONFLICT,
+        )?;
+        Ok(self.install_http(id, config, device))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_http_fixture(&self, url: String, loopback: String) {
+        *self.http_fixture.lock().unwrap() = Some((url, loopback));
+    }
+
+    #[allow(clippy::unused_self)] // The scoped fixture redirect is only compiled in tests.
+    fn http_client(
+        &self,
+        url: &str,
+        key: &str,
+    ) -> Result<transport::Client, transport::TransportError> {
+        #[cfg(test)]
+        if let Some((expected, endpoint)) = self.http_fixture.lock().unwrap().as_ref()
+            && expected == url
+        {
+            return transport::http::connect_with_access(
+                endpoint,
+                key,
+                false,
+                transport::Config::default(),
+                owlagent::core::PrivateNetworkAccess::AllowLocal,
+            );
+        }
+        transport::http::connect(url, key, false, transport::Config::default())
+    }
+
+    fn install_http(
+        &self,
+        id: &str,
+        config: &DeviceConfig,
+        device: Device,
+    ) -> (uuid::Uuid, Device) {
         let mut online = self.remote.lock().unwrap();
         if let Some(carrier) = online.get(id).filter(|c| c.config == *config) {
-            return Ok((carrier.id, carrier.device.clone()));
+            return (carrier.id, carrier.device.clone());
         }
         let carrier_id = uuid::Uuid::new_v4();
         online.insert(
@@ -161,7 +222,7 @@ impl LocalEnvdManager {
                 stop: CancellationToken::new(),
             },
         );
-        Ok((carrier_id, device))
+        (carrier_id, device)
     }
 
     async fn ensure_local(&self, app: &Shared) -> Result<Device> {
@@ -301,7 +362,14 @@ impl LocalEnvdManager {
         }
         let (device, settings, desktop) = if profile == "envd" {
             (
-                self.local.lock().await.as_ref().map(|l| l.device.clone()),
+                self.local
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|l| http_access::Access {
+                        device: l.device.clone(),
+                        http: None,
+                    }),
                 root.envd.as_ref().map(|config| &config.mount),
                 app.share_computer && root.envd.as_ref().is_some_and(|e| e.computer_use),
             )
@@ -310,7 +378,7 @@ impl LocalEnvdManager {
                 .devices
                 .get(profile)
                 .ok_or_else(|| fail(Code::CONFLICT))?;
-            let device = self.device(&app.credentials, profile, settings).await?;
+            let device = self.mount_device(app, profile, settings).await?;
             (Some(device), Some(&settings.mount), settings.full_control)
         };
         let device = device.ok_or_else(|| fail(Code::SERVICE_UNAVAILABLE))?;
@@ -361,7 +429,7 @@ impl LocalEnvdManager {
         alias: String,
     ) -> Result<EnvironmentMount> {
         let (id, config) = Self::project_device(root, remote)?;
-        let device = self.device(&app.credentials, id, config).await?;
+        let device = self.mount_device(app, id, config).await?;
         let mut entry = Self::remote_entry(
             app.db.clone(),
             &thread.thread_id,
@@ -393,7 +461,7 @@ impl LocalEnvdManager {
         &self,
         app: &Shared,
         target: &str,
-    ) -> Result<(Device, crate::config::DeviceMountConfig)> {
+    ) -> Result<(http_access::Access, crate::config::DeviceMountConfig)> {
         let snapshot = app.config.borrow().resolved.clone();
         Ok(if target == "host-desktop" {
             require(Self::host_desktop_allowed(app), Code::FORBIDDEN)?;
@@ -402,7 +470,13 @@ impl LocalEnvdManager {
                 .envd
                 .as_ref()
                 .ok_or_else(|| fail(Code::FORBIDDEN))?;
-            (self.local_device(app, false).await?, config.mount.clone())
+            (
+                http_access::Access {
+                    device: self.local_device(app, false).await?,
+                    http: None,
+                },
+                config.mount.clone(),
+            )
         } else {
             let config = snapshot
                 .root
@@ -411,16 +485,17 @@ impl LocalEnvdManager {
                 .ok_or_else(|| fail(Code::NOT_FOUND))?;
             require(config.full_control && !config.revoked(), Code::FORBIDDEN)?;
             (
-                self.device(&app.credentials, target, config).await?,
+                self.mount_device(app, target, config).await?,
                 config.mount.clone(),
             )
         })
     }
 
     pub(crate) async fn desktop_targets(&self, app: &Shared, target: &str) -> Result<Value> {
-        let (device, settings) = self.desktop_device(app, target).await?;
+        let (access, settings) = self.desktop_device(app, target).await?;
         let check = sandbox::check_policy(&settings.configuration);
-        let session = device
+        let session = access
+            .device
             .acquire(
                 &SessionPolicy {
                     configuration: settings.configuration,
@@ -439,10 +514,17 @@ impl LocalEnvdManager {
                 owlagent::envd_client::session::Acquire::Ordinary,
                 None,
             )
-            .await?;
-        let targets = session.call("computer.describe", json!({})).await;
-        let closed = session.close().await;
-        closed?;
+            .await
+            .inspect_err(|error| access.failed(error))?;
+        let targets = session
+            .call("computer.describe", json!({}))
+            .await
+            .map_err(owlagent::envd_client::session::SessionError::from)
+            .inspect_err(|error| access.failed(error));
+        session
+            .close()
+            .await
+            .inspect_err(|error| access.failed(error))?;
         Ok(targets?)
     }
 
@@ -464,11 +546,12 @@ impl LocalEnvdManager {
     fn remote_entry(
         db: Db,
         thread: &str,
-        device: Device,
+        access: http_access::Access,
         settings: &crate::config::DeviceMountConfig,
         alias: String,
         desktop: bool,
     ) -> Result<EnvironmentMount> {
+        let http_access::Access { device, http } = access;
         let policy = SessionPolicy {
             configuration: settings.configuration.clone(),
             path_style: settings
@@ -549,9 +632,24 @@ impl LocalEnvdManager {
                 })
             }),
         )?;
-        Ok(mount(Arc::new(source), alias))
+        let source: Arc<dyn EnvironmentSource> = if let Some(http) = http {
+            Arc::new(http_access::Source(source, http))
+        } else {
+            Arc::new(source)
+        };
+        Ok(mount(source, alias))
     }
 }
+
+fn evict_failed_http(registry: &Mutex<HashMap<String, Carrier>>, id: &str, attempted: uuid::Uuid) {
+    let mut remote = registry.lock().unwrap();
+    if remote.get(id).is_some_and(|carrier| {
+        carrier.id == attempted && matches!(carrier.config.transport, DeviceTransport::Http { .. })
+    }) {
+        remote.remove(id);
+    }
+}
+
 fn mount(source: Arc<dyn EnvironmentSource>, alias: String) -> EnvironmentMount {
     let d = source.descriptor();
     let target = d.target.clone();

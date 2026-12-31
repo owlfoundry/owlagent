@@ -402,6 +402,8 @@ async fn upload(
         let _lock = app.host.mutation.lock().unwrap();
         let existing = roots.checked_destination(&path, expected_revision.as_deref())?;
         super::preserve_host_mode(stage.as_file(), existing).map_err(fs_error)?;
+        stage.as_file().sync_all().map_err(fs_error)?;
+        roots.require_revision(&path, expected_revision.as_deref())?;
         if expected_revision.is_some() {
             stage.persist(&path).map_err(|e| fs_error(e.error))?;
         } else {
@@ -429,6 +431,6 @@ async fn receive(mut file: tokio::fs::File, body: Body) -> Result<()> {
         require(size <= MAX_UPLOAD, Code::PAYLOAD_TOO_LARGE)?;
         file.write_all(&bytes).await.map_err(fs_error)?;
     }
-    file.sync_all().await.map_err(fs_error)?;
+    file.flush().await.map_err(fs_error)?;
     Ok(())
 }

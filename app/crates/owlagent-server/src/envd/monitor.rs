@@ -1,17 +1,20 @@
 //! Bounded live history; no sample or connection starts the local runtime.
 use super::{
-    ApiResult, Code, Duration, Json, Mutex, Router, Shared, State, Value, fail, get, json,
+    ApiResult, CancellationToken, Code, Duration, Json, Mutex, Router, Shared, State, Value, fail,
+    get, json,
 };
 use axum::extract::Path;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
+    future::Future,
     num::NonZeroU64,
 };
 use tokio::time::{Instant, sleep_until};
 
 const TARGETS: usize = 64;
+const CONCURRENCY: usize = 4;
 const WINDOW: usize = 60;
 const SAMPLE_BYTES: usize = 2048;
 
@@ -106,87 +109,125 @@ async fn history(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult
 }
 
 pub(crate) async fn drive(app: Shared) {
-    let mut samples = FuturesUnordered::new();
+    schedule(
+        &app.stop,
+        || {
+            let current = app.config.borrow();
+            let root = &current.resolved.root;
+            let interval = root
+                .envd
+                .as_ref()
+                .map_or_else(crate::config::monitor_interval, |envd| {
+                    envd.monitoring_interval_seconds
+                });
+            let mut ids = root
+                .devices
+                .iter()
+                .filter(|(_, config)| !config.revoked())
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids.truncate(TARGETS - 1);
+            ids.insert(0, "envd".into());
+            app.envd
+                .monitor
+                .0
+                .lock()
+                .unwrap()
+                .retain(|id, _| ids.contains(id));
+            (Duration::from_secs(u64::from(interval)), ids)
+        },
+        |id| sample(&app, id),
+        |(id, (config, sample))| {
+            let current = app.config.borrow();
+            if current.resolved.root.devices.get(&id) == config.as_ref() {
+                let (generation, report) = sample.unzip();
+                app.envd
+                    .monitor
+                    .0
+                    .lock()
+                    .unwrap()
+                    .entry(id)
+                    .or_default()
+                    .observe(minute(), generation, report);
+            }
+        },
+    )
+    .await;
+}
+
+async fn schedule<T, F: Future<Output = (String, T)>>(
+    stop: &CancellationToken,
+    mut targets: impl FnMut() -> (Duration, Vec<String>),
+    sample: impl Fn(String) -> F,
+    mut observe: impl FnMut((String, T)),
+) {
+    let mut samples = FuturesUnordered::<F>::new();
     let mut in_flight = HashSet::new();
+    let mut queued = VecDeque::new();
     let mut next_tick = Instant::now();
     loop {
         tokio::select! {
             biased;
-            // These futures are owned here, so shutdown drops even stalled requests.
-            () = app.stop.cancelled() => return,
+            // Dropping the scheduler drops queued work and every active probe together.
+            () = stop.cancelled() => return,
             () = sleep_until(next_tick) => {
-                let current = app.config.borrow();
-                let root = &current.resolved.root;
-                let interval = root.envd.as_ref().map_or_else(crate::config::monitor_interval,
-                    |envd| envd.monitoring_interval_seconds);
-                let cadence = Duration::from_secs(u64::from(interval));
+                let (cadence, ids) = targets();
                 next_tick = (next_tick + cadence).max(Instant::now() + Duration::from_millis(1));
-                let mut ids = root.devices.iter().filter(|(_, config)| !config.revoked()).collect::<Vec<_>>();
-                ids.sort_unstable_by_key(|(id, _)| *id);
-                ids.truncate(TARGETS - 1);
-                app.envd.monitor.0.lock().unwrap().retain(|id, _| {
-                    id == "envd" || ids.iter().any(|(target, _)| *target == id)
-                });
-                for (id, config) in std::iter::once(("envd", None))
-                    .chain(ids.into_iter().map(|(id, config)| (id.as_str(), Some(config))))
-                {
-                    if in_flight.insert(id.to_owned()) {
-                        samples.push(sample(&app, id.to_owned(), config.cloned()));
+                queued.retain(|id| ids.contains(id));
+                for id in ids {
+                    if !in_flight.contains(&id) && !queued.contains(&id) {
+                        queued.push_back(id);
                     }
                 }
             }
-            Some((id, config, sample)) = samples.next(), if !samples.is_empty() => {
-                in_flight.remove(&id);
-                let current = app.config.borrow();
-                if current.resolved.root.devices.get(&id) == config.as_ref() {
-                    let (generation, report) = sample.unzip();
-                    app.envd.monitor.0.lock().unwrap().entry(id).or_default()
-                        .observe(minute(), generation, report);
-                }
+            Some(outcome) = samples.next(), if !samples.is_empty() => {
+                in_flight.remove(&outcome.0);
+                observe(outcome);
             }
+        }
+        while samples.len() < CONCURRENCY
+            && let Some(id) = queued.pop_front()
+        {
+            in_flight.insert(id.clone());
+            samples.push(sample(id));
         }
     }
 }
 
-async fn sample(
-    app: &Shared,
-    id: String,
-    config: Option<super::DeviceConfig>,
-) -> (
-    String,
-    Option<super::DeviceConfig>,
-    Option<(NonZeroU64, Value)>,
-) {
+type Readout = (Option<super::DeviceConfig>, Option<(NonZeroU64, Value)>);
+
+async fn sample(app: &Shared, id: String) -> (String, Readout) {
+    let config = app.config.borrow().resolved.root.devices.get(&id).cloned();
+    if id != "envd" && config.as_ref().is_none_or(super::DeviceConfig::revoked) {
+        return (id, (config, None));
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     let device = tokio::time::timeout_at(deadline, async {
         if let Some(config) = config.as_ref() {
-            let (carrier, device) = app
-                .envd
-                .device_carrier(&app.credentials, &id, config)
-                .await
-                .ok()?;
-            Some((Some(carrier), device))
+            app.envd.device_access(app, &id, config).await.ok()
         } else {
             let local = app.envd.local.lock().await;
-            Some((None, local.as_ref()?.device.clone()))
+            Some(super::http_access::Access {
+                device: local.as_ref()?.device.clone(),
+                http: None,
+            })
         }
     })
     .await
     .ok()
     .flatten();
-    let report = if let Some((carrier, device)) = device {
-        if let Ok(Ok(report)) = tokio::time::timeout_at(deadline, device.metrics()).await {
-            Some((device.identity().generation, report))
+    let report = if let Some(access) = device {
+        if let Ok(Ok(report)) = tokio::time::timeout_at(deadline, access.device.metrics()).await {
+            Some((access.device.identity().generation, report))
         } else {
-            if let Some(carrier) = carrier {
-                app.envd.evict_failed_http(&id, carrier);
-            }
+            access.evict();
             None
         }
     } else {
         None
     };
-    (id, config, report)
+    (id, (config, report))
 }
 
 #[test]
@@ -202,4 +243,74 @@ fn minute_slots_bound_history_and_flag_generation_discontinuity() {
     history.observe(99, NonZeroU64::new(2), None);
     assert!(history.slots.back().unwrap().gap);
     assert_eq!(history.slots.len(), 60);
+}
+
+#[tokio::test]
+async fn scheduler_bounds_overlapping_samples_and_drops_them_on_stop() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::{
+        sync::{Semaphore, mpsc},
+        time::timeout,
+    };
+
+    let stop = CancellationToken::new();
+    let (started, mut arrivals) = mpsc::unbounded_channel();
+    let (tick, mut ticks) = mpsc::unbounded_channel();
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let driver = tokio::spawn({
+        let (stop, active, peak, release) =
+            (stop.clone(), active.clone(), peak.clone(), release.clone());
+        async move {
+            schedule(
+                &stop,
+                || {
+                    tick.send(()).unwrap();
+                    (
+                        Duration::from_millis(10),
+                        (0..7).map(|id| id.to_string()).collect(),
+                    )
+                },
+                |id| async {
+                    struct Count<'a>(&'a AtomicUsize);
+                    impl Drop for Count<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _count = Count(&active);
+                    peak.fetch_max(count, Ordering::SeqCst);
+                    started.send(id.clone()).unwrap();
+                    release.acquire().await.unwrap().forget();
+                    (id, ())
+                },
+                |_| {},
+            )
+            .await;
+        }
+    });
+
+    timeout(Duration::from_secs(1), async {
+        let mut unique = HashSet::new();
+        for _ in 0..4 {
+            assert!(unique.insert(arrivals.recv().await.unwrap()));
+        }
+        ticks.recv().await.unwrap();
+        ticks.recv().await.unwrap();
+        assert!(arrivals.try_recv().is_err());
+        release.add_permits(1);
+        assert!(unique.insert(arrivals.recv().await.unwrap()));
+        stop.cancel();
+        driver.await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(peak.load(Ordering::SeqCst), 4);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    assert!(arrivals.try_recv().is_err());
 }

@@ -79,13 +79,14 @@ pub(crate) fn publish_checked(
     bytes: &[u8],
     check: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    publish_prepared(path, bytes, |_| check())
+    publish_prepared(path, bytes, |_| Ok(()), check)
 }
 
 pub(crate) fn publish_prepared(
     path: &Path,
     bytes: &[u8],
     prepare: impl FnOnce(&File) -> io::Result<()>,
+    check: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let tmp = dir.join(format!(".tmp-{}", Uuid::new_v4()));
@@ -103,7 +104,10 @@ pub(crate) fn publish_prepared(
         .and_then(|()| prepare(&file))
         .and_then(|()| file.sync_all());
     drop(file);
-    if let Err(e) = write.and_then(|()| fs::rename(&tmp, path)) {
+    if let Err(e) = write
+        .and_then(|()| check())
+        .and_then(|()| fs::rename(&tmp, path))
+    {
         let _ = fs::remove_file(tmp);
         return Err(e);
     }
