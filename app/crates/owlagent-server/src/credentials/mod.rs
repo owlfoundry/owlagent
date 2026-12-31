@@ -579,6 +579,7 @@ impl CredentialRegistry {
             )?;
             meta.label = label;
         }
+        let enabled_changed = patch.enabled.is_some_and(|enabled| enabled != meta.enabled);
         if let Some(enabled) = patch.enabled {
             meta.enabled = enabled;
         }
@@ -587,6 +588,9 @@ impl CredentialRegistry {
         store::write(&self.root.join("oauth_accounts.json"), &index)?;
         files.index = index;
         self.scheduler.enabled(id, meta.enabled);
+        if enabled_changed {
+            self.accounts_changed.send_replace(());
+        }
         Ok(self.account_view(&meta))
     }
 

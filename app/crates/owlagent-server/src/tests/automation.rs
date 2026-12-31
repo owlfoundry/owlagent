@@ -1320,3 +1320,76 @@ async fn saving_a_key_wakes_an_idle_bot_without_a_heartbeat() {
     drop(app);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn reenabling_an_oauth_account_wakes_an_idle_bot_for_its_introduction() {
+    use owlagent::model::oauth::OAuthClient;
+    let dir = tempfile::tempdir().unwrap();
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = peer.local_addr().unwrap();
+    let open = move |root: &std::path::Path| {
+        CredentialRegistry::with_client(root, OAuthClient::loopback(addr).unwrap())
+    };
+    let registry = open(&dir.path().join("data")).unwrap();
+    let account = registry.fixture_copilot("bot").unwrap();
+    let route = format!("auth/accounts/{account}");
+    let set_enabled = |server: &Server, enabled| {
+        server
+            .client
+            .patch(server.url(&route))
+            .bearer_auth(&server.file.api_key)
+            .json(&json!({"enabled":enabled}))
+    };
+    let server = Server::start(dir.path(), move |_| Ok(registry)).await;
+    assert_eq!(data(set_enabled(&server, false)).await["enabled"], false);
+    server.stop().await;
+    std::fs::write(
+        dir.path().join("owlagent.yaml"),
+        json!({
+            "pricing":{"auto_refresh":false},
+            "providers":{"copilot":{"kind":"copilot","accounts":[account]}},
+            "webui":{"bot":{"enabled":true,"heartbeat_enabled":false,"model":"copilot/example"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (server, app) = Server::inspected_with(dir.path(), open).await;
+    // The initial tick writes its heartbeat baseline even with heartbeats off.
+    // Wait for that tick to observe the disabled account and leave no work queued.
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let (ticked, introduced, queued): (bool, bool, bool) = app.db.read(|db| Ok(db.query_row(
+                "SELECT last_heartbeat_at IS NOT NULL,introduced,EXISTS(SELECT 1 FROM bot_inbox) FROM bot_state",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)).await.unwrap();
+            assert!(!introduced && !queued);
+            if ticked { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let mut events = app.hub.notifications();
+    assert_eq!(data(set_enabled(&server, true)).await["enabled"], true);
+    let run = tokio::time::timeout(LIMIT, async {
+        loop {
+            use rusqlite::OptionalExtension as _;
+            if let Some(run) = app.db.read(|db| Ok(db.query_row(
+                "SELECT run_id FROM bot_inputs WHERE input_id='input-workspace-introduction' AND run_id IS NOT NULL",
+                [], |r| r.get::<_, String>(0),
+            ).optional()?)).await.unwrap() {
+                break run;
+            }
+            events.recv().await.unwrap();
+        }
+    }).await.expect("enabling the account should wake the dispatcher");
+    // The exact introduction was admitted. Provider output is not part of the wake contract.
+    drop(peer);
+    let finished = tool(
+        &server,
+        "wait_run",
+        json!({"run_id":run,"timeout_ms":15000}),
+    )
+    .await;
+    assert!(finished["run"]["ended_at"].is_string(), "{finished}");
+    drop(app);
+    server.stop().await;
+}

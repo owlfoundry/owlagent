@@ -986,11 +986,11 @@ async fn reserve(
                         s.scope.lineage_id.as_str(), prepared.cut.as_deref())?;
                     Some((id.to_owned(), crate::inbox::summary(tx)?))
                 } else { None };
-                if let Some(digest) = rebind_digest {
+                let retired_schedules = if let Some(digest) = rebind_digest {
                     let cut = prepared.cut.as_ref().context("rebind cut")?;
                     checkpoint::receipt_insert(tx, cut, &digest, s.base_revision)?;
                     let (input, limit) = checkpoint::context(cut);
-                    checkpoint::retire_selected_handoff(tx, id)?;
+                    let retired = checkpoint::retire_selected_handoff(tx, id)?;
                     tx.execute("INSERT INTO turn_cuts(thread_id,cut_id,ordinal,predecessor_id,digest,pin_id,
                         lineage_id,history_revision,display_through,kind)
                         SELECT thread_id,?1,?2,selected_cut_id,?3,selected_state_pin_id,lineage_id,history_revision,
@@ -1002,7 +1002,10 @@ async fn reserve(
                          last_primary_input_tokens=?, context_limit=? WHERE thread_id=?",
                         params![cut.cut_id().as_str(), digest, s.base_revision, input, limit, id],
                     )?;
-                }
+                    retired
+                } else {
+                    Vec::new()
+                };
                 tx.execute(
                     "UPDATE threads
                      SET writer_epoch=?1, prediction_generation=prediction_generation+1, touched_at=CASE WHEN ?5 THEN touched_at ELSE ?2 END, activity_at=CASE WHEN ?5 THEN activity_at ELSE ?2 END,
@@ -1054,9 +1057,10 @@ async fn reserve(
                 )?;
                 map.insert(id.to_owned(), live);
                 let generation = tx.query_row("SELECT prediction_generation FROM threads WHERE thread_id=?",[id],|r| r.get(0))?;
-                Ok((draft, edited, id.to_owned(), generation))
+                Ok((draft, edited, id.to_owned(), generation, retired_schedules))
             },
-            move |(draft, edited, thread, generation)| {
+            move |(draft, edited, thread, generation, retired_schedules)| {
+                for id in retired_schedules { crate::schedules::changed(&auxiliary, id); }
                 auxiliary.auxiliary.cancel_before(thread,*generation);
                 drop((composition, rebind));
                 draft.publish(&hub);

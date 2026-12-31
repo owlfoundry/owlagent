@@ -1427,21 +1427,7 @@ async fn clear_context_retires_selected_ready_handoff_then_thread_delete_cascade
     ))
     .await;
     let sid = schedule["schedule_id"].as_str().unwrap();
-    let occurrence = "occ_00000000000000000000000000000001";
-    db.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at,latest_cut_id,schedule_id,schedule_occurrence_id,schedule_name_snapshot,schedule_authority)
-        VALUES('old-run',?1,'i',1,'d','failed','now','now','cut',?2,?3,'Recoverable','scheduled')", rusqlite::params![id,sid,occurrence]).unwrap();
-    db.execute("INSERT INTO schedule_runs(occurrence_id,schedule_id,trigger,scheduled_at,status,thread_id,run_id,created_at)
-        VALUES(?1,?2,'manual',1,'running',?3,'old-run',1)", rusqlite::params![occurrence,sid,id]).unwrap();
-    db.execute(
-        "UPDATE threads SET selected_cut_id='cut' WHERE thread_id=?",
-        [id],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO restart_handoffs VALUES('old-run','i','ready','now')",
-        [],
-    )
-    .unwrap();
+    let occurrence = seed_scheduled_handoff(&db, id, sid);
     data(server.post(
         &format!("threads/{id}/clear-context"),
         &json!({"expected_cut_id":"cut","writer_epoch":0}),
@@ -1472,5 +1458,90 @@ async fn clear_context_retires_selected_ready_handoff_then_thread_delete_cascade
             .unwrap()
     );
     drop(db);
+    server.stop().await;
+}
+
+fn seed_scheduled_handoff(db: &rusqlite::Connection, id: &str, sid: &str) -> &'static str {
+    let occurrence = "occ_00000000000000000000000000000001";
+    db.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at,latest_cut_id,schedule_id,schedule_occurrence_id,schedule_name_snapshot,schedule_authority)
+        VALUES('old-run',?1,'i',1,'d','failed','now','now','cut',?2,?3,'Recoverable','scheduled')", rusqlite::params![id,sid,occurrence]).unwrap();
+    db.execute("INSERT INTO schedule_runs(occurrence_id,schedule_id,trigger,scheduled_at,status,thread_id,run_id,created_at)
+        VALUES(?1,?2,'manual',1,'running',?3,'old-run',1)", rusqlite::params![occurrence,sid,id]).unwrap();
+    db.execute(
+        "UPDATE threads SET selected_cut_id='cut' WHERE thread_id=?",
+        [id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO restart_handoffs VALUES('old-run','i','ready','now')",
+        [],
+    )
+    .unwrap();
+    occurrence
+}
+
+#[tokio::test]
+async fn clear_context_notifies_and_reaps_a_schedule_waiting_on_an_abandoned_handoff() {
+    const SCHEDULE: &str = "sch_00000000000000000000000000000001";
+    const PROBE: &str = "sch_00000000000000000000000000000002";
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = Server::inspected(dir.path()).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap().to_owned();
+    let key = id.clone();
+    app.db.write(move |tx| {
+        tx.execute("INSERT INTO schedules(schedule_id,name,prompt,target_mode,target_thread_id,rule_kind,rule_json,
+            enabled,max_lateness_seconds,created_at,updated_at,delete_requested_at) VALUES
+            (?1,'Recoverable','Check status','thread',?3,'interval',?4,0,600,1,1,1),
+            (?2,'Probe','Check status','new_thread',NULL,'interval',?4,0,600,1,1,1)",
+            rusqlite::params![SCHEDULE, PROBE, key, json!({"kind":"interval","seconds":3600}).to_string()])?;
+        seed_scheduled_handoff(tx, &key, SCHEDULE);
+        Ok(())
+    }).await.unwrap();
+    let exists = |schedule: &'static str| {
+        let app = app.clone();
+        async move {
+            app.db
+                .read(move |db| {
+                    Ok(db
+                        .prepare("SELECT 1 FROM schedules WHERE schedule_id=?")?
+                        .exists([schedule])?)
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let reaped = |schedule| async move {
+        timeout(LIMIT, async move {
+            while exists(schedule).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("scheduler should reap the pending delete");
+    };
+    // One initial maintenance pass removes the unblocked probe but cannot reap
+    // the target. No remaining timers or other API operations wake the scheduler.
+    app.scheduler.notify_one();
+    reaped(PROBE).await;
+    assert!(exists(SCHEDULE).await);
+    let mut events = app.hub.notifications();
+    data(server.post(
+        &format!("threads/{id}/clear-context"),
+        &json!({"expected_cut_id":"cut","writer_epoch":0}),
+    ))
+    .await;
+    timeout(LIMIT, async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event["kind"] == "schedule" && event["id"] == SCHEDULE {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("clear context should invalidate the affected schedule");
+    reaped(SCHEDULE).await;
+    drop(app);
     server.stop().await;
 }

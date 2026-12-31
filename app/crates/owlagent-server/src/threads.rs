@@ -1041,14 +1041,14 @@ async fn clear(
     let _guard = app.acp.lock(&id).await;
     let draft = app.runs.lock_draft(&format!("thread:{id}")).await;
     let state = app.clone();
-    let (t,_,_) = app
+    let (t,_,_,_) = app
         .db
         .publish(move |tx| {
             fenced(tx, &id, &f)?;
             idle_tree(tx, &id)?;
             crate::retention::retire_pin(tx, &id, None)?;
             crate::retention::retire_turn_cuts(tx, &id)?;
-            crate::checkpoint::retire_selected_handoff(tx, &id)?;
+            let retired_schedules = crate::checkpoint::retire_selected_handoff(tx, &id)?;
             tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [&id])?;
             tx.execute(
                 "UPDATE threads
@@ -1061,8 +1061,9 @@ async fn clear(
             crate::thread_bus::discard_stale_mail(tx, &id)?;
             let prediction = crate::drafts::clear_prediction(tx, format!("thread:{id}"))?;
             let generation = tx.query_row("SELECT prediction_generation FROM threads WHERE thread_id=?",[&id],|r|r.get(0))?;
-            Ok((find(tx, &id)?,generation,prediction))
-        },move |(thread,generation,prediction)| {
+            Ok((find(tx, &id)?,generation,prediction,retired_schedules))
+        },move |(thread,generation,prediction,retired_schedules)| {
+            for id in retired_schedules { crate::schedules::changed(&state, id); }
             state.auxiliary.cancel_title(&thread.thread_id);
             state.auxiliary.cancel_before(&thread.thread_id,*generation);
             if let Some(effect) = prediction { effect.publish(&state.hub); }

@@ -216,7 +216,7 @@ pub(crate) fn pause_on_archive(db: &Connection, thread: &str) -> Result<()> {
         WHERE target_thread_id=?1 AND enabled=1", params![thread,timestamp()])?;
     Ok(())
 }
-fn changed(app: &Shared, id: &str) {
+pub(crate) fn changed(app: &Shared, id: &str) {
     app.scheduler.notify_one();
     app.hub.invalidate("schedule", id);
 }
@@ -403,12 +403,11 @@ pub(crate) fn settle(db: &Connection, run: &str, status: &str) -> Result<Option<
 
 /// Clearing or replacing the selected cut ends an occurrence that still owns
 /// the abandoned failed Run. A live successor has already attached itself.
-pub(crate) fn abandon_handoff(db: &Connection, run: &str) -> Result<()> {
-    db.execute("UPDATE schedule_runs AS o SET status='interrupted',outcome='recovery_abandoned',ended_at=?2,unread=1
+pub(crate) fn abandon_handoff(db: &Connection, run: &str) -> Result<Option<String>> {
+    Ok(db.query_row("UPDATE schedule_runs AS o SET status='interrupted',outcome='recovery_abandoned',ended_at=?2,unread=1
         WHERE o.run_id=?1 AND o.ended_at IS NULL AND EXISTS(SELECT 1 FROM runs r WHERE r.run_id=?1
-        AND r.schedule_occurrence_id=o.occurrence_id AND r.thread_id=o.thread_id AND r.status='failed' AND r.ended_at IS NOT NULL)",
-        params![run,timestamp()])?;
-    Ok(())
+        AND r.schedule_occurrence_id=o.occurrence_id AND r.thread_id=o.thread_id AND r.status='failed' AND r.ended_at IS NOT NULL)
+        RETURNING schedule_id", params![run,timestamp()], |r| r.get(0)).optional()?)
 }
 
 /// A failed approval successor can leave the preceding selected cut current.
