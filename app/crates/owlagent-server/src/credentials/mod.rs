@@ -336,6 +336,7 @@ impl CredentialRegistry {
         }
         store::write(&self.root.join("api_keys.json"), &keys)?;
         f.keys = keys;
+        self.accounts_changed.send_replace(());
         Ok(())
     }
     fn install(

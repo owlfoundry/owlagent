@@ -778,15 +778,18 @@ async fn admit_acp(
         let _cancel_on_exit = cancel_on_error;
         let result = turn.drive(&state).await;
         let terminal = match result {
-            Ok((StopReason::EndTurn, reply, marker)) => Terminal {
+            Ok((StopReason::EndTurn, reply, marker, quiet)) => Terminal {
                 marker,
+                quiet,
                 reply: (!reply.is_empty()).then_some(reply),
                 ..Terminal::new("completed")
             },
-            Ok((StopReason::Cancelled, _, _)) => Terminal::new("cancelled"),
-            Ok((StopReason::MaxTokens, _, _)) => Terminal::failure("acp_max_tokens"),
-            Ok((StopReason::MaxTurnRequests, _, _)) => Terminal::failure("acp_max_turn_requests"),
-            Ok((StopReason::Refusal, _, _)) => Terminal::failure("acp_refusal"),
+            Ok((StopReason::Cancelled, _, _, _)) => Terminal::new("cancelled"),
+            Ok((StopReason::MaxTokens, _, _, _)) => Terminal::failure("acp_max_tokens"),
+            Ok((StopReason::MaxTurnRequests, _, _, _)) => {
+                Terminal::failure("acp_max_turn_requests")
+            }
+            Ok((StopReason::Refusal, _, _, _)) => Terminal::failure("acp_refusal"),
             Err(e) if e.downcast_ref::<acp::SetupStop>() == Some(&acp::SetupStop::Cancelled) => {
                 Terminal::new("cancelled")
             }
@@ -931,6 +934,9 @@ async fn reserve(
                     "SELECT schedule_authority,schedule_id,schedule_occurrence_id,schedule_name_snapshot FROM runs WHERE thread_id=?1 AND run_id=?2",
                     params![id,source], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?.zip(r.get::<_,Option<String>>(2)?).zip(r.get::<_,Option<String>>(3)?)))
                 )).transpose()?;
+                if id == crate::bot::ID && offer.schedule.is_some() {
+                    crate::bot::require_dispatchable(&supervisor, tx)?;
+                }
                 let authority = if offer.schedule.is_some() {"scheduled"} else if let Some((authority,_))=&inherited { authority.as_str() } else if offer.interactive_schedule {"interactive"} else {"none"};
                 let schedule=offer.schedule.or_else(||inherited.as_ref().and_then(|(_,s)|s.clone()).map(|((schedule,occurrence),name)|crate::schedules::Origin { schedule,occurrence,name }));
                 let segment = reserve_segment(tx, id, approval, offer.recovery, &now, prepared.closing)?;

@@ -76,29 +76,29 @@ pub async fn publish(
     )?;
     let state = app.clone();
     let (item, _) = app.db.publish(move |db| {
-        let (project, run, call) = if let Some((source, call)) = invocation {
+        let (thread, run, call) = if let Some((source, call)) = invocation {
             let thread = source.authorize(db)?;
             require(source.thread == id, Code::FORBIDDEN)?;
-            (thread.project_id, Some(source.run), Some(call))
+            (thread, Some(source.run), Some(call))
         } else {
             if id != crate::bot::ID {
                 threads::require_root(db, &id)?;
             }
-            (threads::find(db, &id)?.project_id, None, None)
+            (threads::find(db, &id)?, None, None)
         };
         let key = new_id("inbox");
         let n = db.execute("INSERT INTO inbox_items(item_id,thread_id,project_id,run_id,tool_call_id,kind,title,message,created_at)
             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(thread_id,run_id,tool_call_id) DO NOTHING",
-            params![key, id, project, run, call, entry.kind.as_str(), entry.title, entry.message, now()?])?;
+            params![key, id, thread.project_id, run, call, entry.kind.as_str(), entry.title, entry.message, now()?])?;
         let stored = if n == 1 {
             db.query_row(&format!("{ITEMS} WHERE item_id=?"), [&key], item)?
         } else {
             db.query_row(&format!("{ITEMS} WHERE thread_id=? AND run_id=? AND tool_call_id=?"), params![id,run,call], item)?
         };
-        Ok((stored, if n == 1 { Some(summary(db)?) } else { None }))
+        Ok((stored, if n == 1 { Some((summary(db)?, thread.archived)) } else { None }))
     }, move |(item, snapshot)| {
-        if let Some(snapshot) = snapshot {
-            state.push.offer(crate::push::Event::inbox(&item.item_id));
+        if let Some((snapshot, archived)) = snapshot {
+            if !archived { state.push.offer(crate::push::Event::inbox(&item.item_id)); }
             state.hub.invalidate_with("inbox", &item.item_id, Some(json!({
                 "thread_id": item.thread_id, "kind": item.entry.kind, "title": item.entry.title,
                 "counts": snapshot.counts,

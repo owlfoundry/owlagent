@@ -97,8 +97,8 @@ impl Source {
         let row = db.query_row("SELECT t.selected_cut_id,t.prediction_generation,t.metadata_version,
             t.history_revision,c.agent_id,c.default_model_id,c.project_id,t.role='worker',t.title_source='auto',
             (SELECT origin.run_id FROM runs origin WHERE origin.run_id=r.turn_key AND origin.input_json IS NOT NULL)
-            FROM threads t JOIN thread_configs c USING(thread_id) JOIN runs r ON r.thread_id=t.thread_id
-            WHERE t.thread_id=?1 AND r.run_id=?2 AND t.kind='root' AND NOT t.archived
+            FROM ordinary_visible_roots t JOIN thread_configs c USING(thread_id) JOIN runs r ON r.thread_id=t.thread_id
+            WHERE t.thread_id=?1 AND r.run_id=?2 AND NOT t.archived
             AND r.purpose='chat' AND r.status='completed' AND r.history_revision=t.history_revision
             AND r.writer_epoch=t.writer_epoch AND ((r.latest_cut_id=t.selected_cut_id AND r.latest_cut_id IS NOT NULL)
               OR (c.agent_runtime='acp' AND EXISTS(SELECT 1 FROM display_runs d WHERE d.run_id=r.run_id AND d.watermark>0)))",
@@ -116,8 +116,8 @@ impl Source {
     }
 
     pub(crate) fn prediction_allowed(&self, db: &Connection, private: bool) -> Result<bool> {
-        let current: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN thread_configs c USING(thread_id)
-            JOIN runs r ON r.thread_id=t.thread_id AND r.run_id=?1 WHERE t.thread_id=?2 AND t.kind='root' AND t.archived=0
+        let current: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ordinary_visible_roots t JOIN thread_configs c USING(thread_id)
+            JOIN runs r ON r.thread_id=t.thread_id AND r.run_id=?1 WHERE t.thread_id=?2 AND t.archived=0
             AND r.status='completed' AND r.history_revision=t.history_revision AND r.writer_epoch=t.writer_epoch
             AND (t.last_completed_run_id=r.run_id OR (t.role='worker' AND ?5)) AND t.selected_cut_id IS ?3
             AND (c.agent_runtime='acp' OR t.selected_cut_id IS NOT NULL)
@@ -128,7 +128,7 @@ impl Source {
 
     fn title_allowed(&self, db: &Connection) -> Result<bool> {
         Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND metadata_version=?
+            "SELECT EXISTS(SELECT 1 FROM ordinary_visible_roots WHERE thread_id=? AND metadata_version=?
             AND history_revision=? AND title_source='auto' AND NOT archived)",
             params![self.thread, self.metadata, self.history],
             |r| r.get(0),
@@ -432,7 +432,7 @@ impl Job {
         let hub = app.hub.clone();
         let state = app.clone();
         Ok(app.db.publish(move |tx| {
-            if !state.config.borrow().resolved.root.auto_chat_title.0 { return Ok(None); }
+            if !state.config.borrow().resolved.root.auto_chat_title.0 || !source.title_allowed(tx)? { return Ok(None); }
             let n = tx.execute("UPDATE threads SET title=?,metadata_version=metadata_version+1,updated_at=?
                 WHERE thread_id=? AND title_source='auto' AND metadata_version=? AND history_revision=? AND NOT archived",
                 params![title,now()?,source.thread,source.metadata,source.history])?;

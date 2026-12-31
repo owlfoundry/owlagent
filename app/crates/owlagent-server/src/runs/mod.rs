@@ -29,7 +29,8 @@ mod request;
 use control::steer;
 pub(crate) use control::stop_for_delete;
 pub(crate) use control::{
-    cancel, persist_acp_steering, steer_child, steer_detached, steering_receipt,
+    cancel, persist_acp_steering, steer_child, steer_detached, steer_scheduled_bot,
+    steering_receipt,
 };
 pub use control::{native_steering, steer_mailbox, stop_orphaned_goal};
 #[cfg(test)]

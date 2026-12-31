@@ -15,7 +15,7 @@ use std::{
 use tokio::{net::TcpListener, task::JoinHandle};
 
 #[derive(Clone, Default)]
-struct Requests(Arc<Mutex<Vec<(String, String)>>>);
+pub(super) struct Requests(Arc<Mutex<Vec<(String, String)>>>);
 
 async fn legacy(
     State(requests): State<Requests>,
@@ -45,7 +45,7 @@ async fn legacy(
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
 
-async fn peer() -> (String, Requests, JoinHandle<()>) {
+pub(super) async fn peer() -> (String, Requests, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let requests = Requests::default();
@@ -319,6 +319,14 @@ async fn mcp_form_responds_to_the_original_call_and_rejects_stale_answers() {
             "{frame}"
         );
     };
+    let info = super::automation::tool(&server, "wait_run", json!({"run_id":run["run_id"]})).await;
+    assert_eq!(info["run"]["human_input"], true);
+    let prompt = &info["run"]["pending_interactions"][0];
+    assert_eq!(prompt["interaction_id"], interaction);
+    assert_eq!(
+        prompt["prompt"]["schema"]["properties"]["color"]["type"],
+        "string"
+    );
     let answer = format!("threads/{id}/interactions/{interaction}/respond");
     let send = |v: Value| server.post(&answer, &v).send();
     assert_eq!(
@@ -328,13 +336,13 @@ async fn mcp_form_responds_to_the_original_call_and_rejects_stale_answers() {
             .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    assert_eq!(
-        send(json!({"action":"accept","content":{"color":"orange"}}))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NO_CONTENT
-    );
+    super::automation::tool(
+        &server,
+        "respond_to_run",
+        json!({"action":"mcp_interaction","run_id":run["run_id"],"interaction_id":interaction,
+        "input":{"action":"accept","content":{"color":"orange"}}}),
+    )
+    .await;
     assert!(matches!(
         send(json!({"action":"decline"})).await.unwrap().status(),
         StatusCode::NOT_FOUND | StatusCode::CONFLICT

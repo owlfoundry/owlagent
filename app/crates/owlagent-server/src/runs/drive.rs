@@ -400,7 +400,7 @@ async fn settle(
                     "UPDATE threads SET latest_reply_excerpt=?1,reply_kind='final',
                      completion_version=completion_version+1,last_completed_run_id=?2,
                      unread=1,read_state_version=read_state_version+1
-                     WHERE thread_id=?3 AND kind='root' AND role!='worker'
+                     WHERE thread_id=?3 AND role!='worker' AND thread_id IN (SELECT thread_id FROM ordinary_visible_roots WHERE thread_id=?3)
                      AND last_completed_run_id IS NOT ?2 AND EXISTS (
                          SELECT 1 FROM runs r JOIN thread_configs c USING(thread_id)
                          WHERE r.run_id=?2 AND r.thread_id=?3 AND r.purpose='chat'
@@ -415,7 +415,7 @@ async fn settle(
                 } else { None };
                 if status == "completed" && !maintenance && let Some(excerpt) = excerpt {
                     tx.execute("UPDATE threads SET latest_reply_excerpt=?1,reply_kind='final'
-                        WHERE thread_id=?2 AND (kind!='root' OR role='worker')",
+                        WHERE thread_id=?2 AND (role='worker' OR thread_id NOT IN (SELECT thread_id FROM ordinary_visible_roots WHERE thread_id=?2))",
                         params![excerpt,id])?;
                 }
                 if !maintenance {
@@ -444,7 +444,11 @@ async fn settle(
                 if let Some(id)=schedule { state.hub.invalidate("schedule",id); }
                 if id==crate::bot::ID { state.bot.notify_one(); }
                 if *bot { state.hub.invalidate("bot",crate::bot::ID); state.push.offer(crate::push::Event::bot(run)); }
-                if *notify { state.push.offer(crate::push::Event::run(id,run,waiting)); }
+                if *notify {
+                    let event = if waiting { crate::push::Event::human(id, run, &format!("approval:{revision}")) }
+                        else { crate::push::Event::run(id, run) };
+                    state.push.offer(event);
+                }
                 state.hub.invalidate_with("run", id, counts.map(|counts| json!(counts)));
                 if let Some(coordinator) = coordinator {
                     state.hub.invalidate("thread", coordinator);

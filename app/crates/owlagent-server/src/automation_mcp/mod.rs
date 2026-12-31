@@ -270,24 +270,34 @@ fn task_result(state: &automation_wait::Snapshot, seed: bool, output: Option<Str
     let mut task = json!({"resultType":if seed {"task"} else {"complete"}, "taskId":state.run_id,
         "status":"working", "createdAt":state.started_at,
         "lastUpdatedAt":state.ended_at.as_ref().unwrap_or(&state.started_at), "ttlMs":null});
-    if state.human_input || state.status == "provider_suspended" {
+    let blocked = state.ended_at.is_none()
+        && (state.status == "waiting_approval" || !state.pending_interactions.is_empty());
+    if blocked || state.status == "provider_suspended" {
         let message =
             "The Run needs human input. Open the Thread to respond, or use respond_to_run.";
         task["status"] = "completed".into();
         task["statusMessage"] = message.into();
         if !seed {
             task["result"] = tool_result(
-                json!({"ok":true,"thread_id":state.thread_id,"status":"suspended","message":message}),
+                json!({"ok":true,"thread_id":state.thread_id,"status":"suspended","run":state,"message":message}),
             );
         }
     } else if state.ended_at.is_none() {
         task["pollIntervalMs"] = 1000.into();
+        if state.human_input {
+            task["statusMessage"] =
+                "The Run is still working and has a pending question. Use wait_run to inspect it."
+                    .into();
+        }
     } else if state.status == "cancelled" {
         task["status"] = "cancelled".into();
     } else {
         task["status"] = "completed".into();
         if !seed {
             let mut payload = json!({"ok":state.status=="completed","thread_id":state.thread_id,"status":state.status});
+            if state.human_input {
+                payload["run"] = json!(state);
+            }
             if state.status == "completed" {
                 payload["output_omitted"] = output.is_none().into();
                 if let Some(output) = output {
@@ -424,11 +434,31 @@ mod tests {
             ended_at: None,
             human_input: false,
             failure: None,
+            latest_cut_id: None,
+            approval_revision: 0,
+            pending_approvals: Vec::new(),
+            pending_interactions: Vec::new(),
+            pending_questions: Vec::new(),
         };
         assert_eq!(task_result(&snapshot, true, None)["resultType"], "task");
         let pending = task_result(&snapshot, false, None);
         assert_eq!(pending["resultType"], "complete");
         assert_eq!(pending["taskId"], "run_42");
         assert_eq!(pending["status"], "working");
+        let mut questioning = snapshot;
+        questioning.human_input = true;
+        questioning
+            .pending_questions
+            .push(json!({"execution_id":"question"}));
+        assert_eq!(task_result(&questioning, false, None)["status"], "working");
+        questioning.status = "completed".into();
+        questioning.ended_at = Some("later".into());
+        let complete = task_result(&questioning, false, Some("reply".into()));
+        let content = &complete["result"]["structuredContent"];
+        assert_eq!(content["output"], "reply");
+        assert_eq!(
+            content["run"]["pending_questions"][0]["execution_id"],
+            "question"
+        );
     }
 }

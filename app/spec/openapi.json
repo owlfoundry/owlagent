@@ -703,7 +703,7 @@
         ],
         "operationId": "bot_heartbeat",
         "responses": {
-          "204": {
+          "202": {
             "description": ""
           },
           "403": {

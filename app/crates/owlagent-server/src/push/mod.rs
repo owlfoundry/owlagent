@@ -63,13 +63,13 @@ impl Event {
             only_browser_id: None,
         }
     }
-    pub(crate) fn run(thread: &str, run: &str, human: bool) -> Self {
-        let kind = if human { Kind::Human } else { Kind::Run };
-        let key = if human {
-            format!("human:{run}")
-        } else {
-            format!("run:{run}")
-        };
+    pub(crate) fn run(thread: &str, run: &str) -> Self {
+        Self::for_run(thread, Kind::Run, format!("run:{run}"))
+    }
+    pub(crate) fn human(thread: &str, run: &str, prompt: &str) -> Self {
+        Self::for_run(thread, Kind::Human, format!("human:{run}:{prompt}"))
+    }
+    fn for_run(thread: &str, kind: Kind, key: String) -> Self {
         let path = if thread == crate::bot::ID {
             "/bot".into()
         } else {
@@ -431,4 +431,23 @@ fn gone_cleanup_is_auth_fenced_and_activity_does_not_gate_delivery() -> Result<(
     prune(&db, "id", "rotated")?;
     assert!(subscribers(&db, &Event::inbox("item"))?.is_empty());
     Ok(())
+}
+
+#[test]
+fn input_push_deduplicates_each_prompt_not_the_whole_run() {
+    let (sender, mut events) = Sender::new();
+    assert!(sender.offer(Event::human("thread", "run", "approval:1")));
+    assert!(sender.offer(Event::human("thread", "run", "approval:1")));
+    assert!(sender.offer(Event::human("thread", "run", "approval:2")));
+    assert!(sender.offer(Event::human("thread", "run", "question:third")));
+    assert!(sender.offer(Event::run("thread", "run")));
+    for key in [
+        "human:run:approval:1",
+        "human:run:approval:2",
+        "human:run:question:third",
+        "run:run",
+    ] {
+        assert_eq!(events.try_recv().unwrap().key, key);
+    }
+    assert!(events.try_recv().is_err());
 }

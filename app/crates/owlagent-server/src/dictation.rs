@@ -510,9 +510,18 @@ impl Speech<'_> {
                 Code::SERVICE_UNAVAILABLE,
             )?;
         }
-        let model = matches!(settings.backend, DictationBackend::OpenaiTranscribe)
-            .then_some(settings.model.as_deref())
-            .flatten();
+        let model = settings.model.as_deref().filter(|model| {
+            !matches!(settings.backend, DictationBackend::Auto)
+                || !root.route(model).is_ok_and(|(provider, _, _)| {
+                    !matches!(
+                        root.providers.get(provider),
+                        Some(
+                            crate::config::ProviderConfig::Openai(_)
+                                | crate::config::ProviderConfig::OpenaiCompatible(_)
+                        )
+                    )
+                })
+        });
         let (request, model) = app
             .credentials
             .openai_transcription_request(&client, root, model)

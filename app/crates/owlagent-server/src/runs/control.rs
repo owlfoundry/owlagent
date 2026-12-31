@@ -239,9 +239,35 @@ pub(crate) async fn steer_detached(
     s: Steer,
     guest: Option<crate::sharing::GuestSession>,
 ) -> Result<Value> {
+    steer_with_authority(app, id, run, s, SteerAuthority::Manual(guest)).await
+}
+
+pub(crate) async fn steer_scheduled_bot(app: &Shared, run: String, s: Steer) -> Result<Value> {
+    steer_with_authority(
+        app,
+        crate::bot::ID.into(),
+        run,
+        s,
+        SteerAuthority::BotSchedule,
+    )
+    .await
+}
+
+enum SteerAuthority {
+    Manual(Option<crate::sharing::GuestSession>),
+    BotSchedule,
+}
+
+async fn steer_with_authority(
+    app: &Shared,
+    id: String,
+    run: String,
+    s: Steer,
+    authority: SteerAuthority,
+) -> Result<Value> {
     let state = app.clone();
     app.tasks
-        .spawn(async move { submit(&state, id, run, s, guest).await })
+        .spawn(async move { submit(&state, id, run, s, authority).await })
         .await
         .context("steer")?
 }
@@ -259,7 +285,14 @@ pub async fn steer_mailbox(
         parts: vec![json!(message.text())],
         draft: None,
     };
-    submit(app, id.to_owned(), run.to_owned(), admission, None).await?;
+    submit(
+        app,
+        id.to_owned(),
+        run.to_owned(),
+        admission,
+        SteerAuthority::Manual(None),
+    )
+    .await?;
     app.hub.invalidate("thread", id);
     Ok(())
 }
@@ -308,6 +341,25 @@ async fn accept_steering(
     Ok(json!(receipt))
 }
 
+fn require_guest_steer(
+    db: &rusqlite::Connection,
+    app: &Shared,
+    guest: &crate::sharing::GuestSession,
+    thread: &str,
+    run: &str,
+) -> Result<()> {
+    guest.thread(db, app, thread, true, true)?;
+    let privileged: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=?1 AND run_id=?2 AND ended_at IS NULL AND schedule_authority!='none')", params![thread, run], |r| r.get(0))?;
+    if privileged {
+        return Err(crate::http::ApiError(
+            Code::FORBIDDEN,
+            Some("guest_cannot_steer_privileged_run"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one transaction fences and persists the steering offer"
@@ -317,7 +369,7 @@ async fn submit(
     id: String,
     run: String,
     s: Steer,
-    guest: Option<crate::sharing::GuestSession>,
+    authority: SteerAuthority,
 ) -> Result<Value> {
     let digest = checkpoint::hash(&serde_json::to_vec(&s)?);
     let capture = if let Some(capture) = s.draft {
@@ -344,6 +396,14 @@ async fn submit(
         .as_ref()
         .is_some_and(|live| matches!(live.control, LiveControl::Acp { .. }));
     let (acp_offer, native_prompt) = if is_acp {
+        if let SteerAuthority::Manual(Some(guest)) = &authority {
+            let guest = guest.clone();
+            let state = app.clone();
+            let (thread, run) = (id.clone(), run.clone());
+            app.db
+                .read(move |db| require_guest_steer(db, &state, &guest, &thread, &run))
+                .await?;
+        }
         require(
             matches!(s.mode, SteerMode::BestEffortPreempt),
             Code::CONFLICT,
@@ -359,14 +419,16 @@ async fn submit(
     } else {
         None
     };
-    let authority = app.clone();
+    let state = app.clone();
     let saved = app
         .db
         .write(move |tx| {
-            if let Some(guest) = guest {
-                guest.thread(tx, &authority, &tid, true, true)?;
-                let privileged: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=?1 AND run_id=?2 AND ended_at IS NULL AND schedule_authority!='none')",params![tid,rid],|r|r.get(0))?;
-                if privileged { return Err(crate::http::ApiError(Code::FORBIDDEN,Some("guest_cannot_steer_privileged_run")).into()); }
+            match &authority {
+                SteerAuthority::Manual(Some(guest)) => {
+                    require_guest_steer(tx, &state, guest, &tid, &rid)?;
+                }
+                SteerAuthority::BotSchedule => crate::bot::require_dispatchable(&state, tx)?,
+                SteerAuthority::Manual(None) => (),
             }
             let previous = tx
                 .query_row(

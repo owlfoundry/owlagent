@@ -169,7 +169,7 @@ impl Owner {
                     entry.admission.owner,
                     owlagent::harness::tools::EffectOwner::External { .. }
                 )
-                && entry.owner == owlagent::harness::tools::ExecutionOwner::Runtime
+                && entry.execution.is_some()
         });
         let close_after_commit = self.closing && cut.kind() == BoundaryKind::ReadyForModel;
         let owner = self.clone();
@@ -221,7 +221,7 @@ impl Owner {
             let thread = self.selection.scope.thread_id.as_str();
             let run = self.selection.writer_run.as_str();
             if let Ok(state) = crate::automation_wait::inspect(&app, run).await
-                && state.human_input
+                && !state.pending_questions.is_empty()
             {
                 app.hub.invalidate("run", thread);
                 let key = thread.to_owned();
@@ -231,7 +231,15 @@ impl Owner {
                     .await
                     .unwrap_or(false)
                 {
-                    app.push.offer(crate::push::Event::run(thread, run, true));
+                    for question in &state.pending_questions {
+                        if let Some(id) = question["execution_id"].as_str() {
+                            app.push.offer(crate::push::Event::human(
+                                thread,
+                                run,
+                                &format!("question:{id}"),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -371,7 +379,13 @@ pub(crate) const RETIRE_SELECTED_HANDOFF: &str =
 
 /// Retire the handoff for the cut being replaced, before changing the selected head.
 pub(crate) fn retire_selected_handoff(db: &rusqlite::Connection, thread: &str) -> Result<()> {
-    db.execute(RETIRE_SELECTED_HANDOFF, [thread])?;
+    let retired = db
+        .prepare_cached(&format!("{RETIRE_SELECTED_HANDOFF} RETURNING run_id"))?
+        .query_map([thread], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for run in retired {
+        crate::schedules::abandon_handoff(db, &run)?;
+    }
     Ok(())
 }
 

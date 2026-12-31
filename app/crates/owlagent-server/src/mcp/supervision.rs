@@ -60,14 +60,36 @@ impl ToolExecutionRuntime for Runtime {
         &'a self,
         request: &'a ExternalAdmission,
     ) -> BoxFuture<'a, AdmissionStatus> {
-        self.local.admit_external(request)
+        Box::pin(async move {
+            let status = self.local.admit_external(request).await;
+            if let AdmissionStatus::Accepted(id) = &status
+                && crate::executions::index_question(
+                    &self.journal.db,
+                    &request.admission,
+                    id,
+                    Some(request.expires_at),
+                )
+                .await
+                .is_err()
+            {
+                // The SDK owns the admission. Reconcile this identity, never resubmit it.
+                return AdmissionStatus::Unknown;
+            }
+            status
+        })
     }
     fn reconcile_external<'a>(
         &'a self,
         caller: &'a RunIdentity,
         request: &'a AdmissionRequest,
     ) -> BoxFuture<'a, Result<AdmissionStatus, SafeFailure>> {
-        self.local.reconcile_external(caller, request)
+        Box::pin(async move {
+            let status = self.local.reconcile_external(caller, request).await?;
+            if let AdmissionStatus::Accepted(id) = &status {
+                crate::executions::index_question(&self.journal.db, request, id, None).await?;
+            }
+            Ok(status)
+        })
     }
     fn admit<'a>(
         &'a self,

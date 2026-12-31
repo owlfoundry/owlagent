@@ -106,7 +106,7 @@ async fn outside_busy(app: &Shared, ids: &[String]) -> bool {
         if app.thread_bus.busy(id) || app.stop.is_cancelled() {
             return true;
         }
-        let Ok(caller) = executions::caller(app, id.clone()).await else {
+        let Ok(caller) = executions::caller(app, id.clone(), false).await else {
             return true;
         };
         if !app
@@ -210,7 +210,6 @@ async fn remove_owned(
         .read(move |db| {
             if scheduled {
                 require(db.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=? AND schedule_id IS NOT NULL)",[&key],|r|r.get(0))?,Code::NOT_FOUND)?;
-                require(!protected(db,&key)?,Code::CONFLICT)?;
             } else { threads::require_root(db, &key)?; }
             family(db, &key)
         })
@@ -245,7 +244,12 @@ async fn remove_owned(
                 check_family(tx, &id, &key, version, cascade_workers)?;
                 let mut drafts = Vec::new();
                 for member in &key {
-                    require(!active(tx, member)?, Code::CONFLICT)?;
+                    let blocked = if scheduled {
+                        busy(tx, member)? || protected(tx, member)?
+                    } else {
+                        active(tx, member)?
+                    };
+                    require(!blocked, Code::CONFLICT)?;
                     if let Some(draft) = tx
                         .query_row(
                             "SELECT draft_id FROM composer_drafts WHERE thread_id=?",

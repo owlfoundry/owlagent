@@ -118,7 +118,10 @@ fn summary(db: &rusqlite::Connection, thread: &Thread) -> Result<Value> {
         Some((run, status)) if status == "preparing" => {
             json!({"state":"preparing","receipt_id":run,"available_actions":["cancel","wait"]})
         }
-        Some((run, status)) if status != "waiting_approval" => {
+        Some((run, status)) if status == "waiting_approval" => {
+            json!({"state":"waiting_approval","run_id":run,"available_actions":["respond","cancel"]})
+        }
+        Some((run, _)) => {
             json!({"state":"running","receipt_id":run,"run_id":run,"available_actions":["wait","steer","cancel"]})
         }
         _ => json!({"state":"inactive"}),
@@ -251,7 +254,7 @@ async fn start(
     .await
     {
         Ok((_, axum::Json(run))) => {
-            let mut data = json!({"ok":true,"receipt":{"receipt_id":receipt_id,"thread_id":id,"submitted_at":submitted_at}});
+            let mut data = json!({"ok":true,"run_id":run.run_id,"receipt":{"receipt_id":receipt_id,"thread_id":id,"submitted_at":submitted_at}});
             if send {
                 data["mode"] = "run".into();
             }

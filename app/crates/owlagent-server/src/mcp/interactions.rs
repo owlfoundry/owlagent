@@ -125,7 +125,7 @@ impl McpInteractionBroker {
         let scope = scope.clone();
         let group_for_db = group.clone();
         let state = app.clone();
-        let has_input = !rows.is_empty();
+        let prompt_ids = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
         app.db.publish(move |tx| {
             require(scope.lease.is_current(), Code::CONFLICT)?;
             let retained = retained_owner(tx, &thread, &run, &scope)?;
@@ -137,11 +137,13 @@ impl McpInteractionBroker {
                 tx.execute("INSERT INTO pending_interactions(interaction_id,thread_id,run_id,scope_digest,execution_id,metadata_json,expires_at) VALUES(?,?,?,?,?,?,?)",
                     params![id,thread,run,group_for_db,retained,payload,expiry])?;
             }
-            Ok((thread.clone(), run.clone(), focus(tx, &thread, None)?, has_input && crate::push::human_eligible(tx, &thread)?))
+            Ok((thread.clone(), run.clone(), focus(tx, &thread, None)?, crate::push::human_eligible(tx, &thread)?))
         }, move |(thread, run, update, push)| {
             if let Some(update) = update { state.hub.focus(thread, update.clone()); }
             state.hub.invalidate("run",thread);
-            if *push { state.push.offer(crate::push::Event::run(thread,run,true)); }
+            if *push {
+                for id in &prompt_ids { state.push.offer(crate::push::Event::human(thread, run, &format!("interaction:{id}"))); }
+            }
         }).await?;
         let mut current = self.entries.lock().unwrap();
         current.retain(|_, entry| entry.group != group);
@@ -450,7 +452,9 @@ pub async fn respond(
     let key = thread.clone();
     let interaction = id.clone();
     let root: Option<String> = app.db.read(move |db| {
-        crate::threads::find_visible(db, &key)?;
+        if key != crate::bot::ID {
+            crate::threads::find_visible(db, &key)?;
+        }
         Ok(db.query_row("SELECT json_extract(r.goal_json,'$.prompt_run_id') FROM pending_interactions p
             JOIN runs r ON r.run_id=p.run_id WHERE p.thread_id=? AND p.interaction_id=? AND r.ended_at IS NULL
             AND json_extract(r.goal_json,'$.status') IN ('running','waiting')",

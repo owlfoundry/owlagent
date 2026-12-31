@@ -82,9 +82,30 @@ pub(crate) fn enqueue(db: &Connection, id: &str, kind: &str, payload: &Value) ->
     if db.query_row("SELECT EXISTS(SELECT 1 FROM bot_inbox WHERE envelope_id=?1 OR (kind='heartbeat' AND ?2='heartbeat'))",params![id,kind],|row|row.get::<_,bool>(0))? {
         return Ok(());
     }
-    let size: u32 = db.query_row("SELECT count(*) FROM bot_inbox", [], |r| r.get(0))?;
-    require(size < 1024, Code::TOO_MANY_REQUESTS)?;
+    // Intro and heartbeat are singletons. They must still fit when upgrading a
+    // database already at the previous limit for ordinary envelopes.
+    if !matches!(kind, "intro" | "heartbeat") {
+        let size: u32 = db.query_row(
+            "SELECT count(*) FROM bot_inbox WHERE kind NOT IN ('intro','heartbeat')",
+            [],
+            |r| r.get(0),
+        )?;
+        require(size < 1022, Code::TOO_MANY_REQUESTS)?;
+    }
     db.execute("INSERT OR IGNORE INTO bot_inbox(envelope_id,kind,payload_json,created_at) VALUES(?1,?2,?3,?4)",params![id,kind,payload,timestamp()])?;
+    Ok(())
+}
+
+pub(crate) const NOT_DISPATCHABLE: &str = "bot_disabled_or_paused";
+
+pub(crate) fn require_dispatchable(app: &Shared, db: &Connection) -> Result<()> {
+    if !app.config.borrow().resolved.root.webui.bot.enabled
+        || db.query_row("SELECT paused FROM bot_state WHERE singleton=1", [], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        return Err(crate::http::ApiError(Code::CONFLICT, Some(NOT_DISPATCHABLE)).into());
+    }
     Ok(())
 }
 
@@ -220,6 +241,7 @@ async fn tick(app: &Shared) -> Result<Option<i64>> {
 
 pub(crate) async fn drive(app: Shared) {
     let mut config = app.config.clone();
+    let mut credentials = app.credentials.accounts_changed.subscribe();
     while !app.stop.is_cancelled() {
         let at = match tick(&app).await {
             Ok(at) => at,
@@ -253,7 +275,8 @@ pub(crate) async fn drive(app: Shared) {
             ()=app.stop.cancelled()=>break,
             ()=app.bot.notified()=>{},
             ()=wait=>{},
-            result=config.changed()=>if result.is_err(){break;}
+            result=config.changed()=>if result.is_err(){break;},
+            result=credentials.changed()=>if result.is_err(){break;}
         }
     }
 }

@@ -74,7 +74,7 @@ pub(crate) fn pause_bot() {}
 pub(crate) fn resume_bot() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(post, path = "/api/v1/bot/heartbeat", responses((status = 204), (status = 403)))]
+#[utoipa::path(post, path = "/api/v1/bot/heartbeat", responses((status = 202), (status = 403)))]
 pub(crate) fn bot_heartbeat() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

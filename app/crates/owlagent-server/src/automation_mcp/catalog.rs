@@ -344,10 +344,14 @@ fn input(args: &Value, remove: &[&str]) -> Value {
     })
 }
 
+fn argument<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    args.get(key).or_else(|| args.get("input")?.get(key))
+}
+
 fn query<'a>(args: &'a Value, fields: &[&'static str]) -> Vec<(&'static str, &'a Value)> {
     fields
         .iter()
-        .filter_map(|&key| args.get(key).map(|value| (key, value)))
+        .filter_map(|&key| argument(args, key).map(|value| (key, value)))
         .collect()
 }
 
@@ -396,7 +400,19 @@ async fn operations(mcp: &Mcp, name: &str, a: &Value) -> Result<Value, Code> {
             (
                 verb,
                 format!("/threads/{}{suffix}", thread()?),
-                query(a, &["metadata_version", "expected_version"]),
+                if v == "delete" {
+                    query(
+                        a,
+                        &[
+                            "expected_metadata_version",
+                            "stop_active",
+                            "cascade_workers",
+                            "workspace_session",
+                        ],
+                    )
+                } else {
+                    query(a, &["metadata_version", "expected_version"])
+                },
                 has_body.then(|| input(a, &["thread_id"])),
             )
         }
@@ -485,7 +501,16 @@ async fn operations(mcp: &Mcp, name: &str, a: &Value) -> Result<Value, Code> {
             let scope = memory_scope(a)?;
             let path = format!("/memory/{scope}/files");
             match v {
-                "list_files" | "read" => (M::GET, path, query(a, &["path"]), None),
+                "list_files" => (M::GET, path, none(), None),
+                "read" => {
+                    if argument(a, "path")
+                        .and_then(Value::as_str)
+                        .is_none_or(|path| path.trim().is_empty())
+                    {
+                        return Err(Code::BAD_REQUEST);
+                    }
+                    (M::GET, path, query(a, &["path"]), None)
+                }
                 "write" => (M::PUT, path, none(), body(&["scope"])),
                 "delete" | "grep" => {
                     return crate::memory::automation(&mcp.app, &scope, v, &input(a, &["scope"]))
@@ -610,10 +635,17 @@ async fn operations(mcp: &Mcp, name: &str, a: &Value) -> Result<Value, Code> {
         ),
         ("manage_environment", v) => {
             let (path, body) = match v {
-                "mcp_probe" => (
-                    format!("/mcp/{}/probe", segment(a, "server_id")?),
-                    body(&["server_id"]),
-                ),
+                "mcp_probe" => {
+                    return mcp
+                        .rest(
+                            M::POST,
+                            &format!("/mcp/{}/probe", segment(a, "server_id")?),
+                            &query(a, &["project_id"]),
+                            None,
+                        )
+                        .await
+                        .map(success);
+                }
                 "acp_probe" => (
                     format!("/agents/{}/acp/probe", segment(a, "agent_id")?),
                     None,

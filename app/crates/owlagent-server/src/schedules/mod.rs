@@ -190,10 +190,10 @@ async fn put(
                 require(!input.enabled || !threads::find(tx,thread)?.archived, Code::CONFLICT)?;
             }
         }
-        if input.enabled { write_limits(tx,&id,target.as_deref().or(creator))?; }
         let rule = serde_json::to_string(&input.rule)?;
         if let Some(version) = version {
             let prior = find(tx,&id)?;
+            if input.enabled { write_limits(tx,&id,target.as_deref().or(prior.created_by_thread_id.as_deref()))?; }
             require(prior.version == version && creator.is_none_or(|c| prior.created_by_thread_id.as_deref() == Some(c)), Code::CONFLICT)?;
             require(!input.enabled || input.max_runs.is_none_or(|n| n > prior.run_count), Code::CONFLICT)?;
             tx.execute("UPDATE schedules SET name=?2,prompt=?3,target_mode=?4,target_thread_id=?5,target_project_id=?6,
@@ -201,6 +201,7 @@ async fn put(
                 version=version+1,paused_reason=NULL,updated_at=?14 WHERE schedule_id=?1",
                 params![id,input.name,input.prompt,mode,target,project,kind,rule,input.enabled,next_at,input.expires_at,input.max_runs,input.max_lateness_seconds,now])?;
         } else {
+            if input.enabled { write_limits(tx,&id,target.as_deref().or(creator))?; }
             tx.execute("INSERT INTO schedules(schedule_id,name,prompt,target_mode,target_thread_id,target_project_id,
                 rule_kind,rule_json,enabled,next_at,expires_at,max_runs,max_lateness_seconds,created_at,updated_at,created_by_thread_id)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?15)",
@@ -294,8 +295,10 @@ async fn dispatch(app: &Shared, claim: Claim) -> Result<()> {
     )
     .await;
     if let Err(e) = result {
-        let code = crate::http::ApiError::from(e).0;
-        let (state, reason) = if code == Code::CONFLICT {
+        let crate::http::ApiError(code, detail) = crate::http::ApiError::from(e);
+        let (state, reason) = if detail == Some(crate::bot::NOT_DISPATCHABLE) {
+            ("skipped", crate::bot::NOT_DISPATCHABLE)
+        } else if code == Code::CONFLICT {
             ("skipped", "target_busy")
         } else {
             ("failed", "admission_failed")
@@ -338,8 +341,11 @@ async fn dispatch_run(
         }
     };
     if id == crate::bot::ID {
-        let key = id.clone();
-        let active=app.db.read(move |db| Ok(db.query_row("SELECT run_id FROM runs WHERE thread_id=? AND status='running' AND ended_at IS NULL",[key],|r|r.get::<_,String>(0)).optional()?)).await?;
+        let state = app.clone();
+        let active=app.db.read(move |db| {
+            crate::bot::require_dispatchable(&state, db)?;
+            Ok(db.query_row("SELECT run_id FROM runs WHERE thread_id=? AND status='running' AND ended_at IS NULL",[crate::bot::ID],|r|r.get::<_,String>(0)).optional()?)
+        }).await?;
         if let Some(run) = active {
             require(
                 !crate::automation_wait::human_needed(app, &run).await?,
@@ -347,9 +353,8 @@ async fn dispatch_run(
             )?;
             let submission = threads::new_id("input");
             let evidence: SteeringReceipt = serde_json::from_value(
-                crate::runs::steer_detached(
+                crate::runs::steer_scheduled_bot(
                     app,
-                    id.clone(),
                     run.clone(),
                     Steer {
                         submission_id: submission.clone(),
@@ -358,7 +363,6 @@ async fn dispatch_run(
                         parts: vec![serde_json::json!(prompt)],
                         draft: None,
                     },
-                    None,
                 )
                 .await?,
             )?;
@@ -397,6 +401,16 @@ pub(crate) fn settle(db: &Connection, run: &str, status: &str) -> Result<Option<
         params![run,state,status,timestamp()],|r|r.get(0)).optional()?)
 }
 
+/// Clearing or replacing the selected cut ends an occurrence that still owns
+/// the abandoned failed Run. A live successor has already attached itself.
+pub(crate) fn abandon_handoff(db: &Connection, run: &str) -> Result<()> {
+    db.execute("UPDATE schedule_runs AS o SET status='interrupted',outcome='recovery_abandoned',ended_at=?2,unread=1
+        WHERE o.run_id=?1 AND o.ended_at IS NULL AND EXISTS(SELECT 1 FROM runs r WHERE r.run_id=?1
+        AND r.schedule_occurrence_id=o.occurrence_id AND r.thread_id=o.thread_id AND r.status='failed' AND r.ended_at IS NOT NULL)",
+        params![run,timestamp()])?;
+    Ok(())
+}
+
 /// A failed approval successor can leave the preceding selected cut current.
 pub(crate) fn restore_approval(db: &Connection, old: &str, successor: &str) -> Result<()> {
     db.execute(
@@ -408,24 +422,33 @@ pub(crate) fn restore_approval(db: &Connection, old: &str, successor: &str) -> R
 }
 
 pub(crate) async fn recover(app: &Shared) -> Result<()> {
-    app.db.write(reconcile).await?;
+    let instance = app.status.instance_id.clone();
+    app.db.write(move |db| reconcile(db, &instance)).await?;
     retain(app).await
 }
 
-fn reconcile(db: &rusqlite::Transaction<'_>) -> Result<()> {
-    // Run recovery has selected the exact readable approval cut. Preserve its
-    // occurrence fence even if an interrupted successor briefly owned it.
+fn reconcile(db: &rusqlite::Transaction<'_>, instance: &str) -> Result<()> {
+    // Rebind the selected approval or restart cut when the last successor died
+    // before publishing its own cut. Never replace a live successor's binding.
     db.execute("UPDATE schedule_runs AS o SET run_id=r.run_id,thread_id=r.thread_id,status='running'
             FROM runs r JOIN threads t ON t.thread_id=r.thread_id
             WHERE o.ended_at IS NULL AND r.schedule_occurrence_id=o.occurrence_id
-            AND r.ended_at IS NULL AND r.status='waiting_approval' AND r.latest_cut_id=t.selected_cut_id", [])?;
-    let active=db.prepare("SELECT o.occurrence_id,o.run_id,r.status,r.ended_at FROM schedule_runs o LEFT JOIN runs r USING(run_id) WHERE o.ended_at IS NULL")?
-            .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for (occ, run, state, ended) in active {
-        if state.as_deref() == Some("waiting_approval") && ended.is_none() {
-            continue;
-        }
-        if let (Some(run), Some(state), Some(_)) = (run, state, ended)
+            AND r.latest_cut_id=t.selected_cut_id
+            AND ((r.ended_at IS NULL AND r.status='waiting_approval') OR
+                (r.status='failed' AND EXISTS(SELECT 1 FROM restart_handoffs h WHERE h.run_id=r.run_id AND h.state='ready')))
+            AND NOT EXISTS(SELECT 1 FROM runs a WHERE a.run_id=o.run_id AND a.thread_id=r.thread_id
+                AND a.schedule_occurrence_id=o.occurrence_id AND a.instance_id=?1 AND a.writer_epoch=t.writer_epoch AND a.ended_at IS NULL)", [instance])?;
+    let active=db.prepare("SELECT o.occurrence_id,o.run_id,r.status,r.ended_at,
+        coalesce(json_extract(r.safe_failure_json,'$.code')='daemon_restarted',false) FROM schedule_runs o
+        LEFT JOIN runs r ON r.run_id=o.run_id AND r.schedule_occurrence_id=o.occurrence_id AND r.thread_id=o.thread_id
+        LEFT JOIN threads t ON t.thread_id=r.thread_id
+        WHERE o.ended_at IS NULL AND NOT coalesce(
+            (r.ended_at IS NULL AND (r.instance_id=?1 AND r.writer_epoch=t.writer_epoch
+             OR (r.status='waiting_approval' AND r.latest_cut_id=t.selected_cut_id)))
+            OR (r.status='failed' AND r.latest_cut_id=t.selected_cut_id AND EXISTS(SELECT 1 FROM restart_handoffs h WHERE h.run_id=r.run_id AND h.state='ready')),false)")?
+            .query_map([instance],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (occ, run, state, ended, restarted) in active {
+        if let (Some(run), Some(state), Some(_), false) = (run, state, ended, restarted)
             && settle(db, &run, &state)?.is_some()
         {
             continue;
@@ -540,7 +563,7 @@ fn timer_coalesces_missed_slots_and_restart_does_not_replay_the_claim() -> Resul
     assert_eq!(find(&db, &id)?.next_at, Some(520));
     {
         let tx = db.transaction()?;
-        reconcile(&tx)?;
+        reconcile(&tx, "current")?;
         tx.commit()?;
     }
     let recovered = occurrence(&db, &id, &claimed.occurrence.occurrence_id)?;
