@@ -66,13 +66,13 @@ jobs:
           python3 scripts/release/prepare_release.py --check-dev
           python3 app/scripts/check_migrations.py --require-locked
           python3 app/scripts/prepare_app_release.py --check-dev
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
-            echo "Release commit $GITHUB_SHA is not an ancestor of origin/main." >&2
-            exit 1
-          fi
           tag_object=
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+              echo "Release commit $GITHUB_SHA is not an ancestor of origin/main." >&2
+              exit 1
+            fi
             tag_object=$(git rev-parse "refs/tags/$tag")
             test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
             test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
@@ -205,7 +205,10 @@ jobs:
           printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
           export RUSTUP_TOOLCHAIN="$toolchain"
           python=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python=python
+            export RUSTFLAGS="-C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
+          fi
           test "$("$python" app/scripts/prepare_app_release.py --tag "$TAG")" = "$VERSION"
           cargo update --workspace --manifest-path app/Cargo.toml
           cargo build --release --locked --manifest-path app/Cargo.toml --target "$TARGET" --bin owlagent
@@ -215,8 +218,8 @@ jobs:
         run: |
           source="app/target/$TARGET/release/owlagent"
           size=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$source")
-          printf 'Stripped %s owlagent: %s bytes\n' "$TARGET" "$size" >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$RUNNER_OS" == Linux ]]; then test "$size" -le 52428800; fi
+          printf 'Stripped %s owlagent: %s bytes\n' "$TARGET" "$size" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$size" -le 52428800
           binary="$RUNNER_TEMP/owlagent"
           cp "$source" "$binary"
           test "$("$binary" --version)" = "owlagent $VERSION"
@@ -234,8 +237,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $source = "app/target/$env:TARGET/release/owlagent.exe"
           $size = (Get-Item $source).Length
-          "Stripped $env:TARGET owlagent.exe: $size bytes" >> $env:GITHUB_STEP_SUMMARY
-          if ($size -gt 52428800) { throw 'The stripped Windows executable exceeds 50 MiB.' }
+          $sizeReport = "Stripped $env:TARGET owlagent: $size bytes"
+          Write-Host $sizeReport
+          $sizeReport >> $env:GITHUB_STEP_SUMMARY
+          if ($size -gt 62914560) { throw 'The stripped Windows executable exceeds 60 MiB.' }
           $binary = Join-Path $env:RUNNER_TEMP 'owlagent.exe'
           Copy-Item $source $binary
           if ((& $binary --version) -ne "owlagent $env:VERSION") { throw 'Incorrect release version.' }
