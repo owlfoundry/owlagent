@@ -925,8 +925,7 @@ pub fn claim(db: &Connection, thread: &str, run: &str, message: &Pending, at: &s
     require(changed == 1, Code::CONFLICT)
 }
 
-const MAILBOX_CLAIMS: &str =
-    "SELECT m.message_id,m.to_thread_id,m.kind,m.meta_json FROM thread_mailbox m
+const MAILBOX_CLAIMS: &str = "SELECT m.message_id,m.kind,m.meta_json FROM thread_mailbox m
     JOIN runs r ON r.run_id=m.delivered_run_id WHERE r.dispatched=0";
 const PRE_DISPATCH_ORDER: &str = " AND NOT EXISTS(SELECT 1 FROM steering_submissions s WHERE s.run_id=r.run_id
     AND s.submission_id='mailbox:'||m.message_id AND s.state='accepted') ORDER BY m.created_at DESC,m.rowid DESC";
@@ -950,24 +949,86 @@ pub fn release_before_dispatch(db: &Connection, run: Option<&str>) -> Result<usi
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, thread, kind, metadata) in &claims {
-        if kind == "lifecycle"
-            && db.execute(
-                "UPDATE thread_mailbox SET meta_json=json_patch(?1,meta_json)
-            WHERE to_thread_id=?2 AND kind='lifecycle' AND delivered_at IS NULL",
-                params![metadata, thread],
-            )? != 0
-        {
-            db.execute("DELETE FROM thread_mailbox WHERE message_id=?", [id])?;
+    for (id, kind, metadata) in &claims {
+        if kind == "lifecycle" {
+            release_lifecycle(db, id, metadata)?;
         } else {
             db.execute("UPDATE thread_mailbox SET delivered_at=NULL,delivered_run_id=NULL WHERE message_id=?", [id])?;
         }
     }
     Ok(claims.len())
+}
+
+fn release_lifecycle(db: &Connection, id: &str, metadata: &str) -> Result<()> {
+    let pending: Option<(String, String, bool)> = db
+        .query_row(
+            "SELECT p.message_id,p.meta_json,(p.created_at,p.rowid)<(c.created_at,c.rowid)
+        FROM thread_mailbox c JOIN thread_mailbox p ON p.to_thread_id=c.to_thread_id
+        WHERE c.message_id=? AND p.kind='lifecycle' AND p.delivered_at IS NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let mut outcomes: serde_json::Map<String, Value> = pending
+        .as_ref()
+        .map(|(_, raw, _)| serde_json::from_str(raw))
+        .transpose()?
+        .unwrap_or_default();
+    // Compaction and parked approval segments do not settle chat work. An
+    // older report also cannot supersede a newer claimed outcome.
+    let mut latest_reported = db.prepare_cached(
+        "SELECT r.status='completed'
+            AND r.writer_epoch>=coalesce((SELECT writer_epoch FROM runs WHERE run_id=?2),r.writer_epoch)
+            AND EXISTS(SELECT 1 FROM thread_mailbox m
+                WHERE m.from_run_id=r.run_id AND m.from_thread_id=r.thread_id AND m.kind='report')
+        FROM runs r WHERE r.thread_id=?1 AND r.ended_at IS NOT NULL
+            AND r.purpose='chat' AND r.status!='waiting_approval'
+        ORDER BY r.started_at DESC,r.run_id DESC LIMIT 1",
+    )?;
+    // Pending outcomes take precedence; a successfully reported Worker might
+    // instead have been removed from the pending aggregate while this was claimed.
+    let mut restored = false;
+    for (worker, outcome) in serde_json::from_str::<serde_json::Map<String, Value>>(metadata)? {
+        if !outcomes.contains_key(&worker)
+            && !latest_reported
+                .query_row(params![worker, outcome["run_id"].as_str()], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .optional()?
+                .unwrap_or(false)
+        {
+            outcomes.insert(worker, outcome);
+            restored = true;
+        }
+    }
+    if !restored {
+        db.execute("DELETE FROM thread_mailbox WHERE message_id=?", [id])?;
+        return Ok(());
+    }
+    // Delete the later row first so restoring the earlier one respects the
+    // unique pending lifecycle index without moving it behind later messages.
+    let target = if let Some((existing, _, earlier)) = &pending {
+        let (keep, remove) = if *earlier {
+            (existing.as_str(), id)
+        } else {
+            (id, existing.as_str())
+        };
+        db.execute("DELETE FROM thread_mailbox WHERE message_id=?", [remove])?;
+        keep
+    } else {
+        id
+    };
+    let merged = Value::Object(outcomes);
+    let (worker, run) = lifecycle_source(&merged)?;
+    db.execute(
+        "UPDATE thread_mailbox SET from_thread_id=?1,from_run_id=?2,meta_json=?3,
+        delivered_at=NULL,delivered_run_id=NULL WHERE message_id=?4",
+        params![worker, run, merged.to_string(), target],
+    )?;
+    Ok(())
 }
 
 pub fn worker_settled(
@@ -1290,6 +1351,122 @@ mod tests {
         assert_eq!(outcomes, delivered);
     }
 
+    fn settle_worker(
+        tx: &Connection,
+        worker: &str,
+        run: &str,
+        status: &str,
+        at: &str,
+    ) -> Result<()> {
+        tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at)
+            VALUES(?1,?2,'daemon',(SELECT coalesce(max(writer_epoch)+1,0) FROM runs WHERE thread_id=?2),
+                'fixture',?3,?4,?4)", params![run, worker, status, at])?;
+        worker_settled(tx, worker, run, status, at)?;
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_release_preserves_fifo_and_filters_reported_outcomes() -> Result<()> {
+        let (_dir, mut db) = state();
+        db.execute("INSERT INTO threads(thread_id,lineage_id,kind,role,coordinator_thread_id,created_at,updated_at,activity_at,touched_at)
+            VALUES('three','three','root','worker','coord','now','now','now','now'),
+                  ('four','four','root','worker','coord','now','now','now','now')", [])?;
+        let tx = db.transaction()?;
+        settle_worker(&tx, "one", "one-old", "failed", "01")?;
+        // Recovery can emit a failure for interrupted maintenance; an earlier
+        // successful chat report must not suppress that newer claimed outcome.
+        tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at)
+            VALUES('three-report','three','daemon',0,'fixture','completed','00','00')", [])?;
+        tx.execute("INSERT INTO thread_mailbox(message_id,to_thread_id,from_thread_id,from_run_id,kind,body,created_at,delivered_at)
+            VALUES('prior-report','coord','three','three-report','report','Done','00','00')", [])?;
+        settle_worker(&tx, "three", "three-old", "failed", "01")?;
+        tx.execute(
+            "UPDATE runs SET purpose='manual_compact' WHERE run_id='three-old'",
+            [],
+        )?;
+        settle_worker(&tx, "two", "two-old", "failed", "01")?;
+        let task = insert(&tx, "coord", None, "task", "Waiting behind the lifecycle")?;
+        tx.execute(
+            "UPDATE thread_mailbox SET created_at='02' WHERE message_id=?",
+            [&task],
+        )?;
+        tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at)
+            VALUES('wake','coord','daemon',0,'fixture','preparing','03')", [])?;
+        // Claim a small fragment; the large-batch test exercises the size cutoff.
+        let mut first = pending(&tx, "coord")?.remove(0);
+        first.remainder =
+            Some(json!({"two":first.meta.as_object_mut().unwrap().remove("two").unwrap()}));
+        first.from = Some("one".into());
+        first.run = Some("one-old".into());
+        claim(&tx, "coord", "wake", &first, "03")?;
+        let claimed: (String, i64) = tx.query_row(
+            "SELECT message_id,rowid FROM thread_mailbox WHERE delivered_run_id='wake'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.commit()?;
+
+        let tx = db.transaction()?;
+        for (worker, run) in [("one", "one-report"), ("two", "two-report")] {
+            insert(
+                &tx,
+                "coord",
+                Some(&Source {
+                    thread: worker.into(),
+                    run: run.into(),
+                }),
+                "report",
+                "Done",
+            )?;
+            settle_worker(&tx, worker, run, "completed", "04")?;
+        }
+        tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,purpose,started_at,ended_at)
+            VALUES('one-compact','one','daemon',2,'fixture','completed','manual_compact','041','041'),
+                  ('one-approval','one','daemon',3,'fixture','waiting_approval','chat','042','043')", [])?;
+        assert!(
+            pending(&tx, "coord")?
+                .iter()
+                .all(|row| row.kind != "lifecycle")
+        );
+        settle_worker(&tx, "four", "four-new", "failed", "05")?;
+        tx.commit()?;
+
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE runs SET status='cancelled',ended_at='06' WHERE run_id='wake'",
+            [],
+        )?;
+        assert_eq!(release_before_dispatch(&tx, Some("wake"))?, 1);
+        tx.commit()?;
+        let restored = pending(&db, "coord")?;
+        assert_eq!(restored[0].id, claimed.0);
+        assert_eq!(restored[1].id, task);
+        let key: (String, i64) = db.query_row(
+            "SELECT created_at,rowid FROM thread_mailbox WHERE message_id=?",
+            [&restored[0].id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(key, ("01".into(), claimed.1));
+        assert_eq!(
+            restored[0].meta,
+            json!({
+                "four":{"run_id":"four-new","status":"failed"},
+                "three":{"run_id":"three-old","status":"failed"}
+            })
+        );
+        let (worker, run) = lifecycle_source(&restored[0].meta)?;
+        assert_eq!(restored[0].from.as_deref(), Some(worker));
+        assert_eq!(restored[0].run.as_deref(), Some(run));
+        assert_eq!(
+            restored
+                .iter()
+                .filter(|row| row.kind == "lifecycle")
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
     #[test]
     fn an_undispatched_claim_rejoins_the_pending_queue() {
         let (_dir, db) = state();
@@ -1297,6 +1474,7 @@ mod tests {
             VALUES('wake','coord','daemon',0,'fixture','failed','now','now')", []).unwrap();
         let task = insert(&db, "coord", None, "task", "durable task").unwrap();
         worker_settled(&db, "one", "old", "cancelled", "now").unwrap();
+        worker_settled(&db, "two", "superseded", "cancelled", "now").unwrap();
         for message in pending(&db, "coord").unwrap() {
             claim(&db, "coord", "wake", &message, "now").unwrap();
         }
