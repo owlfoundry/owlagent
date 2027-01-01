@@ -2,14 +2,14 @@
 [CmdletBinding()]
 param(
     [ValidateSet('auto', 'mirror', 'github')][string]$Source = 'auto',
-    [ValidatePattern('^app-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$')][string]$Version,
+    [ValidatePattern('(?-i:\Av(?!0\.0\.0-dev\z)(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:(?:0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:(?:0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?\z)')][string]$Version,
     [string]$BinDir = (Join-Path $env:LOCALAPPDATA 'OwlAgent\bin')
 )
 $ErrorActionPreference = 'Stop'
 $mirror = 'https://dl.owlfoundry.org/owlagent'
 $github = 'https://github.com/owlfoundry/owlagent/releases/download'
 $api = 'https://api.github.com/repos/owlfoundry/owlagent/releases'
-$stable = '^app-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+$stable = '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z'
 $target = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
     'X64' { 'x86_64-pc-windows-msvc' }
     'Arm64' { 'aarch64-pc-windows-msvc' }
@@ -23,17 +23,25 @@ New-Item -ItemType Directory -Path $temp | Out-Null
 function Get-StableGitHubTag {
     $best = $null
     for ($page = 1; $page -le 5; $page++) {
-        $items = @(Invoke-RestMethod -Uri "${api}?per_page=100&page=$page" -UserAgent 'OwlAgent-Installer/1' -TimeoutSec 30)
+        $items = Invoke-RestMethod -Uri "${api}?per_page=100&page=$page" -UserAgent 'OwlAgent-Installer/1' -TimeoutSec 30
         foreach ($entry in $items) {
-            if (-not $entry.draft -and -not $entry.prerelease -and $entry.tag_name -cmatch $stable) {
-                $parsed = [version]$entry.tag_name.Substring(5)
-                if ($null -eq $best -or $parsed -gt $best) { $best = $parsed }
+            if ($entry.draft -or $entry.prerelease -or $entry.tag_name -cnotmatch $stable -or
+                $entry.assets.name -cnotcontains 'SHA256SUMS') { continue }
+            $parts = $entry.tag_name.Substring(1).Split('.')
+            if ($null -ne $best) {
+                $previous = $best.Substring(1).Split('.')
+                for ($i = 0; $i -lt 3; $i++) {
+                    $order = ([bigint]$parts[$i]).CompareTo([bigint]$previous[$i])
+                    if ($order -ne 0) { break }
+                }
+                if ($order -le 0) { continue }
             }
+            $best = $entry.tag_name
         }
         if ($items.Count -lt 100) { break }
     }
     if ($null -eq $best) { throw 'No stable OwlAgent application release found.' }
-    return "app-v$best"
+    return $best
 }
 
 function Get-OwlAgentRelease([string]$Origin) {
@@ -45,7 +53,7 @@ function Get-OwlAgentRelease([string]$Origin) {
         if (-not $tag) {
             $latest = Join-Path $temp 'latest'
             Invoke-WebRequest @fetch -Uri "$base/latest" -OutFile $latest
-            $pointer = [regex]::Match((Get-Content -Raw -LiteralPath $latest), '\A(app-v[0-9]+\.[0-9]+\.[0-9]+) [0-9a-f]{64}\n\z')
+            $pointer = [regex]::Match((Get-Content -Raw -LiteralPath $latest), '\A(v[0-9]+\.[0-9]+\.[0-9]+) [0-9a-f]{64}\n\z')
             if (-not $pointer.Success -or $pointer.Groups[1].Value -cnotmatch $stable) { throw 'Invalid R2 latest pointer.' }
             $tag = $pointer.Groups[1].Value
         }
@@ -56,9 +64,8 @@ function Get-OwlAgentRelease([string]$Origin) {
     }
     $sums = Join-Path $temp 'SHA256SUMS'
     Invoke-WebRequest @fetch -Uri "$base/$tag/SHA256SUMS" -OutFile $sums
-    $name = "owlagent-$($tag.Substring(5))-$target.zip"
-    $other = "owlagent-$tag-$target.zip"
-    $pattern = '^([0-9a-fA-F]{64})\s+\*?(' + [regex]::Escape($name) + '|' + [regex]::Escape($other) + ')$'
+    $name = "owlagent-$($tag.Substring(1))-$target.zip"
+    $pattern = '^([0-9a-fA-F]{64})\s+\*?(' + [regex]::Escape($name) + ')$'
     $entry = @(Get-Content -LiteralPath $sums | ForEach-Object { if ($_ -cmatch $pattern) { [pscustomobject]@{ Digest = $Matches[1]; Name = $Matches[2] } } })
     if ($entry.Count -ne 1) { throw 'Expected one SHA256SUMS entry for this target.' }
     $archive = Join-Path $temp 'release.zip'

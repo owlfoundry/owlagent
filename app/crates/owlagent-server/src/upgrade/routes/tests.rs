@@ -17,7 +17,7 @@ async fn mirror() -> (String, [u8; 32], tokio::task::JoinHandle<()>) {
     let target = env!("OWLAGENT_TARGET");
     let suffix = if cfg!(windows) { "zip" } else { "tar.gz" };
     let bytes = serde_json::to_vec(&json!({
-        "schema": 1, "product": "owlagent", "tag": "app-v0.0.1", "version": version,
+        "schema": 1, "product": "owlagent", "tag": "v0.0.1", "version": version,
         "protocol_version": owlagent_protocol::VERSION, "breaking": false,
         "min_auto_upgrade_from": "0.0.0-dev",
         "targets": [{"target": target, "archive_name": format!("owlagent-{version}-{target}.{suffix}"),
@@ -31,7 +31,7 @@ async fn mirror() -> (String, [u8; 32], tokio::task::JoinHandle<()>) {
     let both = Arc::new(Barrier::new(2));
     let routes = Router::new()
         .route(
-            "/app-v0.0.1/release-manifest.json",
+            "/v0.0.1/release-manifest.json",
             get(move || {
                 let both = Arc::clone(&both);
                 let bytes = bytes.clone();
@@ -42,7 +42,7 @@ async fn mirror() -> (String, [u8; 32], tokio::task::JoinHandle<()>) {
             }),
         )
         .route(
-            "/app-v0.0.1/release-manifest.sig",
+            "/v0.0.1/release-manifest.sig",
             get(move || async move { Json(signature) }),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -111,7 +111,7 @@ async fn update_routes_authenticate_requests_and_allow_overlapping_checks() {
         client
             .get(&update)
             .bearer_auth("test-key")
-            .query(&[("version", "app-v0.0.1"), ("source", "mirror")])
+            .query(&[("version", "v0.0.1"), ("source", "mirror")])
             .send()
     };
     let (first, second) = tokio::join!(request(), request());

@@ -10,7 +10,7 @@ from check_migrations import check_migrations
 
 APP = Path(__file__).resolve().parents[1]
 DEV = "0.0.0-dev"
-TAG = re.compile(r"app-v((?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)")
+TAG = re.compile(r"v((?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)")
 
 
 def release_version(tag: str) -> str:
@@ -19,7 +19,7 @@ def release_version(tag: str) -> str:
         item.isdigit() and len(item) > 1 and item.startswith("0")
         for item in match[1].partition("-")[2].split(".")
     ):
-        raise ValueError("expected an app-v prefixed SemVer release tag")
+        raise ValueError("expected an v prefixed SemVer release tag")
     if any(int(part) >= 2**64 for part in match[1].partition("-")[0].split(".")):
         raise ValueError("release version exceeds the updater's SemVer component range")
     return match[1]

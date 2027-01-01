@@ -8,21 +8,13 @@ on:
       version:
         description: Canonical release version to rehearse (without v)
         type: string
-        default: "0.1.0"
+        default: "0.4.0"
         required: true
       dry_run:
         description: Rehearse without publishing (required for manual runs)
         type: boolean
         default: true
         required: true
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  CARGO_PROFILE_TEST_DEBUG: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  INSTA_UPDATE: "no"
-  # Keep archive bytes stable across retries of the same tag.
-  RELEASE_RUST_TOOLCHAIN: "1.100.1"
 
 permissions:
   contents: read
@@ -31,52 +23,122 @@ concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && 'release-dry-run' || 'release' }}-${{ github.ref_name }}
   cancel-in-progress: false
 
+env:
+  # Keep archive bytes stable across retries of the same tag.
+  RELEASE_RUST_TOOLCHAIN: "1.100.1"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  INSTA_UPDATE: "no"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
 jobs:
   prepare:
-    name: Prepare and verify release packages
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 10
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
-      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      tag: ${{ steps.prepare.outputs.tag }}
+      version: ${{ steps.prepare.outputs.version }}
+      prerelease: ${{ steps.prepare.outputs.prerelease }}
+      public_keys: ${{ steps.prepare.outputs.public_keys }}
+      tag_object: ${{ steps.prepare.outputs.tag_object }}
     steps:
-      - name: Reject manual publication
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run != true
+      - name: Require a rehearsal or an initial tag push
+        env:
+          ALLOWED: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run == true) || (github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.forced && !github.event.deleted) }}
         run: |
-          echo 'Manual release runs require dry_run=true.' >&2
-          exit 1
+          if [[ "$ALLOWED" != true ]]; then
+            echo 'Manual runs require dry_run=true; a release must be an initial, non-forced v* tag push.' >&2
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Require the tagged commit to be on main
-        if: github.event_name == 'push'
+      - name: Verify release ref, development workspaces, and public keys
+        id: prepare
+        env:
+          REHEARSAL_VERSION: ${{ inputs.version }}
+          OWLAGENT_RELEASE_PUBLIC_KEYS: ${{ vars.OWLAGENT_RELEASE_PUBLIC_KEYS }}
         run: |
+          tag="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then tag="v$REHEARSAL_VERSION"; fi
+          version=$(python3 app/scripts/prepare_app_release.py --version-of "$tag")
+          python3 scripts/release/prepare_release.py --check-dev
+          python3 app/scripts/check_migrations.py --require-locked
+          python3 app/scripts/prepare_app_release.py --check-dev
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
             echo "Release commit $GITHUB_SHA is not an ancestor of origin/main." >&2
             exit 1
           fi
+          tag_object=
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tag_object=$(git rev-parse "refs/tags/$tag")
+            test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+            test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+            test "$(git ls-remote --exit-code --refs origin "refs/tags/$tag" | cut -f1)" = "$tag_object"
+            public_keys=$(python3 app/scripts/build_app_manifest.py public-keys)
+          else
+            python3 app/scripts/build_app_manifest.py keygen --key-id rehearsal \
+              --signing-key "$RUNNER_TEMP/rehearsal.pem" --public-keys "$RUNNER_TEMP/rehearsal.json"
+            public_keys=$(jq -c . "$RUNNER_TEMP/rehearsal.json")
+          fi
+          prerelease=false
+          if [[ "$version" == *-* ]]; then prerelease=true; fi
+          printf 'tag=%s\nversion=%s\nprerelease=%s\npublic_keys=%s\ntag_object=%s\n' \
+            "$tag" "$version" "$prerelease" "$public_keys" "$tag_object" >> "$GITHUB_OUTPUT"
+          previous=''
+          while IFS= read -r candidate; do
+            if [[ "$candidate" == "$tag" || "$candidate" == v*-* ]]; then continue; fi
+            if python3 app/scripts/prepare_app_release.py --version-of "$candidate" >/dev/null 2>&1; then
+              previous=$candidate
+              break
+            fi
+          done < <(git tag --merged HEAD --sort=-version:refname --list 'v*')
+          {
+            printf '## OwlAgent %s\n\n' "$tag"
+            if [[ -n "$previous" ]]; then
+              git log --first-parent --format='- %s (%h)' "$previous..HEAD"
+            else
+              git log --first-parent --format='- %s (%h)' HEAD
+            fi
+          } > "$RUNNER_TEMP/release-notes.md"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: owlagent-release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+      # This key authenticates only unpublished rehearsal binaries, never a production build.
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: owlagent-disposable-rehearsal-key
+          path: ${{ runner.temp }}/rehearsal.pem
+          retention-days: 1
+          if-no-files-found: error
+      - if: github.event_name == 'workflow_dispatch'
+        run: rm -f "$RUNNER_TEMP/rehearsal.pem"
+
+  verify-crates:
+    name: Verify SDK crates
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install the release toolchain
         run: |
           rustup toolchain install "$RELEASE_RUST_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
           printf 'RUSTUP_TOOLCHAIN=%s\n' "$RELEASE_RUST_TOOLCHAIN" >> "$GITHUB_ENV"
-      - name: Inject the release version
-        id: version
+      - name: Prepare the tagged checkout
         env:
-          REHEARSAL_VERSION: ${{ inputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          tag="$GITHUB_REF_NAME"
-          if [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]; then
-            tag="v$REHEARSAL_VERSION"
-          fi
-          version=$(python3 scripts/release/prepare_release.py --tag "$tag")
-          is_prerelease=false
-          if [[ "$version" == *-* ]]; then
-            is_prerelease=true
-          fi
-          printf 'version=%s\ntag=%s\nis_prerelease=%s\n' "$version" "$tag" "$is_prerelease" >> "$GITHUB_OUTPUT"
+          version=$(python3 scripts/release/prepare_release.py --tag "$TAG")
+          test "$version" = "$EXPECTED_VERSION"
           cargo update --workspace
       - uses: Swatinem/rust-cache@v2
         with:
@@ -87,10 +149,176 @@ jobs:
       - run: make rust-check rust-test
       - run: cargo package --workspace --locked --allow-dirty --no-verify
 
+  webui:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: make app-webui-install app-webui-check app-webui-build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: owlagent-webui-dist
+          path: app/frontend/webui/dist
+          if-no-files-found: error
+
+  build-app:
+    name: Build ${{ matrix.target }}
+    needs: [prepare, webui]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      OWLAGENT_REQUIRE_WEBUI_DIST: "1"
+      OWLAGENT_RELEASE_PUBLIC_KEYS: ${{ needs.prepare.outputs.public_keys }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: owlagent-webui-dist
+          path: app/frontend/webui/dist
+      - name: Build the stripped native release executable
+        shell: bash
+        run: |
+          toolchain="$RELEASE_RUST_TOOLCHAIN-$TARGET"
+          rustup toolchain install "$toolchain" --profile minimal
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
+          export RUSTUP_TOOLCHAIN="$toolchain"
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          test "$("$python" app/scripts/prepare_app_release.py --tag "$TAG")" = "$VERSION"
+          cargo update --workspace --manifest-path app/Cargo.toml
+          cargo build --release --locked --manifest-path app/Cargo.toml --target "$TARGET" --bin owlagent
+      - name: Record size, smoke, and package Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          source="app/target/$TARGET/release/owlagent"
+          size=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$source")
+          printf 'Stripped %s owlagent: %s bytes\n' "$TARGET" "$size" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$RUNNER_OS" == Linux ]]; then test "$size" -le 52428800; fi
+          binary="$RUNNER_TEMP/owlagent"
+          cp "$source" "$binary"
+          test "$("$binary" --version)" = "owlagent $VERSION"
+          "$binary" __codeact-worker --self-test
+          if ! command -v zstd >/dev/null; then
+            if [[ "$RUNNER_OS" == macOS ]]; then brew install zstd; else sudo apt-get install -y zstd; fi
+          fi
+          python3 app/scripts/package_app.py --binary "$binary" --dir archives --tag "$TAG" --target "$TARGET"
+          printf 'OWLAGENT_SMOKE_BINARY=%s\nOWLAGENT_SMOKE_ARCHIVE=%s\n' \
+            "$binary" "$PWD/archives/owlagent-$VERSION-$TARGET.tar.gz" >> "$GITHUB_ENV"
+      - name: Check Windows size, smoke, and package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $source = "app/target/$env:TARGET/release/owlagent.exe"
+          $size = (Get-Item $source).Length
+          "Stripped $env:TARGET owlagent.exe: $size bytes" >> $env:GITHUB_STEP_SUMMARY
+          if ($size -gt 52428800) { throw 'The stripped Windows executable exceeds 50 MiB.' }
+          $binary = Join-Path $env:RUNNER_TEMP 'owlagent.exe'
+          Copy-Item $source $binary
+          if ((& $binary --version) -ne "owlagent $env:VERSION") { throw 'Incorrect release version.' }
+          & $binary __codeact-worker --self-test
+          python app/scripts/package_app.py --binary $binary --dir archives --tag $env:TAG --target $env:TARGET
+          $archive = Join-Path $env:GITHUB_WORKSPACE "archives/owlagent-$env:VERSION-$env:TARGET.zip"
+          "OWLAGENT_SMOKE_BINARY=$binary" >> $env:GITHUB_ENV
+          "OWLAGENT_SMOKE_ARCHIVE=$archive" >> $env:GITHUB_ENV
+      - name: Exercise signed cold probation from the packaged archive
+        shell: bash
+        run: |
+          # The fixture simulates an older development install and checks the successful
+          # --probation-oneshot receipt. It serves the archive that will be published.
+          git restore -- app/Cargo.toml app/Cargo.lock
+          cargo clean --release --manifest-path app/Cargo.toml --target "$TARGET"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$RUNNER_TEMP/probation-home" USERPROFILE="$RUNNER_TEMP/probation-home"
+          mkdir -p "$HOME"
+          cargo test --locked --manifest-path app/Cargo.toml -p owlagent-cli --test upgrade \
+            signed_cold_upgrade_runs_migrations_without_a_resident_daemon
+      - uses: actions/upload-artifact@v7
+        with:
+          name: owlagent-archive-${{ matrix.target }}
+          path: archives/
+          if-no-files-found: error
+
+  sign-app:
+    needs: [prepare, build-app]
+    environment: ${{ github.event_name == 'push' && 'release' || 'app-release-rehearsal' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: owlagent-archive-*
+          merge-multiple: true
+          path: bundle
+      - uses: actions/download-artifact@v8
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: owlagent-disposable-rehearsal-key
+          path: ${{ runner.temp }}/rehearsal
+      - name: Sign and verify every release archive
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PUBLIC_KEYS: ${{ needs.prepare.outputs.public_keys }}
+          PRODUCTION_KEY_ID: ${{ github.event_name == 'push' && (vars.OWLAGENT_RELEASE_KEY_ID || 'owlagent-2027-01') || '' }}
+          PRODUCTION_KEY_PEM: ${{ github.event_name == 'push' && secrets.OWLAGENT_RELEASE_SIGNING_KEY || '' }}
+        run: |
+          umask 077
+          private=$(mktemp)
+          public=$(mktemp)
+          trap 'rm -f "$private" "$public" "$RUNNER_TEMP/rehearsal/rehearsal.pem"' EXIT
+          printf '%s\n' "$PUBLIC_KEYS" > "$public"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            : "${PRODUCTION_KEY_ID:?missing signing key ID}" "${PRODUCTION_KEY_PEM:?missing signing key}"
+            printf '%s\n' "$PRODUCTION_KEY_PEM" > "$private"
+            key_id=$PRODUCTION_KEY_ID
+          else
+            cp "$RUNNER_TEMP/rehearsal/rehearsal.pem" "$private"
+            key_id=rehearsal
+          fi
+          unset PRODUCTION_KEY_PEM
+          command -v zstd >/dev/null || sudo apt-get install -y zstd
+          python3 app/scripts/test_build_app_manifest.py
+          python3 app/scripts/test_publish_app_release.py
+          python3 app/scripts/build_app_manifest.py build --tag "$TAG" --dir bundle \
+            --signing-key "$private" --key-id "$key_id" --public-keys "$public"
+          python3 app/scripts/build_app_manifest.py verify --tag "$TAG" --dir bundle --public-keys "$public"
+          (cd bundle && sha256sum --check --strict SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: owlagent-signed-release
+          path: bundle/
+          if-no-files-found: error
+
   publish-crates:
     name: Publish crates to crates.io
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: prepare
+    needs: [prepare, verify-crates, sign-app]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     environment: release
@@ -107,9 +335,12 @@ jobs:
           printf 'RUSTUP_TOOLCHAIN=%s\n' "$RELEASE_RUST_TOOLCHAIN" >> "$GITHUB_ENV"
       - name: Prepare the tagged checkout
         env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TAG_OBJECT: ${{ needs.prepare.outputs.tag_object }}
           EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          version=$(python3 scripts/release/prepare_release.py --tag "$GITHUB_REF_NAME")
+          test "$(git ls-remote --exit-code --refs origin "refs/tags/$TAG" | cut -f1)" = "$TAG_OBJECT"
+          version=$(python3 scripts/release/prepare_release.py --tag "$TAG")
           test "$version" = "$EXPECTED_VERSION"
           cargo update --workspace
       - uses: Swatinem/rust-cache@v2
@@ -131,28 +362,40 @@ jobs:
             scripts/release/publish-crate.sh "crates/$crate/Cargo.toml" "$VERSION"
           done <<< "$order"
 
-  create-release:
-    name: Create GitHub Release
+  publish-release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [prepare, publish-crates]
+    needs: [prepare, publish-crates, sign-app]
+    environment: release
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
-      - name: Create GitHub Release if missing
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: owlagent-signed-release
+          path: bundle
+      - uses: actions/download-artifact@v8
+        with:
+          name: owlagent-release-notes
+          path: notes
+      - name: Verify and publish the immutable tag
         env:
-          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          TAG_OBJECT: ${{ needs.prepare.outputs.tag_object }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          PUBLIC_KEYS: ${{ needs.prepare.outputs.public_keys }}
+          GH_TOKEN: ${{ github.token }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "GitHub Release ${TAG} already exists; keeping it unchanged."
-            exit 0
-          fi
-          flags=()
-          if [[ "$IS_PRERELEASE" == 'true' ]]; then
-            flags+=(--prerelease)
-          fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "OwlAgent ${TAG}" --generate-notes --verify-tag "${flags[@]}"
+          test "$(git ls-remote --exit-code --refs origin "refs/tags/$TAG" | cut -f1)" = "$TAG_OBJECT"
+          printf '%s\n' "$PUBLIC_KEYS" > "$RUNNER_TEMP/public-keys.json"
+          python3 app/scripts/build_app_manifest.py verify --tag "$TAG" --dir bundle \
+            --public-keys "$RUNNER_TEMP/public-keys.json"
+          bash app/scripts/publish_app_release.sh bundle notes/release-notes.md "$TAG" "$PRERELEASE"

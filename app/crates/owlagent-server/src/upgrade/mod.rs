@@ -1190,6 +1190,7 @@ pub mod fixtures {
         mirror: &str,
         github: &str,
         public_key: [u8; 32],
+        tag: Option<String>,
     ) -> Result<UpdateStatus> {
         let txn = Uuid::new_v4();
         let manager = eligible(&install, install.live_runtime().await?.as_ref())?;
@@ -1200,7 +1201,7 @@ pub mod fixtures {
             install: install.clone(),
             selection: UpdateSelection {
                 source: owlagent_protocol::UpdateSource::Auto,
-                version: None,
+                version: tag,
             },
             phase: Phase::Prepared,
             manager,

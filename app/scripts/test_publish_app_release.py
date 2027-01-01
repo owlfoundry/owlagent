@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 SCRIPT = Path(__file__).resolve()
-TAG = "app-v1.2.3"
+TAG = "v0.4.0"
 
 
 def fake_github(root: Path, args: list[str]) -> None:
@@ -43,6 +43,7 @@ def fake_github(root: Path, args: list[str]) -> None:
                     name = args[index + 1]
                     shutil.copyfile(release / name, destination / name)
         case "create":
+            assert args[args.index("--title") + 1] == f"OwlAgent {TAG}"
             release.mkdir()
             start = args.index("--notes-file") + 2
             for asset in map(Path, args[start:]):
@@ -70,6 +71,11 @@ def fake_s3(root: Path, args: list[str]) -> None:
         print(key, file=log)
     if "--if-none-match" in args and target.exists():
         sys.exit("fixture (PreconditionFailed)")
+    if key == "owlagent/latest":
+        assert (root / "github" / "release-manifest.json").exists()
+        assert (root / "r2/owlagent" / TAG / "release-manifest.json").exists()
+        if target.exists():
+            assert args[args.index("--if-match") + 1] == '"fixture-etag"'
     wanted_cache = "no-cache" if key == "owlagent/latest" else "public, max-age=31536000, immutable"
     assert args[args.index("--cache-control") + 1] == wanted_cache
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -119,6 +125,15 @@ def test_publish_bundle() -> None:
             assert (root / "r2/owlagent" / TAG / name).read_bytes() == expected
         result = publish("normal")
         assert result.returncode == 0, result.stderr
+        pointer = root / "r2/owlagent/latest"
+        newer = f"v0.10.0 {'1' * 64}\n"
+        pointer.write_text(newer, encoding="ascii")
+        assert publish("normal").returncode == 0
+        assert pointer.read_text() == newer
+        pointer.write_text(f"v0.3.0 {'1' * 64}\n", encoding="ascii")
+        assert publish("normal").returncode == 0
+        assert pointer.read_bytes() == (bundle / "latest").read_bytes()
+
         for name in ("install.sh", "install.ps1"):
             installer = root / "github" / name
             installer.write_bytes(b"different installer on GitHub")

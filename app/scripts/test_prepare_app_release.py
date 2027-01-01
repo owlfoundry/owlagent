@@ -17,19 +17,19 @@ def test_isolated_version_injection():
         manifest.write_text(source, encoding="utf-8")
         first = fixture(app)
         assert prepare(app, None) == DEV
-        rejects(prepare, app, "app-v1.2.3")
+        rejects(prepare, app, "v1.2.3")
         lock(first)
-        for tag in ("v1.2.3", "app-v01.2.3", "app-v1.2.3-rc.01", "app-v0.0.0-dev"):
+        for tag in ("app-v1.2.3", "v01.2.3", "v1.2.3-rc.01", "v0.0.0-dev"):
             try:
                 prepare(app, tag)
             except ValueError:
                 continue
             raise AssertionError(tag)
         assert manifest.read_text(encoding="utf-8") == source
-        assert prepare(app, "app-v1.2.3-rc.1") == "1.2.3-rc.1"
+        assert prepare(app, "v1.2.3-rc.1") == "1.2.3-rc.1"
         assert manifest.read_text(encoding="utf-8") == source.replace(DEV, "1.2.3-rc.1", 1)
         try:
-            prepare(app, "app-v1.2.3")
+            prepare(app, "v1.2.3")
         except ValueError:
             return
         raise AssertionError("accepted a non-development manifest")

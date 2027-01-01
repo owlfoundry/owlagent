@@ -3,6 +3,8 @@
 import gzip
 from io import BytesIO
 import json
+import os
+from platform import machine, system
 from pathlib import Path
 import subprocess
 import tarfile
@@ -61,12 +63,13 @@ def test_signed_bundle() -> None:
         for version in ("1.2.3", "1.2.3-rc.1"):
             directory = root / version
             directory.mkdir()
-            tag = f"app-v{version}"
+            tag = f"v{version}"
             paths = archives(binary, directory, tag)
             build(directory, tag, "test", secret, keys, False, "1.0.0")
             rejects(build, directory, tag, "wrong", secret, keys, False, "1.0.0")
             verify(directory, tag, keys)
             manifest = json.loads((directory / MANIFEST).read_bytes())
+            assert manifest["tag"] == tag
             assert manifest["version"] == version and manifest["min_auto_upgrade_from"] == "1.0.0"
             assert len(manifest["targets"]) == 6
             assert not any(item["archive_name"].endswith(".tar.zst") for item in manifest["targets"])
@@ -79,7 +82,10 @@ def test_signed_bundle() -> None:
             expected_assets = paths + [directory / name for name in INSTALLERS]
             assert sums == {path.name: digest(path) for path in expected_assets}
             assert {item["archive_name"] for item in manifest["targets"]}.isdisjoint(INSTALLERS)
-            assert (directory / POINTER).exists() == ("-" not in version)
+            if "-" in version:
+                assert not (directory / POINTER).exists()
+            else:
+                assert (directory / POINTER).read_text(encoding="ascii") == f"{tag} {digest(directory / MANIFEST)}\n"
             alternate = next(path for path in paths if path.name.endswith(".tar.zst"))
             original = alternate.read_bytes()
             alternate.write_bytes(b"changed alternate archive")
@@ -98,6 +104,66 @@ def test_signed_bundle() -> None:
             rejects(build, directory, tag, "test", secret, keys, False, "1.0.0")
 
 
+def test_posix_bootstrap_release_selection() -> None:
+    suffix = {"Linux": "unknown-linux-gnu", "Darwin": "apple-darwin"}.get(system())
+    arch = {"x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}.get(machine())
+    if not suffix or not arch:
+        return
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        binary = root / "binary"
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        fixture = root / "fixture"
+        fixture.mkdir()
+        (fixture / "releases").write_text(json.dumps([
+            {"tag_name": tag, "draft": False, "prerelease": False, "assets": [{"name": asset}]}
+            for tag, asset in [("v0.3.0", ""), ("v0.4.0", CHECKSUMS), ("v0.5.0", MANIFEST), ("v0.6.0-rc.1", CHECKSUMS)]
+        ]), encoding="ascii")
+        target = f"{arch}-{suffix}"
+        for tag in ("v0.4.0", "v0.5.0-rc.1"):
+            directory = fixture / tag
+            package(binary, directory, tag, target)
+            name = f"owlagent-{tag[1:]}-{target}.tar.gz"
+            (directory / CHECKSUMS).write_text(f"{digest(directory / name)}  {name}\n", encoding="ascii")
+        pointer = fixture / POINTER
+        pointer.write_text(f"v0.4.0 {'0' * 64}\n", encoding="ascii")
+        curl = root / "curl"
+        curl.write_text('''#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) output=$2; shift ;;
+        --write-out) status=200; shift ;;
+        https://*) url=$1 ;;
+    esac
+    shift
+done
+case "$url" in
+    https://api.github.com/*) path=releases ;;
+    https://dl.owlfoundry.org/owlagent/*) path=${url#*owlfoundry.org/owlagent/} ;;
+    https://github.com/*/releases/download/*) path=${url#*/releases/download/} ;;
+    *) exit 1 ;;
+esac
+cp "$INSTALL_FIXTURE/$path" "$output"
+printf '%s' "${status:-}"
+''', encoding="ascii")
+        curl.chmod(0o755)
+        env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "INSTALL_FIXTURE": str(fixture)}
+
+        def install(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["sh", SCRIPTS / "install.sh", "--bin-dir", root / "bin", *args],
+                                  env=env, capture_output=True, text=True)
+
+        for source in ("github", "mirror"):
+            result = install("--source", source)
+            assert result.returncode == 0 and "Installed v0.4.0" in result.stdout, result
+        result = install("--source", "github", "--version", "v0.5.0-rc.1")
+        assert result.returncode == 0 and "Installed v0.5.0-rc.1" in result.stdout, result
+        for tag in ("app-v0.4.0", "v0.0.0-dev", "v0.5.0-rc.01"):
+            assert install("--version", tag).returncode == 2, tag
+
+
 if __name__ == "__main__":
     test_signed_bundle()
+    test_posix_bootstrap_release_selection()
     print("Signed release bundle tests passed")
