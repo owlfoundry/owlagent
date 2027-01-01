@@ -5,7 +5,7 @@ description: Install the single-binary OwlAgent application, complete zero-confi
 
 # Install, zero-config startup, and workbench
 
-The `owlagent` application packages a shared local daemon, SQLite WAL persistence, an interactive terminal UI (TUI), an embedded Brotli-precompressed WebUI (`en` and `zh-CN`), an isolated Monty CodeAct worker, and Inbound ACP/MCP servers into one BSD-3-Clause executable designed within a 50 MiB stripped budget.
+The `owlagent` application packages a shared local daemon, SQLite WAL persistence, an interactive terminal UI (TUI), an embedded Brotli-precompressed WebUI (`en` and `zh-CN`), an isolated Monty CodeAct worker, and Inbound ACP/MCP servers into one BSD-3-Clause executable designed within a 50 MiB Linux/macOS (60 MiB Windows) stripped budget.
 
 ```mermaid Single executable serving CLI, TUI, WebUI, Inbound ACP/MCP, and isolated CodeAct execution.
 flowchart TD

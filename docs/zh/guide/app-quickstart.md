@@ -5,7 +5,7 @@ description: 安装单二进制 OwlAgent 应用，通过 TUI 或内嵌 WebUI 完
 
 # 安装、零配置启动与日常工作台
 
-`owlagent` 应用采用 BSD-3-Clause 协议，将共享本地守护进程、SQLite WAL 存储、交互式终端界面（TUI）、内嵌 Brotli 预压缩 WebUI（支持 `en` 与 `zh-CN`）、隔离的 Monty CodeAct 工作进程以及入站 ACP/MCP 服务端整合为单个可执行文件，剥离符号后体积预算控制在 50 MiB 以内。
+`owlagent` 应用采用 BSD-3-Clause 协议，将共享本地守护进程、SQLite WAL 存储、交互式终端界面（TUI）、内嵌 Brotli 预压缩 WebUI（支持 `en` 与 `zh-CN`）、隔离的 Monty CodeAct 工作进程以及入站 ACP/MCP 服务端整合为单个可执行文件，剥离符号后体积预算控制在 Linux/macOS 50 MiB（Windows 60 MiB）以内。
 
 ```mermaid 单个可执行文件同时承载 CLI、TUI、内嵌 WebUI、入站 ACP/MCP 与隔离的 CodeAct 执行。
 flowchart TD

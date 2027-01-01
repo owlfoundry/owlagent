@@ -11,11 +11,11 @@ const guide = zh ? "/zh/guide/" : "/guide/";
 
 const installMode = ref<"app" | "sdk">("app");
 const appInstall = "curl -fsSL https://dl.owlfoundry.org/owlagent/install.sh | sh\nowlagent";
-const sdkInstall = "cargo add owlagent@0.3\ncargo add tokio --features rt,macros";
+const sdkInstall = "cargo add owlagent@0.4\ncargo add tokio --features rt,macros";
 
 const appSpecs = [
   ["BSD-3-Clause", "BSD-3-Clause"],
-  ["< 50 MiB budget", "< 50 MiB 体积预算"],
+  ["50/60 MiB stripped budget", "50/60 MiB 剥离体积预算"],
   ["Embedded Brotli WebUI", "内嵌 Brotli WebUI"],
   ["SQLite WAL + CAS", "SQLite WAL + CAS"],
   ["5 OAuth Pools", "5 厂商 OAuth 订阅池"],

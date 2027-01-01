@@ -22,7 +22,7 @@ flowchart TD
 Start in your backend crate. The following modules use SQLx for PostgreSQL. Your service supplies the authenticated principal, tenant-scoped database access, model route, effect gate and private blob store.
 
 ```bash
-cargo add owlagent@0.3 --features prices-refresh,stream-protocol
+cargo add owlagent@0.4 --features prices-refresh,stream-protocol
 cargo add futures-util serde_json
 cargo add sqlx@0.8 --no-default-features --features postgres,runtime-tokio
 ```

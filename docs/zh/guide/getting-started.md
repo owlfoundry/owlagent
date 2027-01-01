@@ -14,7 +14,7 @@ description: 离线运行第一个 Rust 智能体，切换到四种模型接口�
 ```bash
 cargo new hello-owl
 cd hello-owl
-cargo add owlagent@0.3 --features testing
+cargo add owlagent@0.4 --features testing
 cargo add tokio --features rt,macros
 ```
 

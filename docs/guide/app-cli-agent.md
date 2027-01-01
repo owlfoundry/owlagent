@@ -12,7 +12,7 @@ Build `owl-review`, a CLI that reviews a binary or library crate. The model list
 ```bash
 cargo new owl-review
 cd owl-review
-cargo add owlagent@0.3 --features prices-refresh
+cargo add owlagent@0.4 --features prices-refresh
 cargo add tokio --features rt,macros,fs
 cargo add serde --features derive
 cargo add schemars@1 futures-util

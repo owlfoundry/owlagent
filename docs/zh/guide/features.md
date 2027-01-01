@@ -24,7 +24,7 @@ Cargo 会合并依赖方请求的功能。测试专用的 `testing` 放在 `[dev
 
 ```toml
 [dependencies]
-owlagent = { version = "0.3", default-features = false, features = ["browser", "envd-client"] }
+owlagent = { version = "0.4", default-features = false, features = ["browser", "envd-client"] }
 ```
 
 ```rust

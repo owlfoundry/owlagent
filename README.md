@@ -16,7 +16,7 @@
 
 OwlAgent ships two layers under the BSD 3-Clause License, synchronized from `v0.4.0` onward under the same `vX.Y.Z` tag and GitHub Release:
 
-1. **OwlAgent Application (`owlagent`)** — a single executable (50 MiB stripped budget, embedded Brotli-precompressed `en` / `zh-CN` WebUI, zero Node.js runtime) combining a shared local daemon, SQLite WAL storage, interactive TUI, embedded WebUI, Inbound ACP and Management MCP, five-provider OAuth subscription pools, Coordinator/Worker collaboration, editable Goals, Side Chat, Schedules, CRDT shared drafts, segmented dictation, Live Computer, an official DeskBot ESM plugin, and Ed25519-signed atomic upgrades.
+1. **OwlAgent Application (`owlagent`)** — a single executable (50 MiB Linux/macOS and 60 MiB Windows stripped budget, embedded Brotli-precompressed `en` / `zh-CN` WebUI, zero Node.js runtime) combining a shared local daemon, SQLite WAL storage, interactive TUI, embedded WebUI, Inbound ACP and Management MCP, five-provider OAuth subscription pools, Coordinator/Worker collaboration, editable Goals, Side Chat, Schedules, CRDT shared drafts, segmented dictation, Live Computer, an official DeskBot ESM plugin, and Ed25519-signed atomic upgrades.
 2. **OwlAgent SDK & Execution Harness (`crates/*`)** — an acyclic eight-crate Rust workspace with zero host-database assumptions, Capability 2.0 composition, checkpoint recovery, multi-mount environments (DirectLocal, Docker, E2B, Envd EIP v1), scoped Browser CDP, Live Desktop, CodeAct, ACP v1, and resumable AG-UI 1.0 display folding.
 
 ## Application quickstart
@@ -50,7 +50,7 @@ Run a deterministic agent inside your Rust binary without a provider account. Ad
 ```bash
 cargo new hello-owl
 cd hello-owl
-cargo add owlagent@0.3 --no-default-features --features testing
+cargo add owlagent@0.4 --no-default-features --features testing
 cargo add tokio --features rt,macros
 ```
 
