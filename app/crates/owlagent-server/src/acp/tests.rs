@@ -87,7 +87,7 @@ async fn display_app(root: &Path) -> (Shared, Writer) {
         browsers: crate::browser::BrowserRegistry::default(),
         computer: crate::computer::ComputerSessionLock::default(),
         runs: crate::runs::RunSupervisor::default(),
-        scheduler: tokio::sync::Notify::new(),
+        scheduler: crate::schedules::Scheduler::default(),
         bot: tokio::sync::Notify::new(),
         push: crate::push::Sender::new().0,
         thread_bus: crate::thread_bus::ThreadBus::default(),

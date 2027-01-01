@@ -874,6 +874,16 @@ impl Client {
     pub async fn drain_mailbox(&self, id: &str) -> Result<owlagent_protocol::MailboxDelivery> {
         read(self.endpoint(Method::POST, &["threads", id, "mailbox", "drain"])?).await
     }
+    pub async fn retry_pending_prompt(&self, id: &str, execution_id: &str) -> Result<Run> {
+        read(
+            self.endpoint(Method::POST, &["threads", id, "pending-prompt", "retry"])?
+                .json(&owlagent_protocol::RetryPromptRequest {
+                    retry_of: execution_id.to_owned(),
+                    source_id: None,
+                }),
+        )
+        .await
+    }
     pub async fn retry_run(&self, id: &str, run: &str) -> Result<Run> {
         read(self.endpoint(Method::POST, &["threads", id, "runs", run, "retry"])?).await
     }

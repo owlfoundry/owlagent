@@ -4859,6 +4859,10 @@ export interface components {
             thread_id?: string | null;
             unread: boolean;
         };
+        SchedulePage: {
+            next_cursor?: string | null;
+            schedules: components["schemas"]["ScheduleSummary"][];
+        };
         SchedulePreview: {
             /** Format: int64 */
             after?: number | null;
@@ -4883,6 +4887,18 @@ export interface components {
         ScheduleRunPage: {
             items: components["schemas"]["ScheduleOccurrence"][];
             next_cursor?: string | null;
+        };
+        ScheduleSummary: {
+            enabled: boolean;
+            name: string;
+            /** Format: int64 */
+            next_run_at?: number | null;
+            prompt_preview: string;
+            rule: components["schemas"]["ScheduleRule"];
+            schedule_id: string;
+            target: components["schemas"]["ScheduleTarget"];
+            /** Format: int64 */
+            version: number;
         };
         ScheduleTarget: {
             /** @enum {string} */
@@ -9965,7 +9981,10 @@ export interface operations {
     };
     schedules: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -9977,8 +9996,14 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Schedule"][];
+                    "application/json": components["schemas"]["SchedulePage"];
                 };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             403: {
                 headers: {

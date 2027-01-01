@@ -359,6 +359,7 @@ export default function Editor(props: Props) {
         {props.stop && (
           <IconButton
             label={t("Stop", "停止")}
+            className="icon stop"
             onClick={() => action(props.stop!)}
           >
             <StopIcon weight="fill" />

@@ -17,7 +17,15 @@ use std::time::Duration;
 pub(super) async fn call(mcp: &Mcp, name: &str, args: &Value) -> (Value, Option<String>) {
     match execute(mcp, name, args).await {
         Ok(result) => result,
-        Err(error) => (api_error(ApiError::from(error).0), None),
+        Err(cause) => {
+            let ApiError(status, code) = ApiError::from(cause);
+            let response = if code == Some("mailbox_full") {
+                error("mailbox_full", "The recipient's pending mailbox is full.")
+            } else {
+                api_error(status)
+            };
+            (response, None)
+        }
     }
 }
 

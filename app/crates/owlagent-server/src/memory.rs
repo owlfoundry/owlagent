@@ -482,6 +482,10 @@ pub(crate) const PATH_HISTORY_SQL: &str =
     "SELECT seq,path,version,prior_version,content,operation,created_at FROM memory_revisions
     WHERE scope=?1 AND path=?2 AND seq<?3 ORDER BY seq DESC LIMIT ?4";
 
+pub(crate) const SCOPE_HISTORY_SQL: &str =
+    "SELECT seq,path,version,prior_version,NULL,operation,created_at FROM memory_revisions
+                WHERE scope=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3";
+
 fn revision_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRevision> {
     Ok(MemoryRevision {
         seq: row.get(0)?,
@@ -535,17 +539,24 @@ async fn page(
     let scope = scope.key();
     let limit = query.limit.unwrap_or(30).clamp(1, 100);
     let before = query.before.unwrap_or(i64::MAX);
-    Ok(Json(app.db.read(move |db| {
-        let mut items = if let Some(path) = path {
-            db.prepare_cached(PATH_HISTORY_SQL)?.query_map(params![scope,path,before,limit + 1], revision_row)?.collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            db.prepare_cached("SELECT seq,path,version,prior_version,NULL,operation,created_at FROM memory_revisions
-                WHERE scope=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3")?.query_map(params![scope,before,limit + 1], revision_row)?.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let next_cursor = (items.len() > limit).then(|| items[limit - 1].seq);
-        items.truncate(limit);
-        Ok(MemoryRevisionPage { items, next_cursor })
-    }).await?))
+    Ok(Json(
+        app.db
+            .read(move |db| {
+                let mut items = if let Some(path) = path {
+                    db.prepare_cached(PATH_HISTORY_SQL)?
+                        .query_map(params![scope, path, before, limit + 1], revision_row)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                } else {
+                    db.prepare_cached(SCOPE_HISTORY_SQL)?
+                        .query_map(params![scope, before, limit + 1], revision_row)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                let next_cursor = (items.len() > limit).then(|| items[limit - 1].seq);
+                items.truncate(limit);
+                Ok(MemoryRevisionPage { items, next_cursor })
+            })
+            .await?,
+    ))
 }
 
 fn store_failure(error: StoreError) -> anyhow::Error {

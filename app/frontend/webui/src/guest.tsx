@@ -9,7 +9,7 @@ import type { DraftRoomClient } from "./transport/draft";
 import type { paths } from "./transport/api.generated";
 import { enc, csrf, result, socket } from "./transport/wire";
 import type { Api } from "./transport/wire";
-import { Action, Presence, State, useLanguage } from "./ui";
+import { Action, Presence, State, useLanguage, statusLabel } from "./ui";
 import { PendingPromptCard, type RestorePrompt } from "./pending-prompt";
 const Editor = lazy(() => import("./editor")),
   Prose = lazy(() => import("./markdown"));
@@ -30,8 +30,9 @@ export default function GuestApp({
 }: {
   initialKey: string | null;
 }) {
+  const t = useLanguage();
   const [connected, set] = useState(false),
-    [error, fail] = useState("");
+    [error, fail] = useState<"invalid" | "unavailable">();
   useEffect(() => {
     document.documentElement.dataset.theme = matchMedia(
       "(prefers-color-scheme: dark)",
@@ -39,7 +40,7 @@ export default function GuestApp({
       ? "core:dark"
       : "core:light";
     if (!share_id || !/^[\w-]+$/.test(share_id)) {
-      fail("Invalid share");
+      fail("invalid");
       return;
     }
     const login = async () => {
@@ -54,7 +55,7 @@ export default function GuestApp({
       }
       set(true);
     };
-    void login().catch(() => fail("Share unavailable"));
+    void login().catch(() => fail("unavailable"));
   }, [initialKey]);
   return (
     <QueryClientProvider client={cache}>
@@ -63,11 +64,17 @@ export default function GuestApp({
           onEnd={() => {
             set(false);
             cache.clear();
-            fail("Share unavailable");
+            fail("unavailable");
           }}
         />
       ) : (
-        <main className="center">{error || "Connecting…"}</main>
+        <main className="center">
+          {error === "invalid"
+            ? t("Invalid share", "共享链接无效")
+            : error === "unavailable"
+              ? t("Share unavailable", "共享不可用")
+              : t("Connecting…", "正在连接…")}
+        </main>
       )}
     </QueryClientProvider>
   );
@@ -142,7 +149,7 @@ function Shared({ onEnd }: { onEnd: () => void }) {
         <div className="row reading">
           {(threads.data?.length ?? 0) > 1 && (
             <select
-              aria-label="Conversation"
+              aria-label={t("Conversation", "对话")}
               value={id}
               onChange={(e) => select(e.target.value)}
             >
@@ -191,6 +198,7 @@ function GuestChat({
   prompt: boolean;
   replicas: Map<string, DraftRoomClient>;
 }) {
+  const t = useLanguage();
   const [display, set] = useState<Api["GuestDisplay"]>(),
     [run, active] = useState("");
   const path = { share_id, id };
@@ -263,7 +271,7 @@ function GuestChat({
               r.items.map((i) =>
                 i.kind === "tool" ? (
                   <small key={i.ordinal}>
-                    {i.tool} · {i.status}
+                    {i.tool} · {statusLabel(i.status, t)}
                   </small>
                 ) : (
                   <div className={`message ${i.role}`} key={i.ordinal}>

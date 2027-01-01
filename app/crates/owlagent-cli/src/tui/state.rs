@@ -19,6 +19,7 @@ pub struct Index {
     pub runs: HashMap<String, Run>,
     pub selectors: Selectors,
     pub unread_inbox: u64,
+    pub verified_current: Option<(String, Option<Box<Thread>>)>,
 }
 #[derive(Default)]
 pub struct View {
@@ -245,7 +246,7 @@ pub enum Effect {
     DraftMode(RunMode),
     EditGoal(String, EditGoal),
     CancelGoal(Thread),
-    Retry(String, String),
+    Retry(String),
 }
 impl AppState {
     pub fn model(&self) -> &str {
@@ -549,20 +550,37 @@ impl AppState {
             self.current = Some(thread);
         }
     }
-    fn update_index(&mut self, index: Index, effects: &mut Vec<Effect>) {
+    fn update_index(&mut self, mut index: Index, effects: &mut Vec<Effect>) {
+        let verified = index.verified_current.take();
         self.index = index;
         if let Some(id) = self.id().map(str::to_owned) {
-            if let Some(t) = self.index.threads.iter().find(|t| t.thread_id == id) {
-                self.update_thread(t.clone());
-                // The summary query can predate focus.approval_state.
-                if let Some(run) = &self.view.run {
-                    self.index.runs.insert(id, run.clone());
+            if let Some((_, detail)) = verified.filter(|(selected, _)| selected == &id) {
+                if let Some(thread) = detail {
+                    self.update_thread(*thread);
                 } else {
-                    self.index.runs.remove(&id);
+                    self.switch(None, effects);
+                    self.cache.remove(&id);
+                    return;
                 }
+            } else if let Some(mut thread) = self
+                .index
+                .threads
+                .iter()
+                .find(|t| t.thread_id == id)
+                .cloned()
+            {
+                // Summaries omit the authored pending prompt; only detail can replace it.
+                thread.pending_prompt = self
+                    .current
+                    .as_ref()
+                    .and_then(|current| current.pending_prompt.clone());
+                self.update_thread(thread);
+            }
+            // The summary query can predate focus.approval_state.
+            if let Some(run) = &self.view.run {
+                self.index.runs.insert(id, run.clone());
             } else {
-                self.switch(None, effects);
-                self.cache.remove(&id);
+                self.index.runs.remove(&id);
             }
         }
     }
@@ -1616,10 +1634,8 @@ impl AppState {
                         }
                     }
                     "retry" => {
-                        if let Some(thread) = &self.current
-                            && let Some(run) = &thread.retryable_run_id
-                        {
-                            out.push(Effect::Retry(thread.thread_id.clone(), run.clone()));
+                        if let Some(id) = self.id() {
+                            out.push(Effect::Retry(id.to_owned()));
                         } else {
                             self.toast = Some("No pre-dispatch prompt to retry".into());
                         }

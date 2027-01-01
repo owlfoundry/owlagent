@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::Subcommand;
 use owlagent_client::Client;
-use owlagent_protocol::automation::DictationRequest;
+use owlagent_protocol::automation::{DictationRequest, ScheduleListQuery};
 use serde::de::DeserializeOwned;
 use std::{
     io::Read as _,
@@ -13,7 +13,12 @@ use crate::print_json;
 
 #[derive(Subcommand)]
 pub enum Schedule {
-    List,
+    List {
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     Get {
         id: String,
     },
@@ -99,7 +104,11 @@ fn json_file<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 pub async fn schedule(client: &Client, command: Schedule) -> Result<()> {
     match command {
-        Schedule::List => print_json(&client.schedules().await?),
+        Schedule::List { limit, cursor } => print_json(
+            &client
+                .schedules(&ScheduleListQuery { limit, cursor })
+                .await?,
+        ),
         Schedule::Get { id } => print_json(&client.schedule(&id).await?),
         Schedule::Create { json } => print_json(&client.create_schedule(&json_file(&json)?).await?),
         Schedule::Update { id, json } => {

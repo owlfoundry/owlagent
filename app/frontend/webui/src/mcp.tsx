@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { api, notice, quote, useData } from "./transport/owner";
 import { idPath, object, result } from "./transport/wire";
 import type { Api } from "./transport/wire";
-import { Action } from "./ui";
+import { Action, useLanguage } from "./ui";
 type Open = Api["McpAppOpen"] & { app_id: string };
 export function McpAppCard({ id }: { id: string }) {
+  const t = useLanguage();
   const list = useData(`thread:apps:${id}`, () =>
     api.GET("/api/v1/threads/{id}/apps", { params: idPath(id) }),
   );
@@ -25,7 +26,9 @@ export function McpAppCard({ id }: { id: string }) {
               info.origin === location.origin ||
               new URL(info.url).origin !== info.origin
             )
-              throw Error("Separate app origin required");
+              throw Error(
+                t("Separate app origin required", "应用必须使用独立来源"),
+              );
             set({ ...info, app_id: a.app_id });
           }}
         >
@@ -34,7 +37,7 @@ export function McpAppCard({ id }: { id: string }) {
       ))}
       {open && (
         <>
-          <button onClick={() => set(undefined)}>Close</button>
+          <button onClick={() => set(undefined)}>{t("Close", "关闭")}</button>
           <Sandbox key={open.url} id={id} open={open} />
         </>
       )}
@@ -42,6 +45,7 @@ export function McpAppCard({ id }: { id: string }) {
   );
 }
 function Sandbox({ id, open }: { id: string; open: Open }) {
+  const t = useLanguage();
   const frame = useRef<HTMLIFrameElement>(null);
   const [pending, update] = useState<
     {
@@ -169,7 +173,7 @@ function Sandbox({ id, open }: { id: string; open: Open }) {
   return (
     <>
       <iframe
-        title="MCP App"
+        title={t("MCP App", "MCP 应用")}
         sandbox="allow-scripts allow-same-origin"
         referrerPolicy="no-referrer"
         ref={frame}
@@ -178,8 +182,10 @@ function Sandbox({ id, open }: { id: string; open: Open }) {
         <div key={p.key}>
           <strong>{p.method}</strong>
           <pre>{JSON.stringify(p.params, null, 2)}</pre>
-          <Action run={() => p.decide(false)}>Deny</Action>
-          <Action run={() => p.decide(true)}>Allow once</Action>
+          <Action run={() => p.decide(false)}>{t("Deny", "拒绝")}</Action>
+          <Action run={() => p.decide(true)}>
+            {t("Allow once", "仅允许本次")}
+          </Action>
         </div>
       ))}
     </>

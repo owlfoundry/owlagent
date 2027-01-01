@@ -1673,7 +1673,7 @@ async fn clear_context_notifies_and_reaps_a_schedule_waiting_on_an_abandoned_han
     };
     // One initial maintenance pass removes the unblocked probe but cannot reap
     // the target. No remaining timers or other API operations wake the scheduler.
-    app.scheduler.notify_one();
+    crate::schedules::changed(&app, PROBE);
     reaped(PROBE).await;
     assert!(exists(SCHEDULE).await);
     let mut events = app.hub.notifications();

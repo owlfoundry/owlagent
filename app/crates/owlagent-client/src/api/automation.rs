@@ -2,8 +2,8 @@ use super::{Client, Method, Result, Value, read, submit};
 use owlagent_protocol::automation::{
     BotInputReceipt, BotMessagePage, BotNote, BotSend, BotStatus, BotText, DictationRequest,
     DictationResponse, PushConfiguration, PushSubscriptionId, PushSubscriptionInput, Schedule,
-    ScheduleInput, ScheduleOccurrence, SchedulePreview, ScheduleRunPage, ScheduleRunQuery,
-    ScheduleUpdate,
+    ScheduleInput, ScheduleListQuery, ScheduleOccurrence, SchedulePage, SchedulePreview,
+    ScheduleRunPage, ScheduleRunQuery, ScheduleUpdate,
 };
 
 #[allow(
@@ -11,8 +11,8 @@ use owlagent_protocol::automation::{
     reason = "Shared transport and status error contract"
 )]
 impl Client {
-    pub async fn schedules(&self) -> Result<Vec<Schedule>> {
-        read(self.endpoint(Method::GET, &["schedules"])?).await
+    pub async fn schedules(&self, query: &ScheduleListQuery) -> Result<SchedulePage> {
+        read(self.endpoint(Method::GET, &["schedules"])?.query(query)).await
     }
     pub async fn schedule(&self, id: &str) -> Result<Schedule> {
         read(self.endpoint(Method::GET, &["schedules", id])?).await

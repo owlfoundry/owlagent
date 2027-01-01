@@ -11,8 +11,8 @@ use axum::http::StatusCode as Code;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use owlagent::{
     harness::subagents::acp::{
-        Observation, ObservedSession, Prompt, PromptControls, Steer as PeerSteer, SteeringEvidence,
-        StopReason,
+        AcpError, Observation, ObservedSession, Prompt, PromptControls, Steer as PeerSteer,
+        SteeringEvidence, StopReason,
     },
     stream_protocol::{
         acp::AcpRunStream,
@@ -273,20 +273,6 @@ impl Turn {
                     let previous_options = window
                         .wait(Plan::apply_run_options(&mut peer, &prompt_options))
                         .await?;
-                    let timeout = window.remaining()?;
-                    let dispatch_run = run.clone();
-                    app.db
-                        .write(move |db| {
-                            crate::http::require(
-                            db.execute(
-                                "UPDATE runs SET dispatched=1,goal_boundary_json=goal_json WHERE run_id=? AND ended_at IS NULL",
-                                [&dispatch_run],
-                            )? == 1,
-                            Code::CONFLICT,
-                        )
-                        })
-                        .await?;
-                    started_prompt = true;
                     let (observations, receiver) = mpsc::channel(64);
                     let (flush, flushes) = crate::display::FlushHandle::channel();
                     self.broker.attach_display(flush, window.deadline);
@@ -318,6 +304,24 @@ impl Turn {
                     if let Some(guidance) = &goal_offer {
                         content.push(json!({"type":"text","text":guidance.text}));
                     }
+                    peer.client.check_prompt(&content)?;
+                    let timeout = window.remaining()?;
+                    let cancel = self.cancel.clone();
+                    let dispatch_run = run.clone();
+                    app.db
+                        .write(move |db| {
+                            if cancel.is_cancelled() {
+                                return Err(SetupStop::Cancelled.into());
+                            }
+                            crate::http::require(
+                            db.execute(
+                                "UPDATE runs SET dispatched=1,goal_boundary_json=goal_json WHERE run_id=? AND ended_at IS NULL",
+                                [&dispatch_run],
+                            )? == 1,
+                            Code::CONFLICT,
+                        )
+                        })
+                        .await?;
                     let mut observed_prompt = false;
                     let prompt = Prompt {
                         content,
@@ -346,14 +350,34 @@ impl Turn {
                         &mut observed_prompt,
                     );
                     let prompt = async {
-                        let result = peer.client.prompt(prompt, self.controls).await;
+                        if self.cancel.is_cancelled() {
+                            return Ok(StopReason::Cancelled);
+                        }
+                        started_prompt = true;
+                        let mut controls = self.controls;
+                        // Forward cancellation only after the first poll has passed the
+                        // SDK's silent pre-dispatch cancellation check.
+                        let cancel = CancellationToken::new();
+                        controls.cancellation = cancel.clone();
+                        let turn = peer.client.prompt(prompt, controls);
+                        tokio::pin!(turn);
+                        let result = tokio::select! {
+                            biased;
+                            result = &mut turn => result,
+                            () = self.cancel.cancelled() => {
+                                cancel.cancel();
+                                turn.await
+                            }
+                        };
                         self.broker.advance_interaction(false);
                         result
                     };
                     let (result, (stream, answer, marker, supports_compact, quiet)) =
                         tokio::join!(prompt, observe);
-                    // The SDK can synthesize Cancelled before dispatch if the local token is set.
-                    // Otherwise a successful reply or a prompt-bound observation proves delivery.
+                    if !started_prompt || matches!(&result, Err(AcpError::Unsupported | AcpError::Setup)) {
+                        clear_unsent_dispatch(app, run.clone()).await?;
+                    }
+                    // A successful non-cancelled reply or a prompt-bound observation proves delivery.
                     if let Some(guidance) = goal_offer
                         && (observed_prompt
                             || result.as_ref().is_ok_and(|reason| {
@@ -443,6 +467,14 @@ impl Turn {
         }
         result
     }
+}
+
+// Clear only when local evidence proves that no prompt reached the transport.
+async fn clear_unsent_dispatch(app: &Shared, run: String) -> Result<()> {
+    app.db.write(move |db| {
+        db.execute("UPDATE runs SET dispatched=0,goal_boundary_json=NULL WHERE run_id=? AND ended_at IS NULL", [&run])?;
+        Ok(())
+    }).await
 }
 
 async fn setup_error(

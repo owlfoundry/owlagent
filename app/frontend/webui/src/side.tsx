@@ -4,6 +4,7 @@ import { api } from "./transport/owner";
 import { csrf, enc, idPath, result } from "./transport/wire";
 import type { Api } from "./transport/wire";
 import { useLanguage } from "./ui";
+import { sideCancellation } from "./side-cancel";
 
 type Turn = { id: string; question: string; answer: string; status?: string };
 
@@ -42,11 +43,14 @@ export function useSideConversation(id: string) {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [side, setSide] = useState<Api["SideAdmission"]>();
   const [working, setWorking] = useState(false);
-  const [active, setActive] = useState<Api["SideAdmission"]>();
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState("");
-  const request = useRef<AbortController | null>(null);
-  useEffect(() => () => request.current?.abort(), []);
+  const request = useRef<{
+    controller: AbortController;
+    id: string;
+    active?: Api["SideAdmission"];
+  } | null>(null);
+  useEffect(() => () => request.current?.controller.abort(), []);
 
   const stopFirst = t(
     "Stop the active side turn before asking a new question.",
@@ -57,7 +61,12 @@ export function useSideConversation(id: string) {
     if (request.current) return;
     const controller = new AbortController();
     const turn = crypto.randomUUID();
-    request.current = controller;
+    const pending = {
+      controller,
+      id: turn,
+      active: undefined as Api["SideAdmission"] | undefined,
+    };
+    request.current = pending;
     setWorking(true);
     setError("");
     let ended = false;
@@ -91,14 +100,15 @@ export function useSideConversation(id: string) {
             : error?.code || `Side chat (${response.status})`,
         );
       }
-      if (!response.body) throw Error(t("Side stream is empty", "旁聊连接为空"));
+      if (!response.body)
+        throw Error(t("Side stream is empty", "旁聊连接为空"));
       for await (const event of sideEvents(response.body)) {
         switch (event.kind) {
           case "admission": {
             if (!event.accepted)
               throw Error(t("Side turn was not accepted", "旁聊请求未受理"));
             setSide(event);
-            if (event.turn_id) setActive(event);
+            if (event.turn_id) pending.active = event;
             const next = question ? [{ id: turn, question, answer: "" }] : [];
             setTurns((rows) => (sideId ? [...rows, ...next] : next));
             if (question)
@@ -124,7 +134,6 @@ export function useSideConversation(id: string) {
       if (!controller.signal.aborted) setError(String(e));
     } finally {
       request.current = null;
-      setActive(undefined);
       setWorking(false);
     }
   }
@@ -139,15 +148,17 @@ export function useSideConversation(id: string) {
   }
 
   async function stop() {
-    if (!active?.turn_id || stopping) return;
+    const pending = request.current;
+    if (!pending || stopping) return;
+    const body = sideCancellation(pending);
     setStopping(true);
     try {
-      await result(
-        api.POST("/api/v1/threads/{id}/side/cancel", {
-          params: idPath(id),
-          body: { side_id: active.side_id, turn_id: active.turn_id },
-        }),
-      );
+      const cancel = api.POST("/api/v1/threads/{id}/side/cancel", {
+        params: idPath(id),
+        body,
+      });
+      if (!body.side_id) pending.controller.abort();
+      await result(cancel);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -208,7 +219,7 @@ export function useSideConversation(id: string) {
                   {t("New side chat", "新建旁聊")}
                 </button>
                 <span className="spacer" />
-                {active && (
+                {working && (
                   <button
                     type="button"
                     disabled={stopping}

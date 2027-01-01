@@ -423,15 +423,11 @@ impl ThreadBus {
                 return Ok(queued);
             }
             let key = id.to_owned();
-            let Some((thread, active, mut messages, mut next_goal)) = app
+            let Some((thread, active, mut next_goal)) = app
                 .db
                 .read(move |db| {
                     if explicit {
                         threads::require_root(db, &key)?;
-                    }
-                    let thread = threads::find(db, &key)?;
-                    if thread.kind != ThreadKind::Root {
-                        return Ok(None);
                     }
                     let active = db
                         .query_row(
@@ -440,16 +436,21 @@ impl ThreadBus {
                             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                         )
                         .optional()?;
-                    let goal = if thread
-                        .goal
-                        .as_ref()
-                        .is_some_and(|g| g.prompt_run_id.is_some())
+                    let thread = threads::find(db, &key)?;
+                    if thread.kind != ThreadKind::Root || thread.archived {
+                        return Ok(None);
+                    }
+                    let goal = if active.is_some()
+                        || thread
+                            .goal
+                            .as_ref()
+                            .is_some_and(|g| g.prompt_run_id.is_some())
                     {
                         None
                     } else {
                         crate::goal::next(db, &thread)?
                     };
-                    Ok(Some((thread, active, pending(db, &key)?, goal)))
+                    Ok(Some((thread, active, goal)))
                 })
                 .await?
             else {
@@ -470,25 +471,21 @@ impl ThreadBus {
                 .await?;
                 return Ok(queued);
             }
-            if thread.archived
-                || (messages.is_empty()
-                    && next_goal.is_none()
-                    && !thread.goal.as_ref().is_some_and(crate::goal::active))
-            {
-                return Ok(queued);
-            }
             if let Some((run, status)) = active {
+                if status != "running" || !runs::native_steering(app, id, &run) {
+                    return Ok(queued);
+                }
+                let key = id.to_owned();
+                let messages = app
+                    .db
+                    .read(move |db| pending_batch(db, &key, Batch::Steering))
+                    .await?;
                 let mut steered = false;
-                if status == "running" && runs::native_steering(app, id, &run) {
-                    for message in messages
-                        .iter()
-                        .filter(|m| !matches!(m.kind.as_str(), "lifecycle" | "tool_execution"))
-                    {
-                        if runs::steer_mailbox(app, id, &run, message).await.is_err() {
-                            break;
-                        }
-                        steered = true;
+                for message in &messages {
+                    if runs::steer_mailbox(app, id, &run, message).await.is_err() {
+                        break;
                     }
+                    steered = true;
                 }
                 return Ok(if steered {
                     MailboxDelivery {
@@ -499,8 +496,8 @@ impl ThreadBus {
                     queued
                 });
             }
-            // Keep a waiting Goal until its Workers settle. A human may drain
-            // pending messages earlier without consuming a verification iteration.
+            // A waiting Coordinator can consume explicit input or tool results
+            // without spending a Goal iteration while its Workers are active.
             let mut carry_goal = false;
             if next_goal.is_none() && thread.goal.as_ref().is_some_and(crate::goal::active) {
                 let key = id.to_owned();
@@ -510,15 +507,7 @@ impl ThreadBus {
                     .await?
                 {
                     app.hub.invalidate("thread", id);
-                    if messages.is_empty() {
-                        return Ok(queued);
-                    }
-                } else if (explicit
-                    || messages
-                        .iter()
-                        .any(|message| message.kind == "tool_execution"))
-                    && !messages.is_empty()
-                    && thread.role == ThreadRole::Coordinator
+                } else if thread.role == ThreadRole::Coordinator
                     && thread
                         .goal
                         .as_ref()
@@ -530,18 +519,26 @@ impl ThreadBus {
                     return Ok(queued);
                 }
             }
-            if !explicit
-                && !thread.auto_followup
-                && (next_goal.is_none() || carry_goal)
-                && (!thread.config.workspace_roots.is_empty()
-                    || messages
-                        .iter()
-                        .all(|m| matches!(m.kind.as_str(), "lifecycle" | "tool_execution")))
-            {
-                messages.retain(|message| message.kind == "tool_execution");
-                if messages.is_empty() {
-                    return Ok(queued);
-                }
+            let key = id.to_owned();
+            let choose_when_no_followup = !explicit && !thread.auto_followup && next_goal.is_none();
+            let only_tools = !explicit
+                && (carry_goal
+                    || (choose_when_no_followup && !thread.config.workspace_roots.is_empty()));
+            let messages = app
+                .db
+                .read(move |db| {
+                    let batch = if only_tools
+                        || (choose_when_no_followup && !has_pending_steering(db, &key)?)
+                    {
+                        Batch::ToolExecution
+                    } else {
+                        Batch::All
+                    };
+                    pending_batch(db, &key, batch)
+                })
+                .await?;
+            if messages.is_empty() && (next_goal.is_none() || carry_goal) {
+                return Ok(queued);
             }
             let run =
                 runs::start_mailbox(app.clone(), id.to_owned(), messages, next_goal, carry_goal)
@@ -588,6 +585,11 @@ impl ThreadBus {
     }
 }
 
+const QUEUE_ROWS: usize = 128;
+const QUEUE_BYTES: usize = 2 * 1024 * 1024;
+const BATCH_ROWS: usize = 16;
+const BATCH_BYTES: usize = 512 * 1024;
+
 pub fn insert(
     db: &Connection,
     id: &str,
@@ -596,6 +598,21 @@ pub fn insert(
     body: &str,
 ) -> Result<String> {
     check_message(body)?;
+    // Charge serialized bodies plus metadata and envelope overhead. The count
+    // and byte budgets are evaluated in the same writer as admission.
+    let (count, bytes): (usize, usize) = db
+        .prepare_cached(
+            "SELECT count(*), coalesce(sum(
+        length(CAST(json_quote(body) AS BLOB)) + length(CAST(meta_json AS BLOB))
+        + coalesce(length(from_thread_id),0) + coalesce(length(from_run_id),0) + 128),0)
+        FROM thread_mailbox WHERE to_thread_id=? AND delivered_at IS NULL",
+        )?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let size =
+        serde_json::to_vec(body)?.len() + 130 + source.map_or(0, |s| s.thread.len() + s.run.len());
+    if count >= QUEUE_ROWS || bytes.saturating_add(size) > QUEUE_BYTES {
+        return Err(crate::http::ApiError(Code::TOO_MANY_REQUESTS, Some("mailbox_full")).into());
+    }
     let message = new_id("message");
     db.execute("INSERT INTO thread_mailbox(message_id,to_thread_id,from_thread_id,from_run_id,kind,body,created_at)
         VALUES(?,?,?,?,?,?,?)", params![message, id, source.map(|s| &s.thread), source.map(|s| &s.run), kind, body, now()?])?;
@@ -634,21 +651,56 @@ impl Pending {
     }
 }
 
+const PENDING_ROWS: &str = "FROM thread_mailbox WHERE to_thread_id=?1 AND delivered_at IS NULL
+    AND (recipient_lineage_id IS NULL OR recipient_lineage_id=(SELECT lineage_id FROM threads WHERE thread_id=?1))";
+const STEERABLE: &str = "kind NOT IN ('lifecycle','tool_execution')";
+
+#[derive(Clone, Copy)]
+enum Batch {
+    All,
+    Steering,
+    ToolExecution,
+}
+
+fn has_pending_steering(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 {PENDING_ROWS} AND {STEERABLE})"
+        ))?
+        .query_row([id], |row| row.get(0))?)
+}
+
 pub fn pending(db: &Connection, id: &str) -> Result<Vec<Pending>> {
-    let mut query = db.prepare("SELECT message_id,kind,from_thread_id,from_run_id,body,meta_json
-        FROM thread_mailbox WHERE to_thread_id=?1 AND delivered_at IS NULL
-          AND (recipient_lineage_id IS NULL OR recipient_lineage_id=(SELECT lineage_id FROM threads WHERE thread_id=?1)) ORDER BY created_at,rowid")?;
-    let mut rows = query.query([id])?;
+    pending_batch(db, id, Batch::All)
+}
+
+fn pending_batch(db: &Connection, id: &str, batch: Batch) -> Result<Vec<Pending>> {
+    let kind = match batch {
+        Batch::All => "1",
+        Batch::Steering => STEERABLE,
+        Batch::ToolExecution => "kind='tool_execution'",
+    };
+    let mut query = db.prepare_cached(&format!(
+        "SELECT message_id,kind,from_thread_id,from_run_id,body,meta_json
+        {PENDING_ROWS} AND {kind} ORDER BY created_at,rowid LIMIT ?2"
+    ))?;
+    let mut rows = query.query(params![id, BATCH_ROWS])?;
     let mut pending = vec![];
+    let mut bytes = 32;
     while let Some(r) = rows.next()? {
-        pending.push(Pending {
+        let message = Pending {
             id: r.get(0)?,
             kind: r.get(1)?,
             from: r.get(2)?,
             run: r.get(3)?,
             body: r.get(4)?,
             meta: serde_json::from_str(&r.get::<_, String>(5)?)?,
-        });
+        };
+        bytes += message.text().len() + 1;
+        if bytes > BATCH_BYTES {
+            break;
+        }
+        pending.push(message);
     }
     Ok(pending)
 }
@@ -944,6 +996,33 @@ mod tests {
         assert_eq!(
             threads::find(&db, "coord").unwrap().goal.unwrap().status,
             GoalStatus::UnverifiedStop
+        );
+    }
+
+    #[test]
+    fn bounded_batches_keep_tool_notifications_reachable_behind_authored_rows() {
+        let (_dir, db) = state();
+        let tasks = (0..128)
+            .map(|n| insert(&db, "coord", None, "task", &format!("task {n}")).unwrap())
+            .collect::<Vec<_>>();
+        let err = insert(&db, "coord", None, "task", "overflow").unwrap_err();
+        assert_eq!(crate::http::ApiError::from(err).1, Some("mailbox_full"));
+        db.execute(
+            "INSERT INTO thread_mailbox(message_id,to_thread_id,kind,body,created_at)
+            VALUES('tool','coord','tool_execution','Done','9999')",
+            [],
+        )
+        .unwrap();
+        let first = pending(&db, "coord").unwrap();
+        assert_eq!(
+            first.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+            tasks[..16]
+        );
+        assert!(has_pending_steering(&db, "coord").unwrap());
+        let tools = pending_batch(&db, "coord", Batch::ToolExecution).unwrap();
+        assert_eq!(
+            tools.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+            ["tool"]
         );
     }
 

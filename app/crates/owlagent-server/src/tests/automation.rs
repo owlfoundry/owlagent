@@ -20,7 +20,7 @@ pub(super) async fn tool(server: &Server, name: &str, arguments: Value) -> Value
     output
 }
 
-async fn call_tool(server: &Server, name: &str, arguments: Value) -> Value {
+pub(super) async fn call_tool(server: &Server, name: &str, arguments: Value) -> Value {
     let rpc = data(rpc(
         server,
         "tools/call",
@@ -278,7 +278,7 @@ async fn management_catalog_routes_owner_services_and_archive_pauses_a_schedule(
     .await;
     let schedule_id = schedule["data"]["schedule_id"].as_str().unwrap();
     assert_eq!(
-        tool(&server, "list_schedules", json!({})).await["data"]
+        tool(&server, "list_schedules", json!({})).await["data"]["schedules"]
             .as_array()
             .unwrap()
             .len(),
@@ -1957,5 +1957,80 @@ async fn acp_schedule_pages_and_get_keep_a_full_large_prompt_reachable() {
         .unwrap();
     drop(store);
     drop(app);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn owner_schedule_pages_keep_old_enabled_and_bound_large_mcp_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("owlagent.yaml"), json!({
+        "pricing":{"auto_refresh":false},
+        "providers":{"fixture":{"kind":"openai_compatible","base_url":"http://127.0.0.1:9","allow_loopback":true}}
+    }).to_string()).unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let create = |name: &str, enabled, prompt: &str| {
+        server.post(
+            "schedules",
+            &json!({"name":name,"enabled":enabled,"prompt":prompt,
+            "target":{"mode":"thread","thread_id":thread["thread_id"]},
+            "rule":{"kind":"interval","seconds":3600}}),
+        )
+    };
+    let live = data(create("Old enabled schedule", true, "Check in")).await;
+    let prompt = "d".repeat(64 * 1024);
+    let model = format!("fixture/{}", "m".repeat(25_000));
+    let large = data(server.post("schedules", &json!({"name":"Large disabled schedule","enabled":false,"prompt":prompt,
+        "target":{"mode":"new_thread","model_id":model}, "rule":{"kind":"interval","seconds":3600}}))).await;
+    for n in 1..500 {
+        data(create(
+            &format!("Disabled schedule {n}"),
+            false,
+            if n < 64 { &prompt } else { "Check in" },
+        ))
+        .await;
+    }
+    let store = super::coordination::db(dir.path());
+    store
+        .execute(
+            "UPDATE schedules SET created_at=0 WHERE schedule_id=?",
+            [live["schedule_id"].as_str().unwrap()],
+        )
+        .unwrap();
+    let http = data(server.get("schedules?limit=1")).await;
+    assert_eq!(http["schedules"][0]["schedule_id"], live["schedule_id"]);
+    assert!(http["next_cursor"].is_string());
+
+    let mut cursor = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut pages = 0;
+    loop {
+        let request = cursor.map_or_else(
+            || json!({"limit":50}),
+            |cursor| json!({"limit":50,"cursor":cursor}),
+        );
+        let page = tool(&server, "list_schedules", request).await;
+        assert!(page.to_string().len() < 32 * 1024);
+        pages += 1;
+        for summary in page["data"]["schedules"].as_array().unwrap() {
+            assert!(summary.get("prompt").is_none() && summary.get("schedule").is_none());
+            assert!(summary["prompt_preview"].as_str().unwrap().len() <= 256);
+            assert!(seen.insert(summary["schedule_id"].as_str().unwrap().to_owned()));
+        }
+        let Some(next) = page["data"]["next_cursor"].as_str() else {
+            break;
+        };
+        cursor = Some(next.to_owned());
+    }
+    assert!(pages > 1);
+    assert_eq!(seen.len(), 501);
+    let detail = tool(
+        &server,
+        "manage_schedule",
+        json!({"action":"get","schedule_id":large["schedule_id"]}),
+    )
+    .await;
+    assert_eq!(detail["data"]["schedule"]["prompt"], prompt);
+    assert_eq!(detail["data"]["schedule"]["target"]["model_id"], model);
     server.stop().await;
 }

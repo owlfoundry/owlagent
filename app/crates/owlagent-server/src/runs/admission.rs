@@ -1135,6 +1135,7 @@ async fn reserve(
                 let authority = if offer.schedule.is_some() || inherited.as_ref().is_some_and(|(a,_)| a == "scheduled") {"scheduled"}
                     else if offer.guest.is_none() && crate::schedules::eligible(tx,id)?
                         && inherited.as_ref().map_or(offer.interactive_schedule, |(a,_)| a == "interactive") {"interactive"} else {"none"};
+                let initial_schedule = offer.schedule.is_some();
                 let schedule=offer.schedule.or_else(||inherited.as_ref().and_then(|(_,s)|s.clone()).map(|((schedule,occurrence),name)|crate::schedules::Origin { schedule,occurrence,name }));
                 let segment = reserve_segment(tx, id, approval, offer.recovery, &now, prepared.closing)?;
                 let current = threads::find(tx, id)?;
@@ -1157,6 +1158,9 @@ async fn reserve(
                 if let Some(old) = &offer.pending_retry {
                     super::pending::retry(tx, id, old, &instance)?;
                     if let Some(payload) = &offer.pending { super::pending::source(tx, id, Some(payload.source_id.clone()))?; }
+                }
+                if initial_schedule {
+                    require(!current.goal.as_ref().is_some_and(goal::active), Code::CONFLICT)?;
                 }
                 if offer.rewind.is_none() && current.goal.as_ref().is_some_and(|goal| goal.prompt_run_id.is_some() && goal::active(goal)) {
                     require(approval_continuation || offer.goal_predecessor.is_some(), Code::CONFLICT)?;

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Link } from "react-router";
 import { api, refresh, useData } from "../transport/owner";
 import { idPath, result, socket, Store } from "../transport/wire";
-import { Action, State, useLanguage } from "../ui";
+import { Action, State, useLanguage, statusLabel } from "../ui";
 type Point = { x: number; y: number };
 type Overlay = {
   ttl_ms: number;
@@ -63,12 +63,12 @@ class ComputerClient extends Store<{
     const ws = socket("/api/v1/computer/ws");
     this.ws = ws;
     ws.binaryType = "arraybuffer";
-    this.set({ state: "Connecting…", live: true, text: "" });
+    this.set({ state: "connecting", live: true, text: "" });
     ws.onopen = () =>
       this.send({ type: "start", target_id, mode, audio_output: audio });
     ws.onclose = () => {
       if (this.ws === ws) {
-        this.set({ ...this.read(), state: "Disconnected", live: false });
+        this.set({ ...this.read(), state: "disconnected", live: false });
         this.close();
       }
     };
@@ -76,7 +76,7 @@ class ComputerClient extends Store<{
       if (this.ws !== ws) return;
       if (e.data instanceof ArrayBuffer) {
         void this.binary(e.data, canvas, ws).catch(() =>
-          this.set({ ...this.read(), state: "Invalid frame" }),
+          this.set({ ...this.read(), state: "invalid_frame" }),
         );
         return;
       }
@@ -99,7 +99,7 @@ class ComputerClient extends Store<{
       else if (f.type === "stopped") {
         this.set({
           ...state,
-          state: f.head ? "Saved" : "Stopped",
+          state: f.head ? "saved" : "stopped",
           live: false,
         });
         this.close();
@@ -244,24 +244,24 @@ export default function Computer() {
             <>
               <div className="row wrap">
                 <select
-                  aria-label="Device"
+                  aria-label={t("Device", "设备")}
                   value={device}
                   onChange={(e) => {
                     set(e.target.value);
                     select("");
                   }}
                 >
-                  <option value="">Device</option>
+                  <option value="">{t("Device", "设备")}</option>
                   {status.data.devices.map((d) => (
                     <option key={d}>{d}</option>
                   ))}
                 </select>
                 <select
-                  aria-label="Screen"
+                  aria-label={t("Screen", "屏幕")}
                   value={screen}
                   onChange={(e) => select(e.target.value)}
                 >
-                  <option value="">Display</option>
+                  <option value="">{t("Display", "显示器")}</option>
                   {targets.data?.targets.map((s) => (
                     <option key={s.target_id} value={s.target_id}>
                       {s.name} · {s.width}×{s.height}
@@ -269,12 +269,12 @@ export default function Computer() {
                   ))}
                 </select>
                 <select
-                  aria-label="Mode"
+                  aria-label={t("Mode", "模式")}
                   value={mode}
                   onChange={(e) => choose(e.target.value)}
                 >
-                  <option value="guide">Guide</option>
-                  <option value="control">Control</option>
+                  <option value="guide">{t("Guide", "指导")}</option>
+                  <option value="control">{t("Control", "控制")}</option>
                 </select>
                 <label>
                   <input
@@ -282,7 +282,7 @@ export default function Computer() {
                     checked={audio}
                     onChange={(e) => sound(e.target.checked)}
                   />
-                  Audio
+                  {t("Audio", "声音")}
                 </label>
               </div>
               <p>
@@ -296,10 +296,10 @@ export default function Computer() {
                       "控制模式允许智能体使用键盘和鼠标。",
                     )}
               </p>
-              <p role="status">{state.state}</p>
+              <p role="status">{statusLabel(state.state, t)}</p>
               <canvas
                 hidden={!state.live}
-                aria-label="Live screen and annotations"
+                aria-label={t("Live screen and annotations", "实时屏幕与标注")}
                 ref={canvas}
               />
               {state.live ? (
@@ -309,23 +309,25 @@ export default function Computer() {
                       client.send({ type: "switch", mode, target_id })
                     }
                   >
-                    Apply
+                    {t("Apply", "应用")}
                   </button>
                   <button onClick={() => client.send({ type: "yield" })}>
-                    Yield
+                    {t("Yield", "交还控制")}
                   </button>
-                  <button onClick={() => client.interrupt()}>Interrupt</button>
+                  <button onClick={() => client.interrupt()}>
+                    {t("Interrupt", "中断")}
+                  </button>
                   <button onClick={() => client.send({ type: "stop" })}>
-                    Stop
+                    {t("Stop", "停止")}
                   </button>
                   <p>{state.text}</p>
                   <textarea
-                    aria-label="Computer prompt"
+                    aria-label={t("Computer prompt", "电脑操作提示")}
                     value={text}
                     onChange={(e) => type(e.target.value)}
                   />
                   <button onClick={() => client.send({ type: "text", text })}>
-                    Send
+                    {t("Send", "发送")}
                   </button>
                 </>
               ) : (
@@ -341,11 +343,18 @@ export default function Computer() {
                       client.start(canvas.current!, mode, target_id, audio)
                     }
                   >
-                    Start session
+                    {t("Start session", "开始会话")}
                   </Action>
                   <Action
                     run={async () => {
-                      if (confirm("Clear the computer checkpoint?")) {
+                      if (
+                        confirm(
+                          t(
+                            "Clear the computer checkpoint?",
+                            "清除电脑会话检查点？",
+                          ),
+                        )
+                      ) {
                         await result(
                           api.POST("/api/v1/computer/clear", {
                             body: {
@@ -358,7 +367,7 @@ export default function Computer() {
                       }
                     }}
                   >
-                    Clear
+                    {t("Clear", "清除")}
                   </Action>
                 </>
               )}

@@ -596,6 +596,61 @@ async fn waiting_coordinator_keeps_goal_through_user_guidance_and_drain_then_ver
         .unwrap();
     assert_eq!(stale.status(), 409);
     let before = api.thread(id).await.unwrap();
+    let schedule = data(server.post(
+        "schedules",
+        &json!({
+            "name":"Do not replace the Goal", "prompt":"Scheduled input", "enabled":true,
+            "target":{"mode":"thread","thread_id":id}, "rule":{"kind":"interval","seconds":3600}
+        }),
+    ))
+    .await;
+    let schedule = schedule["schedule_id"].as_str().unwrap();
+    let receipt = data(server.post(&format!("schedules/{schedule}/run"), &json!({}))).await;
+    let manual = receipt["occurrence_id"].as_str().unwrap();
+    let store = db(dir.path());
+    timeout(LIMIT, async {
+        loop {
+            let outcome: Option<String> = store
+                .query_row(
+                    "SELECT outcome FROM schedule_runs WHERE occurrence_id=?",
+                    [manual],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if let Some(outcome) = outcome {
+                assert_eq!(outcome, "target_busy");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    store
+        .execute(
+            "UPDATE schedules SET next_at=unixepoch() WHERE schedule_id=?",
+            [schedule],
+        )
+        .unwrap();
+    // Updating a separate schedule wakes the timer without editing the due slot.
+    data(server.post(
+        "schedules",
+        &json!({
+            "name":"Wake scheduler", "prompt":"Unused", "enabled":false,
+            "target":{"mode":"new_thread"}, "rule":{"kind":"interval","seconds":3600}
+        }),
+    ))
+    .await;
+    timeout(LIMIT, async {
+        loop {
+            let skipped: u32 = store.query_row("SELECT count(*) FROM schedule_runs WHERE schedule_id=?1
+                AND status='skipped' AND outcome='target_busy' AND (occurrence_id=?2 OR trigger='timer')",
+                params![schedule,manual], |r|r.get(0)).unwrap();
+            if skipped == 2 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(api.thread(id).await.unwrap().goal, before.goal);
     let cancel_route = format!("threads/{id}/cancel-goal");
     let stale_cancel = server.post(&cancel_route, &json!({"expected_continuation_id":waiting}));
     assert_eq!(stale_cancel.send().await.unwrap().status(), 409);
@@ -624,7 +679,6 @@ async fn waiting_coordinator_keeps_goal_through_user_guidance_and_drain_then_ver
     status(&mut focus, "completed").await;
     assert_waiting_goal(&api, id).await;
 
-    let store = db(dir.path());
     crate::thread_bus::insert(
         &store,
         id,

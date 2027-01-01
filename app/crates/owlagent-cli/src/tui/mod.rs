@@ -133,7 +133,7 @@ pub async fn launch(
         matches!(ws.recv().await?, Frame::SummaryOpen { .. }),
         "summary unavailable"
     );
-    let index = index(&client).await?;
+    let index = index(&client, None).await?;
     ensure!(
         project.as_ref().is_none_or(|id| index
             .selectors
@@ -164,14 +164,34 @@ pub async fn launch(
     result
 }
 
-async fn index(client: &Client) -> Result<Index> {
+async fn index(client: &Client, selected: Option<String>) -> Result<Index> {
     let (threads, runs, selectors, summary) = tokio::try_join!(
         client.threads(),
         client.active_runs(),
         client.selectors(),
         client.summary()
     )?;
+    let verified_current = if let Some(id) =
+        selected.filter(|id| !threads.iter().any(|thread| &thread.thread_id == id))
+    {
+        let thread = match client.thread(&id).await {
+            Ok(thread) => Some(Box::new(thread)),
+            Err(error)
+                if error
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(reqwest::Error::status)
+                    == Some(reqwest::StatusCode::NOT_FOUND) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        Some((id, thread))
+    } else {
+        None
+    };
     Ok(Index {
+        verified_current,
         threads,
         runs: runs.into_iter().map(|r| (r.thread_id.clone(), r)).collect(),
         selectors,
@@ -362,7 +382,7 @@ async fn event_loop(
             },
             result=async{refresh.as_mut().unwrap().await},if refresh.is_some()=>{
                 refresh=None;
-                if std::mem::take(&mut dirty){refresh=Some(Box::pin(index(client)));continue;}
+                if std::mem::take(&mut dirty){refresh=Some(Box::pin(index(client, app.id().map(str::to_owned))));continue;}
                 match result {Ok(i)=>Action::Index(i),Err(e)=>Action::Toast(e.to_string())}
             }
             ()=sleep_until(spinner),if app.view.running()=>{spinner=Instant::now()+Duration::from_millis(100);Action::Tick}
@@ -622,7 +642,7 @@ async fn event_loop(
                     if refresh.is_some() {
                         dirty = true;
                     } else {
-                        refresh = Some(Box::pin(index(client)));
+                        refresh = Some(Box::pin(index(client, app.id().map(str::to_owned))));
                     }
                 }
                 Effect::Copy(text, notice) => {
@@ -746,6 +766,20 @@ async fn send_capture(
         Ok(run) => Action::Sent(id, run),
         Err(error) => Action::Rejected(id, error.to_string()),
     })
+}
+
+async fn retry_prompt(client: &Client, id: String) -> Result<Action> {
+    let thread = client.thread(&id).await?;
+    let run = match thread.pending_prompt {
+        Some(prompt) if prompt.can_retry => {
+            client
+                .retry_pending_prompt(&id, &prompt.execution_id)
+                .await?
+        }
+        None if let Some(old) = thread.retryable_run_id => client.retry_run(&id, &old).await?,
+        _ => return Ok(Action::Toast("No pre-dispatch prompt to retry".into())),
+    };
+    Ok(Action::Sent(id, Some(run)))
 }
 
 async fn follow_promotion(client: Client, generation: u64, id: String) -> Result<Action> {
@@ -982,10 +1016,7 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
             client.approve(&run, &approval).await?;
             Action::Toast("Resolved".into())
         }
-        Effect::Retry(id, old) => {
-            let run = client.retry_run(&id, &old).await?;
-            Action::Sent(id, Some(run))
-        }
+        Effect::Retry(id) => retry_prompt(&client, id).await?,
         Effect::EditGoal(id, edit) => {
             let result = client.edit_goal(&id, &edit).await?;
             if let Some(code) = result.code {

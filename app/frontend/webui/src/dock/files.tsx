@@ -40,7 +40,7 @@ export default function Files({ id, git }: { id: string; git: boolean }) {
     return (
       <State query={list}>
         <select
-          aria-label="Repository"
+          aria-label={t("Repository", "仓库")}
           value={path}
           onChange={(e) => select(e.target.value)}
         >
@@ -56,7 +56,10 @@ export default function Files({ id, git }: { id: string; git: boolean }) {
     <>
       <div className="row">
         {folder && (
-          <IconButton label="Back" onClick={() => visit(stack.slice(0, -1))}>
+          <IconButton
+            label={t("Back", "返回")}
+            onClick={() => visit(stack.slice(0, -1))}
+          >
             <ArrowLeftIcon />
           </IconButton>
         )}
@@ -65,7 +68,7 @@ export default function Files({ id, git }: { id: string; git: boolean }) {
         </span>
         {folder && (
           <button aria-pressed={hidden} onClick={() => showHidden(!hidden)}>
-            {hidden ? "Hide .git" : "Show .git"}
+            {hidden ? t("Hide .git", "隐藏 .git") : t("Show .git", "显示 .git")}
           </button>
         )}
       </div>
@@ -97,11 +100,13 @@ export default function Files({ id, git }: { id: string; git: boolean }) {
         <div className="row">
           {!!offset && (
             <button onClick={() => more(Math.max(0, offset - 100))}>
-              Previous
+              {t("Previous", "上一页")}
             </button>
           )}
           {list.data?.next_offset != null && (
-            <button onClick={() => more(list.data!.next_offset!)}>Next</button>
+            <button onClick={() => more(list.data!.next_offset!)}>
+              {t("Next", "下一页")}
+            </button>
           )}
         </div>
       </State>
@@ -135,7 +140,13 @@ function Upload({ folder }: { folder: string }) {
             headers: csrf,
             body: file,
           });
-          if (!saved.ok) throw Error(`Upload failed (${saved.status})`);
+          if (!saved.ok)
+            throw Error(
+              t(
+                `Upload failed (${saved.status})`,
+                `上传失败（${saved.status}）`,
+              ),
+            );
           await refresh("host:");
         }}
       >
@@ -189,7 +200,7 @@ function FileView({ path }: { path: string }) {
         blob && (
           <>
             {/\.pdf$/i.test(path) ? (
-              <iframe title="PDF preview" src={blob} />
+              <iframe title={t("PDF preview", "PDF 预览")} src={blob} />
             ) : /\.(mp3|mp4|wav|ogg)$/i.test(path) ? (
               <video src={blob} controls />
             ) : (
@@ -227,7 +238,7 @@ function LightweightCodeEditor({
         wrap="off"
         rows={18}
         spellCheck={false}
-        aria-label="File content"
+        aria-label={t("File content", "文件内容")}
         value={value}
         onChange={(e) => set(e.target.value)}
         onKeyDown={(e) => {
@@ -316,7 +327,7 @@ function Annotator({ src }: { src: string }) {
   return (
     <>
       <canvas
-        aria-label="Annotate image"
+        aria-label={t("Annotate image", "标注图片")}
         className="annotate"
         ref={canvas}
         onPointerDown={(e) => paint(e, true)}
@@ -324,7 +335,7 @@ function Annotator({ src }: { src: string }) {
       />
       <div className="row">
         <input
-          aria-label="Pen color"
+          aria-label={t("Pen color", "画笔颜色")}
           type="color"
           value={color}
           onChange={(e) => choose(e.target.value)}
@@ -347,7 +358,7 @@ function Annotator({ src }: { src: string }) {
               canvas.current!.toBlob(resolve, "image/png"),
             );
             if (!attach || attachment.read() !== attach || !data)
-              throw Error("Draft unavailable");
+              throw Error(t("Draft unavailable", "草稿不可用"));
             await attach(
               new File([data], "annotated.png", { type: "image/png" }),
             );
@@ -391,7 +402,11 @@ function Changes({ root }: { root: string }) {
     !!status.data && (axis === "committed" || !!path),
   );
   const mutate = async (action: Api["GitAction"]) => {
-    if (action === "discard" && !confirm(`Discard changes to ${path}?`)) return;
+    if (
+      action === "discard" &&
+      !confirm(t(`Discard changes to ${path}?`, `放弃对 ${path} 的更改？`))
+    )
+      return;
     await result(
       api.POST("/api/v1/host/git/mutate", {
         body: {
@@ -437,7 +452,7 @@ function Changes({ root }: { root: string }) {
       </div>
       {axis === "committed" ? (
         <input
-          placeholder="Base revision"
+          placeholder={t("Base revision", "基线版本")}
           value={base}
           onChange={(e) => from(e.target.value)}
         />

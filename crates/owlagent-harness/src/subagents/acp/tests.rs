@@ -1295,3 +1295,53 @@ async fn legacy_config_options_restore_mode_and_model_on_load() {
     assert_eq!(client.config_options()[1]["currentValue"], "new");
     peer.await.unwrap();
 }
+
+#[tokio::test]
+async fn prompt_preflight_checks_the_exact_frame_without_sending_or_reserving_it() {
+    let (host, peer) = tokio::io::duplex(4096);
+    let mut client = Client::connected(host, Limits::default());
+    let text = vec![json!({"type":"text","text":"bounded\n\\text"})];
+    assert!(matches!(client.check_prompt(&text), Err(AcpError::Setup)));
+    let peer_task = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(peer);
+        let mut read = BufReader::new(read);
+        handshake(&mut read, &mut write, &json!({})).await;
+        let frame = recv(&mut read).await;
+        assert_eq!(frame["method"], "session/prompt");
+        assert_eq!(frame["id"], 3);
+        send(
+            &mut write,
+            &reply(frame["id"].clone(), json!({"stopReason":"end_turn"})),
+        )
+        .await;
+    });
+    client.open(setup()).await.unwrap();
+    assert!(matches!(
+        client.check_prompt(&[json!({"type":"image","data":"AA==","mimeType":"image/png"})]),
+        Err(AcpError::Unsupported)
+    ));
+    let frame = request(
+        3,
+        "session/prompt",
+        json!({"sessionId":"root","prompt":text}),
+    );
+    let len = serde_json::to_vec(&frame).unwrap().len();
+    client.transport.max_frame = len - 1;
+    assert!(matches!(
+        client.check_prompt(&text),
+        Err(AcpError::Protocol)
+    ));
+    client.transport.max_frame = len;
+    client.check_prompt(&text).unwrap();
+    let (observations, _receive) = mpsc::channel(1);
+    let (controls, _) = PromptControls::new(CancellationToken::new());
+    let mut call = prompt(observations);
+    call.content = text.clone();
+    assert_eq!(
+        client.prompt(call, controls).await.unwrap(),
+        StopReason::EndTurn
+    );
+    peer_task.await.unwrap();
+    client.retired = true;
+    assert!(matches!(client.check_prompt(&text), Err(AcpError::Unknown)));
+}

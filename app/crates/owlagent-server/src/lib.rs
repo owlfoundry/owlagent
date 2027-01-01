@@ -451,7 +451,7 @@ async fn listen(
         browsers: browser::BrowserRegistry::default(),
         computer: computer::ComputerSessionLock::default(),
         runs: runs::RunSupervisor::default(),
-        scheduler: tokio::sync::Notify::new(),
+        scheduler: crate::schedules::Scheduler::default(),
         bot: tokio::sync::Notify::new(),
         push,
         thread_bus: thread_bus::ThreadBus::default(),

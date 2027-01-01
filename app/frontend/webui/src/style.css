@@ -1174,7 +1174,7 @@ iframe {
   .tools .send {
     margin-left: auto;
   }
-  .tools:has([aria-label="Stop"]) #model {
+  .tools:has(.stop) #model {
     max-width: 44px;
   }
   .settings-strip a {
@@ -1350,8 +1350,7 @@ iframe {
   .page .group a {
     display: flex;
   }
-  .setting input[type="checkbox"],
-  .dock input[type="checkbox"] {
+  input[type="checkbox"] {
     width: 44px;
     height: 44px;
     margin: 0;
