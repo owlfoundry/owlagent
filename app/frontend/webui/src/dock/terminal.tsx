@@ -9,18 +9,36 @@ import type { Api } from "../transport/wire";
 import { api, refresh, useData, useWorkspace } from "../transport/owner";
 import { Action, IconButton, useLanguage } from "../ui";
 type NoticeKind = "connection" | "runtime" | "action";
+type TerminalNotice =
+  | { type: "disconnected" | "reconnecting" | "gap" }
+  | { type: "exit"; code: number }
+  | { type: "error"; code: string };
+function noticeLabel(notice: TerminalNotice, t: ReturnType<typeof useLanguage>) {
+  switch (notice.type) {
+    case "disconnected":
+      return t("Terminal is disconnected", "终端连接已断开");
+    case "reconnecting":
+      return t("Reconnecting to terminal…", "正在重新连接终端…");
+    case "gap":
+      return t("Earlier output no longer retained", "较早的输出已被清理");
+    case "exit":
+      return t(`Exited (${notice.code})`, `已退出（${notice.code}）`);
+    case "error":
+      return notice.code;
+  }
+}
 class TerminalClient extends Store<{
   epoch?: number;
   connected?: boolean;
   exit?: number;
-  notices: Partial<Record<NoticeKind, string>>;
+  notices: Partial<Record<NoticeKind, TerminalNotice>>;
 }> {
   private ws?: WebSocket;
   private offset = 0;
   constructor() {
     super({ notices: {} });
   }
-  notice(kind: NoticeKind, message?: string) {
+  notice(kind: NoticeKind, message?: TerminalNotice) {
     const state = this.read();
     if (state.notices[kind] !== message)
       this.set({ ...state, notices: { ...state.notices, [kind]: message } });
@@ -28,7 +46,7 @@ class TerminalClient extends Store<{
   send = (value: Api["PtyCommand"]) => {
     if (this.ws?.readyState === 1) this.ws.send(JSON.stringify(value));
     else if (value.type === "control")
-      this.notice("action", "Terminal is disconnected");
+      this.notice("action", { type: "disconnected" });
   };
   attach(id: string, terminal: Terminal) {
     let disposed = false,
@@ -49,7 +67,7 @@ class TerminalClient extends Store<{
         if (!offline)
           offline = window.setTimeout(() => {
             offline = 0;
-            this.notice("connection", "Reconnecting to terminal…");
+            this.notice("connection", { type: "reconnecting" });
           }, 2400);
         retry = window.setTimeout(connect, 1000);
       };
@@ -73,7 +91,7 @@ class TerminalClient extends Store<{
                 epoch: undefined,
                 exit: f.exit_code,
               });
-              this.notice("runtime", `Exited (${f.exit_code})`);
+              this.notice("runtime", { type: "exit", code: f.exit_code });
               ws.close();
               void refresh("pty");
             } else if (
@@ -89,10 +107,10 @@ class TerminalClient extends Store<{
             break;
           }
           case "error":
-            this.notice("action", f.code);
+            this.notice("action", { type: "error", code: f.code });
             break;
           case "gap":
-            this.notice("runtime", "Earlier output no longer retained");
+            this.notice("runtime", { type: "gap" });
             buffer = "";
             decoder = new TextDecoder();
             break;
@@ -159,7 +177,7 @@ export default function TerminalPane({ thread }: { thread: string }) {
     <>
       <div className="row">
         <select
-          aria-label="Working directory"
+          aria-label={t("Working directory", "工作目录")}
           value={cwd}
           onChange={(e) => choose(e.target.value)}
         >
@@ -243,6 +261,7 @@ function Session({
   dismissClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null),
+    input = useRef<HTMLTextAreaElement | undefined>(undefined),
     [client] = useState(() => new TerminalClient()),
     state = useSyncExternalStore(client.subscribe, client.read),
     [search] = useState(() => new SearchAddon()),
@@ -260,6 +279,7 @@ function Session({
     terminal.loadAddon(search);
     terminal.loadAddon(new WebLinksAddon());
     terminal.open(host);
+    input.current = terminal.textarea;
     fit.fit();
     const off = client.attach(id, terminal);
     terminal.onData((text) => {
@@ -293,6 +313,10 @@ function Session({
       terminal.dispose();
     };
   }, [id, client, search]);
+  const inputLabel = t("Terminal input", "终端输入");
+  useEffect(() => {
+    input.current?.setAttribute("aria-label", inputLabel);
+  }, [id, inputLabel]);
   return (
     <>
       <div className="row">
@@ -323,7 +347,7 @@ function Session({
                   className="terminal-notice"
                   onClick={() => client.notice(kind as NoticeKind)}
                 >
-                  {message} ×
+                  {noticeLabel(message, t)} ×
                 </button>
               ),
           )}

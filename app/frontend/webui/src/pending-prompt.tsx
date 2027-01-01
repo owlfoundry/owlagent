@@ -1,5 +1,11 @@
 import type { Api } from "./transport/wire";
-import { Action, useLanguage } from "./ui";
+import { Action, statusLabel, useLanguage } from "./ui";
+
+const modes: Record<Api["RunMode"], [string, string]> = {
+  normal: ["Normal", "普通"],
+  goal: ["Goal", "目标"],
+  worktree: ["Worktree", "工作树"],
+};
 
 export type RestorePrompt = (pending: Api["PendingPrompt"]) => boolean;
 
@@ -29,7 +35,7 @@ export function PendingPromptCard({
     >
       <strong>{t("Recover unsaved prompt", "恢复未写入历史的提示词")}</strong>
       <small>
-        {prompt.status} · {prompt.mode}
+        {statusLabel(prompt.status, t)} · {t(...modes[prompt.mode])}
         {attachments > 0 && ` · ${attachments} ${t("attachments", "个附件")}`}
       </small>
       <div className="row">

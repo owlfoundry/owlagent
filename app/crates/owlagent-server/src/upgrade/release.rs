@@ -574,6 +574,92 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn python_release_bundle_verifies_with_native_distribution() {
+        use std::{fs, path::Path, process::Command};
+
+        let dir = tempfile::tempdir().unwrap();
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/build_app_manifest.py");
+        let run = |args: &[&str]| {
+            let output = Command::new("python3")
+                .arg(&script)
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&[
+            "keygen",
+            "--key-id",
+            "fixture",
+            "--signing-key",
+            "key.pem",
+            "--public-keys",
+            "keys.json",
+        ]);
+        for target in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let suffixes: &[&str] = if target.ends_with("windows-msvc") {
+                &["zip"]
+            } else {
+                &["tar.gz", "tar.zst"]
+            };
+            for suffix in suffixes {
+                let name = format!("owlagent-1.2.3-{target}.{suffix}");
+                fs::write(dir.path().join(&name), name.as_bytes()).unwrap();
+            }
+        }
+        run(&[
+            "build",
+            "--dir",
+            ".",
+            "--tag",
+            "app-v1.2.3",
+            "--key-id",
+            "fixture",
+            "--signing-key",
+            "key.pem",
+            "--public-keys",
+            "keys.json",
+        ]);
+        let read = |name| fs::read(dir.path().join(name)).unwrap();
+        let keys: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&read("keys.json")).unwrap();
+        let dist = Distribution::new(
+            "http://127.0.0.1/",
+            "http://127.0.0.1/",
+            "http://127.0.0.1/",
+            keys.into_iter()
+                .map(|(id, bytes)| (id, hex::decode(bytes).unwrap().try_into().unwrap()))
+                .collect(),
+        )
+        .unwrap();
+        let raw = read("release-manifest.json");
+        let sig = read("release-manifest.sig");
+        let pointer = String::from_utf8(read("latest")).unwrap();
+        let (tag, digest) = pointer.trim_end().split_once(' ').unwrap();
+        let (manifest, _) = dist.verify(&raw, &sig, tag, Some(digest)).unwrap();
+        assert_eq!(manifest.protocol_version, owlagent_protocol::VERSION);
+        assert_eq!(manifest.targets.len(), 6);
+        assert!(
+            dist.verify(&[raw, vec![b'\n']].concat(), &sig, tag, None)
+                .is_err()
+        );
+    }
+
     #[test]
     fn the_stable_high_water_mark_applies_to_every_origin() {
         let installed = Version::parse("1.1.0").unwrap();

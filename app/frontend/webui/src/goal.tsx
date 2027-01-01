@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { api, refresh } from "./transport/owner";
 import { idPath, result } from "./transport/wire";
 import type { Api } from "./transport/wire";
-import { Action, useLanguage } from "./ui";
+import { Action, statusLabel, useLanguage } from "./ui";
 
 export default function GoalDrawer({
   thread,
@@ -76,7 +76,7 @@ export default function GoalDrawer({
             <Dialog.Close className="button">{t("Close", "关闭")}</Dialog.Close>
           </header>
           <Dialog.Description>
-            {t("Host outcome", "宿主判定")} · {goal.status.replaceAll("_", " ")}
+            {t("Host outcome", "宿主判定")} · {statusLabel(goal.status, t)}
           </Dialog.Description>
           <dl>
             <dt>{t("Goal ID", "目标 ID")}</dt>
