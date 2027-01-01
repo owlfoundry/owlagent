@@ -13,6 +13,7 @@ mod conversation_power;
 mod drafts;
 mod extensions;
 mod host;
+mod m255c;
 mod memory_ledger;
 mod sharing;
 use reqwest::{Client, RequestBuilder, Response};
@@ -192,7 +193,8 @@ async fn segment(ws: &mut Socket, status: &str) -> (Vec<Value>, Value) {
         let v = recv(ws).await;
         match v["op"].as_str() {
             Some("focus.frame") => frames.push(v),
-            Some("focus.approval_state") if v["status"] == "running" => (),
+            Some("focus.approval_state")
+                if matches!(v["status"].as_str(), Some("preparing" | "running")) => {}
             Some("focus.approval_state") => {
                 assert_eq!(v["status"], status, "{v} {frames:?}");
                 assert!(
@@ -289,7 +291,7 @@ async fn live_segment(
                 status,
                 pending_approvals,
                 ..
-            } if status == "running" => {
+            } if matches!(status.as_str(), "preparing" | "running") => {
                 assert!(frames.is_empty() && pending_approvals.is_empty());
                 cleared = true;
             }

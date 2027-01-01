@@ -358,6 +358,7 @@ async fn settle(
                     ],
                 )?;
                 ensure!(n == 1, "stale completion");
+                super::pending::reconcile(tx, &run)?;
                 if status == "completed" {
                     tx.execute("UPDATE turn_cuts SET display_through=(SELECT coalesce(max(ordinal),0)
                         FROM turn_display WHERE thread_id=?1 AND active=1) WHERE thread_id=?1 AND run_id=?2",

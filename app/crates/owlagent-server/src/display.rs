@@ -56,6 +56,7 @@ pub(crate) const ATTACHMENTS_FIELD: &str = "metadata.owlagent.attachments";
 pub struct UserInput {
     pub text: String,
     pub tool_activities: Vec<Value>,
+    pub source: Option<(String, usize)>,
     /// Offsets are UTF-8 byte positions until events are formed.
     pub attachments: Vec<(usize, owlagent_protocol::Attachment)>,
 }
@@ -66,6 +67,7 @@ impl From<String> for UserInput {
             text,
             attachments: Vec::new(),
             tool_activities: Vec::new(),
+            source: None,
         }
     }
 }
@@ -87,6 +89,7 @@ pub struct DisplaySink {
     pages: Vec<String>,
     pending: Vec<EncodedFrame>,
     pending_attachments: Vec<String>,
+    pending_input: Option<(String, usize)>,
     pending_bytes: usize,
     deadline: Option<Instant>,
 }
@@ -304,6 +307,7 @@ impl DisplaySink {
             pages: vec![],
             pending: vec![],
             pending_attachments: vec![],
+            pending_input: None,
             pending_bytes: 0,
             deadline: None,
         }
@@ -339,6 +343,7 @@ impl DisplaySink {
         }
         if let Some(input) = user_input {
             append_user(&mut durable, &self.run, input, self.committed);
+            self.pending_input.clone_from(&input.source);
             self.pending_attachments.extend(
                 input
                     .attachments
@@ -432,6 +437,7 @@ impl DisplaySink {
         }
         let updates = std::mem::take(&mut self.pending);
         let attachments = std::mem::take(&mut self.pending_attachments);
+        let input = self.pending_input.take();
         self.pending_bytes = 0;
         self.deadline = None;
         let from = self.committed;
@@ -502,6 +508,7 @@ impl DisplaySink {
                         )?;
                     }
                     record_attachments(tx, &run, &attachments)?;
+                    crate::runs::pending::projected(tx, &run, input.as_ref().map(|(source, count)| (source.as_str(), *count)))?;
                     let mut insert = tx.prepare_cached("INSERT INTO display_journal(run_id,position,event_json,patch_json) VALUES(?,?,?,?)")?;
                     for frame in &updates {
                         insert.execute(params![run, frame.pos, frame.event, frame.patch])?;
@@ -1310,6 +1317,11 @@ impl PageCacheState {
 }
 
 impl PageCache {
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let state = self.0.lock().unwrap();
+        (state.entries.len(), state.bytes)
+    }
+
     /// A lease from an authorized SQL lookup is required even for a cache hit.
     fn load(&self, lease: &CasLease) -> Result<Arc<SealedDisplayPage>> {
         if let Some(page) = self.0.lock().unwrap().take(lease.digest()) {

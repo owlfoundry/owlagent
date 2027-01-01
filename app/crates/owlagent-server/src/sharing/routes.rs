@@ -362,6 +362,10 @@ async fn get_thread(
         .read(move |db| {
             let grant = guest.thread(db, &auth, &id, false, root)?;
             let mut thread = threads::find(db, &id)?;
+            if grant.permission == owlagent_protocol::sharing::SharePermission::Prompt {
+                thread.pending_prompt =
+                    runs::pending::view(db, &id, &auth.status.instance_id, false)?;
+            }
             if let Some(coordinator) = &thread.coordinator_thread_id
                 && !in_scope(db, &grant, coordinator, true)?
             {

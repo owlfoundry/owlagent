@@ -27,6 +27,8 @@ use tokio::{
 
 const IDLE_TTL: Duration = Duration::from_mins(15);
 const MAX_IDLE: usize = 16;
+const MAX_RETIRING: usize = 32;
+const MAX_CLOSE_ATTEMPTS: u8 = 3;
 
 pub(super) struct Peer {
     pub(super) client: Client,
@@ -99,8 +101,9 @@ impl Peer {
         {
             tokio::time::timeout(peer_limits().cleanup, child.kill()).await??;
         }
+        let environment = self.close_environment().await;
         result?;
-        self.close_environment().await
+        environment
     }
 }
 
@@ -110,10 +113,21 @@ struct Idle {
     peer: Peer,
 }
 
+struct Retiring {
+    peer: Peer,
+    attempts: u8,
+}
+
+impl From<Peer> for Retiring {
+    fn from(peer: Peer) -> Self {
+        Self { peer, attempts: 0 }
+    }
+}
+
 #[derive(Default)]
 struct PoolState {
     idle: Vec<Idle>,
-    retiring: Vec<Peer>,
+    retiring: Vec<Retiring>,
     closing: BTreeMap<String, usize>,
 }
 
@@ -186,7 +200,7 @@ impl AcpSessionPool {
                 return Some(entry.peer);
             }
             let closing = self.track(&mut state, entry.peer.thread());
-            (entry.peer, closing)
+            (entry.peer.into(), closing)
         };
         self.close(expired).await;
         None
@@ -220,7 +234,7 @@ impl AcpSessionPool {
             let evicted = (state.idle.len() >= MAX_IDLE).then(|| {
                 let peer = state.idle.remove(0).peer;
                 let closing = self.track(&mut state, peer.thread());
-                (peer, closing)
+                (peer.into(), closing)
             });
             state.idle.push(Idle {
                 generation,
@@ -244,15 +258,28 @@ impl AcpSessionPool {
         }
     }
 
-    async fn close(&self, (mut peer, _closing): (Peer, Closing<'_>)) {
-        if peer.close().await.is_err() {
-            self.state.lock().unwrap().retiring.push(peer);
+    async fn close(&self, (mut item, _closing): (Retiring, Closing<'_>)) {
+        if item.peer.close().await.is_ok() {
+            return;
         }
+        item.attempts += 1;
+        let mut state = self.state.lock().unwrap();
+        if item.attempts < MAX_CLOSE_ATTEMPTS && state.retiring.len() < MAX_RETIRING {
+            state.retiring.push(item);
+        } else {
+            drop(state);
+            eprintln!("owlagent: ACP peer cleanup abandoned after bounded retirement");
+        }
+    }
+
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap();
+        (state.idle.len(), state.retiring.len())
     }
 
     pub(super) async fn retire(&self, peer: Peer) {
         let closing = self.track(&mut self.state.lock().unwrap(), peer.thread());
-        self.close((peer, closing)).await;
+        self.close((peer.into(), closing)).await;
     }
 
     pub async fn clear(&self, thread: &str) {
@@ -263,7 +290,7 @@ impl AcpSessionPool {
     pub(crate) async fn cleanup_thread(&self, thread: &str) -> bool {
         let peers = self.take_for_close(
             |entry| entry.peer.thread() == Some(thread),
-            |peer| peer.thread() == Some(thread),
+            |item| item.peer.thread() == Some(thread),
         );
         self.close_all(peers).await;
         let state = self.state.lock().unwrap();
@@ -271,31 +298,31 @@ impl AcpSessionPool {
             && !state
                 .retiring
                 .iter()
-                .any(|peer| peer.thread() == Some(thread))
+                .any(|item| item.peer.thread() == Some(thread))
     }
 
     fn take_for_close(
         &self,
         idle: impl FnMut(&mut Idle) -> bool,
-        retiring: impl FnMut(&mut Peer) -> bool,
-    ) -> Vec<(Peer, Closing<'_>)> {
+        retiring: impl FnMut(&mut Retiring) -> bool,
+    ) -> Vec<(Retiring, Closing<'_>)> {
         let mut state = self.state.lock().unwrap();
         let mut peers: Vec<_> = state
             .idle
             .extract_if(.., idle)
-            .map(|entry| entry.peer)
+            .map(|entry| Retiring::from(entry.peer))
             .collect();
         peers.extend(state.retiring.extract_if(.., retiring));
         peers
             .into_iter()
             .map(|peer| {
-                let closing = self.track(&mut state, peer.thread());
+                let closing = self.track(&mut state, peer.peer.thread());
                 (peer, closing)
             })
             .collect()
     }
 
-    async fn close_all(&self, peers: Vec<(Peer, Closing<'_>)>) {
+    async fn close_all(&self, peers: Vec<(Retiring, Closing<'_>)>) {
         futures_util::future::join_all(peers.into_iter().map(|peer| self.close(peer))).await;
     }
 

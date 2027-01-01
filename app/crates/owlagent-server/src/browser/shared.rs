@@ -140,6 +140,7 @@ impl Channel {
             }
             stop.cancel();
             if let Some(channel) = owner.upgrade() {
+                channel.frames.send_replace(None);
                 channel.pending.lock().unwrap().clear();
             }
             wire.close().await;

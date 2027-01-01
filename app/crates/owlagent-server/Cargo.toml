@@ -28,6 +28,7 @@ owlagent = { workspace = true, features = ["codeact", "stream-protocol", "oauth"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "ws", "original-uri"] }
 base64 = "0.23"
 hex = "0.4"
+lru = "0.18"
 getrandom = "0.4"
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 sha2 = "0.11"

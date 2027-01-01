@@ -1,9 +1,9 @@
 //! HTTP requests and internal input offers.
-use super::Live;
 use super::LiveControl;
 use super::admission::Offer;
 use super::admission::spawn;
 use super::control::require_prompt_owner;
+use super::{Live, pending};
 use crate::display::UserInput;
 use crate::goal;
 use crate::http::ApiResult;
@@ -348,8 +348,9 @@ async fn start_with_rewind(
     let organize = guest.is_none()
         && app.auth.owner_webui(&headers)
         && (!start.parts.is_empty() || draft.is_some());
-    let (prompt, display, excerpt) =
-        input(&app, id.clone(), new_id("input"), start.parts.clone()).await?;
+    let source_id = new_id("input");
+    let (prompt, mut display, excerpt) =
+        input(&app, id.clone(), source_id.clone(), start.parts.clone()).await?;
     let goal = if start.mode == Some(RunMode::Goal) {
         let mut goal = goal::start(
             (!display.text.is_empty()).then(|| display.text.clone()),
@@ -380,6 +381,27 @@ async fn start_with_rewind(
             .as_ref()
             .is_some_and(|goal| goal.prompt_run_id.is_some());
     let interactive_schedule = guest.is_none();
+    let authored = AuthoredInput {
+        parts: start.parts,
+        app_context: start.app_context,
+        skills: start.skill_mentions,
+        model_controls: start.model_controls.clone(),
+        model: start.run_model_id.clone(),
+        mode: start.mode,
+        max_iterations: start.max_iterations,
+        excerpt,
+        connection_bound,
+    };
+    let pending = if draft.is_some() || guest.is_some() || app.auth.owner_webui(&headers) {
+        display.source = Some((source_id.clone(), authored.parts.len()));
+        Some(pending::Payload::capture(
+            &authored,
+            source_id,
+            guest.is_some(),
+        )?)
+    } else {
+        None
+    };
     let plan = Offer {
         interactive_schedule,
         run_id: reserved,
@@ -390,21 +412,12 @@ async fn start_with_rewind(
         workspace_roots,
         system_prompt_append: start.system_prompt_append,
         acp_ancestry: start.acp_ancestry,
-        model: start.run_model_id.clone(),
-        model_controls: start.model_controls.clone(),
+        model: start.run_model_id,
+        model_controls: start.model_controls,
         draft,
         guest,
-        authored: Some(AuthoredInput {
-            parts: start.parts,
-            app_context: start.app_context,
-            skills: start.skill_mentions,
-            model_controls: start.model_controls.clone(),
-            model: start.run_model_id,
-            mode: start.mode,
-            max_iterations: start.max_iterations,
-            excerpt,
-            connection_bound,
-        }),
+        authored: Some(authored),
+        pending,
         mailbox,
         goal,
         ..Offer::default()
@@ -417,6 +430,67 @@ async fn start_with_rewind(
         app.side.cleanup(&app, &id).await;
     }
     Ok((Code::ACCEPTED, Json(run)))
+}
+
+pub(super) async fn retry_prompt(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(input_request): Json<owlagent_protocol::RetryPromptRequest>,
+) -> ApiResult<(Code, Json<Run>)> {
+    let _gate = app
+        .thread_bus
+        .try_lock(&id)
+        .ok_or_else(|| fail(Code::CONFLICT))?;
+    let key = id.clone();
+    let previous = input_request.retry_of;
+    let instance = app.status.instance_id.clone();
+    let (saved, source) = app
+        .db
+        .read(move |db| {
+            threads::require_root(db, &key)?;
+            let saved = pending::retry(db, &key, &previous, &instance)?;
+            let source = pending::source(db, &key, input_request.source_id)?;
+            Ok((saved, source))
+        })
+        .await?;
+    let parts = pending::authored(&saved.parts)?;
+    let (prompt, mut display, excerpt) =
+        input(&app, id.clone(), source.clone(), parts.clone()).await?;
+    display.source = Some((source.clone(), parts.len()));
+    let goal = if saved.mode == RunMode::Goal {
+        let mut goal = goal::start(
+            (!display.text.is_empty()).then(|| display.text.clone()),
+            saved.max_iterations,
+        )?;
+        // A failed initial Goal may still be waiting. Its own retry may replace it.
+        goal.prompt_run_id = None;
+        Some(goal)
+    } else {
+        None
+    };
+    let authored = AuthoredInput {
+        skills: Some(saved.skill_mentions),
+        model_controls: None,
+        parts,
+        app_context: None,
+        model: None,
+        mode: Some(saved.mode),
+        max_iterations: saved.max_iterations,
+        excerpt,
+        connection_bound: false,
+    };
+    let payload = pending::Payload::capture(&authored, source, false)?;
+    let plan = Offer {
+        authored: Some(authored),
+        pending: Some(payload),
+        pending_retry: Some(saved.execution_id),
+        goal,
+        prompt: Some(prompt),
+        display: Some(display),
+        interactive_schedule: true,
+        ..Offer::default()
+    };
+    Ok((Code::ACCEPTED, Json(spawn(app, id, plan).await?)))
 }
 
 pub(super) async fn retry(

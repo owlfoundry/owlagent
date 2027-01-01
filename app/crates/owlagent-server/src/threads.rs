@@ -71,6 +71,7 @@ pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_v
            AND r.ended_at IS NOT NULL AND r.purpose='chat' AND r.segment_index=0
            AND threads.kind='root' AND threads.archived=0 AND r.history_revision=threads.history_revision
            AND coalesce(json_extract(r.input_json,'$.connection_bound'),0)=0
+           AND NOT EXISTS(SELECT 1 FROM thread_pending_prompt p WHERE p.thread_id=threads.thread_id AND p.execution_id=r.run_id)
            AND r.predecessor_cut_id IS threads.selected_cut_id AND r.writer_epoch=threads.writer_epoch
            AND NOT EXISTS(SELECT 1 FROM runs active WHERE active.thread_id=threads.thread_id AND active.ended_at IS NULL)
            AND NOT EXISTS(SELECT 1 FROM restart_handoffs h WHERE h.run_id=r.run_id AND h.state<>'consumed')
@@ -212,6 +213,7 @@ fn sample_row(r: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
             read_state_version: r.get(33)?,
             completion_version: r.get(34)?,
             git_branch: json_field(r, 37, "null")?,
+            pending_prompt: None,
         },
     })
 }
@@ -455,7 +457,16 @@ async fn lookup(
     ))
 }
 async fn get_one(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Thread>> {
-    Ok(Json(app.db.read(move |c| find_visible(c, &id)).await?))
+    let instance = app.status.instance_id.clone();
+    Ok(Json(
+        app.db
+            .read(move |c| {
+                let mut thread = find_visible(c, &id)?;
+                thread.pending_prompt = crate::runs::pending::view(c, &id, &instance, true)?;
+                Ok(thread)
+            })
+            .await?,
+    ))
 }
 async fn create(
     State(app): State<Shared>,
@@ -1295,6 +1306,7 @@ async fn clear(
             idle_tree(tx, &id)?;
             crate::retention::retire_pin(tx, &id, None)?;
             crate::retention::retire_turn_cuts(tx, &id)?;
+            crate::runs::pending::clear(tx, &id)?;
             let retired_schedules = crate::checkpoint::retire_selected_handoff(tx, &id)?;
             tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [&id])?;
             tx.execute("DELETE FROM codeact_state WHERE thread_id=?", [&id])?;

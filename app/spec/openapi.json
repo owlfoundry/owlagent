@@ -954,10 +954,21 @@
     },
     "/api/v1/browsers": {
       "get": {
-        "tags": [
-          "control_openapi"
-        ],
+        "tags": [],
         "operationId": "browser_inventory",
+        "parameters": [
+          {
+            "name": "if-none-match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "",
@@ -968,6 +979,12 @@
                 }
               }
             }
+          },
+          "304": {
+            "description": ""
+          },
+          "401": {
+            "description": ""
           },
           "403": {
             "description": ""
@@ -1052,6 +1069,22 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/BrowserTakeover"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "204": {
             "description": ""
@@ -1617,6 +1650,32 @@
         }
       }
     },
+    "/api/v1/diagnostics/runtime": {
+      "get": {
+        "tags": [
+          "diagnostics"
+        ],
+        "operationId": "runtime",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeDiagnostics"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/dictation": {
       "post": {
         "tags": [
@@ -1648,6 +1707,105 @@
             "description": ""
           },
           "413": {
+            "description": ""
+          },
+          "503": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/dictation/chunk": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "dictation_chunk",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DictationChunkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DictationChunkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "401": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          },
+          "429": {
+            "description": ""
+          },
+          "502": {
+            "description": ""
+          },
+          "503": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/dictation/finalize": {
+      "post": {
+        "tags": [
+          "automation_openapi"
+        ],
+        "operationId": "dictation_finalize",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DictationFinalizeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DictationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "401": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "413": {
+            "description": ""
+          },
+          "429": {
             "description": ""
           },
           "503": {
@@ -4230,10 +4388,16 @@
               }
             }
           },
+          "403": {
+            "description": ""
+          },
           "404": {
             "description": ""
           },
           "422": {
+            "description": ""
+          },
+          "503": {
             "description": ""
           }
         }
@@ -7382,6 +7546,53 @@
         }
       }
     },
+    "/api/v1/threads/{id}/pending-prompt/retry": {
+      "post": {
+        "tags": [],
+        "operationId": "retry_pending_prompt",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetryPromptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/v1/threads/{id}/read": {
       "post": {
         "tags": [],
@@ -8375,6 +8586,52 @@
           }
         }
       }
+    },
+    "/oauth/mcp/callback": {
+      "get": {
+        "tags": [],
+        "operationId": "callback_mcp",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "iss",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorization response accepted",
+            "content": {
+              "text/html": {}
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
     }
   },
   "components": {
@@ -9187,6 +9444,14 @@
       "BrowserHandback": {
         "type": "object",
         "properties": {
+          "expected_control_epoch": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
           "note": {
             "type": [
               "string",
@@ -9218,7 +9483,8 @@
         "type": "object",
         "required": [
           "browser_id",
-          "control"
+          "control",
+          "control_epoch"
         ],
         "properties": {
           "browser_id": {
@@ -9226,6 +9492,24 @@
           },
           "control": {
             "$ref": "#/components/schemas/BrowserControl"
+          },
+          "control_epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "BrowserTakeover": {
+        "type": "object",
+        "properties": {
+          "expected_control_epoch": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -9292,6 +9576,114 @@
           }
         },
         "additionalProperties": false
+      },
+      "ComponentDiagnostics": {
+        "type": "object",
+        "required": [
+          "realtime_focus_channels",
+          "realtime_focus_subscribers",
+          "realtime_summary_replay",
+          "active_runs",
+          "side_sessions",
+          "side_acp_peers",
+          "acp_idle_peers",
+          "acp_retiring_peers",
+          "envd_online_devices",
+          "envd_direct_mounts",
+          "browser_slots",
+          "pty_active",
+          "pty_exited",
+          "display_cache_pages",
+          "display_cache_bytes",
+          "cas_active_leases",
+          "mcp_cached_servers",
+          "mcp_pending_interactions",
+          "draft_rooms",
+          "presence_participants"
+        ],
+        "properties": {
+          "acp_idle_peers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "acp_retiring_peers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "active_runs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "browser_slots": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cas_active_leases": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "display_cache_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "display_cache_pages": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "draft_rooms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "envd_direct_mounts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "envd_online_devices": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mcp_cached_servers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mcp_pending_interactions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "presence_participants": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pty_active": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pty_exited": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "realtime_focus_channels": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "realtime_focus_subscribers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "realtime_summary_replay": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "side_acp_peers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "side_sessions": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
       },
       "ComputerCheckpoint": {
         "type": "object",
@@ -10127,6 +10519,43 @@
           }
         ]
       },
+      "DescriptorCounts": {
+        "type": "object",
+        "required": [
+          "file",
+          "socket",
+          "pipe",
+          "anon_inode",
+          "other"
+        ],
+        "properties": {
+          "anon_inode": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "file": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "other": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pipe": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "socket": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "DesktopAvailability": {
         "type": "string",
         "enum": [
@@ -10292,24 +10721,12 @@
         },
         "additionalProperties": false
       },
-      "DictationRequest": {
+      "DictationChunkRequest": {
         "type": "object",
         "required": [
           "wav_base64"
         ],
         "properties": {
-          "context": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "locale": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "project_id": {
             "type": [
               "string",
@@ -10323,10 +10740,149 @@
             ]
           },
           "wav_base64": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 2500000
           }
         },
         "additionalProperties": false
+      },
+      "DictationChunkResponse": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "DictationFinalizeRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DictationReference"
+          },
+          {
+            "type": "object",
+            "required": [
+              "transcript"
+            ],
+            "properties": {
+              "locale": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thread_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "transcript": {
+                "type": "string",
+                "maxLength": 500000
+              }
+            }
+          }
+        ]
+      },
+      "DictationReference": {
+        "type": "object",
+        "properties": {
+          "context": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "context_words": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "maximum": 10000,
+            "minimum": 0
+          },
+          "draft_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 100000
+          },
+          "draft_before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 100000
+          },
+          "draft_selection": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 100000
+          },
+          "nearby_prose": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 500000
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 1024
+          }
+        }
+      },
+      "DictationRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DictationReference"
+          },
+          {
+            "type": "object",
+            "required": [
+              "wav_base64"
+            ],
+            "properties": {
+              "locale": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thread_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "wav_base64": {
+                "type": "string"
+              }
+            }
+          }
+        ]
       },
       "DictationResponse": {
         "type": "object",
@@ -12016,6 +12572,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "pending_prompt": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PendingPrompt"
+              }
             ]
           },
           "project_id": {
@@ -13803,6 +14369,74 @@
           }
         ]
       },
+      "PendingPrompt": {
+        "type": "object",
+        "required": [
+          "execution_id",
+          "source_id",
+          "status",
+          "parts",
+          "mode",
+          "skill_mentions",
+          "can_retry"
+        ],
+        "properties": {
+          "can_retry": {
+            "type": "boolean"
+          },
+          "continuation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "max_iterations": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RunMode"
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PromptPart"
+            }
+          },
+          "skill_mentions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkillMention"
+            }
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PendingPromptStatus"
+          }
+        }
+      },
+      "PendingPromptStatus": {
+        "type": "string",
+        "enum": [
+          "preparing",
+          "running",
+          "waiting_approval",
+          "provider_suspended",
+          "failed",
+          "cancelled",
+          "completed",
+          "unknown"
+        ]
+      },
       "PluginList": {
         "type": "object",
         "required": [
@@ -13940,6 +14574,81 @@
         },
         "additionalProperties": false
       },
+      "ProcessDiagnostics": {
+        "type": "object",
+        "required": [
+          "pid",
+          "uptime_seconds"
+        ],
+        "properties": {
+          "fd_counts": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DescriptorCounts"
+              }
+            ]
+          },
+          "os_threads": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "pid": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rss_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "swap_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "tcp_states": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "uptime_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "virtual_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "Project": {
         "type": "object",
         "required": [
@@ -14047,6 +14756,36 @@
             "$ref": "#/components/schemas/UsageTotals"
           }
         }
+      },
+      "PromptPart": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "required": [
+              "attachment_id"
+            ],
+            "properties": {
+              "attachment_id": {
+                "type": "string"
+              },
+              "media_type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        ]
       },
       "ProviderSummary": {
         "type": "object",
@@ -14577,6 +15316,24 @@
           }
         }
       },
+      "RetryPromptRequest": {
+        "type": "object",
+        "required": [
+          "retry_of"
+        ],
+        "properties": {
+          "retry_of": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "Run": {
         "type": "object",
         "required": [
@@ -14809,6 +15566,25 @@
             ],
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "RuntimeDiagnostics": {
+        "type": "object",
+        "required": [
+          "process",
+          "components",
+          "sqlite"
+        ],
+        "properties": {
+          "components": {
+            "$ref": "#/components/schemas/ComponentDiagnostics"
+          },
+          "process": {
+            "$ref": "#/components/schemas/ProcessDiagnostics"
+          },
+          "sqlite": {
+            "$ref": "#/components/schemas/SqliteDiagnostics"
           }
         }
       },
@@ -15162,6 +15938,7 @@
           "providers",
           "model_presets",
           "mcp_servers",
+          "dictation_incremental",
           "devices",
           "environment_profiles",
           "browsers"
@@ -15202,6 +15979,9 @@
             "items": {
               "type": "string"
             }
+          },
+          "dictation_incremental": {
+            "type": "boolean"
           },
           "environment_profiles": {
             "type": "array",
@@ -15618,6 +16398,49 @@
           },
           "digest": {
             "type": "string"
+          }
+        }
+      },
+      "SqliteDiagnostics": {
+        "type": "object",
+        "required": [
+          "page_count",
+          "freelist_count"
+        ],
+        "properties": {
+          "db_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "freelist_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "page_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "shm_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "wal_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -16183,6 +17006,16 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "pending_prompt": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PendingPrompt"
+              }
+            ]
           },
           "pinned": {
             "type": "boolean"

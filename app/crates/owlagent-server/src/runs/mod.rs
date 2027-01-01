@@ -23,6 +23,7 @@ mod drive;
 pub(crate) mod fork_display;
 pub(crate) mod history;
 mod native;
+pub(crate) mod pending;
 mod recovery;
 mod request;
 
@@ -55,6 +56,10 @@ pub fn routes() -> Router<Shared> {
             get(control::steering_receipt_route),
         )
         .route("/threads/{id}/runs/{run_id}/retry", post(retry))
+        .route(
+            "/threads/{id}/pending-prompt/retry",
+            post(request::retry_prompt),
+        )
         .route("/threads/{id}/runs/{run_id}/cancel", post(cancel))
         .route("/threads/{id}/runs/{run_id}/approvals", post(approve))
 }

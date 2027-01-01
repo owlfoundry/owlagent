@@ -130,6 +130,7 @@ button.primary:hover:not(:disabled) {
   opacity: 0.9;
 }
 button.danger,
+[role="menuitem"].danger,
 [role="alert"] {
   color: var(--danger);
 }
@@ -484,13 +485,27 @@ header {
 .thread-row:has(.more:focus-visible) .mark {
   visibility: hidden;
 }
-.small-actions {
-  display: flex;
-  flex-wrap: wrap;
+.thread-menu-positioner {
+  z-index: 14;
 }
-.small-actions button {
-  flex-shrink: 1;
+.thread-menu {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  min-width: 152px;
+  padding: 4px;
 }
+.thread-menu [role="menuitem"] {
+  border-radius: 4px;
+  cursor: pointer;
+  outline: none;
+  padding: 7px 10px;
+}
+.thread-menu [data-highlighted] {
+  background: var(--hover);
+}
+
 .settings-nav {
   margin-top: 16px;
 }
@@ -1126,10 +1141,10 @@ iframe {
   .sidebar {
     width: 220px;
   }
-  .shell:has(.dock) .sidebar {
+  .shell:has(.dock:not([hidden])) .sidebar {
     display: none;
   }
-  .shell:has(.dock) .reveal {
+  .shell:has(.dock:not([hidden])) .reveal {
     display: inline-flex;
   }
 }
@@ -1196,7 +1211,7 @@ iframe {
     display: none;
   }
   .drawer .sidebar,
-  .drawer:has(.dock) .sidebar {
+  .drawer:has(.dock:not([hidden])) .sidebar {
     position: fixed;
     inset: 0 auto 0 0;
     display: flex;
@@ -1412,4 +1427,96 @@ iframe {
   font-size: 0.82rem;
   margin: 0.45rem 0;
   overflow-wrap: anywhere;
+}
+
+@media (pointer: coarse), (max-width: 760px) {
+  input,
+  textarea,
+  select,
+  .code,
+  .welcome select,
+  .options label,
+  .tools label.iterations {
+    font-size: 16px;
+  }
+}
+
+.runtime-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  gap: 12px;
+  align-items: start;
+}
+.runtime-metrics dl {
+  margin: 0;
+}
+.runtime-metrics dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding-block: 3px;
+}
+.runtime-metrics dt {
+  text-transform: capitalize;
+}
+.runtime-metrics dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.dock[hidden] {
+  display: none;
+}
+.terminal-tab {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.terminal-viewport {
+  position: relative;
+}
+.terminal-notices {
+  position: absolute;
+  z-index: 4;
+  inset: 8px 16px auto 8px;
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+  pointer-events: none;
+}
+.terminal-notice {
+  color: var(--ink);
+  background: var(--panel);
+  pointer-events: auto;
+  text-align: start;
+}
+
+.composer .tools:has(.dictation-preview) {
+  flex-wrap: wrap;
+}
+.dictation-preview {
+  order: -1;
+  flex: 0 0 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  padding: 8px;
+  border-radius: 8px;
+}
+.dictation-text {
+  max-height: min(10rem, 25vh);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.pending-prompt {
+  display: grid;
+  gap: 6px;
+  margin-block: 12px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.pending-prompt .row {
+  flex-wrap: wrap;
 }

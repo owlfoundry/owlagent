@@ -366,6 +366,13 @@ impl Owner {
              WHERE run_id=?",
             params![cid, digest, format!("{:?}", cut.kind()), run],
         )?;
+        crate::runs::pending::select_native(
+            tx,
+            run,
+            cid,
+            &cut.state().history,
+            cut.state().deferred.is_some(),
+        )?;
         if cut.kind() == BoundaryKind::ReadyForModel {
             tx.execute(
                 "UPDATE runs SET goal_boundary_json=goal_json WHERE run_id=?",

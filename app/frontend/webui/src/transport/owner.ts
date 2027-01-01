@@ -9,6 +9,13 @@ export const api = createClient<paths>({
   credentials: "same-origin",
   cache: "no-store",
 });
+export const authLost = new Store(false);
+api.use({
+  onResponse: ({ request, response }) => {
+    if (response.status === 401 && !request.url.endsWith("/auth/session"))
+      authLost.set(true);
+  },
+});
 export const queries = new QueryClient({
   defaultOptions: {
     queries: { retry: false, staleTime: 30000, refetchOnWindowFocus: true },
@@ -131,11 +138,20 @@ export class RealtimeStore extends Store<{
   id?: string;
 }> {
   private pages = new Map<string, Api["DisplayPage"]>();
+  private pageEpoch = 0;
+  private cursor?: string;
+  private replaying = false;
+  clearSession() {
+    this.pageEpoch++;
+    this.pages.clear();
+    this.focus("");
+  }
   constructor() {
     super({ online: false });
   }
   async page(id: string, digest: string) {
-    const key = `${id}:${digest}`;
+    const key = `${id}:${digest}`,
+      epoch = this.pageEpoch;
     const page =
       this.pages.get(key) ??
       (await result(
@@ -143,6 +159,7 @@ export class RealtimeStore extends Store<{
           params: { path: { id, digest } },
         }),
       ));
+    if (epoch !== this.pageEpoch) return page;
     this.pages.delete(key);
     this.pages.set(key, page);
     if (this.pages.size > 128)
@@ -206,6 +223,8 @@ export class RealtimeStore extends Store<{
         JSON.stringify({ op: "unsubscribe", channel: this.channel }),
       );
     this.channel = "";
+    this.cursor = undefined;
+    this.replaying = false;
     this.set({ online: this.read().online, id });
     this.subscribeFocus();
   }
@@ -216,8 +235,6 @@ export class RealtimeStore extends Store<{
     const start = () => {
       const ws = socket("/api/v1/realtime/ws");
       this.ws = ws;
-      let cursor: string | undefined,
-        replaying = false;
       const summary = () =>
         ws.send(
           JSON.stringify({
@@ -232,8 +249,12 @@ export class RealtimeStore extends Store<{
         this.subscribeFocus();
       };
       ws.onclose = () => {
-        if (stopped) return;
-        this.set({ ...this.read(), online: false });
+        if (stopped || ws !== this.ws) return;
+        this.channel = "";
+        this.cursor = undefined;
+        this.replaying = false;
+        this.set({ id: this.read().id, online: false });
+        void refresh(`display:${this.read().id ?? ""}`);
         timer = window.setTimeout(start, 2000);
       };
       ws.onmessage = ({ data }) => {
@@ -255,13 +276,14 @@ export class RealtimeStore extends Store<{
             break;
           case "focus.reset": {
             this.channel = "";
-            if (frame.reason === "lagged" && cursor) {
-              replaying = true;
-              this.subscribeFocus(cursor);
+            if (frame.reason === "lagged" && this.cursor) {
+              this.replaying = true;
+              this.subscribeFocus(this.cursor);
             } else {
               this.set({ id, online: state.online });
-              if (replaying) this.subscribeFocus();
-              replaying = false;
+              if (this.replaying) this.subscribeFocus();
+              this.replaying = false;
+              this.cursor = undefined;
               void refresh(`display:${id}`, "thread", "bot");
             }
             break;
@@ -277,12 +299,25 @@ export class RealtimeStore extends Store<{
               void refresh("inbox");
               if (meta.title) notice.set(String(meta.title));
             } else if (frame.kind === "schedule") void refresh("schedules");
+            else if (frame.kind === "mcp") void refresh("mcp", "selectors");
+            else if (frame.kind === "account")
+              void refresh("accounts", "selectors", "controls");
+            else if (frame.kind === "config")
+              void refresh(
+                "config",
+                "selectors",
+                "controls",
+                "projects",
+                "themes",
+                "plugins",
+                "mcp",
+              );
             else void refresh("thread", "runs", "bot", "work", "links");
             break;
           }
           case "focus.snapshot": {
-            cursor = frame.resume_cursor;
-            replaying = false;
+            this.cursor = frame.resume_cursor;
+            this.replaying = false;
             const head = object(frame.display);
             queries.setQueryData([`thread:${id}`], frame.thread);
             this.set({
@@ -303,23 +338,30 @@ export class RealtimeStore extends Store<{
             break;
           }
           case "focus.ready":
-            cursor = frame.resume_cursor;
-            replaying = false;
+            this.cursor = frame.resume_cursor;
+            this.replaying = false;
             break;
           case "focus.approval_state":
             this.set({ ...state, focus: frame });
             void refresh(`display:${id}`, "thread", "runs", "bot");
             break;
           case "focus.frame": {
-            cursor = frame.resume_cursor;
+            this.cursor = frame.resume_cursor;
             const type = object(frame.event).type;
-            this.set({ ...state, live: fold(state.live, frame) });
-            if (
-              type === "RUN_STARTED" ||
-              type === "RUN_FINISHED" ||
-              type === "RUN_ERROR"
-            )
+            const live = fold(state.live, frame);
+            this.set({ ...state, live });
+            if (type === "RUN_FINISHED" || type === "RUN_ERROR") {
+              const channel = this.channel;
+              void refresh(`display:${id}`, "thread", "runs", "bot").then(
+                () => {
+                  const current = this.read();
+                  if (this.channel === channel && current.live === live)
+                    this.set({ ...current, live: undefined });
+                },
+              );
+            } else if (type === "RUN_STARTED") {
               void refresh(`display:${id}`, "thread", "runs", "bot");
+            }
             break;
           }
         }
@@ -332,6 +374,8 @@ export class RealtimeStore extends Store<{
       this.ws?.close();
       this.ws = undefined;
       this.channel = "";
+      this.cursor = undefined;
+      this.replaying = false;
       this.set({ online: false });
     };
   }

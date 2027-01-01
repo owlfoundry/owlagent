@@ -1,4 +1,7 @@
 //! Interactive, resource-bound OAuth for configured remote MCP servers.
+mod browser;
+mod discovery;
+
 use super::{Source, endpoint};
 use crate::{
     credentials::{login, store},
@@ -9,17 +12,18 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::StatusCode as Code,
-    response::Html,
+    http::{HeaderMap, StatusCode as Code, header},
+    response::{Html, IntoResponse, Response},
     routing::get,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use discovery::{AuthorizationMetadata, discover};
 use owlagent::{
     core::PrivateNetworkAccess,
     model::adapters::{GuardedResolver, check_literal},
 };
 use owlagent_protocol::{LoginChallenge, McpOAuthLogin, McpOAuthStatus};
-use reqwest::{Client, RequestBuilder, header::WWW_AUTHENTICATE};
+use reqwest::{Client, RequestBuilder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -43,11 +47,37 @@ const MAX_DOCUMENT: usize = 128 * 1024;
 #[derive(Default)]
 pub(super) struct OAuthStore {
     slots: Mutex<HashMap<String, Weak<AsyncMutex<Slot>>>>,
+    browser: browser::Attempts,
 }
 
 #[derive(Default)]
 struct Slot {
     login_id: Option<String>,
+}
+
+#[cfg(test)]
+pub(crate) fn callback_fixture(
+    app: &Shared,
+    origin: &str,
+    state: &str,
+    expires: tokio::time::Instant,
+) -> (axum::http::HeaderValue, oneshot::Receiver<Result<String>>) {
+    app.mcp
+        .oauth
+        .browser
+        .insert(
+            CallbackBinding {
+                redirect: Url::parse(origin)
+                    .unwrap()
+                    .join(browser::WEB_CALLBACK)
+                    .unwrap(),
+                state: state.into(),
+                issuer: "https://issuer.invalid/tenant".into(),
+                require_issuer: true,
+            },
+            expires,
+        )
+        .unwrap()
 }
 
 impl OAuthStore {
@@ -69,6 +99,8 @@ struct Grant {
     resource: String,
     token_endpoint: String,
     client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_secret: Option<String>,
     access_token: String,
     refresh_token: Option<String>,
     expires_at: Option<i64>,
@@ -179,39 +211,43 @@ async fn refresh_grant(path: &FsPath, grant: &mut Grant, request: RequestBuilder
     // Once a refresh may leave this process, no one can replay the old grant.
     grant.refresh_pending = true;
     store::write(path, &grant)?;
-    let token = document(request.form(&[
-        ("grant_type", "refresh_token"),
-        ("refresh_token", refresh),
-        ("client_id", &grant.client_id),
-        ("resource", grant.resource.as_str()),
-    ]))
+    let token = document(grant.token_request(
+        request,
+        vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("resource", grant.resource.as_str()),
+        ],
+    ))
     .await?;
     grant.update(token)?;
     store::write(path, &grant)
 }
 
-#[derive(Deserialize)]
-struct ResourceMetadata {
-    resource: String,
-    authorization_servers: Vec<String>,
-    #[serde(default)]
-    scopes_supported: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct AuthorizationMetadata {
-    issuer: String,
-    authorization_endpoint: String,
-    token_endpoint: String,
-    registration_endpoint: String,
-    code_challenge_methods_supported: Vec<String>,
-    #[serde(default)]
-    authorization_response_iss_parameter_supported: bool,
+impl Grant {
+    fn token_request<'a>(
+        &'a self,
+        request: RequestBuilder,
+        mut form: Vec<(&'a str, &'a str)>,
+    ) -> RequestBuilder {
+        if let Some(secret) = &self.client_secret {
+            let encode = |part: &str| {
+                url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>()
+            };
+            request
+                .basic_auth(encode(&self.client_id), Some(encode(secret)))
+                .form(&form)
+        } else {
+            form.push(("client_id", &self.client_id));
+            request.form(&form)
+        }
+    }
 }
 
 #[derive(Deserialize)]
 struct Registration {
     client_id: String,
+    client_secret: Option<String>,
     token_endpoint_auth_method: Option<String>,
 }
 
@@ -258,12 +294,16 @@ fn https_url(raw: &str) -> Result<Url> {
 }
 
 async fn document<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
-    let mut response = request.send().await?;
+    let response = request.send().await?;
     ensure!(
         response.status().is_success(),
         "MCP OAuth endpoint returned {}",
         response.status()
     );
+    decode_document(response).await
+}
+
+async fn decode_document<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
@@ -281,112 +321,53 @@ fn random() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn bearer_parameter<'a>(header: &'a str, name: &str) -> Option<&'a str> {
-    let (scheme, params) = header.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    params.split(',').find_map(|part| {
-        let (key, value) = part.trim().split_once('=')?;
-        key.trim()
-            .eq_ignore_ascii_case(name)
-            .then(|| value.trim().trim_matches('"'))
-    })
-}
-
-fn metadata_url(base: &Url, kind: &str) -> Url {
-    let mut url = base.clone();
-    let suffix = if base.path() == "/" { "" } else { base.path() };
-    url.set_path(&format!("/.well-known/{kind}{suffix}"));
-    url.set_query(None);
-    url
-}
-
 impl Pending {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keep OAuth discovery and registration on one validated binding"
-    )]
-    async fn begin(client: Client, source: Source, redirect: Url) -> Result<Self> {
-        let resource = endpoint(&source.config)?;
-        let resource = https_url(resource.as_str())?;
-        let probe = client
-            .post(resource.clone())
-            .header("accept", "application/json, text/event-stream")
-            .json(&json!({"jsonrpc":"2.0", "id":1, "method":"server/discover"}))
-            .send()
-            .await?;
-        let challenge = (probe.status() == Code::UNAUTHORIZED)
-            .then(|| {
-                probe
-                    .headers()
-                    .get_all(WWW_AUTHENTICATE)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .find(|v| {
-                        v.split_once(' ')
-                            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-                    })
-            })
-            .flatten();
-        let resource_url = challenge
-            .and_then(|v| bearer_parameter(v, "resource_metadata"))
-            .map(https_url)
-            .transpose()?
-            .unwrap_or_else(|| metadata_url(&resource, "oauth-protected-resource"));
-        let requested = challenge
-            .and_then(|v| bearer_parameter(v, "scope"))
-            .map(str::to_owned);
-        drop(probe);
-        let metadata: ResourceMetadata = document(client.get(resource_url)).await?;
-        ensure!(
-            https_url(&metadata.resource)? == resource,
-            "MCP resource metadata does not bind this endpoint"
-        );
-        let issuer = metadata
-            .authorization_servers
-            .into_iter()
-            .next()
-            .context("MCP authorization server not advertised")?;
-        let issuer_url = https_url(&issuer)?;
-        ensure!(issuer_url.query().is_none(), "Invalid MCP OAuth issuer");
-        let auth: AuthorizationMetadata =
-            document(client.get(metadata_url(&issuer_url, "oauth-authorization-server"))).await?;
-        ensure!(
-            auth.issuer == issuer
-                && auth
-                    .code_challenge_methods_supported
-                    .iter()
-                    .any(|s| s == "S256"),
-            "MCP OAuth metadata issuer or PKCE validation failed"
-        );
-        let mut authorization_url = https_url(&auth.authorization_endpoint)?;
-        let token_endpoint = https_url(&auth.token_endpoint)?;
-        let registration: Registration = document(client.post(https_url(&auth.registration_endpoint)?).json(&json!({
-            "client_name":"OwlAgent", "application_type":"native", "redirect_uris":[redirect.as_str()],
-            "grant_types":["authorization_code", "refresh_token"], "response_types":["code"], "token_endpoint_auth_method":"none",
+    async fn begin(
+        client: Client,
+        source: Source,
+        headers: HeaderMap,
+        redirect: Url,
+    ) -> Result<Self> {
+        let resource = https_url(endpoint(&source.config)?.as_str())?;
+        let discovered = discover(&client, &resource, headers).await?;
+        let AuthorizationMetadata {
+            issuer,
+            authorization_endpoint,
+            token_endpoint,
+            registration_endpoint,
+            authorization_response_iss_parameter_supported,
+            ..
+        } = &discovered.auth;
+        let mut authorization_url = https_url(authorization_endpoint)?;
+        let token_endpoint = https_url(token_endpoint)?;
+        let method = discovered.auth.registration_method()?;
+        let registration: Registration = document(client.post(https_url(registration_endpoint)?).json(&json!({
+            "client_name":"OwlAgent", "application_type":if redirect.path() == browser::WEB_CALLBACK { "web" } else { "native" },
+            "redirect_uris":[redirect.as_str()], "grant_types":discovered.grant_types(),
+            "response_types":["code"], "token_endpoint_auth_method":method,
         }))).await?;
         ensure!(
-            !registration.client_id.is_empty()
-                && registration
-                    .token_endpoint_auth_method
-                    .as_deref()
-                    .is_none_or(|method| method == "none"),
-            "Unsupported MCP OAuth registration"
+            !registration.client_id.is_empty(),
+            "Invalid MCP OAuth client ID"
         );
+        let client_secret = match registration
+            .token_endpoint_auth_method
+            .as_deref()
+            .unwrap_or(method)
+        {
+            "none" => None,
+            "client_secret_basic" => Some(
+                registration
+                    .client_secret
+                    .filter(|secret| !secret.is_empty())
+                    .context("MCP OAuth client secret missing")?,
+            ),
+            _ => anyhow::bail!("Unsupported MCP OAuth registration"),
+        };
+        let scope = discovered.scope(source.config.oauth.and_then(|c| c.scope));
         let state = random()?;
         let verifier = random()?;
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let scope = requested
-            .or_else(|| source.config.oauth.and_then(|c| c.scope))
-            .unwrap_or_else(|| {
-                metadata
-                    .scopes_supported
-                    .into_iter()
-                    .filter(|s| s != "offline_access")
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            });
         {
             let mut query = authorization_url.query_pairs_mut();
             query.extend_pairs([
@@ -407,8 +388,8 @@ impl Pending {
             authorization_url,
             callback: CallbackBinding {
                 redirect,
-                issuer,
-                require_issuer: auth.authorization_response_iss_parameter_supported,
+                issuer: issuer.clone(),
+                require_issuer: *authorization_response_iss_parameter_supported,
                 state,
             },
             verifier,
@@ -417,6 +398,7 @@ impl Pending {
                 resource: resource.into(),
                 token_endpoint: token_endpoint.into(),
                 client_id: registration.client_id,
+                client_secret,
                 access_token: String::new(),
                 refresh_token: None,
                 expires_at: None,
@@ -426,22 +408,44 @@ impl Pending {
     }
 
     async fn exchange(mut self, code: &str) -> Result<Grant> {
-        let token = document(self.client.post(self.grant.token_endpoint.clone()).form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("client_id", &self.grant.client_id),
-            ("redirect_uri", self.callback.redirect.as_str()),
-            ("code_verifier", &self.verifier),
-            ("resource", self.grant.resource.as_str()),
-        ]))
+        let token = document(self.grant.token_request(
+            self.client.post(self.grant.token_endpoint.clone()),
+            vec![
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", self.callback.redirect.as_str()),
+                ("code_verifier", &self.verifier),
+                ("resource", self.grant.resource.as_str()),
+            ],
+        ))
         .await?;
         self.grant.update(token)?;
         Ok(self.grant)
     }
 }
 
+enum CallbackResponse {
+    Code(String),
+    Denied,
+    Rejected,
+}
+
+impl CallbackResponse {
+    fn into_code(self) -> Result<String> {
+        match self {
+            Self::Code(code) => Ok(code),
+            Self::Denied => anyhow::bail!("MCP OAuth authorization rejected: access_denied"),
+            Self::Rejected => anyhow::bail!("MCP OAuth authorization rejected"),
+        }
+    }
+}
+
 impl CallbackBinding {
     fn code(&self, raw: &str) -> Result<String> {
+        self.response(raw)?.into_code()
+    }
+
+    fn response(&self, raw: &str) -> Result<CallbackResponse> {
         ensure!(raw.len() <= 8192, "Invalid MCP OAuth callback");
         let mut next = Url::parse(raw)?;
         let mut params = BTreeMap::new();
@@ -465,13 +469,21 @@ impl CallbackBinding {
                 .map_or(!self.require_issuer, |issuer| issuer == &self.issuer),
             "MCP OAuth callback issuer mismatch"
         );
-        ensure!(
-            !params.contains_key("error"),
-            "MCP OAuth authorization rejected"
-        );
+        if let Some(error) = params.remove("error") {
+            ensure!(
+                !error.is_empty() && !params.contains_key("code"),
+                "Invalid MCP OAuth failure response"
+            );
+            return Ok(if error == "access_denied" {
+                CallbackResponse::Denied
+            } else {
+                CallbackResponse::Rejected
+            });
+        }
         params
             .remove("code")
             .filter(|s| !s.is_empty())
+            .map(CallbackResponse::Code)
             .context("Missing MCP OAuth code")
     }
 }
@@ -509,35 +521,69 @@ async fn loopback(listener: TcpListener, pending: CallbackBinding) -> Result<Str
     }
 }
 
+pub(crate) fn public_routes() -> Router<Shared> {
+    Router::new().route(
+        browser::WEB_CALLBACK,
+        get(browser::callback).head(|| async { Code::METHOD_NOT_ALLOWED }),
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one login setup and task registration transaction"
+)]
 pub(super) async fn start(
     State(app): State<Shared>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(input): Json<McpOAuthLogin>,
-) -> ApiResult<Json<LoginChallenge>> {
+) -> ApiResult<Response> {
+    let web = input.flow == "web";
     require(
-        matches!(input.flow.as_str(), "loopback" | "paste"),
+        web || matches!(input.flow.as_str(), "loopback" | "paste"),
         Code::BAD_REQUEST,
     )?;
     let source = current_source(&app, &id)?;
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("MCP OAuth listener")?;
-    let redirect = Url::parse(&format!(
-        "http://{}{CALLBACK}",
-        listener.local_addr().context("MCP OAuth address")?
-    ))
-    .context("callback URL")?;
-    let listen = (input.flow == "loopback").then_some(listener);
+    let transport_headers = source.transport_headers(&app)?;
+    let (listen, redirect) = if web {
+        (None, browser::redirect(&app, &headers).map_err(fail)?)
+    } else {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("MCP OAuth listener")?;
+        let redirect = Url::parse(&format!(
+            "http://{}{CALLBACK}",
+            listener.local_addr().context("MCP OAuth address")?
+        ))
+        .context("callback URL")?;
+        ((input.flow == "loopback").then_some(listener), redirect)
+    };
     let slot = app.mcp.oauth.slot(&id);
     let mut owner = slot.lock().await;
     let pending = tokio::time::timeout(
         Duration::from_secs(25),
-        Pending::begin(client()?, source, redirect),
+        Pending::begin(client()?, source, transport_headers, redirect),
     )
     .await
     .map_err(|_| fail(Code::GATEWAY_TIMEOUT))?
     .map_err(|_| fail(Code::BAD_GATEWAY))?;
-    let ticket = login::begin_session(&app.credentials, true)?;
+    let ttl = if web {
+        browser::TTL
+    } else {
+        Duration::from_mins(15)
+    };
+    let ticket = login::begin_session_for(&app.credentials, !web, ttl)?;
+    let consent_state = pending.callback.state.clone();
+    let (cookie, web_response) = if web {
+        let (cookie, receive) = app
+            .mcp
+            .oauth
+            .browser
+            .insert(pending.callback.clone(), ticket.expires)?;
+        (Some(cookie), Some(receive))
+    } else {
+        (None, None)
+    };
     owner.login_id = Some(ticket.id.clone());
     drop(owner);
     let authorization_url = pending.authorization_url.to_string();
@@ -546,7 +592,9 @@ pub(super) async fn start(
     app.tasks.spawn(async move {
         let binding = pending.callback.clone();
         let callback = async {
-            if let Some(listener) = listen {
+            if let Some(response) = web_response {
+                response.await?
+            } else if let Some(listener) = listen {
                 tokio::select! {
                     text = ticket.paste => binding.code(&text?),
                     code = loopback(listener, binding.clone()) => code,
@@ -572,19 +620,25 @@ pub(super) async fn start(
             () = state.stop.cancelled() => false,
             result = tokio::time::timeout_at(ticket.expires, settle) => matches!(result, Ok(Ok(()))),
         };
+        if web { state.mcp.oauth.browser.remove(&consent_state); }
         login::finish_session(&state.credentials, &ticket.id, if completed {
             json!({"status":"complete", "mcp_server_id":id})
         } else { json!({"status":"failed"}) });
         state.hub.invalidate("mcp", &id);
     });
-    Ok(Json(LoginChallenge {
+    let mut response = Json(LoginChallenge {
         session_id: login_id,
         authorization_url: Some(authorization_url),
-        expires_in: 900,
+        expires_in: ttl.as_secs(),
         verification_uri: None,
         verification_uri_complete: None,
         user_code: None,
-    }))
+    })
+    .into_response();
+    if let Some(cookie) = cookie {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    Ok(response)
 }
 
 pub(super) async fn logout(State(app): State<Shared>, Path(id): Path<String>) -> ApiResult<Code> {
@@ -604,6 +658,7 @@ pub(super) async fn logout(State(app): State<Shared>, Path(id): Path<String>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use discovery::{bearer_parameter, metadata_url};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -679,6 +734,7 @@ mod tests {
             resource: "https://resource.example/mcp".into(),
             token_endpoint: "https://auth.example/token".into(),
             client_id: "test-client".into(),
+            client_secret: None,
             access_token: "old-test-access".into(),
             refresh_token: Some("old-test-refresh".into()),
             expires_at: Some(0),

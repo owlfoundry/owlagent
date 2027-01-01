@@ -40,6 +40,15 @@ pub(super) enum Event {
 }
 
 impl Rooms {
+    pub(crate) fn count(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|feed| feed.strong_count() != 0)
+            .count()
+    }
+
     pub(crate) fn thread_deleted(&self, id: &str) {
         self.emit(id, Event::Discard);
     }

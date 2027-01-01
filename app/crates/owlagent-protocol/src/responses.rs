@@ -27,6 +27,7 @@ pub struct Selectors {
     pub providers: Vec<ProviderSummary>,
     pub model_presets: Vec<ModelPresetSummary>,
     pub mcp_servers: Vec<McpServer>,
+    pub dictation_incremental: bool,
     pub devices: Vec<String>,
     pub environment_profiles: Vec<String>,
     pub browsers: Vec<String>,

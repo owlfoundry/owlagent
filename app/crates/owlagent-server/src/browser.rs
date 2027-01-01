@@ -15,7 +15,7 @@ use axum::{
         Path, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode as Code,
+    http::{StatusCode as Code, header},
     response::Response,
     routing::{get, post},
 };
@@ -43,7 +43,10 @@ use std::{
     collections::HashMap,
     future::poll_fn,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -64,7 +67,8 @@ struct Slot {
     revision: String,
     runtime: Arc<BrowserRuntime>,
     source: Arc<shared::Source>,
-    viewer: AsyncMutex<viewer::View>,
+    viewer: Arc<AsyncMutex<viewer::View>>,
+    control_epoch: AtomicU64,
     note: Arc<Mutex<Option<String>>>,
 }
 
@@ -76,18 +80,66 @@ impl Drop for Slot {
 }
 
 impl Slot {
+    fn next_control_epoch(&self) -> u64 {
+        static EPOCH: AtomicU64 = AtomicU64::new(1);
+        let epoch = EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.control_epoch.store(epoch, Ordering::Release);
+        epoch
+    }
+
     fn new(revision: String, source: Arc<shared::Source>) -> Arc<Self> {
         Arc::new(Self {
             revision,
             runtime: BrowserRuntime::new(source.clone()),
             source,
-            viewer: AsyncMutex::default(),
+            viewer: Arc::default(),
+            control_epoch: AtomicU64::new(0),
             note: Arc::default(),
         })
     }
 }
 
 impl BrowserRegistry {
+    pub(crate) fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    pub(crate) fn sweep(&self, app: &Shared) {
+        let config = app.config.borrow().resolved.clone();
+        let retired: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .extract_if(|key, slot| {
+                if key == "desktop"
+                    || Arc::strong_count(slot) != 1
+                    || Arc::strong_count(&slot.runtime) != 1
+                {
+                    return false;
+                }
+                let state = slot.runtime.control_state();
+                state == ControlState::Retired
+                    || (state == ControlState::Automated
+                        && (slot.source.gone()
+                            || if key == "host" {
+                                config.root.browser.mode == BrowserMode::Disabled
+                                    || serde_json::to_vec(&config.root.browser).is_ok_and(|bytes| {
+                                        crate::checkpoint::hash(&bytes) != slot.revision
+                                    })
+                            } else {
+                                config.root.devices.get(key).is_none_or(|device| {
+                                    device.revoked()
+                                        || serde_json::to_vec(device).is_ok_and(|bytes| {
+                                            crate::checkpoint::hash(&bytes) != slot.revision
+                                        })
+                                })
+                            }))
+            })
+            .map(|(_, slot)| slot)
+            .collect();
+        drop(retired);
+    }
+
     pub fn keys(&self, app: &Shared) -> Vec<String> {
         let config = app.config.borrow();
         let root = &config.resolved.root;
@@ -385,11 +437,17 @@ impl Wire for DesktopTransport {
         })
     }
 }
-async fn list(State(app): State<Shared>) -> Json<Value> {
-    Json(inventory(&app))
+async fn list(State(app): State<Shared>) -> ApiResult<impl axum::response::IntoResponse> {
+    let data = inventory(&app);
+    let content = serde_json::to_vec(&data).context("encode browser inventory")?;
+    let tag = format!("\"{}\"", crate::checkpoint::hash(&content));
+    Ok(([(header::ETAG, tag)], Json(data)))
 }
 
-pub(crate) fn inventory(app: &Shared) -> Value {
+pub(crate) fn inventory(app: &Shared) -> owlagent_protocol::BrowserInventory {
+    use owlagent_protocol::{
+        BrowserControl, BrowserInventory, BrowserInventoryItem, DesktopAvailability,
+    };
     let browsers = app
         .browsers
         .keys(app)
@@ -400,16 +458,29 @@ pub(crate) fn inventory(app: &Shared) -> Value {
                 .as_ref()
                 .map_or(ControlState::Automated, |slot| slot.runtime.control_state())
             {
-                ControlState::Automated => "automated",
-                ControlState::Draining => "draining",
-                ControlState::Human => "human",
-                ControlState::Handback => "handback",
-                ControlState::Retired => "retired",
+                ControlState::Automated => BrowserControl::Automated,
+                ControlState::Draining => BrowserControl::Draining,
+                ControlState::Human => BrowserControl::Human,
+                ControlState::Handback => BrowserControl::Handback,
+                ControlState::Retired => BrowserControl::Retired,
             };
-            json!({"browser_id":key,"control":control})
+            BrowserInventoryItem {
+                browser_id: key,
+                control,
+                control_epoch: slot
+                    .as_ref()
+                    .map_or(0, |slot| slot.control_epoch.load(Ordering::Acquire)),
+            }
         })
-        .collect::<Vec<_>>();
-    json!({"browsers":browsers,"host_desktop":if crate::envd::LocalEnvdManager::host_desktop_allowed(app) {"configured"} else {"unavailable"}})
+        .collect();
+    BrowserInventory {
+        browsers,
+        host_desktop: if crate::envd::LocalEnvdManager::host_desktop_allowed(app) {
+            DesktopAvailability::Configured
+        } else {
+            DesktopAvailability::Unavailable
+        },
+    }
 }
 async fn attach(State(app): State<Shared>, ws: WebSocketUpgrade) -> Response {
     ws.max_message_size(16 * 1024 * 1024)
@@ -465,7 +536,7 @@ async fn serve(app: &Shared, mut socket: WebSocket) -> Result<()> {
     let (controls, mut queue) = mpsc::channel(4);
     let control = async {
         while let Some(action) = queue.recv().await {
-            if slot.control(action, None).await.is_err() {
+            if slot.control(app, action, None, None).await.is_err() {
                 break;
             }
             app.hub.invalidate("browser", "desktop");
@@ -501,12 +572,22 @@ async fn change(runtime: &BrowserRuntime, action: BrowserAction) -> Result<()> {
     }
     .map_err(|_| fail(Code::CONFLICT))
 }
-async fn takeover(State(app): State<Shared>, Path(key): Path<String>) -> ApiResult<Code> {
+async fn takeover(
+    State(app): State<Shared>,
+    Path(key): Path<String>,
+    input: Option<Json<owlagent_protocol::BrowserTakeover>>,
+) -> ApiResult<Code> {
     if matches!(key.as_str(), "desktop" | "host" | "host-desktop") {
         app.require_computer_sharing()?;
     }
     let slot = app.browsers.slot(&app, &key)?;
-    slot.control(BrowserAction::Takeover, None).await?;
+    slot.control(
+        &app,
+        BrowserAction::Takeover,
+        None,
+        input.and_then(|Json(input)| input.expected_control_epoch),
+    )
+    .await?;
     app.hub.invalidate("browser", &key);
     Ok(Code::NO_CONTENT)
 }
@@ -518,13 +599,16 @@ async fn handback(
     if matches!(key.as_str(), "desktop" | "host" | "host-desktop") {
         app.require_computer_sharing()?;
     }
-    let detail = input.and_then(|Json(value)| value.note);
+    let (detail, expected) = input.map_or((None, None), |Json(input)| {
+        (input.note, input.expected_control_epoch)
+    });
     require(
         detail.as_ref().is_none_or(|detail| detail.len() <= 4096),
         Code::BAD_REQUEST,
     )?;
     let slot = app.browsers.slot(&app, &key)?;
-    slot.control(BrowserAction::Handback, detail).await?;
+    slot.control(&app, BrowserAction::Handback, detail, expected)
+        .await?;
     app.hub.invalidate("browser", &key);
     Ok(Code::NO_CONTENT)
 }

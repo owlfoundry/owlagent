@@ -11,7 +11,7 @@ import {
   usePlugins,
   useSelectors,
 } from "../transport/owner";
-import { enc, idPath, object, result } from "../transport/wire";
+import { enc, HttpError, idPath, object, result } from "../transport/wire";
 import type { Api } from "../transport/wire";
 import { Action, locale, State, useLanguage } from "../ui";
 import { groups, sections } from "../sections";
@@ -1096,11 +1096,38 @@ function Connections() {
     plugins = useData("content-plugins", () =>
       api.GET("/api/v1/content-plugins"),
     ),
-    [repo, type] = useState("");
+    [repo, type] = useState(""),
+    [consent, setConsent] = useState<{
+      server: string;
+      session: string;
+      url: string;
+    }>();
+  const servers = mcp.data,
+    session = consent?.session ?? "",
+    login = useData(
+      `mcp-login:${session}`,
+      () =>
+        api.GET("/api/v1/auth/login/sessions/{id}", {
+          params: idPath(session),
+        }),
+      !!session,
+    );
+  useEffect(() => {
+    if (!consent) return;
+    const expired =
+      login.error instanceof HttpError && login.error.status === 404;
+    if (
+      expired ||
+      (login.data && login.data.status !== "pending") ||
+      (servers &&
+        !servers.some((s) => s.id === consent.server && s.oauth === "login_required"))
+    )
+      setConsent(undefined);
+  }, [consent, login.data, login.error, servers]);
   return (
     <>
       <h3>{t("MCP servers", "MCP 服务器")}</h3>
-      {mcp.data?.map((s) => (
+      {servers?.map((s) => (
         <div className="setting" key={s.id}>
           {s.name || s.id} · {s.health}
           {s.oauth === "login_required" && (
@@ -1109,19 +1136,24 @@ function Connections() {
                 const challenge = await result(
                   api.POST("/api/v1/mcp/{id}/oauth/login", {
                     params: idPath(s.id),
-                    body: { flow: "loopback" },
+                    body: { flow: "web" },
                   }),
                 );
                 if (challenge.authorization_url)
-                  window.open(
-                    challenge.authorization_url,
-                    "_blank",
-                    "noopener,noreferrer",
-                  );
+                  setConsent({
+                    server: s.id,
+                    session: challenge.session_id,
+                    url: challenge.authorization_url,
+                  });
               }}
             >
               {t("Sign in", "登录")}
             </Action>
+          )}
+          {s.oauth === "login_required" && consent?.server === s.id && (
+            <a href={consent.url} target="_blank" rel="noopener noreferrer">
+              {t("Open consent page", "打开授权页面")}
+            </a>
           )}
           {s.oauth === "authorized" && (
             <Action
@@ -1130,6 +1162,9 @@ function Connections() {
                   api.DELETE("/api/v1/mcp/{id}/oauth", {
                     params: idPath(s.id),
                   }),
+                );
+                setConsent((current) =>
+                  current?.server === s.id ? undefined : current,
                 );
                 await refresh("mcp");
               }}
@@ -1335,6 +1370,10 @@ function PluginSettings({ id }: { id: string }) {
 function Diagnostics() {
   const status = useData("status", () => api.GET("/api/v1/status")),
     config = useData("config", () => api.GET("/api/v1/config/status")),
+    runtime = useData("runtime-diagnostics", () =>
+      api.GET("/api/v1/diagnostics/runtime"),
+    ),
+    t = useLanguage(),
     [update, set] = useState<Api["UpdateCheck"]>();
   return (
     <>
@@ -1352,6 +1391,42 @@ function Diagnostics() {
           <p key={item}>{item}</p>
         ))}
       </div>
+      <section aria-labelledby="runtime-diagnostics">
+        <div className="row wrap">
+          <h2 id="runtime-diagnostics">
+            {t("Runtime diagnostics", "运行时诊断")}
+          </h2>
+          <Action disabled={runtime.isFetching} run={() => runtime.refetch()}>
+            {t("Refresh", "刷新")}
+          </Action>
+        </div>
+        <State query={runtime}>
+          {runtime.data && (
+            <div className="runtime-metrics">
+              <Metrics
+                title={t("Process memory", "进程内存")}
+                metrics={runtime.data.process}
+              />
+              <Metrics
+                title={t("File descriptors", "文件描述符")}
+                metrics={runtime.data.process.fd_counts}
+              />
+              <Metrics
+                title={t("TCP states", "TCP 状态")}
+                metrics={runtime.data.process.tcp_states}
+              />
+              <Metrics
+                title={t("Daemon components", "守护进程组件")}
+                metrics={runtime.data.components}
+              />
+              <Metrics
+                title={t("SQLite and WAL", "SQLite 与 WAL")}
+                metrics={runtime.data.sqlite}
+              />
+            </div>
+          )}
+        </State>
+      </section>
       <Action run={async () => set(await result(api.GET("/api/v1/update")))}>
         Check for updates
       </Action>
@@ -1379,6 +1454,43 @@ function Diagnostics() {
           <small>{update.version}</small>
         ))}
     </>
+  );
+}
+function Metrics({
+  title,
+  metrics,
+}: {
+  title: string;
+  metrics?: object | null;
+}) {
+  const t = useLanguage();
+  const entries = Object.entries(metrics ?? {}).filter(
+    ([, value]) => value == null || typeof value === "number",
+  );
+  return (
+    <section className="group" aria-label={title}>
+      <h3>{title}</h3>
+      {entries.length ? (
+        <dl>
+          {entries
+            .filter(([key]) => key !== "fd_counts" && key !== "tcp_states")
+            .map(([key, value]) => (
+              <div key={key}>
+                <dt>{key.replaceAll("_", " ")}</dt>
+                <dd>
+                  {value == null
+                    ? "—"
+                    : typeof value === "number"
+                      ? value.toLocaleString(locale.read())
+                      : "—"}
+                </dd>
+              </div>
+            ))}
+        </dl>
+      ) : (
+        <small>{metrics ? t("None", "无") : t("Unavailable", "不可用")}</small>
+      )}
+    </section>
   );
 }
 function Setup() {

@@ -62,6 +62,7 @@ pub fn require(ok: bool, code: Code) -> anyhow::Result<()> {
 }
 
 pub struct App {
+    pub(crate) started: Instant,
     pub db: Db,
     pub root: std::path::PathBuf,
     pub(crate) share_computer: bool,
@@ -431,6 +432,25 @@ pub(crate) fn browser_origin(app: &App, req: &Request) -> Result<(), Code> {
     Ok(())
 }
 
+pub(crate) fn callback_origin_allowed(app: &App, url: &Url) -> bool {
+    if url.scheme() == "https" {
+        return app
+            .config
+            .borrow()
+            .origins
+            .iter()
+            .any(|allowed| allowed.scheme() == "https" && allowed.origin() == url.origin());
+    }
+    url.scheme() == "http"
+        && url.port_or_known_default() == Some(app.auth.bound.port())
+        && match url.host() {
+            Some(url::Host::Domain(host)) => host == "localhost",
+            Some(url::Host::Ipv4(host)) => host.is_loopback(),
+            Some(url::Host::Ipv6(host)) => host.is_loopback(),
+            None => false,
+        }
+}
+
 fn at_or_under(path: &str, base: &str) -> bool {
     path.strip_prefix(base)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -460,6 +480,7 @@ fn guest_forbidden_resource(path: &str) -> bool {
     [
         "/api/v1/usage",
         "/api/v1/models/controls",
+        "/api/v1/diagnostics/runtime",
         "/api/v1/auth/quotas",
         "/api/v1/auth/accounts/copilot",
         "/api/v1/subagents/import",
@@ -699,6 +720,10 @@ pub(crate) fn owner_routes(app: &Shared) -> Router<Shared> {
     Router::new()
         .route("/api/v1/status", get(status))
         .route(
+            "/api/v1/diagnostics/runtime",
+            get(crate::diagnostics::runtime),
+        )
+        .route(
             "/api/v1/openapi.json",
             get(async || {
                 (
@@ -764,6 +789,7 @@ pub async fn serve(app: Shared, listener: TcpListener) -> std::io::Result<()> {
     let routes: Router = Router::new()
         .merge(owner)
         .merge(crate::webui::routes())
+        .merge(crate::mcp::oauth_public_routes())
         .merge(crate::dictation::routes(app.clone()))
         .merge(crate::automation_mcp::routes(app.clone()))
         .nest(

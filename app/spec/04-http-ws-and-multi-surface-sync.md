@@ -118,6 +118,20 @@ Owners register Push subscriptions with `PUT /api/v1/push/subscription` and obta
 
 `POST /api/v1/dictation` transcribes base64 PCM16 WAV with one or two channels, at most 10 MiB of sample data and a 16 MiB request limit. It does not create a Run or persist audio or text. Auto resolution prefers a compatible audio model, then the configured Codex OAuth pool, then an OpenAI-compatible transcription route. That fallback uses the configured model when it routes to OpenAI or an OpenAI-compatible provider. A clean OAuth `401` or `429` can advance the account pool; a challenge or uncertain delivery cannot. Empty speech returns empty text. Cleanup failure returns the raw transcript and `cleanup_failed`. Workspace terminology is bounded to 7168 bytes and excludes protected files and host root paths. Prompt Guests may transcribe only for their current shared scope and do not supply global workspace context. View Guests receive `403`.
 
+`POST /api/v1/dictation/chunk` recognizes a PCM16 WAV clip of at most 2,500,000 base64 characters with the selected Codex backend. It returns `{ text }`, including an empty string for silence, and does not read terminology or run correction. The request owns the outbound call; disconnect cancels it. `POST /api/v1/dictation/finalize` accepts at most 500,000 transcript characters and performs correction once without uploading audio. Both operations are stateless. Without a selected Codex backend they return `503` with `dictation_unconfigured`. Selectors expose `dictation_incremental`.
+
+The combined and finalize requests accept optional `draft_before`, `draft_selection`, and `draft_after` (100,000 characters each), `title` (1024 characters), and `nearby_prose` (500,000 characters). `context_words` overrides the configured word budget for this request within 0–10000. Reference and terminology values are data, not instructions.
+
+## Runtime diagnostics
+
+`GET /api/v1/diagnostics/runtime` is an owner-only, `no-store` snapshot under the daemon's Host and Origin authority. Scoped Guests receive `403`. The snapshot reports daemon uptime and process statistics, component object counts, and SQLite database, WAL, SHM and page statistics. It includes no application IDs, credentials, paths, message text, or socket endpoints. Linux reports TCP states only for socket inodes held by the daemon and reports unavailable OS counters as `null`.
+
+## Pending prompt recovery
+
+Owner Thread detail and `focus.snapshot.thread` expose `pending_prompt` while accepted WebUI input is missing from selected history or has not been fully projected into the conversation view. Thread summaries and agent-facing queries omit it. Prompt share detail can show the same authored input without Retry; View shares never receive it. A foreign live execution appears as `unknown`.
+
+`POST /api/v1/threads/{id}/pending-prompt/retry` accepts only `retry_of` and an optional fresh `source_id` (`input_` followed by 32 lowercase hex digits). It replays the retained authored parts, mode and exact skills without reading or consuming the shared draft. Stale, competing, and unsafe retries return `409`. Restoring a draft is a separate action and does not submit it.
+
 ## Realtime contract
 
 Authenticate `GET /realtime/ws` at upgrade with a bearer key or a [same-origin session](01-daemon-lifecycle-and-security.md#http-authority). Query credentials are invalid. An optional first `auth` message can confirm the key on an already authorized connection. Use named `subscribe` and `unsubscribe` messages to multiplex summary and focused Thread channels.

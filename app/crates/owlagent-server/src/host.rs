@@ -65,6 +65,14 @@ pub(crate) struct HostSharing {
 }
 
 impl HostSharing {
+    pub(crate) fn terminal_counts(&self) -> (usize, usize) {
+        self.pty.counts()
+    }
+
+    pub(crate) fn reap_terminals(&self) {
+        self.pty.reap(std::time::Instant::now());
+    }
+
     pub(crate) async fn shutdown(&self) {
         self.pty.close_all().await;
     }

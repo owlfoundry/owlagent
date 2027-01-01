@@ -220,6 +220,7 @@ pub(super) fn apply_edit(
     let digest = actual.parent.as_ref().map(|p| p.digest.as_str());
     let ordinal = actual.parent.as_ref().map(|p| p.ordinal);
     crate::retention::retire_pin(tx, id, pin)?;
+    super::pending::clear(tx, &thread.thread_id)?;
     tx.execute(
         "INSERT OR IGNORE INTO blob_pin_retirements(pin_id) SELECT pin_id FROM turn_cuts
         WHERE thread_id=?1 AND (?2 IS NULL OR ordinal>?2) AND pin_id IS NOT NULL",

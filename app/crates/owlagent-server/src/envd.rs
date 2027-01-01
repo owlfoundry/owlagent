@@ -46,7 +46,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
@@ -80,7 +80,7 @@ pub struct LocalEnvdManager {
     monitor: monitor::Monitor,
     #[cfg(test)]
     http_fixture: Mutex<Option<(String, String)>>,
-    direct: Mutex<HashMap<String, Arc<LocalEnvironmentSource>>>,
+    direct: Mutex<HashMap<(String, String), Weak<LocalEnvironmentSource>>>,
 }
 struct Carrier {
     id: uuid::Uuid,
@@ -90,6 +90,26 @@ struct Carrier {
 }
 
 impl LocalEnvdManager {
+    pub(crate) async fn counts(&self) -> (usize, usize) {
+        let local = self.local.lock().await.is_some();
+        let remote = self.remote.lock().unwrap().len();
+        let mounts = self
+            .direct
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|source| source.strong_count() != 0)
+            .count();
+        (usize::from(local) + remote, mounts)
+    }
+
+    pub(crate) fn prune_direct(&self) {
+        self.direct
+            .lock()
+            .unwrap()
+            .retain(|_, source| source.strong_count() != 0);
+    }
+
     pub(crate) fn browser_device(&self, app: &Shared, id: &str) -> Option<Device> {
         let cfg = app.config.borrow();
         let device = cfg.resolved.root.devices.get(id)?;
@@ -269,12 +289,13 @@ impl LocalEnvdManager {
     ) -> Result<Vec<EnvironmentMount>> {
         let mut mounts = vec![];
         let mut direct = self.direct.lock().unwrap();
+        direct.retain(|_, source| source.strong_count() != 0);
         for (index, root) in roots.iter().enumerate() {
             let root = crate::acp_scope::strip_windows_verbatim(root);
             let root = root.as_ref();
-            let key = format!("{profile}:{root}");
-            let source = if let Some(cached) = direct.get(&key) {
-                cached.clone()
+            let key = (profile.to_owned(), root.to_owned());
+            let source = if let Some(cached) = direct.get(&key).and_then(Weak::upgrade) {
+                cached
             } else {
                 #[cfg(windows)]
                 let shell = NativeShell {
@@ -293,7 +314,7 @@ impl LocalEnvdManager {
                     source
                 };
                 let source = Arc::new(source);
-                direct.insert(key, source.clone());
+                direct.insert(key, Arc::downgrade(&source));
                 source
             };
             let alias = if index == 0 {
@@ -1098,16 +1119,25 @@ fn default_workspace_exposes_the_native_shell_action() -> Result<()> {
     let manager = LocalEnvdManager::default();
     let dir = tempfile::tempdir()?;
     let path = dir.path().canonicalize()?;
+    let roots = [path.to_str().context("test path")?.into()];
+    let mounts = manager.direct_mount_entries("default", &roots)?;
     assert!(
-        manager
-            .direct_mounts("default", &[path.to_str().context("test path")?.into()])?
-            .is_some()
+        mounts[0]
+            .source
+            .descriptor()
+            .actions
+            .contains(&Action::Shell)
     );
-    let sources = manager.direct.lock().unwrap();
-    assert!(
-        sources
-            .values()
-            .all(|source| source.descriptor().actions.contains(&Action::Shell))
-    );
+    assert!(Arc::ptr_eq(
+        &mounts[0].source,
+        &manager.direct_mount_entries("default", &roots)?[0].source
+    ));
+    for n in 0..256 {
+        let _ = manager.direct_mount_entries(&n.to_string(), &roots)?;
+    }
+    assert!(manager.direct.lock().unwrap().len() <= 2);
+    drop(mounts);
+    manager.prune_direct();
+    assert!(manager.direct.lock().unwrap().is_empty());
     Ok(())
 }

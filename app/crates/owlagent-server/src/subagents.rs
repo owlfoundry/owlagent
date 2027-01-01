@@ -755,6 +755,7 @@ impl Operator {
                 last_primary_input_tokens: None,
                 context_limit: None,
                 git_branch: None,
+                pending_prompt: None,
                 selected_cut_id: None,
                 writer_epoch: 0,
                 config: ThreadConfig {

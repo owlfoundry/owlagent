@@ -17,6 +17,7 @@ pub use content::*;
 pub use control::*;
 mod copilot_sources;
 pub use copilot_sources::*;
+pub mod diagnostics;
 pub mod draft;
 pub mod host;
 mod mcp;
@@ -241,6 +242,8 @@ pub struct Thread {
     pub goal: Option<GoalView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_branch: Option<GitBranchSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_prompt: Option<PendingPrompt>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -306,6 +309,56 @@ pub enum RunMode {
     Normal,
     Goal,
     Worktree,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum PromptPart {
+    Text(String),
+    Attachment {
+        attachment_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PendingPromptStatus {
+    Preparing,
+    Running,
+    WaitingApproval,
+    ProviderSuspended,
+    Failed,
+    Cancelled,
+    Completed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PendingPrompt {
+    pub execution_id: String,
+    pub continuation_id: Option<String>,
+    pub source_id: String,
+    pub status: PendingPromptStatus,
+    pub parts: Vec<PromptPart>,
+    pub mode: RunMode,
+    pub max_iterations: Option<u32>,
+    pub skill_mentions: Vec<SkillMention>,
+    pub can_retry: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RetryPromptRequest {
+    pub retry_of: String,
+    pub source_id: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -942,10 +995,16 @@ fn realtime() {}
 fn browser() {}
 #[cfg(feature = "openapi")]
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/browsers", params(("if-none-match" = Option<String>, Header)), responses((status = 200, body = control::BrowserInventory), (status = 304), (status = 401), (status = 403)))]
+fn browser_inventory() {}
+
+#[cfg(feature = "openapi")]
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     post,
     path = "/api/v1/browsers/{key}/takeover",
     params(("key" = String, Path)),
+    request_body = Option<BrowserTakeover>,
     responses((status = 204), (status = 409))
 )]
 fn takeover() {}
@@ -1109,7 +1168,7 @@ fn delete_key() {}
 #[utoipa::path(get, path = "/api/v1/models/controls",
     params(("thread_id" = Option<String>, Query), ("model_id" = Option<String>, Query),
         ("agent_id" = Option<String>, Query), ("project_id" = Option<String>, Query)),
-    responses((status = 200, body = ModelControlView), (status = 404), (status = 422)))]
+    responses((status = 200, body = ModelControlView), (status = 403), (status = 404), (status = 422), (status = 503)))]
 fn controls() {}
 #[cfg(feature = "openapi")]
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -1176,6 +1235,10 @@ fn probe_mcp() {}
 fn login_mcp() {}
 #[cfg(feature = "openapi")]
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/oauth/mcp/callback", params(("state" = String, Query), ("code" = Option<String>, Query), ("iss" = Option<String>, Query)), responses((status = 200, description = "Authorization response accepted", content_type = "text/html"), (status = 400), (status = 403)))]
+fn callback_mcp() {}
+#[cfg(feature = "openapi")]
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(delete, path = "/api/v1/mcp/{id}/oauth", params(("id" = String, Path)), responses((status = 204), (status = 400)))]
 fn logout_mcp() {}
 #[cfg(feature = "openapi")]
@@ -1223,6 +1286,11 @@ fn mailbox_drain() {}
     responses((status = 202, body = Run), (status = 409))
 )]
 fn retry() {}
+
+#[cfg(feature = "openapi")]
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/threads/{id}/pending-prompt/retry", params(("id" = String, Path)), request_body = RetryPromptRequest, responses((status = 202, body = Run), (status = 400), (status = 403), (status = 409)))]
+fn retry_pending_prompt() {}
 
 #[cfg(feature = "openapi")]
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -1420,6 +1488,7 @@ fn side_delete() {}
     ),
     paths(
         status,
+        diagnostics::runtime,
         session,
         logout,
         shutdown,
@@ -1532,6 +1601,7 @@ fn side_delete() {}
         devices,
         realtime,
         browser,
+        browser_inventory,
         takeover,
         handback,
         computer,
@@ -1565,6 +1635,7 @@ fn side_delete() {}
         project_mcp_servers,
         probe_mcp,
         login_mcp,
+        callback_mcp,
         logout_mcp,
         trust_mcp,
         revoke_mcp_trust,
@@ -1572,6 +1643,7 @@ fn side_delete() {}
         coordinate,
         mailbox_drain,
         retry,
+        retry_pending_prompt,
         inbox,
         inbox_read,
         inbox_read_all,
@@ -1643,6 +1715,8 @@ fn side_delete() {}
         automation_openapi::push_activity,
         automation_openapi::push_test,
         automation_openapi::dictation,
+        automation_openapi::dictation_chunk,
+        automation_openapi::dictation_finalize,
         automation_openapi::guest_dictation,
     ),
     components(schemas(

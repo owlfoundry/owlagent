@@ -14,6 +14,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 const GRACE: time::Duration = time::Duration::hours(1);
+const MAX_CANDIDATES: usize = 65_536;
 
 pub(crate) const fn cas_root_sql(kind: Kind) -> &'static str {
     match kind {
@@ -83,11 +84,33 @@ struct Unreferenced {
     seen: OffsetDateTime,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Candidate {
+    kind: Kind,
+    digest: [u8; 32],
+}
+
+impl Candidate {
+    fn decode(key: &Key) -> Result<Self> {
+        let mut digest = [0; 32];
+        hex::decode_to_slice(&key.digest, &mut digest)?;
+        Ok(Self {
+            kind: key.kind,
+            digest,
+        })
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Collector(HashMap<Key, Unreferenced>);
+pub(super) struct Collector(HashMap<Candidate, Unreferenced>);
 
 impl Collector {
-    fn observe(&mut self, key: Key, stamp: Stamp, now: OffsetDateTime) -> bool {
+    fn observe(&mut self, key: Candidate, stamp: Stamp, now: OffsetDateTime) -> bool {
+        // Keep existing observations until they get their second pass. Excess
+        // candidates wait for capacity rather than bypassing the grace period.
+        if self.0.len() >= MAX_CANDIDATES && !self.0.contains_key(&key) {
+            return false;
+        }
         let candidate = self.0.entry(key).or_insert_with(|| Unreferenced {
             stamp,
             first: now,
@@ -118,27 +141,27 @@ impl Collector {
             .await?;
         let mut eligible = Vec::new();
         for (referenced, key, stamp) in files {
+            let candidate = Candidate::decode(&key)?;
             if referenced {
-                self.0.remove(&key);
-            } else if self.observe(key.clone(), stamp, now) {
-                eligible.push(key);
+                self.0.remove(&candidate);
+            } else if self.observe(candidate, stamp, now) {
+                eligible.push((key, candidate));
             }
         }
         if eligible.is_empty() {
             return Ok(());
         }
-        for key in eligible {
-            let stamp = self.0[&key].stamp;
-            let candidate = key.clone();
+        for (key, candidate) in eligible {
+            let stamp = self.0[&candidate].stamp;
             let cas = app.db.cas.clone();
             // One fresh read transaction per final check. Sharing a snapshot across
             // keys would miss a reference committed before a later lease check.
             if app
                 .db
-                .collect_cas(move |db| unlink(db, &cas, &candidate, &stamp))
+                .collect_cas(move |db| unlink(db, &cas, &key, &stamp))
                 .await?
             {
-                self.0.remove(&key);
+                self.0.remove(&candidate);
             }
         }
         Ok(())
@@ -353,10 +376,12 @@ fn second_pass_does_not_unlink_reused_old_files_or_new_references() -> Result<()
     drop(original);
     let now = OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
     let mut collector = Collector::default();
-    assert!(!collector.observe(key.clone(), stamp, now));
+    let candidate = Candidate::decode(&key)?;
+    assert_eq!(hex::encode(candidate.digest), key.digest);
+    assert!(!collector.observe(candidate, stamp, now));
     let reused = cas.store(Kind::Checkpoint, data)?;
     assert_eq!(Stamp::read(&path)?.unwrap().modified, stamp.modified);
-    assert!(collector.observe(key.clone(), stamp, now + GRACE));
+    assert!(collector.observe(candidate, stamp, now + GRACE));
     unlink(&db, &cas, &key, &stamp)?;
     assert!(path.exists());
     db.execute("INSERT INTO threads(thread_id,lineage_id,kind,created_at,updated_at,activity_at,touched_at,selected_checkpoint_digest)

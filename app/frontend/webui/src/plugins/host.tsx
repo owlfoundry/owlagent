@@ -25,6 +25,13 @@ export const activity = new Store<{
   notice?: string;
 }>({ state: "stale" });
 const configs = new Map<string, Store<Api["PluginSettings"]>>();
+export function clearPluginConfigs() {
+  configs.clear();
+}
+export function prunePluginConfigs(plugins: Api["PluginSummary"][]) {
+  const installed = new Set(plugins.map((plugin) => plugin.id));
+  for (const id of configs.keys()) if (!installed.has(id)) configs.delete(id);
+}
 function observable<T>(store: Store<T>, signal: AbortSignal) {
   return (listener: (value: T) => void) => {
     if (signal.aborted) return () => {};

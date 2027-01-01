@@ -25,17 +25,64 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 use tokio::sync::broadcast;
-use tokio_stream::{StreamExt, StreamMap, wrappers::BroadcastStream};
+use tokio_stream::{
+    Stream, StreamExt, StreamMap,
+    wrappers::{BroadcastStream, errors::BroadcastStreamRecvError},
+};
 
 pub fn routes() -> Router<Shared> {
     Router::new().route("/realtime/ws", get(upgrade))
 }
 type Feed = broadcast::Sender<Arc<Value>>;
-type Channels = StreamMap<String, BroadcastStream<Arc<Value>>>;
+type Channels = StreamMap<String, FocusFeed>;
+
+enum ChannelKind {
+    Focus,
+    Guest,
+}
+
+struct Detach {
+    hub: Arc<LiveThreadHub>,
+    id: String,
+    kind: ChannelKind,
+}
+
+impl Drop for Detach {
+    fn drop(&mut self) {
+        self.hub.detach(&self.id, &self.kind);
+    }
+}
+
+struct FocusFeed {
+    // Drop the receiver before inspecting the sender's receiver count.
+    stream: BroadcastStream<Arc<Value>>,
+    _detach: Option<Detach>,
+}
+
+impl Stream for FocusFeed {
+    type Item = Result<Arc<Value>, BroadcastStreamRecvError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.stream).poll_next(cx)
+    }
+}
+
+pub(crate) struct GuestFeed {
+    receiver: tokio::sync::watch::Receiver<u64>,
+    _detach: Detach,
+}
+
+impl GuestFeed {
+    pub(crate) async fn changed(&mut self) -> Result<(), tokio::sync::watch::error::RecvError> {
+        self.receiver.changed().await
+    }
+}
 #[derive(Default)]
 struct Summary {
     sequence: u64,
@@ -66,6 +113,20 @@ impl LiveThreadHub {
             goal_owners: Mutex::default(),
         }
     }
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
+        let channels = self.focus.lock().unwrap();
+        let (focus, subscribers) = (
+            channels.len(),
+            channels.values().map(Feed::receiver_count).sum(),
+        );
+        drop(channels);
+        (
+            focus,
+            subscribers,
+            self.summary.lock().unwrap().recent.len(),
+        )
+    }
+
     pub fn owns_goal(&self, thread: &str, root: &str) -> bool {
         self.goal_owners
             .lock()
@@ -108,12 +169,39 @@ impl LiveThreadHub {
     pub(crate) fn guest_authority(&self) -> tokio::sync::watch::Receiver<u64> {
         self.guest_authority.subscribe()
     }
-    pub(crate) fn attach_guest(&self, id: &str) -> tokio::sync::watch::Receiver<u64> {
-        let mut map = self.guest.lock().unwrap();
-        map.retain(|_, tx| tx.receiver_count() > 0);
-        map.entry(id.to_owned())
+    pub(crate) fn attach_guest(self: &Arc<Self>, id: &str) -> GuestFeed {
+        let receiver = self
+            .guest
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
             .or_insert_with(|| tokio::sync::watch::channel(0).0)
-            .subscribe()
+            .subscribe();
+        GuestFeed {
+            receiver,
+            _detach: Detach {
+                hub: self.clone(),
+                id: id.into(),
+                kind: ChannelKind::Guest,
+            },
+        }
+    }
+
+    fn detach(&self, id: &str, kind: &ChannelKind) {
+        match kind {
+            ChannelKind::Focus => {
+                let mut map = self.focus.lock().unwrap();
+                if map.get(id).is_some_and(|feed| feed.receiver_count() == 0) {
+                    map.remove(id);
+                }
+            }
+            ChannelKind::Guest => {
+                let mut map = self.guest.lock().unwrap();
+                if map.get(id).is_some_and(|feed| feed.receiver_count() == 0) {
+                    map.remove(id);
+                }
+            }
+        }
     }
     pub(crate) fn focus_shared(&self, id: &str, v: Arc<Value>) {
         if let Some(signal) = self.guest.lock().unwrap().get(id) {
@@ -123,12 +211,22 @@ impl LiveThreadHub {
             let _ = feed.send(v);
         }
     }
-    fn attach(&self, id: &str) -> broadcast::Receiver<Arc<Value>> {
-        let mut map = self.focus.lock().unwrap();
-        map.retain(|_, f| f.receiver_count() > 0);
-        map.entry(id.into())
+    fn attach(self: &Arc<Self>, id: &str) -> FocusFeed {
+        let receiver = self
+            .focus
+            .lock()
+            .unwrap()
+            .entry(id.into())
             .or_insert_with(|| broadcast::channel(1024).0)
-            .subscribe()
+            .subscribe();
+        FocusFeed {
+            stream: BroadcastStream::new(receiver),
+            _detach: Some(Detach {
+                hub: self.clone(),
+                id: id.into(),
+                kind: ChannelKind::Focus,
+            }),
+        }
     }
     fn summary(&self, after: Option<&str>) -> Subscription {
         let s = self.summary.lock().unwrap();
@@ -150,10 +248,16 @@ impl LiveThreadHub {
             );
         }
         out.push(json!({"op":"summary.open","resumed":after.is_some(),"cursor":format!("{}:{}",self.instance,s.sequence)}));
-        (out, Some(rx))
+        (
+            out,
+            Some(FocusFeed {
+                stream: BroadcastStream::new(rx),
+                _detach: None,
+            }),
+        )
     }
     fn snapshot(
-        &self,
+        self: &Arc<Self>,
         db: &Connection,
         id: String,
         after: Option<&str>,
@@ -189,8 +293,10 @@ impl LiveThreadHub {
         } else {
             (None, None)
         };
+        let pending_prompt = crate::runs::pending::view(db, &id, &self.instance, true)?;
         Ok(Some(FocusSnapshot {
             id,
+            pending_prompt,
             thread,
             head,
             cursor,
@@ -205,6 +311,7 @@ impl LiveThreadHub {
 
 struct FocusSnapshot {
     id: String,
+    pending_prompt: Option<owlagent_protocol::PendingPrompt>,
     thread: threads::ThreadRow,
     head: Option<display::HeadRow>,
     cursor: String,
@@ -212,7 +319,7 @@ struct FocusSnapshot {
     prior: Option<FocusRun>,
     pending: PendingRows,
     replay: Option<display::Replay>,
-    rx: broadcast::Receiver<Arc<Value>>,
+    rx: FocusFeed,
 }
 
 impl FocusSnapshot {
@@ -224,11 +331,13 @@ impl FocusSnapshot {
             .map(FocusRun::approvals)
             .transpose()?
             .unwrap_or_else(|| json!([]));
+        let mut thread = self.thread.decode()?;
+        thread.pending_prompt = self.pending_prompt;
         let mut frames = if let Some(replay) = self.replay {
             replay.decode()?
         } else {
             vec![json!({
-                "op":"focus.snapshot", "thread":self.thread.decode()?,
+                "op":"focus.snapshot", "thread":thread,
                 "active_run":self.active.as_ref().map(|run| run.view(&self.id)).transpose()?,
                 "approval_soft_deadline":self.active.as_ref().and_then(|run| run.approval_soft_deadline),
                 "approval_hard_deadline":self.active.as_ref().and_then(|run| run.approval_hard_deadline),
@@ -248,7 +357,7 @@ impl FocusSnapshot {
     }
 }
 
-type Subscription = (Vec<Value>, Option<broadcast::Receiver<Arc<Value>>>);
+type Subscription = (Vec<Value>, Option<FocusFeed>);
 
 fn reset(stream: &str) -> Subscription {
     (
@@ -393,7 +502,7 @@ async fn session(app: &Shared, socket: &mut WebSocket) -> Result<()> {
                     deliver(socket, app, &channel, focus.get(&channel), frame).await?;
                 }
                 if let Some(rx) = rx {
-                    channels.insert(channel, BroadcastStream::new(rx));
+                    channels.insert(channel, rx);
                 } else {
                     focus.remove(&channel);
                 }
@@ -409,4 +518,18 @@ async fn session(app: &Shared, socket: &mut WebSocket) -> Result<()> {
         first = false;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn drops_last_focus_and_guest_subscription_immediately() {
+    let hub = Arc::new(LiveThreadHub::new("test".into()));
+    let first = hub.attach("thread");
+    let second = hub.attach("thread");
+    let guest = hub.attach_guest("thread");
+    drop(first);
+    assert_eq!(hub.focus.lock().unwrap()["thread"].receiver_count(), 1);
+    drop(second);
+    drop(guest);
+    assert!(hub.focus.lock().unwrap().is_empty());
+    assert!(hub.guest.lock().unwrap().is_empty());
 }

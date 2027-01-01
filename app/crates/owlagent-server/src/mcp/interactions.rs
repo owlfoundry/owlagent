@@ -53,6 +53,10 @@ struct Entry {
 }
 
 impl Entry {
+    fn live(&self, now: OffsetDateTime) -> bool {
+        self.scope.lease.is_current() && self.scope.deadline > now
+    }
+
     fn valid(&self, scope: &InteractionScope) -> bool {
         Arc::ptr_eq(&self.scope.lease, &scope.lease) && scope.lease.is_current()
     }
@@ -85,6 +89,16 @@ pub fn allows(scope: &InteractionScope, prompt: &Elicitation) -> bool {
 }
 
 impl McpInteractionBroker {
+    pub(crate) fn pending_count(&self) -> usize {
+        let now = OffsetDateTime::now_utc();
+        self.entries
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.answer.is_none() && entry.live(now))
+            .count()
+    }
+
     pub async fn replace(
         &self,
         app: &Shared,
@@ -93,13 +107,18 @@ impl McpInteractionBroker {
         prompts: &[Elicitation],
     ) -> Result<()> {
         let _gate = self.gate.lock().await;
-        require(scope.lease.is_current(), Code::CONFLICT)?;
+        require(
+            scope.lease.is_current() && scope.deadline > OffsetDateTime::now_utc(),
+            Code::CONFLICT,
+        )?;
         let thread = identity.history.thread_id.as_str().to_owned();
         let run = identity.run_id.as_str().to_owned();
         let group = digest(&run, scope);
         let expiry = scope.deadline.format(&Rfc3339)?;
         let staged = {
-            let current = self.entries.lock().unwrap();
+            let mut current = self.entries.lock().unwrap();
+            let now = OffsetDateTime::now_utc();
+            current.retain(|_, entry| entry.live(now));
             prompts.iter().map(|prompt| {
                 require(allows(scope, prompt), Code::UNPROCESSABLE_ENTITY)?;
                 let fields = match &prompt.kind {
@@ -208,25 +227,35 @@ impl McpInteractionBroker {
         scope: &InteractionScope,
         answer: &Answer,
     ) -> bool {
+        if matches!(answer.response, AnswerKind::Expired) {
+            // Expiry is synthesized by `answers`; it does not depend on keeping a prompt in memory.
+            return scope.lease.is_current() && OffsetDateTime::now_utc() >= scope.deadline;
+        }
         let group = digest(identity.run_id.as_str(), scope);
         self.entries.lock().unwrap().values().any(|entry| {
             entry.group == group
                 && entry.key == answer.key
                 && entry.valid(scope)
-                && if matches!(answer.response, AnswerKind::Expired) {
-                    entry.answer.is_none() && OffsetDateTime::now_utc() >= scope.deadline
-                } else {
-                    entry.answer.is_some()
-                }
+                && entry.scope.deadline > OffsetDateTime::now_utc()
+                && entry.answer.is_some()
         })
     }
 
+    pub(crate) async fn prune(&self) {
+        let _gate = self.gate.lock().await;
+        let now = OffsetDateTime::now_utc();
+        self.entries
+            .lock()
+            .unwrap()
+            .retain(|_, entry| entry.live(now));
+    }
+
     pub fn clear_run(&self, run: &str) {
+        let now = OffsetDateTime::now_utc();
         self.entries.lock().unwrap().retain(|_, entry| {
-            entry.run != run
-                || (entry.scope.task.is_some()
-                    && entry.scope.lease.execution().is_some()
-                    && entry.scope.lease.is_current())
+            entry.live(now)
+                && (entry.run != run
+                    || (entry.scope.task.is_some() && entry.scope.lease.execution().is_some()))
         });
         self.changed.send_replace(());
     }
@@ -239,13 +268,13 @@ impl McpInteractionBroker {
         response: InteractionResponse,
     ) -> Result<()> {
         let _gate = self.gate.lock().await;
-        let entry = self
-            .entries
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| fail(Code::NOT_FOUND))?;
+        let entry = {
+            let mut entries = self.entries.lock().unwrap();
+            let entry = entries.get(&id).cloned();
+            let now = OffsetDateTime::now_utc();
+            entries.retain(|_, entry| entry.live(now));
+            entry.ok_or_else(|| fail(Code::NOT_FOUND))?
+        };
         require(
             entry.thread == thread
                 && entry.answer.is_none()

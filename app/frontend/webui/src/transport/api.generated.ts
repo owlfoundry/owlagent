@@ -788,6 +788,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/diagnostics/runtime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["runtime"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dictation": {
         parameters: {
             query?: never;
@@ -798,6 +814,38 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["dictation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dictation/chunk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["dictation_chunk"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dictation/finalize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["dictation_finalize"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2788,6 +2836,22 @@ export interface paths {
         patch: operations["metadata"];
         trace?: never;
     };
+    "/api/v1/threads/{id}/pending-prompt/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["retry_pending_prompt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/threads/{id}/read": {
         parameters: {
             query?: never;
@@ -3108,6 +3172,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/oauth/mcp/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["callback_mcp"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3297,6 +3377,8 @@ export interface components {
         /** @enum {string} */
         BrowserControl: "automated" | "draining" | "human" | "handback" | "retired";
         BrowserHandback: {
+            /** Format: int64 */
+            expected_control_epoch?: number | null;
             note?: string | null;
         };
         BrowserInventory: {
@@ -3306,6 +3388,12 @@ export interface components {
         BrowserInventoryItem: {
             browser_id: string;
             control: components["schemas"]["BrowserControl"];
+            /** Format: int64 */
+            control_epoch: number;
+        };
+        BrowserTakeover: {
+            /** Format: int64 */
+            expected_control_epoch?: number | null;
         };
         Callback: {
             url: string;
@@ -3321,6 +3409,29 @@ export interface components {
             instruction?: string | null;
             /** Format: int64 */
             writer_epoch?: number | null;
+        };
+        ComponentDiagnostics: {
+            acp_idle_peers: number;
+            acp_retiring_peers: number;
+            /** Format: int32 */
+            active_runs: number;
+            browser_slots: number;
+            cas_active_leases: number;
+            display_cache_bytes: number;
+            display_cache_pages: number;
+            draft_rooms: number;
+            envd_direct_mounts: number;
+            envd_online_devices: number;
+            mcp_cached_servers: number;
+            mcp_pending_interactions: number;
+            presence_participants: number;
+            pty_active: number;
+            pty_exited: number;
+            realtime_focus_channels: number;
+            realtime_focus_subscribers: number;
+            realtime_summary_replay: number;
+            side_acp_peers: number;
+            side_sessions: number;
         };
         ComputerCheckpoint: {
             checkpoint: unknown;
@@ -3512,6 +3623,18 @@ export interface components {
                 [key: string]: boolean;
             };
         };
+        DescriptorCounts: {
+            /** Format: int64 */
+            anon_inode: number;
+            /** Format: int64 */
+            file: number;
+            /** Format: int64 */
+            other: number;
+            /** Format: int64 */
+            pipe: number;
+            /** Format: int64 */
+            socket: number;
+        };
         /** @enum {string} */
         DesktopAvailability: "configured" | "unavailable";
         DeviceApproved: {
@@ -3550,8 +3673,30 @@ export interface components {
             device_id: string;
             name: string;
         };
-        DictationRequest: {
+        DictationChunkRequest: {
+            project_id?: string | null;
+            thread_id?: string | null;
+            wav_base64: string;
+        };
+        DictationChunkResponse: {
+            text: string;
+        };
+        DictationFinalizeRequest: components["schemas"]["DictationReference"] & {
+            locale?: string | null;
+            project_id?: string | null;
+            thread_id?: string | null;
+            transcript: string;
+        };
+        DictationReference: {
             context?: string | null;
+            context_words?: number | null;
+            draft_after?: string | null;
+            draft_before?: string | null;
+            draft_selection?: string | null;
+            nearby_prose?: string | null;
+            title?: string | null;
+        };
+        DictationRequest: components["schemas"]["DictationReference"] & {
             locale?: string | null;
             project_id?: string | null;
             thread_id?: string | null;
@@ -3951,6 +4096,7 @@ export interface components {
             /** Format: int64 */
             last_primary_input_tokens?: number | null;
             model_id?: string | null;
+            pending_prompt?: null | components["schemas"]["PendingPrompt"];
             project_id?: string | null;
             role: components["schemas"]["ThreadRole"];
             thread_id: string;
@@ -4374,6 +4520,20 @@ export interface components {
             state: "approved";
             websocket_url: string;
         };
+        PendingPrompt: {
+            can_retry: boolean;
+            continuation_id?: string | null;
+            execution_id: string;
+            /** Format: int32 */
+            max_iterations?: number | null;
+            mode: components["schemas"]["RunMode"];
+            parts: components["schemas"]["PromptPart"][];
+            skill_mentions: components["schemas"]["SkillMention"][];
+            source_id: string;
+            status: components["schemas"]["PendingPromptStatus"];
+        };
+        /** @enum {string} */
+        PendingPromptStatus: "preparing" | "running" | "waiting_approval" | "provider_suspended" | "failed" | "cancelled" | "completed" | "unknown";
         PluginList: {
             plugins: components["schemas"]["PluginSummary"][];
         };
@@ -4408,6 +4568,24 @@ export interface components {
             continuation_id: string;
             text: string;
         };
+        ProcessDiagnostics: {
+            fd_counts?: null | components["schemas"]["DescriptorCounts"];
+            /** Format: int64 */
+            os_threads?: number | null;
+            /** Format: int32 */
+            pid: number;
+            /** Format: int64 */
+            rss_bytes?: number | null;
+            /** Format: int64 */
+            swap_bytes?: number | null;
+            tcp_states?: {
+                [key: string]: number;
+            } | null;
+            /** Format: int64 */
+            uptime_seconds: number;
+            /** Format: int64 */
+            virtual_bytes?: number | null;
+        };
         Project: {
             agent?: string | null;
             browsers?: string[] | null;
@@ -4428,6 +4606,11 @@ export interface components {
         ProjectUsage: {
             project_id?: string | null;
             totals: components["schemas"]["UsageTotals"];
+        };
+        PromptPart: string | {
+            attachment_id: string;
+            media_type?: string | null;
+            name?: string | null;
         };
         ProviderSummary: {
             id: string;
@@ -4564,6 +4747,10 @@ export interface components {
         ResolveCwd: {
             cwd: string;
         };
+        RetryPromptRequest: {
+            retry_of: string;
+            source_id?: string | null;
+        };
         Run: {
             /** Format: int64 */
             approval_hard_deadline?: number | null;
@@ -4623,6 +4810,11 @@ export interface components {
             output_tokens?: number | null;
             /** Format: int64 */
             reasoning_tokens?: number | null;
+        };
+        RuntimeDiagnostics: {
+            components: components["schemas"]["ComponentDiagnostics"];
+            process: components["schemas"]["ProcessDiagnostics"];
+            sqlite: components["schemas"]["SqliteDiagnostics"];
         };
         SandboxCheck: {
             project_id?: string | null;
@@ -4715,6 +4907,7 @@ export interface components {
             default_environment_profile_id?: string | null;
             default_model_id?: string | null;
             devices: string[];
+            dictation_incremental: boolean;
             environment_profiles: string[];
             mcp_servers: components["schemas"]["McpServer"][];
             model_presets: components["schemas"]["ModelPresetSummary"][];
@@ -4809,6 +5002,18 @@ export interface components {
         Source: {
             content: string;
             digest: string;
+        };
+        SqliteDiagnostics: {
+            /** Format: int64 */
+            db_bytes?: number | null;
+            /** Format: int64 */
+            freelist_count: number;
+            /** Format: int64 */
+            page_count: number;
+            /** Format: int64 */
+            shm_bytes?: number | null;
+            /** Format: int64 */
+            wal_bytes?: number | null;
         };
         StartRun: {
             acp_ancestry?: string[] | null;
@@ -4939,6 +5144,7 @@ export interface components {
             metadata_version: number;
             /** Format: int64 */
             pending_mailbox_count?: number;
+            pending_prompt?: null | components["schemas"]["PendingPrompt"];
             pinned?: boolean;
             pinned_at?: string | null;
             project_id?: string | null;
@@ -6054,7 +6260,9 @@ export interface operations {
     browser_inventory: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                "if-none-match"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -6067,6 +6275,18 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["BrowserInventory"];
                 };
+            };
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             403: {
                 headers: {
@@ -6155,7 +6375,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": null | components["schemas"]["BrowserTakeover"];
+            };
+        };
         responses: {
             204: {
                 headers: {
@@ -6735,6 +6959,37 @@ export interface operations {
             };
         };
     };
+    runtime: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeDiagnostics"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     dictation: {
         parameters: {
             query?: never;
@@ -6763,6 +7018,130 @@ export interface operations {
                 content?: never;
             };
             413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    dictation_chunk: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DictationChunkRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DictationChunkResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    dictation_finalize: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DictationFinalizeRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DictationResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8921,6 +9300,12 @@ export interface operations {
                     "application/json": components["schemas"]["ModelControlView"];
                 };
             };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -8928,6 +9313,12 @@ export interface operations {
                 content?: never;
             };
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11533,6 +11924,49 @@ export interface operations {
             };
         };
     };
+    retry_pending_prompt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RetryPromptRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     thread_read: {
         parameters: {
             query?: never;
@@ -12333,6 +12767,42 @@ export interface operations {
                 content?: never;
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    callback_mcp: {
+        parameters: {
+            query: {
+                state: string;
+                code?: string;
+                iss?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorization response accepted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": unknown;
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
