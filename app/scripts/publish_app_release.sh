@@ -90,6 +90,15 @@ if [[ "$state" != "false"$'\t'"$prerelease" ]]; then
 fi
 if [[ "$prerelease" == true ]]; then exit 0; fi
 
+publish_root_installers() {
+    local file
+    for file in "${installers[@]}"; do
+        aws_r2 put-object --key "owlagent/${file##*/}" --body "$file" \
+            --content-type 'text/plain; charset=utf-8' \
+            --cache-control 'no-cache' > /dev/null 2> "$work/error"
+    done
+}
+
 # Only advance the stable pointer; a lower-version rerun must not undo a newer release.
 for attempt in 1 2 3; do
     if match=$(aws_r2 get-object --key owlagent/latest "$work/latest" --query ETag --output text 2> "$work/error"); then
@@ -105,6 +114,7 @@ for attempt in 1 2 3; do
         fi
         if [[ "$current" == "$tag" ]]; then
             cmp "$bundle/latest" "$work/latest"
+            publish_root_installers
             exit
         fi
         greatest=$(printf '%s\n' "$tag" "$current" | LC_ALL=C sort -V | tail -n 1)
@@ -118,6 +128,7 @@ for attempt in 1 2 3; do
     fi
     if aws_r2 put-object --key owlagent/latest --body "$bundle/latest" --content-type text/plain \
         --cache-control 'no-cache' "${condition[@]}" > /dev/null 2> "$work/error"; then
+        publish_root_installers
         exit 0
     fi
     printf 'Stable pointer write did not complete on attempt %s.\n' "$attempt" >&2
