@@ -219,7 +219,7 @@ jobs:
           source="app/target/$TARGET/release/owlagent"
           size=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$source")
           printf 'Stripped %s owlagent: %s bytes\n' "$TARGET" "$size" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [[ "$RUNNER_OS" == Linux ]]; then test "$size" -le 52428800; fi
+          test "$size" -le 52428800
           binary="$RUNNER_TEMP/owlagent"
           cp "$source" "$binary"
           test "$("$binary" --version)" = "owlagent $VERSION"
@@ -240,7 +240,7 @@ jobs:
           $sizeReport = "Stripped $env:TARGET owlagent: $size bytes"
           Write-Host $sizeReport
           $sizeReport >> $env:GITHUB_STEP_SUMMARY
-          if ($size -gt 52428800) { throw 'The stripped Windows executable exceeds 50 MiB.' }
+          if ($size -gt 62914560) { throw 'The stripped Windows executable exceeds 60 MiB.' }
           $binary = Join-Path $env:RUNNER_TEMP 'owlagent.exe'
           Copy-Item $source $binary
           if ((& $binary --version) -ne "owlagent $env:VERSION") { throw 'Incorrect release version.' }

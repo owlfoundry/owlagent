@@ -19,7 +19,7 @@ The CLI selects worker mode before starting Tokio. The server receives a worker 
 
 ## Size and dependency budget
 
-The initial review budget is **50 MiB per stripped executable**, including at most **5 MiB of embedded UI assets**. Release CI enforces the 50 MiB executable limit on Linux and Windows and records macOS executable sizes for review. These are engineering limits, not measured sizes. Release builds use size optimization (`z`), fat LTO, one codegen unit, symbol stripping and unwinding. Enable SDK features only as their callers ship. OpenAPI generation is opt-in; the executable embeds the checked-in snapshot instead of linking its generator. HTTPS uses rustls with ring; do not add another TLS backend.
+Release CI caps stripped executables at **50 MiB on Linux and macOS** and **60 MiB on Windows MSVC**. The Windows budget accounts for SEH unwind metadata and native runtime overhead while preserving `panic = "unwind"`. Embedded WebUI assets remain capped at **5 MiB** on every target. Release builds use size optimization (`z`), fat LTO, one codegen unit and symbol stripping. Enable SDK features only as their callers ship. OpenAPI generation is opt-in; the executable embeds the checked-in snapshot instead of linking its generator. HTTPS uses rustls with ring; do not add another TLS backend.
 
 Build the WebUI once per release. Precompress text assets with Brotli or gzip; serve negotiated encodings with `Vary: Accept-Encoding` and provide identity responses by decoding as needed. Keep source maps, uncompressed duplicates, development dependencies and the Node runtime out of the binary. Backend-only builds require no frontend toolchain.
 
