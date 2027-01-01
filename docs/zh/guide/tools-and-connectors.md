@@ -90,7 +90,7 @@ fn echo() -> Tool<()> {
 
 如果模型需要查看 `LocalToolExecutionRuntime` 接管的工作，就在智能体上注册 `ToolExecutionCapability`，并将同一个运行时绑定到宿主。需要查看已保留工作时，在后续运行中复用它。当前副作用许可、会话执行顺序和检查点策略仍由宿主分别绑定。
 
-为类型化工具调用 `Tool::with_release_after(wait)`，让运行时在前台等待到期后继续执行。回执只表示工作已被接管。`tool_execution_result` 返回对象引用，并标注省略的附件。MCP 媒体结果的大小上限由 `McpLimits.max_result_bytes` 单独控制，默认 256 KiB，传输层的限制仍然生效。
+为类型化工具调用 `Tool::with_release_after(wait)`，或通过 `EnvironmentCapability::with_shell_release_after(wait)` 调整运行时托管 Shell 的前台等待时长（默认 2 秒），让运行时在前台等待到期后继续执行。回执确认工作已被接管。`tool_execution_result` 返回对象引用，并标注省略的附件。MCP 媒体结果的大小上限由 `McpLimits.max_result_bytes` 单独控制，默认 256 KiB，传输层的限制仍然生效。
 
 ```rust
 use owlagent::{
@@ -140,7 +140,7 @@ fn connected(host: RunBindings<'_>, server: Arc<dyn McpHost>, runtime: Arc<dyn C
 ```
 
 - **MCP：** 宿主提供传输、工具授权和 Schema 编译器。给每台服务器分配独立的小写字母前缀。模型读取对助手可见的内容，协议元数据留在应用中。
-- **CodeAct：** `Inline` 提供 `run_code`。添加 `Program` 后，可用 `run_program` 按别名和路径选择 UTF-8 源文件。各层工具按目标挂载单独授权，允许内联回调时指定 `CodeActToolPolicy::Inline`。
+- **CodeAct：** `Inline` 提供 `run_code`。添加 `Program` 后，可用 `run_program` 按别名和路径选择 UTF-8 源文件。各层工具按目标挂载单独授权，允许内联回调时指定 `CodeActToolPolicy::Inline`。在普通图响应中，CodeAct 运行器必须是该批次唯一的工具调用。
 
 ::: warning 授权本地 MCP 端点
 MCP 需要访问已获批的回环端点时，为该端点单独开一次运行。将 `RunLimits.allowed_hosts` 与获批主机取交集，按运行范围应用 `PrivateNetworkAccess::AllowLocal`。保留租户更严格的限制，逐跳检查重定向和解析地址。

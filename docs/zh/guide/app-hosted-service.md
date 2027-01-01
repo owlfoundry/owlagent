@@ -22,7 +22,7 @@ flowchart TD
 从后端项目开始，以下模块使用 SQLx 操作 PostgreSQL。已认证的用户身份、限定租户范围的数据库访问、模型路由、操作授权和私有对象存储由服务提供。
 
 ```bash
-cargo add owlagent@0.3 --features prices-refresh,stream-protocol
+cargo add owlagent@0.4 --features prices-refresh,stream-protocol
 cargo add futures-util serde_json
 cargo add sqlx@0.8 --no-default-features --features postgres,runtime-tokio
 ```

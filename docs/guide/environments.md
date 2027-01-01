@@ -89,6 +89,8 @@ fn agent() -> std::result::Result<Agent, owlagent::BuildError> {
 
 The local directory root scopes file tools; native Shell runs with the host account’s OS permissions. For untrusted commands, choose an isolated execution source with the required filesystem and network controls.
 
+On POSIX hosts, `LocalEnvironmentSource` spawns each command in its own process group. While retaining the root process identity, teardown sends `TERM` and, after a bounded grace period, `KILL`, then reports `ProcessTreeCleanup::Verified` when the group check returns `ESRCH`. An unconfirmed group reports `ProcessTreeCleanup::Failed` and surfaces a cleanup error on release or close; platforms without group supervision report `ProcessTreeCleanup::Unverified` after reaping the root. Configure the foreground wait before runtime-owned Shell calls release to background execution with `EnvironmentCapability::default().with_shell_release_after(wait)` (default two seconds, minimum 1 ms).
+
 `FilesystemScope::Directory` is the Direct Local default. Set `FilesystemScope::Host` only for a mount whose explicitly authorized native operations should resolve outside its working root. `Environment::read` and `Environment::list` take a `ReadScope`: automatic guidance and outlines use `Confined`, while explicit document conversion honors the mount with `Mount`. Shell working directories and automatic Skill discovery remain confined.
 
 ## Route reads and copy explicitly
@@ -172,7 +174,7 @@ fn envd_source(
 
 For Docker and E2B, use the respective `generation` constructor with the provider's reported identity. On reconnect, verify that identity before allowing an operation to continue. If ownership changed, let the Host bind a new authorized target and handle any outstanding old-owner receipt separately.
 
-Envd reverse WebSocket carriers apply outbound backpressure to binary transfers. Device control traffic remains eligible while the binary window is full. For a connected, authorized Session, use `ReadySession::update_egress` with `EgressUpdateParams` and read its `EgressStatus` to confirm the active policy.
+Envd reverse WebSocket carriers apply outbound backpressure to binary transfers (starting at two 64 KiB batches and adapting between 1 and 16 batches from measured RTT) while keeping Pong, cancellation, and keepalive control frames eligible. When no Ping is outstanding, the Host sends an idle keepalive Ping after 20 seconds and closes the carrier if the oldest outstanding Ping remains unacknowledged for 60 seconds after flush (matching the 60-second Envd browser tunnel heartbeat timeout). For a connected, authorized Session, use `ReadySession::update_egress` with `EgressUpdateParams` and read its `EgressStatus` to confirm the active policy.
 
 ## Load verified Skills from a mount
 

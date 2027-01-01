@@ -1,7 +1,7 @@
 ---
 layout: home
-title: Rust agent SDK and harness
-description: Build typed Rust agents with composable capabilities, hosted tool execution, background compaction, Gemini Live, and resumable AG-UI display.
+title: Single-binary agent workbench and embeddable Rust SDK
+description: Run OwlAgent locally with one BSD-3-Clause binary (TUI, embedded WebUI, SQLite WAL, OAuth pools, collaboration) or embed the typed Rust SDK and execution harness in your own app.
 markdownStyles: false
 ---
 

@@ -39,7 +39,7 @@ const features = computed(() => {
 const toml = computed(() => {
   const names = features.value.map(name => `"${name}"`).join(", ");
   const options = names ? `\nfeatures = [${names}]` : "";
-  return `[dependencies.owlagent]\nversion = "0.3"\ndefault-features = false${options}`;
+  return `[dependencies.owlagent]\nversion = "0.4"\ndefault-features = false${options}`;
 });
 
 function fullExample() {
@@ -51,7 +51,7 @@ function fullExample() {
 
 <template>
   <section id="features" class="band">
-    <p class="eyebrow">03 // CARGO.TOML</p>
+    <p class="eyebrow">04 // CARGO.TOML</p>
     <h2>{{ zh ? '选择要编译的功能' : 'Choose your features' }}</h2>
     <div class="picker">
       <div>

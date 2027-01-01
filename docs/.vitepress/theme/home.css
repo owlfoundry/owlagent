@@ -36,7 +36,7 @@
 .oa-home .badge { margin-bottom: 26px; }
 .oa-home :is(.badge span, .eyebrow, .index, .output span) { color: var(--vp-c-brand-1); }
 .oa-home :is(h1, h2) { font-weight: 680; text-wrap: balance; }
-.oa-home h1 { font-size: clamp(42px, 4.65vw, 68px); line-height: 1.08; letter-spacing: -0.05em; }
+.oa-home h1 { font-size: clamp(38px, 4.1vw, 58px); line-height: 1.08; letter-spacing: -0.045em; }
 .oa-home h1 span {
   text-decoration: underline 2.5px var(--vp-c-brand-1);
   text-underline-offset: 0.15em;
@@ -63,20 +63,55 @@
 .oa-home .action:hover { background: var(--vp-c-bg-soft); border-color: var(--vp-c-text-1); }
 .oa-home .primary { color: var(--oa-ink-cta-text); background: var(--oa-ink-cta-bg); border-color: transparent; }
 .oa-home .primary:hover { background: var(--oa-ink-cta-hover); border-color: transparent; }
-.oa-home .install {
+.oa-home .install-switch {
   display: inline-flex;
-  max-width: 100%;
   margin-top: 20px;
+  border: 1px solid var(--vp-c-border);
+  border-bottom: 0;
+  border-radius: var(--oa-radius-sm) var(--oa-radius-sm) 0 0;
+  overflow: hidden;
+  background: var(--vp-c-bg-alt);
+}
+.oa-home .install-switch [role=tab] {
+  flex: none;
+  min-height: 32px;
+  padding-inline: 12px;
+  font: 600 12px/1 var(--vp-font-family-mono);
+  letter-spacing: 0.03em;
+  border-bottom: 0;
+}
+.oa-home .install {
+  display: flex;
+  max-width: 100%;
+  margin-top: 0;
   background: var(--vp-c-bg-alt);
   border: 1px solid var(--vp-c-border);
   border-left: 2px solid var(--vp-c-text-1);
-  border-radius: var(--oa-radius-sm);
+  border-radius: 0 var(--oa-radius-sm) var(--oa-radius-sm) var(--oa-radius-sm);
 }
 .oa-home .install code {
+  flex: 1;
+  min-width: 0;
   padding: 10px 14px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font: 500 13px/1.6 var(--vp-font-family-mono);
+  white-space: pre;
+  overflow-x: auto;
+  font: 500 12.5px/1.6 var(--vp-font-family-mono);
+}
+.oa-home .spec-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  list-style: none;
+  padding: 0;
+  margin: -10px 0 24px;
+}
+.oa-home .spec-strip li {
+  padding: 4px 10px;
+  font: 550 12px/1.4 var(--vp-font-family-mono);
+  color: var(--vp-c-text-2);
+  background: var(--vp-c-bg-alt);
+  border: 1px solid var(--vp-c-divider);
+  border-radius: var(--oa-radius-sm);
 }
 .oa-home :is(.bar, .output, .copy-action) { display: flex; align-items: center; gap: 8px; }
 .oa-home .copy-action {
@@ -170,6 +205,10 @@
 .oa-home .topics a:hover { background: var(--vp-c-bg-alt); box-shadow: inset 0 2px 0 var(--vp-c-brand-1); }
 .oa-home .topics a:hover .index span { color: var(--vp-c-brand-1); }
 .oa-home .topics p { font-size: 15px; text-wrap: pretty; }
+.oa-home .app-guides { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.oa-home .app-guides a:nth-child(-n+2) { grid-column: span 3; background: var(--vp-c-bg-alt); }
+.oa-home .app-guides a:nth-child(-n+2):hover { background: var(--vp-c-bg-soft); }
+.oa-home .app-guides a:nth-child(n+3) { grid-column: span 2; }
 .oa-home .apps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .oa-home .apps a { padding: 22px 28px; }
 .oa-home .apps h3 { font-size: 18px; }
@@ -226,6 +265,9 @@
   .oa-home .intro { gap: 32px; }
   .oa-home .picker > div + div { border-left: 0; border-top: 1px solid var(--vp-c-divider); }
   .oa-home .topics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .oa-home .app-guides { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .oa-home .app-guides a:nth-child(1) { grid-column: span 2; }
+  .oa-home .app-guides a:nth-child(n+2) { grid-column: auto; }
 }
 @media (max-width: 639px) {
   .oa-home { width: calc(100% - 40px); }
@@ -238,6 +280,8 @@
   .oa-home .install { display: flex; }
   .oa-home .install button { margin-left: auto; }
   .oa-home .topics, .oa-home .details { grid-template-columns: minmax(0, 1fr); }
+  .oa-home .app-guides { grid-template-columns: minmax(0, 1fr); }
+  .oa-home .app-guides a:nth-child(n) { grid-column: auto; }
   .oa-home .tabs { display: grid; grid-template-columns: 1fr 1fr; }
   .oa-home [role=tab]:nth-child(odd) { border-left: 0; }
   .oa-home [role=tab]:nth-child(-n+2) { border-bottom-color: var(--vp-c-divider); }

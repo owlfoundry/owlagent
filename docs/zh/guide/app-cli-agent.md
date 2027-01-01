@@ -12,7 +12,7 @@ description: 用 EmbeddedHost 实现可运行的命令行助手，接入本地�
 ```bash
 cargo new owl-review
 cd owl-review
-cargo add owlagent@0.3 --features prices-refresh
+cargo add owlagent@0.4 --features prices-refresh
 cargo add tokio --features rt,macros,fs
 cargo add serde --features derive
 cargo add schemars@1 futures-util
