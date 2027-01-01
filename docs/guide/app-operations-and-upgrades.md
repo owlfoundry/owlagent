@@ -81,8 +81,8 @@ owlagent update --check
 # Apply the latest stable signed release (R2 mirror first, GitHub fallback)
 owlagent update
 
-# Pin a specific version or force one origin
-owlagent update --version app-v0.2.0 --source github
+# Pin a specific unified release tag or force one origin
+owlagent update --version v0.4.0 --source github
 
 # Converge or roll back an interrupted pre-commit upgrade transaction
 owlagent update --recover
@@ -90,7 +90,7 @@ owlagent update --recover
 
 ### Trust model and downgrade protection
 
-1. The updater resolves the release from `https://dl.owlfoundry.org/owlagent/` (`latest` pointer or `--version <tag>`) and performs one whole-origin fallback to GitHub Releases on transport or integrity failure unless `--source` is pinned.
+1. Starting from `v0.4.0`, root SDK crates and the `owlagent` single binary release together under unified `vX.Y.Z` tags and shared GitHub Releases. The updater resolves the release from `https://dl.owlfoundry.org/owlagent/` (`latest` pointer or `https://dl.owlfoundry.org/owlagent/vX.Y.Z/` for `--version vX.Y.Z`) and performs one whole-origin fallback to GitHub Releases on transport or integrity failure unless `--source` is pinned. GitHub discovery filters releases by the presence of `release-manifest.json` so earlier SDK-only releases (`v0.1.0`–`v0.3.0`) are skipped automatically.
 2. It verifies `release-manifest.sig` with the Ed25519 public key built into the binary (`OWLAGENT_RELEASE_PUBLIC_KEYS`) over the exact bytes of `release-manifest.json`, then checks the archive length and SHA-256 against the signed manifest.
 3. Versions older than the installed binary or the signed stable high-water mark are rejected; prereleases require explicit `--version` selection and leave the stable high-water mark unchanged.
 
@@ -122,13 +122,13 @@ stateDiagram-v2
 Install or inspect the local `a13n-envd` runtime pinned to your OwlAgent release:
 
 ```bash
-owlagent envd update   # Downloads from R2 mirror (or upstream GitHub) and verifies embedded size + SHA-256
+owlagent envd update   # Downloads pinned a13n-envd directly from upstream GitHub Releases and verifies embedded size + SHA-256
 owlagent envd status   # Reports installed version, required version, source, and connected devices
 owlagent envd start
 owlagent envd check
 owlagent envd stop
 ```
 
-`owlagent envd update` (and `POST /api/v1/envd/reinstall`) verifies the archive size and SHA-256 embedded directly in the signed `owlagent` binary, checks `--version` on the staged executable, and replaces the managed binary atomically while leaving any explicit `envd.binary` path untouched.
+`owlagent envd update` (and `POST /api/v1/envd/reinstall`) downloads the compatible `a13n-envd` release pinned by your OwlAgent version directly from upstream `converge-ai-labs/agent-foundation` GitHub Releases (with no OwlFoundry R2 mirror). It verifies the archive size and SHA-256 embedded directly in the signed `owlagent` binary, checks `--version` on the staged executable, and replaces the managed binary atomically while leaving any explicit `envd.binary` path untouched.
 
 Configure local sandbox policy with `envd.sandbox.mode` (`restricted` default, `filesystem`, or `disabled`). When a `sandbox` profile is requested, the daemon probes host capabilities and fails closed if the isolation policy cannot be established. Remote Devices can also connect over reverse EIP v1 WebSocket using `a13n-envd connect` with interactive verification-code approval.

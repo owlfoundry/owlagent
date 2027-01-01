@@ -19,7 +19,7 @@ flowchart TD
 
 ## Install the single binary
 
-Bootstrap scripts download the native x86-64 or ARM64 archive from the OwlFoundry R2 mirror (`https://dl.owlfoundry.org/owlagent/`) and fall back automatically to GitHub Releases. Each installer checks the archive against `SHA256SUMS`, runs `--version` and `__codeact-worker --self-test` on the staged executable, and promotes it into place (one atomic `rename` on POSIX; on Windows, moving the existing `owlagent.exe` aside before moving the staged file in, restoring the previous binary if promotion fails).
+Bootstrap scripts download the native x86-64 or ARM64 archive from the OwlFoundry R2 mirror (`https://dl.owlfoundry.org/owlagent/vX.Y.Z/`) and fall back automatically to GitHub Releases. Starting with `v0.4.0`, the root Rust SDK crates and the `owlagent` single binary ship together under one unified `vX.Y.Z` tag and GitHub Release; GitHub automatic discovery checks for `SHA256SUMS` so earlier SDK-only releases (`v0.1.0`–`v0.3.0`) are skipped cleanly. Each installer verifies the archive against `SHA256SUMS`, runs `--version` and `__codeact-worker --self-test` on the staged executable, and promotes it into place (one atomic `rename` on POSIX; on Windows, moving the existing `owlagent.exe` aside before moving the staged file in, restoring the previous binary if promotion fails).
 
 ::: code-group
 
@@ -38,7 +38,7 @@ The POSIX installer places the binary in `~/.local/bin/owlagent` and the Windows
 | Option (POSIX / PowerShell) | Purpose                                                                 |
 | --------------------------- | ----------------------------------------------------------------------- |
 | `--source` / `-Source`      | Select `auto` (default), `mirror`, or `github`                          |
-| `--version` / `-Version`    | Pin an exact application tag such as `app-v0.1.0` (supports prerelease) |
+| `--version` / `-Version`    | Pin an exact unified release tag such as `v0.4.0` (supports prerelease) |
 | `--bin-dir` / `-BinDir`     | Override the destination bin directory                                  |
 
 Supported release targets cover Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), macOS (`x86_64-apple-darwin`, `aarch64-apple-darwin`), and Windows (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`). After initial installation, use [`owlagent update`](./app-operations-and-upgrades) for Ed25519-signed, transactionally recoverable upgrades.

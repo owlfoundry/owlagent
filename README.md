@@ -14,14 +14,14 @@
 <p align="center"><a href="https://owlagent-docs.owlfoundry.org/zh/">简体中文文档</a></p>
 <!-- rumdl-enable MD033 MD041 -->
 
-OwlAgent ships two layers under the BSD 3-Clause License:
+OwlAgent ships two layers under the BSD 3-Clause License, synchronized from `v0.4.0` onward under the same `vX.Y.Z` tag and GitHub Release:
 
 1. **OwlAgent Application (`owlagent`)** — a single executable (50 MiB stripped budget, embedded Brotli-precompressed `en` / `zh-CN` WebUI, zero Node.js runtime) combining a shared local daemon, SQLite WAL storage, interactive TUI, embedded WebUI, Inbound ACP and Management MCP, five-provider OAuth subscription pools, Coordinator/Worker collaboration, editable Goals, Side Chat, Schedules, CRDT shared drafts, segmented dictation, Live Computer, an official DeskBot ESM plugin, and Ed25519-signed atomic upgrades.
 2. **OwlAgent SDK & Execution Harness (`crates/*`)** — an acyclic eight-crate Rust workspace with zero host-database assumptions, Capability 2.0 composition, checkpoint recovery, multi-mount environments (DirectLocal, Docker, E2B, Envd EIP v1), scoped Browser CDP, Live Desktop, CodeAct, ACP v1, and resumable AG-UI 1.0 display folding.
 
 ## Application quickstart
 
-Install the `owlagent` binary from the OwlFoundry release mirror (with automatic GitHub Releases fallback and SHA-256 verification):
+Install the `owlagent` binary from the OwlFoundry release mirror (`https://dl.owlfoundry.org/owlagent/vX.Y.Z/`, with automatic GitHub Releases fallback and `SHA256SUMS` verification; pass `--version v0.4.0` to pin a release):
 
 ```bash
 # Linux / macOS (installs to ~/.local/bin/owlagent)

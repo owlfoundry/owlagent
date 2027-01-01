@@ -19,7 +19,7 @@ flowchart TD
 
 ## 安装单个可执行文件
 
-引导安装脚本优先从 OwlFoundry R2 镜像（`https://dl.owlfoundry.org/owlagent/`）拉取当前架构的 x86-64 或 ARM64 压缩包，镜像不可用时自动回退到 GitHub Releases。脚本会对照 `SHA256SUMS` 校验归档摘要，在暂存可执行文件上执行 `--version` 与 `__codeact-worker --self-test`，通过后替换为目标二进制（POSIX 上为单次原子 `rename`；Windows 上先将已有 `owlagent.exe` 移至备份路径再移入新文件，若移入失败则尽力恢复旧文件）。
+引导安装脚本优先从 OwlFoundry R2 镜像（`https://dl.owlfoundry.org/owlagent/vX.Y.Z/`）拉取当前架构的 x86-64 或 ARM64 压缩包，镜像不可用时自动回退到 GitHub Releases。从 `v0.4.0` 起，根工作区 Rust SDK crates 与 `owlagent` 单二进制在同一个 `vX.Y.Z` 标签及同一个 GitHub Release 下同步发布；GitHub 自动发现通过检查 `SHA256SUMS` 资产自动跳过仅包含 SDK 的早期版本（`v0.1.0`–`v0.3.0`）。脚本会对照 `SHA256SUMS` 校验归档摘要，在暂存可执行文件上执行 `--version` 与 `__codeact-worker --self-test`，通过后替换为目标二进制（POSIX 上为单次原子 `rename`；Windows 上先将已有 `owlagent.exe` 移至备份路径再移入新文件，若移入失败则尽力恢复旧文件）。
 
 ::: code-group
 
@@ -38,7 +38,7 @@ POSIX 脚本默认安装到 `~/.local/bin/owlagent`，Windows 脚本默认安装
 | 选项（POSIX / PowerShell） | 用途                                                           |
 | -------------------------- | -------------------------------------------------------------- |
 | `--source` / `-Source`     | 选择 `auto`（默认）、`mirror` 或 `github`                      |
-| `--version` / `-Version`   | 指定精确应用标签，例如 `app-v0.1.0`（支持预发布版本）          |
+| `--version` / `-Version`   | 指定精确统一发布标签，例如 `v0.4.0`（支持预发布版本）          |
 | `--bin-dir` / `-BinDir`    | 覆盖安装目标目录                                               |
 
 官方构建覆盖 Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`）、macOS（`x86_64-apple-darwin`、`aarch64-apple-darwin`）与 Windows（`x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc`）。完成首次安装后，日常升级请使用支持 Ed25519 验签与事务回滚的 [`owlagent update`](./app-operations-and-upgrades)。
