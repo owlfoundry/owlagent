@@ -5,7 +5,7 @@ description: 了解类型化 Agent SDK 与生产级执行框架如何嵌入 Rust
 
 # 架构
 
-OwlAgent 将**类型化 Agent SDK** 和**生产级执行框架**嵌入同一个 Rust 进程。宿主可以是后端服务、CLI/TUI 智能体、桌面助手，也可以是采用 OwlSpace Hosted Flow 的多智能体协作工作区。身份、权限、持久化存储和用户界面都由宿主管理。
+OwlAgent 将**类型化 Agent SDK** 和**生产级执行框架**嵌入同一个 Rust 进程。宿主可以是仓库自带的单二进制 [OwlAgent 应用](./app-quickstart)、自定义后端服务、CLI/TUI 智能体、桌面助手，也可以是采用 OwlSpace Hosted Flow 的多智能体协作工作区。身份、权限、持久化存储和用户界面都由宿主管理。
 
 ## 分层架构与周边应用
 

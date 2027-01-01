@@ -90,7 +90,7 @@ A [Capability](./capabilities) can also supply a `BoundToolset` with `prepare(Ru
 
 Register `ToolExecutionCapability` on the Agent when the model should be able to inspect work owned by `LocalToolExecutionRuntime`. Attach the same runtime to Host bindings. Reuse it for Runs that need to observe retained work; bind the current effect gate, Thread ordering and the appropriate checkpoint policy separately.
 
-Call `Tool::with_release_after(wait)` to let the runtime take over a typed tool after its foreground wait. A receipt is not a completed result. `tool_execution_result` returns object references and marks omitted attachments. For MCP media, set `McpLimits.max_result_bytes` independently of the transport limits; it defaults to 256 KiB.
+Call `Tool::with_release_after(wait)` to let the runtime take over a typed tool after its foreground wait, or `EnvironmentCapability::with_shell_release_after(wait)` to tune the foreground wait for runtime-owned Shell calls (default two seconds). A receipt confirms retained ownership rather than completion. `tool_execution_result` returns object references and marks omitted attachments. For MCP media, set `McpLimits.max_result_bytes` independently of the transport limits; it defaults to 256 KiB.
 
 ```rust
 use owlagent::{
@@ -140,7 +140,7 @@ fn connected(host: RunBindings<'_>, server: Arc<dyn McpHost>, runtime: Arc<dyn C
 ```
 
 - **MCP:** Supply the transport, tool grants and schema compiler through the host. Use a distinct lowercase prefix per server. Route assistant-visible content to the model and retain protocol metadata in the application.
-- **CodeAct:** `Inline` enables `run_code`. Add `Program` for `run_program` and select a UTF-8 source file by alias and path. Grant each nested tool its target mount and explicitly allow inline callbacks with `CodeActToolPolicy::Inline`.
+- **CodeAct:** `Inline` enables `run_code`. Add `Program` for `run_program` and select a UTF-8 source file by alias and path. Grant each nested tool its target mount and explicitly allow inline callbacks with `CodeActToolPolicy::Inline`. Graph responses require a CodeAct runner to be the sole tool call in its batch.
 
 ::: warning Authorizing a local MCP endpoint
 For approved loopback MCP, dedicate a run to that endpoint, intersect `RunLimits.allowed_hosts` with the approved hosts and apply `PrivateNetworkAccess::AllowLocal` at run scope. Preserve stricter tenant restrictions. Check redirects and resolved addresses on each hop.

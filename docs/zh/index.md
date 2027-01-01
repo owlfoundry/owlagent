@@ -1,7 +1,7 @@
 ---
 layout: home
-title: Rust 智能体 SDK 与执行框架
-description: 使用可组合的能力与钩子构建类型化 Rust 智能体，接入宿主管理的工具执行、后台压缩、Gemini Live 和支持续接的 AG-UI 界面。
+title: 单二进制智能体工作台与可嵌入 Rust SDK
+description: 通过单个 BSD-3-Clause 二进制开箱运行本地智能体工作台（TUI、内嵌 WebUI、SQLite WAL、OAuth 订阅池与多智能体协作），或将同一套类型化 Rust SDK 与执行框架嵌入自有应用。
 markdownStyles: false
 ---
 

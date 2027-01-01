@@ -49,6 +49,13 @@ fn bind_browser<'a>(
 
 Start with `browser_tabs` and `browser_observe`, then act with an element from the selected tab's current observation. Give each session an isolation boundary appropriate to the service, and keep browser scope and desktop grants separate. Retain the returned `Arc<BrowserScope>`. At session retirement, call `scope.close().await` to close owned tabs. On failure keep the handle and retry cleanup.
 
+### Dialogs, script envelopes, CDP profile, and tab invalidation
+
+- **JavaScript dialogs (`browser_dialog`):** Pending dialogs report a bounded single-line summary, and `browser_dialog` with `action: "inspect"` returns full details. Both apply local approval and recheck exact dialog identity before disclosing contents.
+- **Explicit script and protocol envelopes:** `browser_js` and `browser_cdp` return `{"ok": true, "value": ...}` (mapping an undefined JavaScript result to JSON `null`) or `{"ok": false, "dispatch": ..., "error": ...}`. When a dialog opens and interrupts a command after send, the failure reports `dispatch: "dispatched"` and `dialog_pending: true`.
+- **15-domain `browser_cdp` allowlist:** Raw CDP commands are restricted to `Accessibility`, `Animation`, `CSS`, `DOM`, `DOMDebugger`, `DOMSnapshot`, `Debugger`, `Emulation`, `Input`, `Log`, `Network`, `Overlay`, `Page`, `Performance`, and `Runtime`. Target/session overrides and file-bypass or disable methods (`DOM.setFileInputFiles`, `DOM.getFileInfo`, `Page.setDownloadBehavior`, `Page.disable`, `Runtime.disable`) are rejected.
+- **Recoverable tab invalidation:** If the selected tab closes or detaches, the page selection transitions to a recoverable `Invalidated` state. Call `browser_tabs` to select or open a live tab, then call `browser_observe` before issuing new actions.
+
 For a remote browser, combine `browser` and `envd-client`. Adapt the authorized Device's browser slot using `EnvdBrowserSource::new`; the source opens the CDP tunnel on demand. For human assistance, wait for `runtime.takeover().await` to drain existing actions before granting viewer input. Revoke viewer input before calling `handback()`, then observe the page again. A tool may set `wait_for_handback: true` when the binding permits a bounded wait.
 
 ```rust
@@ -196,13 +203,15 @@ Gemini Live (Google AI or Vertex AI) reports `ResultDelivery::Unconfirmed` after
 
 ### Which capabilities can run live?
 
-Use instructions without an explicit role and authorized direct function tools. Keep the declaration stable across turns. The Harness accepts `EnvironmentContext` blocks and derives the alias outline from authorized mounts. Other `ContextBlock` kinds, including `RuntimeContextCapability` and working-state reminders, are incompatible. Leave provider-native tools and between-turn driver actions off.
+Use instructions without an explicit role and authorized direct function tools. Keep the declaration stable across turns. The Harness accepts `EnvironmentContext` blocks and derives the alias outline from authorized mounts. Other `ContextBlock` kinds, including `RuntimeContextCapability` and working-state reminders, are incompatible. Graph-only capabilities, including `HandoffCapability`, are rejected upfront before Live history processing regardless of graph driver-action settings. Manual image frames must satisfy the bound media policy before send, while desktop frames continue to use `offer_frame`.
+
+Bound `FileMemory` freezes its opening projection before socket connection and commits its cursor and dependencies after the socket opens. Unresolved tool approvals produce a native failed tool result without suspending the Live session.
 
 Both routes accept `ModelSettingsPatch::max_output_tokens` within the profile ceiling (1–4096 on OpenAI). Gemini Live also accepts `temperature` from 0 through 2. OpenAI Realtime GA and unary requests reject `temperature`. Other explicit request settings, including `tool_choice`, `parallel_tools` and `reasoning`, are unsupported on the live path.
 
 ## Offer a desktop callback to CodeAct
 
-If a task needs several observations or small actions from a script, register `CodeActCapability::new([CodeActRunner::Inline])` and attach the interpreter with `with_codeact_runtime`. The interpreter exposes a narrow Host entry point that uses `CodeActRequest.callbacks`. Call the same atomic tools and return their structured results or screenshot references to the script. The Harness applies the same mount, review, and Live control checks; the runtime handles its own sandbox limits and teardown.
+If a task needs several observations or small actions from a script, register `CodeActCapability::new([CodeActRunner::Inline])` and attach the interpreter with `with_codeact_runtime`. The interpreter exposes a narrow Host entry point that uses `CodeActRequest.callbacks`. Call the same atomic tools and return their structured results or screenshot references to the script. The Harness applies the same mount, review, and Live control checks; the runtime handles its own sandbox limits and teardown. A Live CodeAct runner acts as a sequential dispatch barrier, and graph responses require a CodeAct runner to be the sole tool call.
 
 ```rust
 use owlagent::{SafeFailure, harness::capability::codeact::CodeActRequest};

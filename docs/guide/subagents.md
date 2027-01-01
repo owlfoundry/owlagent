@@ -161,7 +161,7 @@ fn report_path(
 }
 ```
 
-Implement `EnvironmentHost::authorize` for that exact endpoint and operation, and record final effect evidence in `settle`. Attach `EnvironmentCallbacks::new(view, host)` to the prompt and drain its observation channel concurrently. Project scoped peer updates into your UI; with `stream-protocol` and `acp` enabled you can use the [AG-UI adapter](./stream-and-display). Close the client at the end of its ownership window, and use the original peer's evidence to resolve a lost prompt before sending a replacement.
+Implement `EnvironmentHost::authorize` for that exact endpoint and operation, and record final effect evidence in `settle`. Attach `EnvironmentCallbacks::new(view, host)` to the prompt and drain its observation channel concurrently. Before sending a turn, call `client.check_prompt(&content)` to validate local session association, negotiated content capabilities, and the transport frame size limit without allocating a request ID or contacting the peer. Project scoped peer updates into your UI; with `stream-protocol` and `acp` enabled you can use the [AG-UI adapter](./stream-and-display). Close the client at the end of its ownership window, and use the original peer's evidence to resolve a lost prompt before sending a replacement.
 
 ```rust
 use owlagent::{

@@ -2,7 +2,7 @@
 <p align="center"><img src="docs/public/favicon.svg" width="56" height="56" alt=""></p>
 <h1 align="center">OwlAgent</h1>
 
-<p align="center">A typed agent SDK and production execution harness that run inside your Rust application. Your app controls permissions and commits checkpoints.</p>
+<p align="center">A single-binary local agent workbench and an embeddable Rust SDK &amp; execution harness. Run locally out of the box, or embed the same typed runtime inside your Rust application.</p>
 
 <p align="center">
   <a href="https://github.com/owlfoundry/owlagent/actions/workflows/ci.yml"><img src="https://github.com/owlfoundry/owlagent/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
@@ -14,9 +14,38 @@
 <p align="center"><a href="https://owlagent-docs.owlfoundry.org/zh/">简体中文文档</a></p>
 <!-- rumdl-enable MD033 MD041 -->
 
-## Quickstart
+OwlAgent ships two layers under the BSD 3-Clause License:
 
-Run a deterministic agent without a provider account. Use stable Rust and add the `owlagent` crate with the `testing` feature:
+1. **OwlAgent Application (`owlagent`)** — a single executable (50 MiB stripped budget, embedded Brotli-precompressed `en` / `zh-CN` WebUI, zero Node.js runtime) combining a shared local daemon, SQLite WAL storage, interactive TUI, embedded WebUI, Inbound ACP and Management MCP, five-provider OAuth subscription pools, Coordinator/Worker collaboration, editable Goals, Side Chat, Schedules, CRDT shared drafts, segmented dictation, Live Computer, an official DeskBot ESM plugin, and Ed25519-signed atomic upgrades.
+2. **OwlAgent SDK & Execution Harness (`crates/*`)** — an acyclic eight-crate Rust workspace with zero host-database assumptions, Capability 2.0 composition, checkpoint recovery, multi-mount environments (DirectLocal, Docker, E2B, Envd EIP v1), scoped Browser CDP, Live Desktop, CodeAct, ACP v1, and resumable AG-UI 1.0 display folding.
+
+## Application quickstart
+
+Install the `owlagent` binary from the OwlFoundry release mirror (with automatic GitHub Releases fallback and SHA-256 verification):
+
+```bash
+# Linux / macOS (installs to ~/.local/bin/owlagent)
+curl -fsSL https://dl.owlfoundry.org/owlagent/install.sh | sh
+```
+
+```powershell
+# Windows x64 / ARM64 (installs to %LOCALAPPDATA%\OwlAgent\bin\owlagent.exe)
+irm https://dl.owlfoundry.org/owlagent/install.ps1 | iex
+```
+
+Launch the interactive TUI (auto-spawning the local daemon) or open the embedded WebUI and its three-step `/setup` wizard:
+
+```bash
+owlagent          # Open the interactive TUI
+owlagent webui    # Print the private local browser sign-in URL
+owlagent acp      # Serve Inbound ACP v1 over stdio for editors
+```
+
+Read the [OwlAgent Application guides](https://owlagent-docs.owlfoundry.org/guide/app-quickstart) for OAuth pools, collaboration, Host controls, ESM plugins, and signed upgrades.
+
+## Rust SDK quickstart
+
+Run a deterministic agent inside your Rust binary without a provider account. Add the `owlagent` crate with the `testing` feature:
 
 ```bash
 cargo new hello-owl
@@ -53,32 +82,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Run `cargo run`. The program prints `Hello from OwlAgent`. `TestModel` supplies a fixed response. Keep the same agent and [connect a provider or bind your own host](https://owlagent-docs.owlfoundry.org/guide/getting-started).
+Run `cargo run`. The program prints `Hello from OwlAgent`. Keep the same `Agent` and [connect a provider or bind your own host](https://owlagent-docs.owlfoundry.org/guide/getting-started).
 
 ## Why OwlAgent
 
-- **Compose behavior with Capabilities.** Build one typed `Agent` with opt-in [Core Capabilities](https://owlagent-docs.owlfoundry.org/guide/capabilities), custom hooks, and tool layers. Bind a principal, model and scoped tools for each Run.
+- **Ship a complete local workbench in one binary.** Run the daemon, TUI, embedded WebUI, Monty CodeAct worker, and Inbound ACP/MCP from one executable. Manage five subscription OAuth pools (`codex`, `chatgpt`, `copilot`, `grok`, `google_ai_plan`), coordinate Workers across Projects, edit active Goals live, share Threads with Guest isolation, and upgrade atomically with SQLite `VACUUM INTO` probation and rollback.
+- **Compose behavior with Capabilities.** Build one typed `Agent<D, O>` with opt-in [Core Capabilities](https://owlagent-docs.owlfoundry.org/guide/capabilities), custom hooks, and tool layers. Bind a principal, model, and scoped tools for each Run.
 - **Keep recovery in your application.** Commit checkpoints in your storage transaction, use SHA-256 content-addressed state blobs locally, and bind a separate model for background compaction. `LocalToolExecutionRuntime` owns transferable tools across foreground release.
-- **Choose where work runs.** Address local files or remote environments by alias. Envd reverse WebSockets apply outbound backpressure. Bind an authorized browser or desktop separately and use OpenAI Realtime or Gemini Live for duplex interaction.
-- **Serve a separate view for each audience.** Filter AG-UI events and restore a display from sealed snapshot pages and its journal without calling the model again.
-
-A Rust service, CLI or TUI agent, desktop assistant, or multi-agent workspace using OwlSpace Hosted Flow can embed both layers. The host supplies scoped bindings for each run and decides which checkpoint to commit.
+- **Choose where work runs.** Address local files or remote environments (Docker, E2B, Envd EIP v1) by alias with POSIX process-group cleanup and Envd WebSocket backpressure. Bind an authorized browser CDP scope or desktop separately and use OpenAI Realtime or Gemini Live for duplex interaction.
+- **Serve a separate view for each audience.** Filter AG-UI 1.0 events and restore a display from sealed snapshot pages and its journal without calling the model again.
 
 ```mermaid
 flowchart TD
-    host[Host applications: services, CLI/TUI, desktop, OwlSpace Hosted Flow] -->|Scoped bindings| owl
-    subgraph owl[OwlAgent · in process]
+    app[OwlAgent App · single binary: TUI, Brotli WebUI, Daemon, SQLite WAL, ACP/MCP] -->|Scoped bindings| owl
+    host[Custom Rust hosts: services, CLIs, desktop, OwlSpace Hosted Flow] -->|Scoped bindings| owl
+    subgraph owl[OwlAgent SDK · in process]
         sdk[Typed Agent SDK] --> run[Production Execution Harness]
     end
+    owl -->|Checkpoint candidate → host commit| app
     owl -->|Checkpoint candidate → host commit| host
-    run --> models[Model providers]
-    run --> env[Sandboxes and browsers]
+    run --> models[Model providers & OAuth pools]
+    run --> env[DirectLocal, Docker, E2B, Envd & CDP]
     run -.-> view[Optional AG-UI 1.0 display]
 ```
 
-Read the [architecture guide](https://owlagent-docs.owlfoundry.org/guide/architecture) or the [runtime contracts](spec/README.md).
+Read the [architecture guide](https://owlagent-docs.owlfoundry.org/guide/architecture), the [SDK contracts](spec/README.md), or the [Application contracts](app/spec/00-architecture-and-packaging.md).
 
-## Choose features
+## Choose SDK features
 
 | Scenario                                                | Facade features               |
 | ------------------------------------------------------- | ----------------------------- |
@@ -90,18 +120,19 @@ Read the [architecture guide](https://owlagent-docs.owlfoundry.org/guide/archite
 
 [Generate Cargo.toml](https://owlagent-docs.owlfoundry.org/#features) or see the [complete feature table](crates/owlagent/README.md#optional-features). `prices` includes the offline `genai-prices` 0.4.1 catalog. Add `prices-refresh` to [refresh a shared `PriceCache`](https://owlagent-docs.owlfoundry.org/guide/usage-and-pricing) from the GitHub v3 feed. Successful checks stay fresh for one hour by default.
 
-## Crates
+## Crates and workspaces
 
-| Crate                                                          | Owns                                                                                             |
-| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| [`owlagent-core`](crates/owlagent-core/)                       | Shared identifiers, messages, usage, valuation, and error categories                             |
-| [`owlagent-prices`](crates/owlagent-prices/)                   | Bundled model pricing catalog and optional live refresh                                          |
-| [`owlagent-model`](crates/owlagent-model/)                     | Model interfaces, profiles, provider adapters, and provider recovery                             |
-| [`owlagent-storage`](crates/owlagent-storage/)                 | State, immutable objects, and memory boundaries                                                  |
-| [`owlagent-envd-client`](crates/owlagent-envd-client/)         | Client boundary for the Environment Interface Protocol (EIP) v1                                  |
-| [`owlagent-harness`](crates/owlagent-harness/)                 | Agent composition, run lifecycle, tools, steering, and multi-mount environments                  |
-| [`owlagent-stream-protocol`](crates/owlagent-stream-protocol/) | AG-UI 1.0 observation, resumable display folding, and optional desktop overlay or ACP projection |
-| [`owlagent`](crates/owlagent/)                                 | SDK facade and feature forwarding; no optional features enabled by default                       |
+| Surface                                                        | Owns                                                                                              |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| [`owlagent-core`](crates/owlagent-core/)                       | Shared identifiers, messages, usage, valuation, and error categories                              |
+| [`owlagent-prices`](crates/owlagent-prices/)                   | Bundled model pricing catalog and optional live refresh                                           |
+| [`owlagent-model`](crates/owlagent-model/)                     | Model interfaces, profiles, provider adapters, OAuth, and provider recovery                       |
+| [`owlagent-storage`](crates/owlagent-storage/)                 | State, immutable objects, and memory boundaries                                                   |
+| [`owlagent-envd-client`](crates/owlagent-envd-client/)         | Client boundary for the Environment Interface Protocol (EIP) v1                                   |
+| [`owlagent-harness`](crates/owlagent-harness/)                 | Agent composition, run lifecycle, tools, steering, multi-mount environments, browser, and ACP     |
+| [`owlagent-stream-protocol`](crates/owlagent-stream-protocol/) | AG-UI 1.0 observation, resumable display folding, and optional desktop overlay or ACP projection  |
+| [`owlagent`](crates/owlagent/)                                 | SDK facade and feature forwarding; no optional features enabled by default                        |
+| [`app/`](app/)                                                 | Single-binary `owlagent` application workspace (CLI, TUI, daemon, embedded WebUI, CodeAct worker) |
 
 ## Acknowledgements and references
 
@@ -116,6 +147,7 @@ Read the [architecture guide](https://owlagent-docs.owlfoundry.org/guide/archite
 ```bash
 make install
 make rust-check rust-test
+make app-check app-test
 make docs-install docs-check
 make docs-dev
 make check

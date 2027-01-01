@@ -5,7 +5,7 @@ description: See how the typed agent SDK and production execution harness fit in
 
 # Architecture
 
-OwlAgent embeds a **typed agent SDK** and a **production execution harness** in your Rust process. The host can be a service, a CLI or TUI agent, a desktop assistant, or a multi-agent workspace using OwlSpace Hosted Flow. It owns identity, permissions, durable storage, and the UI.
+OwlAgent embeds a **typed agent SDK** and a **production execution harness** in your Rust process. The host can be the shipped single-binary [OwlAgent Application](./app-quickstart), a custom backend service, a CLI or TUI agent, a desktop assistant, or a multi-agent workspace using OwlSpace Hosted Flow. It owns identity, permissions, durable storage, and the UI.
 
 ## Layered architecture and host ecosystem
 

@@ -8,7 +8,17 @@ type Label = Record<Locale, string>;
 
 const guideGroups: { title: Label; pages: { slug: string; title: Label }[] }[] = [
   {
-    title: { en: "Start here", zh: "开始使用" },
+    title: { en: "OwlAgent Application", zh: "OwlAgent 应用" },
+    pages: [
+      { slug: "app-quickstart", title: { en: "Install & workbench", zh: "安装与日常工作台" } },
+      { slug: "app-collaboration", title: { en: "Sessions, Goals & Agents", zh: "会话、目标与多智能体协作" } },
+      { slug: "app-host-and-sharing", title: { en: "Host, Live Computer & Sharing", zh: "宿主控制、实时电脑与分享" } },
+      { slug: "app-plugins-and-themes", title: { en: "ESM plugins (DeskBot) & themes", zh: "ESM 插件（DeskBot）与主题" } },
+      { slug: "app-operations-and-upgrades", title: { en: "Services, diagnostics & upgrades", zh: "运维、诊断与签名原子升级" } },
+    ],
+  },
+  {
+    title: { en: "Start here (Rust SDK)", zh: "开始使用（Rust SDK）" },
     pages: [
       { slug: "getting-started", title: { en: "Getting started", zh: "快速入门" } },
       { slug: "core-concepts", title: { en: "Core concepts", zh: "核心概念" } },
@@ -67,7 +77,7 @@ const zh = guideNavigation("zh");
 
 export default defineConfig({
   title: "OwlAgent",
-  description: "An embeddable Rust agent SDK and harness",
+  description: "A single-binary local agent workbench and embeddable Rust SDK and harness",
   cleanUrls: true,
   lastUpdated: true,
   sitemap: {
@@ -137,10 +147,11 @@ export default defineConfig({
       label: "简体中文",
       lang: "zh-CN",
       link: "/zh/",
-      description: "可嵌入 Rust 应用的智能体 SDK 与执行框架",
+      description: "单二进制本地智能体工作台与可嵌入 Rust 应用的智能体 SDK 与执行框架",
       themeConfig: {
         nav: [
-          { text: "指南", link: "/zh/guide/getting-started" },
+          { text: "应用指南", link: "/zh/guide/app-quickstart" },
+          { text: "SDK 指南", link: "/zh/guide/getting-started" },
           { text: "功能选配", link: "/zh/#features" },
           { text: "规范", link: `${github}/tree/main/spec` },
         ],
@@ -171,7 +182,8 @@ export default defineConfig({
   themeConfig: {
     logo: "/favicon.svg",
     nav: [
-      { text: "Guide", link: "/guide/getting-started" },
+      { text: "App", link: "/guide/app-quickstart" },
+      { text: "SDK", link: "/guide/getting-started" },
       { text: "Features", link: "/#features" },
       { text: "Spec", link: `${github}/tree/main/spec` },
     ],

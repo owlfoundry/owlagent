@@ -89,6 +89,8 @@ fn agent() -> std::result::Result<Agent, owlagent::BuildError> {
 
 本地根目录限定文件工具的访问范围，原生 Shell 使用宿主账号的系统权限。执行不受信任的命令时，选择具备所需文件系统和网络隔离措施的执行源。
 
+在 POSIX 宿主上，`LocalEnvironmentSource` 在独立进程组中启动每条命令。清理阶段在保留根进程身份的前提下先发送 `TERM`，宽限期后对仍存续的进程组发送 `KILL`，并在进程组检查返回 `ESRCH` 时报告 `ProcessTreeCleanup::Verified`。若无法确认进程组已消失，则报告 `ProcessTreeCleanup::Failed` 并在释放或关闭时返回清理错误；不支持该进程组监管的平台在回收根进程后报告 `ProcessTreeCleanup::Unverified`。可通过 `EnvironmentCapability::default().with_shell_release_after(wait)` 调整运行时托管 Shell 释放至后台前的前台等待时长（默认 2 秒，下限 1 毫秒）。
+
 Direct Local 默认使用 `FilesystemScope::Directory`。只有明确授权原生操作访问工作根目录之外的路径时，才给挂载设置 `FilesystemScope::Host`。`Environment::read` 和 `Environment::list` 接收 `ReadScope`：自动读取项目指引和目录结构使用 `Confined`，显式文档转换用 `Mount` 遵循挂载的范围。Shell 工作目录和自动技能发现始终受根目录限制。
 
 ## 路由读取与跨挂载复制
@@ -172,7 +174,7 @@ fn envd_source(
 
 Docker 和 E2B 要把供应商报告的身份信息传给各自的 `generation` 构造函数。重连后，验证当前身份再继续操作。如果执行归属已经变化，由宿主绑定新获准目标，并单独处理旧执行方的未结回执。
 
-Envd 反向 WebSocket 对出站二进制传输施加背压。二进制窗口满时，设备控制消息仍可发送。会话连接并获授权后，向 `ReadySession::update_egress` 传入 `EgressUpdateParams`，根据返回的 `EgressStatus` 确认当前生效的出站策略。
+Envd 反向 WebSocket 对出站二进制传输施加背压（窗口初始为 2 个 64 KiB 批次，按实测 RTT 在 1 到 16 批次间动态调节），同时保证 Pong、取消与保活控制帧始终可发送。无在途 Ping 时，宿主在空闲 20 秒后发送保活 Ping；若最早的在途 Ping 在发送完成后 60 秒仍未收到 Pong，则关闭载体（与 Envd 浏览器隧道 60 秒心跳超时保持一致）。会话连接并获授权后，向 `ReadySession::update_egress` 传入 `EgressUpdateParams`，根据返回的 `EgressStatus` 确认当前生效的出站策略。
 
 ## 从挂载加载经验证的技能
 

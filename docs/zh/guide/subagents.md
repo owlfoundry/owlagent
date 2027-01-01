@@ -161,7 +161,7 @@ fn report_path(
 }
 ```
 
-在 `EnvironmentHost::authorize` 中授权精确目标和操作，并在 `settle` 中保存处置证据。把 `EnvironmentCallbacks::new(view, host)` 接入提示，同时消费观测通道。把指定会话的对端更新投影到界面；同时启用 `stream-protocol` 和 `acp` 后，也可使用 [AG-UI 适配](./stream-and-display)。连接的拥有期结束后关闭客户端；提示结果丢失时，先向原对端核查证据，再决定是否发送新提示。
+在 `EnvironmentHost::authorize` 中授权精确目标和操作，并在 `settle` 中保存处置证据。把 `EnvironmentCallbacks::new(view, host)` 接入提示，同时消费观测通道。派发前可先调用 `client.check_prompt(&content)` 在本地预检会话关联、已协商的内容能力与传输帧大小上限，既不分配请求 ID 也不触发网络/管道写入。把指定会话的对端更新投影到界面；同时启用 `stream-protocol` 和 `acp` 后，也可使用 [AG-UI 适配](./stream-and-display)。连接的拥有期结束后关闭客户端；提示结果丢失时，先向原对端核查证据，再决定是否发送新提示。
 
 ```rust
 use owlagent::{

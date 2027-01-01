@@ -49,6 +49,13 @@ fn bind_browser<'a>(
 
 先调用 `browser_tabs` 和 `browser_observe`，再使用所选标签页最新观测中的元素引用执行操作。按服务要求隔离会话，并把浏览器范围与桌面授权分开管理。保存返回的 `Arc<BrowserScope>`，会话结束时调用 `scope.close().await` 关闭该范围拥有的标签页。清理失败时保留句柄并重试。
 
+### 弹窗审批、脚本返回信封、CDP 白名单与标签页失效恢复
+
+- **JavaScript 弹窗（`browser_dialog`）：** 存在待处理弹窗时会返回有界单行摘要，调用 `browser_dialog`（`action: "inspect"`）可读取完整详情。两者均先经过本地审批，并在披露内容前重新校验精确的弹窗身份。
+- **显式脚本与协议返回信封：** `browser_js` 与 `browser_cdp` 统一返回 `{"ok": true, "value": ...}`（JavaScript `undefined` 映射为 JSON `null`）或 `{"ok": false, "dispatch": ..., "error": ...}`。命令发送后若因弹出对话框而中断，错误信封会标记 `dispatch: "dispatched"` 与 `dialog_pending: true`。
+- **15 域 `browser_cdp` 白名单：** 原始 CDP 命令仅放行 `Accessibility`、`Animation`、`CSS`、`DOM`、`DOMDebugger`、`DOMSnapshot`、`Debugger`、`Emulation`、`Input`、`Log`、`Network`、`Overlay`、`Page`、`Performance` 与 `Runtime`。目标/会话覆写及文件绕过或禁用类方法（`DOM.setFileInputFiles`、`DOM.getFileInfo`、`Page.setDownloadBehavior`、`Page.disable`、`Runtime.disable`）均会被拒绝。
+- **可恢复的标签页失效状态：** 当选中的标签页关闭或分离时，页面选择进入可恢复的 `Invalidated` 状态。调用 `browser_tabs` 重新选择或新建标签页，再执行 `browser_observe` 即可继续操作。
+
 远程浏览器同时启用 `browser` 和 `envd-client`。用 `EnvdBrowserSource::new` 适配已获准设备的浏览器槽，首次使用时才打开 CDP 隧道。需要人协助时，等待 `runtime.takeover().await` 清空在途操作，然后开放查看器输入。先撤销查看器输入，再调用 `handback()`，随后重新观察页面。绑定允许限时等待时，工具可设置 `wait_for_handback: true`。
 
 ```rust
@@ -196,13 +203,15 @@ Gemini Live（Google AI 或 Vertex AI）发送工具结果后，如果提供方�
 
 ### 实时会话支持哪些能力？
 
-使用未指定角色的指令和获准直接调用的函数工具。各轮声明必须保持一致。Harness 接受 `EnvironmentContext` 数据块，并从获准的挂载生成别名列表。其他类型的 `ContextBlock`（包括 `RuntimeContextCapability` 生成的运行信息和工作状态提醒）与实时会话不兼容。不要启用提供方原生工具或轮次之间的驱动动作。
+使用未指定角色的指令和获准直接调用的函数工具。各轮声明必须保持一致。Harness 接受 `EnvironmentContext` 数据块，并从获准的挂载生成别名列表。其他类型的 `ContextBlock`（包括 `RuntimeContextCapability` 生成的运行信息和工作状态提醒）与实时会话不兼容。图模式专用能力（包括 `HandoffCapability`）会在进入实时历史处理前直接被前置拒绝，与图驱动动作开关无关。手动发送的图像帧在发送前需满足已绑定的媒体策略，桌面帧继续通过 `offer_frame` 提交。
+
+绑定的 `FileMemory` 在建连前冻结开场投影，待连接建立后再提交游标与依赖。实时会话中未决的工具审批直接返回原生失败工具结果，不会挂起会话。
 
 两条路线都支持 `ModelSettingsPatch::max_output_tokens`，受模型配置上限约束（OpenAI 允许 1–4096）。Gemini Live 还支持 0 到 2 的 `temperature`。OpenAI Realtime GA 和普通单次请求会拒绝 `temperature`。实时路径不支持其余显式请求设置，包括 `tool_choice`、`parallel_tools` 和 `reasoning`。
 
 ## 给 CodeAct 提供桌面回调
 
-任务需要在脚本中组合少量观测或操作时，注册 `CodeActCapability::new([CodeActRunner::Inline])`，再通过 `with_codeact_runtime` 绑定解释器。解释器提供一个受限的宿主入口，通过 `CodeActRequest.callbacks` 调用同一套原子工具，并把结构化结果或截图引用交给脚本。Harness 沿用挂载、审查和实时控制检查；运行时负责沙箱限额与退出清理。
+任务需要在脚本中组合少量观测或操作时，注册 `CodeActCapability::new([CodeActRunner::Inline])`，再通过 `with_codeact_runtime` 绑定解释器。解释器提供一个受限的宿主入口，通过 `CodeActRequest.callbacks` 调用同一套原子工具，并把结构化结果或截图引用交给脚本。Harness 沿用挂载、审查和实时控制检查；运行时负责沙箱限额与退出清理。在实时会话中，CodeAct 运行器作为顺序派发屏障执行；在普通图响应中，CodeAct 运行器必须是该轮唯一的工具调用。
 
 ```rust
 use owlagent::{SafeFailure, harness::capability::codeact::CodeActRequest};
