@@ -82,7 +82,7 @@ owlagent update --check
 owlagent update
 
 # Pin a specific unified release tag or force one origin
-owlagent update --version v0.4.0 --source github
+owlagent update --version v0.4.1 --source github
 
 # Converge or roll back an interrupted pre-commit upgrade transaction
 owlagent update --recover
@@ -90,7 +90,7 @@ owlagent update --recover
 
 ### Trust model and downgrade protection
 
-1. Starting from `v0.4.0`, root SDK crates and the `owlagent` single binary release together under unified `vX.Y.Z` tags and shared GitHub Releases. The updater resolves the release from `https://dl.owlfoundry.org/owlagent/` (`latest` pointer or `https://dl.owlfoundry.org/owlagent/vX.Y.Z/` for `--version vX.Y.Z`) and performs one whole-origin fallback to GitHub Releases on transport or integrity failure unless `--source` is pinned. GitHub discovery filters releases by the presence of `release-manifest.json` so earlier SDK-only releases (`v0.1.0`–`v0.3.0`) are skipped automatically.
+1. Starting from `v0.4.1`, root SDK crates and the `owlagent` single binary release together under unified `vX.Y.Z` tags and shared GitHub Releases. The updater resolves the release from `https://dl.owlfoundry.org/owlagent/` (`latest` pointer or `https://dl.owlfoundry.org/owlagent/vX.Y.Z/` for `--version vX.Y.Z`) and performs one whole-origin fallback to GitHub Releases on transport or integrity failure unless `--source` is pinned. GitHub discovery filters releases by the presence of `release-manifest.json` so earlier SDK-only releases (`v0.1.0`–`v0.3.0`) are skipped automatically.
 2. It verifies `release-manifest.sig` with the Ed25519 public key built into the binary (`OWLAGENT_RELEASE_PUBLIC_KEYS`) over the exact bytes of `release-manifest.json`, then checks the archive length and SHA-256 against the signed manifest.
 3. Versions older than the installed binary or the signed stable high-water mark are rejected; prereleases require explicit `--version` selection and leave the stable high-water mark unchanged.
 

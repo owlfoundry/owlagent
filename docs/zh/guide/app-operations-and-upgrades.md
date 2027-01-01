@@ -82,7 +82,7 @@ owlagent update --check
 owlagent update
 
 # 指定统一发布标签或锁定单一源
-owlagent update --version v0.4.0 --source github
+owlagent update --version v0.4.1 --source github
 
 # 收敛或回滚被中断的预提交升级事务
 owlagent update --recover
@@ -90,7 +90,7 @@ owlagent update --recover
 
 ### 信任模型与防降级保护
 
-1. 从 `v0.4.0` 起，根工作区 SDK crates 与 `owlagent` 单二进制在统一的 `vX.Y.Z` 标签与同一个 GitHub Release 下同步发布。升级器优先从 `https://dl.owlfoundry.org/owlagent/` 解析发布（读取 `latest` 指针，或对 `--version vX.Y.Z` 读取 `https://dl.owlfoundry.org/owlagent/vX.Y.Z/`）；未锁定 `--source` 时，若遇传输、兼容性或完整性错误，整体回退至 GitHub Releases 重新验证。GitHub 自动发现通过检查 `release-manifest.json` 资产自动跳过仅含 SDK 的早期版本（`v0.1.0`–`v0.3.0`）。
+1. 从 `v0.4.1` 起，根工作区 SDK crates 与 `owlagent` 单二进制在统一的 `vX.Y.Z` 标签与同一个 GitHub Release 下同步发布。升级器优先从 `https://dl.owlfoundry.org/owlagent/` 解析发布（读取 `latest` 指针，或对 `--version vX.Y.Z` 读取 `https://dl.owlfoundry.org/owlagent/vX.Y.Z/`）；未锁定 `--source` 时，若遇传输、兼容性或完整性错误，整体回退至 GitHub Releases 重新验证。GitHub 自动发现通过检查 `release-manifest.json` 资产自动跳过仅含 SDK 的早期版本（`v0.1.0`–`v0.3.0`）。
 2. 升级器使用编译进二进制的 Ed25519 公钥（`OWLAGENT_RELEASE_PUBLIC_KEYS`）校验 `release-manifest.json` 原始字节的 `release-manifest.sig` 签名，再核对目标归档的字节长度与 SHA-256。
 3. 低于当前安装版本或稳定签名高水位线的版本会被直接拒绝；预发布版本需通过 `--version` 显式指定，且不会推高稳定高水位线。
 
