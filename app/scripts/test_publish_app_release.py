@@ -76,7 +76,10 @@ def fake_s3(root: Path, args: list[str]) -> None:
         assert (root / "r2/owlagent" / TAG / "release-manifest.json").exists()
         if target.exists():
             assert args[args.index("--if-match") + 1] == '"fixture-etag"'
-    wanted_cache = "no-cache" if key == "owlagent/latest" else "public, max-age=31536000, immutable"
+    if key in {"owlagent/install.sh", "owlagent/install.ps1"}:
+        assert (root / "r2/owlagent/latest").exists()
+    mutable_keys = {"owlagent/latest", "owlagent/install.sh", "owlagent/install.ps1"}
+    wanted_cache = "no-cache" if key in mutable_keys else "public, max-age=31536000, immutable"
     assert args[args.index("--cache-control") + 1] == wanted_cache
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(args[args.index("--body") + 1], target)
@@ -118,21 +121,34 @@ def test_publish_bundle() -> None:
 
         result = publish("normal")
         assert result.returncode == 0, result.stderr
-        assert set(writes.read_text().splitlines()) == {"owlagent/latest", *(f"owlagent/{TAG}/{name}" for name in assets)}
+        assert set(writes.read_text().splitlines()) == {
+            "owlagent/latest",
+            "owlagent/install.sh",
+            "owlagent/install.ps1",
+            *(f"owlagent/{TAG}/{name}" for name in assets),
+        }
         for name in assets:
             expected = (bundle / name).read_bytes()
             assert (root / "github" / name).read_bytes() == expected
             assert (root / "r2/owlagent" / TAG / name).read_bytes() == expected
+        for name in ("install.sh", "install.ps1"):
+            assert (root / "r2/owlagent" / name).read_bytes() == (bundle / name).read_bytes()
         result = publish("normal")
         assert result.returncode == 0, result.stderr
         pointer = root / "r2/owlagent/latest"
         newer = f"v0.10.0 {'1' * 64}\n"
         pointer.write_text(newer, encoding="ascii")
+        for name in ("install.sh", "install.ps1"):
+            (root / "r2/owlagent" / name).write_bytes(b"newer installer")
         assert publish("normal").returncode == 0
         assert pointer.read_text() == newer
+        for name in ("install.sh", "install.ps1"):
+            assert (root / "r2/owlagent" / name).read_bytes() == b"newer installer"
         pointer.write_text(f"v0.3.0 {'1' * 64}\n", encoding="ascii")
         assert publish("normal").returncode == 0
         assert pointer.read_bytes() == (bundle / "latest").read_bytes()
+        for name in ("install.sh", "install.ps1"):
+            assert (root / "r2/owlagent" / name).read_bytes() == (bundle / name).read_bytes()
 
         for name in ("install.sh", "install.ps1"):
             installer = root / "github" / name
