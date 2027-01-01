@@ -927,8 +927,9 @@ pub fn claim(db: &Connection, thread: &str, run: &str, message: &Pending, at: &s
 
 const MAILBOX_CLAIMS: &str = "SELECT m.message_id,m.kind,m.meta_json FROM thread_mailbox m
     JOIN runs r ON r.run_id=m.delivered_run_id WHERE r.dispatched=0";
-const PRE_DISPATCH_ORDER: &str = " AND NOT EXISTS(SELECT 1 FROM steering_submissions s WHERE s.run_id=r.run_id
-    AND s.submission_id='mailbox:'||m.message_id AND s.state='accepted') ORDER BY m.created_at DESC,m.rowid DESC";
+const UNACCEPTED_MAILBOX_CLAIM: &str =
+    "NOT EXISTS(SELECT 1 FROM steering_submissions s WHERE s.run_id=r.run_id
+    AND s.submission_id='mailbox:'||m.message_id AND s.state='accepted')";
 
 pub(crate) fn release_claims_sql(single_run: bool) -> String {
     let selector = if single_run {
@@ -936,7 +937,9 @@ pub(crate) fn release_claims_sql(single_run: bool) -> String {
     } else {
         " AND r.safe_failure_json=json_object('code','daemon_restarted')"
     };
-    format!("{MAILBOX_CLAIMS}{selector}{PRE_DISPATCH_ORDER}")
+    format!(
+        "{MAILBOX_CLAIMS}{selector} AND {UNACCEPTED_MAILBOX_CLAIM} ORDER BY m.created_at DESC,m.rowid DESC"
+    )
 }
 
 pub fn release_before_dispatch(db: &Connection, run: Option<&str>) -> Result<usize> {
@@ -962,6 +965,16 @@ pub fn release_before_dispatch(db: &Connection, run: Option<&str>) -> Result<usi
     Ok(claims.len())
 }
 
+// Compaction and parked approval segments do not settle chat work. An older
+// report cannot supersede a newer claim, even if the wall clock moved backwards.
+const LATEST_REPORTED: &str = "SELECT r.status='completed'
+    AND r.writer_epoch>=coalesce((SELECT writer_epoch FROM runs WHERE run_id=?2),r.writer_epoch)
+    AND EXISTS(SELECT 1 FROM thread_mailbox m
+        WHERE m.from_run_id=r.run_id AND m.from_thread_id=r.thread_id AND m.kind='report')
+    FROM runs r WHERE r.thread_id=?1 AND r.ended_at IS NOT NULL
+        AND r.purpose='chat' AND r.status!='waiting_approval'
+    ORDER BY r.writer_epoch DESC LIMIT 1";
+
 fn release_lifecycle(db: &Connection, id: &str, metadata: &str) -> Result<()> {
     let pending: Option<(String, String, bool)> = db
         .query_row(
@@ -977,17 +990,7 @@ fn release_lifecycle(db: &Connection, id: &str, metadata: &str) -> Result<()> {
         .map(|(_, raw, _)| serde_json::from_str(raw))
         .transpose()?
         .unwrap_or_default();
-    // Compaction and parked approval segments do not settle chat work. An
-    // older report also cannot supersede a newer claimed outcome.
-    let mut latest_reported = db.prepare_cached(
-        "SELECT r.status='completed'
-            AND r.writer_epoch>=coalesce((SELECT writer_epoch FROM runs WHERE run_id=?2),r.writer_epoch)
-            AND EXISTS(SELECT 1 FROM thread_mailbox m
-                WHERE m.from_run_id=r.run_id AND m.from_thread_id=r.thread_id AND m.kind='report')
-        FROM runs r WHERE r.thread_id=?1 AND r.ended_at IS NOT NULL
-            AND r.purpose='chat' AND r.status!='waiting_approval'
-        ORDER BY r.started_at DESC,r.run_id DESC LIMIT 1",
-    )?;
+    let mut latest_reported = db.prepare_cached(LATEST_REPORTED)?;
     // Pending outcomes take precedence; a successfully reported Worker might
     // instead have been removed from the pending aggregate while this was claimed.
     let mut restored = false;
@@ -1031,6 +1034,20 @@ fn release_lifecycle(db: &Connection, id: &str, metadata: &str) -> Result<()> {
     Ok(())
 }
 
+fn reported_lifecycle_rows_sql() -> String {
+    // Pending lifecycle is a single indexed row. Claims are bounded by the
+    // Coordinator's one active segment; settled Runs reconcile claims before
+    // another writer can observe them. Preserve live steering acceptance.
+    format!(
+        "SELECT message_id,meta_json,0 FROM thread_mailbox
+        WHERE to_thread_id=?1 AND kind='lifecycle' AND delivered_at IS NULL
+        UNION ALL SELECT m.message_id,m.meta_json,1 FROM runs r
+        JOIN thread_mailbox m ON m.delivered_run_id=r.run_id
+        WHERE r.thread_id=?1 AND r.ended_at IS NULL AND m.to_thread_id=r.thread_id
+            AND m.kind='lifecycle' AND m.delivered_at IS NOT NULL AND {UNACCEPTED_MAILBOX_CLAIM}"
+    )
+}
+
 pub fn worker_settled(
     db: &Connection,
     worker: &str,
@@ -1050,14 +1067,29 @@ pub fn worker_settled(
         return Ok(None);
     };
     let reported: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM thread_mailbox WHERE from_thread_id=? AND from_run_id=? AND kind='report')", params![worker, run], |r| r.get(0))?;
-    let existing: Option<(String,String)> = db.query_row("SELECT message_id,meta_json FROM thread_mailbox WHERE to_thread_id=? AND kind='lifecycle' AND delivered_at IS NULL", [&coordinator], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     if status == "completed" && reported {
-        if let Some((id, raw)) = existing {
+        // Prune releasable outcomes before Worker deletion can remove report
+        // evidence. An active ACP Run can still clear its dispatch marker.
+        let rows = db
+            .prepare_cached(&reported_lifecycle_rows_sql())?
+            .query_map([&coordinator], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, raw, claimed) in rows {
             let mut metadata: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
             if metadata.remove(worker).is_some() {
                 if let Some((other, outcome)) = metadata.iter().next() {
                     db.execute("UPDATE thread_mailbox SET from_thread_id=?, from_run_id=?, meta_json=? WHERE message_id=?",
                         params![other, outcome["run_id"].as_str(), serde_json::to_string(&metadata)?, id])?;
+                } else if claimed {
+                    // A formed Offer may still dispatch. Keep the mailbox-input
+                    // fence for history edits; release deletes an empty claim.
+                    db.execute("UPDATE thread_mailbox SET from_thread_id=NULL,from_run_id=NULL,meta_json='{}' WHERE message_id=?", [id])?;
                 } else {
                     db.execute("DELETE FROM thread_mailbox WHERE message_id=?", [id])?;
                 }
@@ -1065,6 +1097,7 @@ pub fn worker_settled(
         }
         return Ok(Some(coordinator));
     }
+    let existing: Option<(String,String)> = db.query_row("SELECT message_id,meta_json FROM thread_mailbox WHERE to_thread_id=? AND kind='lifecycle' AND delivered_at IS NULL", [&coordinator], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let update = json!({"run_id":run,"status":status});
     if let Some((id, raw)) = existing {
         let mut metadata: Value = serde_json::from_str(&raw)?;
@@ -1351,7 +1384,7 @@ mod tests {
         assert_eq!(outcomes, delivered);
     }
 
-    fn settle_worker(
+    fn record_worker_run(
         tx: &Connection,
         worker: &str,
         run: &str,
@@ -1359,8 +1392,19 @@ mod tests {
         at: &str,
     ) -> Result<()> {
         tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at)
-            VALUES(?1,?2,'daemon',(SELECT coalesce(max(writer_epoch)+1,0) FROM runs WHERE thread_id=?2),
+            VALUES(?1,?2,'daemon',(SELECT coalesce(max(writer_epoch)+1,1) FROM runs WHERE thread_id=?2),
                 'fixture',?3,?4,?4)", params![run, worker, status, at])?;
+        Ok(())
+    }
+
+    fn settle_worker(
+        tx: &Connection,
+        worker: &str,
+        run: &str,
+        status: &str,
+        at: &str,
+    ) -> Result<()> {
+        record_worker_run(tx, worker, run, status, at)?;
         worker_settled(tx, worker, run, status, at)?;
         Ok(())
     }
@@ -1418,7 +1462,11 @@ mod tests {
                 "report",
                 "Done",
             )?;
-            settle_worker(&tx, worker, run, "completed", "04")?;
+            record_worker_run(&tx, worker, run, "completed", "04")?;
+            // Leave one's claim intact to exercise release's historical fallback.
+            if worker == "two" {
+                worker_settled(&tx, worker, run, "completed", "04")?;
+            }
         }
         tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,purpose,started_at,ended_at)
             VALUES('one-compact','one','daemon',2,'fixture','completed','manual_compact','041','041'),
@@ -1464,6 +1512,155 @@ mod tests {
                 .count(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_release_uses_writer_epoch_instead_of_timestamp_order() -> Result<()> {
+        let (_dir, mut db) = state();
+        let tx = db.transaction()?;
+        settle_worker(&tx, "one", "failed", "failed", "2027-01-01T00:00:00.1Z")?;
+        tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at)
+            VALUES('wake','coord','daemon',0,'fixture','cancelled','now','now')", [])?;
+        claim(&tx, "coord", "wake", &pending(&tx, "coord")?[0], "now")?;
+        tx.commit()?;
+
+        let tx = db.transaction()?;
+        // Seed the report as historical evidence without compacting the claim.
+        record_worker_run(
+            &tx,
+            "one",
+            "reported",
+            "completed",
+            "2027-01-01T00:00:00.15Z",
+        )?;
+        let report = insert(
+            &tx,
+            "coord",
+            Some(&Source {
+                thread: "one".into(),
+                run: "reported".into(),
+            }),
+            "report",
+            "Done",
+        )?;
+        tx.commit()?;
+        let plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {LATEST_REPORTED}"))?
+            .query_map(["one", "failed"], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter().any(|step| step.contains("idx_runs_epoch")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+
+        let tx = db.transaction()?;
+        assert_eq!(release_before_dispatch(&tx, Some("wake"))?, 1);
+        let queue = pending(&tx, "coord")?;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id, report);
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_a_reported_worker_cannot_revive_a_claimed_outcome() -> Result<()> {
+        for dispatched in [false, true] {
+            verify_reported_worker_deletion(dispatched).await?;
+        }
+        Ok(())
+    }
+
+    async fn verify_reported_worker_deletion(dispatched: bool) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (server, app) = crate::tests::Server::inspected(dir.path()).await;
+        let (claimed, task) = app.db.write(move |tx| {
+            let plan = tx.prepare(&format!("EXPLAIN QUERY PLAN {}", reported_lifecycle_rows_sql()))?
+                .query_map(["coord"], |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(plan.iter().any(|step| step.contains("idx_thread_mailbox_delivered_run")), "{plan:?}");
+            assert!(plan.iter().any(|step| step.contains("active_segment")), "{plan:?}");
+            assert!(plan.iter().any(|step| step.contains("idx_mailbox_pending_lifecycle")), "{plan:?}");
+            assert!(!plan.iter().any(|step| step.starts_with("SCAN") || step.contains("idx_mailbox_thread")), "{plan:?}");
+            tx.execute("INSERT INTO threads(thread_id,lineage_id,kind,role,coordinator_thread_id,created_at,updated_at,activity_at,touched_at)
+                VALUES('coord','coord','root','coordinator',NULL,'01','01','01','01'),
+                      ('one','one','root','worker','coord','01','01','01','01'),
+                      ('three','three','root','worker','coord','01','01','01','01'),
+                      ('four','four','root','worker','coord','01','01','01','01')", [])?;
+            settle_worker(tx, "three", "three-old", "failed", "01")?;
+            settle_worker(tx, "one", "one-old", "failed", "01")?;
+            let task = insert(tx, "coord", None, "task", "Wait after the lifecycle")?;
+            tx.execute("UPDATE thread_mailbox SET created_at='02' WHERE message_id=?", [&task])?;
+            tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at)
+                VALUES('wake','coord','daemon',0,'fixture','preparing','03')", [])?;
+            let first = pending(tx, "coord")?.remove(0);
+            claim(tx, "coord", "wake", &first, "03")?;
+            tx.execute("INSERT INTO thread_mailbox(message_id,to_thread_id,from_thread_id,from_run_id,kind,body,meta_json,created_at,delivered_at,delivered_run_id)
+                SELECT 'accepted',to_thread_id,from_thread_id,from_run_id,kind,body,meta_json,created_at,delivered_at,delivered_run_id
+                FROM thread_mailbox WHERE message_id=?", [&first.id])?;
+            tx.execute("INSERT INTO steering_submissions(run_id,submission_id,request_digest,state,receipt_json)
+                VALUES('wake','mailbox:accepted','fixture','accepted','{}')", [])?;
+            tx.execute("INSERT INTO thread_mailbox(message_id,to_thread_id,from_thread_id,from_run_id,kind,body,meta_json,created_at,delivered_at,delivered_run_id)
+                VALUES('emptied','coord','one','one-old','lifecycle','Managed worker run settled',?,'01','03','wake')",
+                [json!({"one":first.meta["one"]}).to_string()])?;
+            tx.execute("UPDATE runs SET dispatched=? WHERE run_id='wake'", [dispatched])?;
+            Ok((first.id, task))
+        }).await?;
+        app.db
+            .write(|tx| {
+                insert(
+                    tx,
+                    "coord",
+                    Some(&Source {
+                        thread: "one".into(),
+                        run: "one-report".into(),
+                    }),
+                    "report",
+                    "Done",
+                )?;
+                settle_worker(tx, "one", "one-report", "completed", "04")?;
+                settle_worker(tx, "four", "four-new", "failed", "05")?;
+                Ok(())
+            })
+            .await?;
+
+        crate::retention::remove(&app, "one".into(), 1, false, false).await?;
+        app.db.write(move |tx| {
+            let evidence: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id='one')
+                OR EXISTS(SELECT 1 FROM thread_mailbox WHERE kind='report' AND from_thread_id='one')", [], |r| r.get(0))?;
+            assert!(!evidence);
+            let from: String = tx.query_row("SELECT from_thread_id FROM thread_mailbox WHERE message_id=?", [&claimed], |r| r.get(0))?;
+            assert_eq!(from, "three");
+            let marked: bool = tx.query_row("SELECT dispatched FROM runs WHERE run_id='wake'", [], |r| r.get(0))?;
+            assert_eq!(marked, dispatched);
+            // The already-formed Offer still carries mailbox input, even when
+            // no current outcome remains to replay from this claim.
+            let kept_fence: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM thread_mailbox WHERE message_id='emptied'
+                AND delivered_run_id='wake' AND delivered_at='03' AND meta_json='{}' AND from_thread_id IS NULL AND from_run_id IS NULL)", [], |r| r.get(0))?;
+            assert!(kept_fence);
+            // ACP clears the provisional marker after proving no prompt was sent.
+            tx.execute("UPDATE runs SET dispatched=0 WHERE run_id='wake' AND ended_at IS NULL", [])?;
+            tx.execute("UPDATE runs SET status='cancelled',ended_at='06' WHERE run_id='wake'", [])?;
+            assert_eq!(release_before_dispatch(tx, Some("wake"))?, 2);
+            let accepted: String = tx.query_row("SELECT from_thread_id FROM thread_mailbox WHERE message_id='accepted' AND delivered_run_id='wake'", [], |r| r.get(0))?;
+            assert_eq!(accepted, "one");
+            let kept_after_release: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM thread_mailbox WHERE message_id='emptied')", [], |r| r.get(0))?;
+            assert!(!kept_after_release);
+            let queue = pending(tx, "coord")?;
+            assert_eq!(queue.len(), 2);
+            assert_eq!((&queue[0].id, &queue[1].id), (&claimed, &task));
+            assert_eq!(queue[0].meta, json!({
+                "three":{"run_id":"three-old","status":"failed"},
+                "four":{"run_id":"four-new","status":"failed"}
+            }));
+            Ok(())
+        }).await?;
+        drop(app);
+        server.stop().await;
         Ok(())
     }
 
