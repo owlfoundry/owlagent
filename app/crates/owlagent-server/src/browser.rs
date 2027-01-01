@@ -286,7 +286,7 @@ fn notify(app: &Shared, key: &str, slot: &Slot) -> Arc<dyn Fn(HandbackNotice) + 
                     if thread.archived || thread.kind != owlagent_protocol::ThreadKind::Root {
                         return Ok(false);
                     }
-                    crate::thread_bus::insert(tx, &target, None, "task", &text)?;
+                    crate::thread_bus::insert_system_task(tx, &target, &text)?;
                     Ok(true)
                 })
                 .await

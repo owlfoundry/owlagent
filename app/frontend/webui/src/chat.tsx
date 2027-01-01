@@ -159,10 +159,7 @@ export default function Chat({
         Number(iterations) > 20)
     )
       throw Error(
-        t(
-          t("Goal requires 2–20 iterations", "目标需要 2 至 20 次迭代"),
-          "目标需要 2 至 20 次迭代",
-        ),
+        t("Goal requires 2–20 iterations", "目标需要 2 至 20 次迭代"),
       );
     if (bot) {
       await result(api.POST("/api/v1/bot/messages", { body: captured }));
@@ -250,10 +247,7 @@ export default function Chat({
     if (!id) {
       if (room.read().phase !== "Ready")
         throw Error(
-          t(
-            t("Waiting for draft synchronization", "正在等待草稿同步"),
-            "正在等待草稿同步",
-          ),
+          t("Waiting for draft synchronization", "正在等待草稿同步"),
         );
       // The promotion frame can beat the POST response. Publish the handoff
       // before starting the request, keyed by this create's proposed ID.

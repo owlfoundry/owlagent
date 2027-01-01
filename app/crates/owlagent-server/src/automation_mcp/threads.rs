@@ -394,22 +394,28 @@ async fn mailbox(mcp: &Mcp, a: &Value) -> Result<Value> {
             Ok(json!({"ok":true,"message_id":enqueue(mcp,id,text.into()).await?}))
         }
         Some("list_pending") => {
-            let items = mcp
-                .app
+            let argument = |name| a.get(name).or_else(|| a["input"].get(name));
+            let limit = argument("limit").map_or(Ok(20), |value| {
+                value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| fail(Code::BAD_REQUEST))
+            })?;
+            let cursor = argument("cursor")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| fail(Code::BAD_REQUEST))
+                })
+                .transpose()?;
+            mcp.app
                 .db
                 .read(move |db| {
                     threads::require_root(db, &id)?;
-                    thread_bus::pending(db, &id)?
-                        .into_iter()
-                        .map(|item| {
-                            let mut value: Value = serde_json::from_str(&item.text())?;
-                            value["message_id"] = item.id.into();
-                            Ok(value)
-                        })
-                        .collect::<Result<Vec<_>>>()
+                    thread_bus::inspect_pending(db, &id, limit, cursor.as_deref())
                 })
-                .await?;
-            Ok(json!({"ok":true,"messages":items}))
+                .await
         }
         Some("drain") => Ok(success(
             mcp.rest(

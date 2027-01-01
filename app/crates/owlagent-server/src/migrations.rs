@@ -599,3 +599,22 @@ fn prefreeze_recovery_and_retention_queries_seek_without_sorting() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn owner_schedule_page_ranges_seek_the_order_index_without_sorting() -> Result<()> {
+    use crate::schedules::{OWNER_PAGE_RANGES, owner_page_sql};
+    let dir = tempfile::tempdir()?;
+    let mut db = Connection::open(dir.path().join("state.db"))?;
+    apply(&mut db)?;
+    for range in OWNER_PAGE_RANGES {
+        let sql = owner_page_sql(range);
+        let plan = details(&db, &sql, rusqlite::params![true, 42, "sch_midpage", 5])?;
+        assert!(
+            plan.contains("SEARCH schedules USING INDEX idx_schedules_owner_order")
+                && !plan.contains("SCAN")
+                && !plan.contains("TEMP B-TREE"),
+            "{sql}: {plan}"
+        );
+    }
+    Ok(())
+}

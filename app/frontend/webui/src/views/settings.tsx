@@ -999,7 +999,7 @@ function Accounts() {
               rel="noreferrer"
             >
               {t("Continue", "继续")}
-              {login.user_code}
+              {login.user_code ? ` ${login.user_code}` : ""}
             </a>
             <Action
               run={async () => {
@@ -1277,7 +1277,9 @@ function Connections() {
               const answer = await result(
                 api.POST("/api/v1/mcp/{id}/probe", { params: idPath(s.id) }),
               );
-              notice.set(answer.ok ? "Connected" : "Unavailable");
+              notice.set(
+                answer.ok ? t("Connected", "连接成功") : t("Unavailable", "不可用"),
+              );
             }}
           >
             {t("Probe", "探测")}
@@ -1558,8 +1560,7 @@ function Diagnostics() {
               }
             }}
           >
-            {t("Upgrade to", "升级到")}
-            {update.version}
+            {t(`Upgrade to ${update.version}`, `升级到 ${update.version}`)}
           </Action>
         ) : (
           <small>{update.version}</small>

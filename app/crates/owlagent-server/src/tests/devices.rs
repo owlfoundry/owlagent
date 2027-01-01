@@ -398,12 +398,13 @@ async fn viewer_multiplexes_cdp_and_notifies_one_registered_thread_after_handbac
     let created = data(server.post("threads", &json!({}))).await;
     let thread = created["thread_id"].as_str().unwrap();
     let key = thread.to_owned();
+    // Hold the drain gate so the handback must be persisted with a full queue.
+    let drain = app.thread_bus.lock(thread).await;
     app.db
         .write(move |db| {
-            db.execute(
-                "UPDATE threads SET auto_followup=0 WHERE thread_id=?1",
-                [key],
-            )?;
+            for _ in 0..128 {
+                crate::thread_bus::insert(db, &key, None, "task", "Waiting for dispatch")?;
+            }
             Ok(())
         })
         .await
@@ -516,8 +517,10 @@ async fn viewer_multiplexes_cdp_and_notifies_one_registered_thread_after_handbac
             let queued = app
                 .db
                 .read(move |db| {
-                    let mut query =
-                        db.prepare("SELECT body FROM thread_mailbox WHERE to_thread_id=?1")?;
+                    let mut query = db.prepare(
+                        "SELECT body FROM thread_mailbox WHERE to_thread_id=?1
+                        AND delivered_at IS NULL AND instr(body,'browser_handback')>0",
+                    )?;
                     Ok(query
                         .query_map([key], |r| r.get::<_, String>(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -533,7 +536,14 @@ async fn viewer_multiplexes_cdp_and_notifies_one_registered_thread_after_handbac
     .await
     .unwrap();
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].contains("Ready"));
+    let notice: Value = serde_json::from_str(&notices[0]).unwrap();
+    assert_eq!(notice["event"], "browser_handback");
+    assert_eq!(notice["note"], "Ready");
+    assert_eq!(
+        data(server.get(&format!("threads/{thread}"))).await["pending_mailbox_count"],
+        129
+    );
+    drop(drain);
     owner.close(None).await.unwrap();
     observer.close(None).await.unwrap();
     cdp.abort();

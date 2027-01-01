@@ -11,6 +11,8 @@ import {
 import { enc, idPath, result } from "../transport/wire";
 import type { Api } from "../transport/wire";
 import { Action, State, useLanguage, statusLabel } from "../ui";
+import { afterScheduleChange } from "./schedule-cursors";
+import type { ScheduleMutation } from "./schedule-cursors";
 export default function Workspace({ page }: { page: string }) {
   const t = useLanguage();
   return (
@@ -164,7 +166,11 @@ function Drafts() {
                     : `/?project=${enc(d.scope_key.slice(4))}`
               }
             >
-              {d.preview_text || `${d.attachment_count} attachments`}
+              {d.preview_text ||
+                t(
+                  `${d.attachment_count} attachments`,
+                  `${d.attachment_count} 个附件`,
+                )}
             </Link>
             <Action
               run={async () => {
@@ -202,6 +208,10 @@ function Schedules() {
       api.GET("/api/v1/schedules", { params: { query: { cursor } } }),
     ),
     t = useLanguage();
+  function changed(mutation: ScheduleMutation) {
+    const pageSize = list.data?.schedules.length ?? 0;
+    setCursors((pages) => afterScheduleChange(pages, mutation, pageSize));
+  }
   return (
     <>
       <div className="row">
@@ -211,10 +221,17 @@ function Schedules() {
           {newForm ? t("Cancel", "取消") : t("New schedule", "新建计划")}
         </button>
       </div>
-      {newForm && <ScheduleForm close={() => open(false)} />}
+      {newForm && (
+        <ScheduleForm
+          created={() => {
+            changed("created");
+            open(false);
+          }}
+        />
+      )}
       <State query={list}>
         {list.data?.schedules.map((s) => (
-          <ScheduleRow key={s.schedule_id} schedule={s} />
+          <ScheduleRow key={s.schedule_id} schedule={s} changed={changed} />
         ))}
         {!list.data?.schedules.length && !newForm && (
           <p className="empty">
@@ -244,8 +261,10 @@ function Schedules() {
 }
 function ScheduleRow({
   schedule: summary,
+  changed,
 }: {
   schedule: Api["ScheduleSummary"];
+  changed: (mutation: ScheduleMutation) => void;
 }) {
   const [open, setOpen] = useState(false),
     t = useLanguage(),
@@ -268,13 +287,15 @@ function ScheduleRow({
       </summary>
       {open && (
         <State query={detail}>
-          {detail.data && <Occurrence schedule={detail.data} />}
+          {detail.data && (
+            <Occurrence schedule={detail.data} changed={changed} />
+          )}
         </State>
       )}
     </details>
   );
 }
-function ScheduleForm({ close }: { close: () => void }) {
+function ScheduleForm({ created }: { created: () => void }) {
   const [name, set] = useState(""),
     [prompt, type] = useState(""),
     [expression, cron] = useState("0 9 * * 1-5"),
@@ -355,8 +376,8 @@ function ScheduleForm({ close }: { close: () => void }) {
                 },
               }),
             );
+            created();
             await refresh("schedules");
-            close();
           }}
         >
           {t("Create", "创建")}
@@ -372,7 +393,13 @@ function ScheduleForm({ close }: { close: () => void }) {
     </div>
   );
 }
-function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
+function Occurrence({
+  schedule: s,
+  changed,
+}: {
+  schedule: Api["Schedule"];
+  changed: (mutation: ScheduleMutation) => void;
+}) {
   const [cursors, setCursors] = useState<string[]>([]);
   const [draft, setDraft] = useState<{
     name: string;
@@ -465,6 +492,7 @@ function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
                 },
               }),
             );
+            changed("enabled-changed");
             await refresh("schedules");
           }}
         >
@@ -482,6 +510,7 @@ function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
           run={async () => {
             if (confirm(t("Delete this schedule?", "删除这个计划任务？"))) {
               await result(api.DELETE("/api/v1/schedules/{id}", { params }));
+              changed("deleted");
               await refresh("schedules");
             }
           }}

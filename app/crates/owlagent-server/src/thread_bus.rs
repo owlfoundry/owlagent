@@ -613,6 +613,23 @@ pub fn insert(
     if count >= QUEUE_ROWS || bytes.saturating_add(size) > QUEUE_BYTES {
         return Err(crate::http::ApiError(Code::TOO_MANY_REQUESTS, Some("mailbox_full")).into());
     }
+    write_message(db, id, source, kind, body)
+}
+
+// Runtime notifications are already authorized and bounded by their producer.
+// A full external queue must not discard a one-shot internal event.
+pub(crate) fn insert_system_task(db: &Connection, id: &str, body: &str) -> Result<()> {
+    write_message(db, id, None, "task", body)?;
+    Ok(())
+}
+
+fn write_message(
+    db: &Connection,
+    id: &str,
+    source: Option<&Source>,
+    kind: &str,
+    body: &str,
+) -> Result<String> {
     let message = new_id("message");
     db.execute("INSERT INTO thread_mailbox(message_id,to_thread_id,from_thread_id,from_run_id,kind,body,created_at)
         VALUES(?,?,?,?,?,?,?)", params![message, id, source.map(|s| &s.thread), source.map(|s| &s.run), kind, body, now()?])?;
@@ -633,9 +650,53 @@ pub struct Pending {
     run: Option<String>,
     body: String,
     meta: Value,
+    stored_meta: String,
+    remainder: Option<Value>,
 }
 
 impl Pending {
+    fn from_row(r: &rusqlite::Row<'_>) -> Result<Self> {
+        let stored_meta: String = r.get(5)?;
+        Ok(Self {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            from: r.get(2)?,
+            run: r.get(3)?,
+            body: r.get(4)?,
+            meta: serde_json::from_str(&stored_meta)?,
+            stored_meta,
+            remainder: None,
+        })
+    }
+
+    // The map contains one fixed-size outcome per Worker. Keep its stable
+    // key order, and split between outcomes without truncating an event.
+    fn split_lifecycle(&mut self, budget: usize) -> Result<Value> {
+        require(self.kind == "lifecycle", Code::UNPROCESSABLE_ENTITY)?;
+        let Value::Object(outcomes) = std::mem::replace(&mut self.meta, json!({})) else {
+            return Err(fail(Code::UNPROCESSABLE_ENTITY));
+        };
+        let mut bytes = self.text().len();
+        let mut first = serde_json::Map::new();
+        let mut rest = serde_json::Map::new();
+        for (worker, outcome) in outcomes
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+        {
+            bytes += serde_json::to_vec(&worker)?.len() + serde_json::to_vec(&outcome)?.len() + 2;
+            if bytes > budget {
+                rest.insert(worker, outcome);
+            } else {
+                first.insert(worker, outcome);
+            }
+        }
+        require(!first.is_empty(), Code::UNPROCESSABLE_ENTITY)?;
+        self.meta = first.into();
+        let (worker, run) = lifecycle_source(&self.meta)?;
+        self.from = Some(worker.into());
+        self.run = Some(run.into());
+        Ok(rest.into())
+    }
     pub fn tool_activity(&self) -> Option<Value> {
         (self.kind == "tool_execution").then(|| {
             json!({
@@ -644,13 +705,24 @@ impl Pending {
         })
     }
 
-    pub fn text(&self) -> String {
+    fn view(&self) -> Value {
         json!({"kind": self.kind, "from_thread_id": self.from, "from_run_id": self.run,
             "body": self.body, "meta": self.meta})
-        .to_string()
+    }
+
+    pub fn text(&self) -> String {
+        self.view().to_string()
     }
 }
 
+fn lifecycle_source(meta: &Value) -> Result<(&str, &str)> {
+    meta.as_object()
+        .and_then(|map| map.iter().next())
+        .and_then(|(worker, outcome)| Some((worker.as_str(), outcome["run_id"].as_str()?)))
+        .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))
+}
+
+const PENDING_FIELDS: &str = "message_id,kind,from_thread_id,from_run_id,body,meta_json";
 const PENDING_ROWS: &str = "FROM thread_mailbox WHERE to_thread_id=?1 AND delivered_at IS NULL
     AND (recipient_lineage_id IS NULL OR recipient_lineage_id=(SELECT lineage_id FROM threads WHERE thread_id=?1))";
 const STEERABLE: &str = "kind NOT IN ('lifecycle','tool_execution')";
@@ -681,28 +753,116 @@ fn pending_batch(db: &Connection, id: &str, batch: Batch) -> Result<Vec<Pending>
         Batch::ToolExecution => "kind='tool_execution'",
     };
     let mut query = db.prepare_cached(&format!(
-        "SELECT message_id,kind,from_thread_id,from_run_id,body,meta_json
-        {PENDING_ROWS} AND {kind} ORDER BY created_at,rowid LIMIT ?2"
+        "SELECT {PENDING_FIELDS} {PENDING_ROWS} AND {kind} ORDER BY created_at,rowid LIMIT ?2"
     ))?;
     let mut rows = query.query(params![id, BATCH_ROWS])?;
     let mut pending = vec![];
     let mut bytes = 32;
     while let Some(r) = rows.next()? {
-        let message = Pending {
-            id: r.get(0)?,
-            kind: r.get(1)?,
-            from: r.get(2)?,
-            run: r.get(3)?,
-            body: r.get(4)?,
-            meta: serde_json::from_str(&r.get::<_, String>(5)?)?,
-        };
+        let mut message = Pending::from_row(r)?;
         bytes += message.text().len() + 1;
         if bytes > BATCH_BYTES {
+            if pending.is_empty() && message.kind == "lifecycle" {
+                // Leave headroom for the envelope and representative source.
+                message.remainder = Some(message.split_lifecycle(BATCH_BYTES - 256)?);
+                pending.push(message);
+            }
             break;
         }
         pending.push(message);
     }
     Ok(pending)
+}
+
+pub(crate) const INSPECT_LIMIT: usize = 50;
+// Leave room below the default MCP frame limit (256 KiB).
+const INSPECT_WIRE_BYTES: usize = 240 * 1024;
+const INSPECT_FRAGMENT_BYTES: usize = 64 * 1024;
+
+fn inspect_wire_cost(value: &Value) -> Result<usize> {
+    // MCP sends both structuredContent and a text copy of the same JSON.
+    let json = serde_json::to_string(value)?;
+    Ok(json.len() + serde_json::to_vec(&json)?.len() + 2)
+}
+// The optional Worker key is only used to continue an oversized lifecycle row.
+type MailboxCursor = (String, i64, Option<String>);
+
+pub(crate) fn inspect_pending(
+    db: &Connection,
+    id: &str,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<Value> {
+    require((1..=INSPECT_LIMIT).contains(&limit), Code::BAD_REQUEST)?;
+    let (at, rowid, after_worker): MailboxCursor = if let Some(cursor) = cursor {
+        require(cursor.len() <= 256, Code::BAD_REQUEST)?;
+        let raw = URL_SAFE_NO_PAD
+            .decode(cursor)
+            .map_err(|_| fail(Code::BAD_REQUEST))?;
+        serde_json::from_slice(&raw).map_err(|_| fail(Code::BAD_REQUEST))?
+    } else {
+        (String::new(), i64::MIN, None)
+    };
+    let mut query = db.prepare_cached(&format!(
+        "SELECT {PENDING_FIELDS},created_at,rowid
+        {PENDING_ROWS} AND (created_at,rowid)>=(?2,?3) ORDER BY created_at,rowid LIMIT ?4"
+    ))?;
+    let mut rows = query.query(params![id, at, rowid, limit + 2])?;
+    let mut messages = Vec::new();
+    let mut bytes = 1024;
+    let mut last = None;
+    let mut next = None;
+    while let Some(row) = rows.next()? {
+        let (created, key): (String, i64) = (row.get(6)?, row.get(7)?);
+        let same = created == at && key == rowid;
+        if same && after_worker.is_none() {
+            continue;
+        }
+        let mut item = Pending::from_row(row)?;
+        if same && let Some(after) = &after_worker {
+            let Some(outcomes) = item.meta.as_object_mut() else {
+                continue;
+            };
+            outcomes.retain(|worker, _| worker > after);
+            if outcomes.is_empty() {
+                continue;
+            }
+            let (worker, run) = lifecycle_source(&item.meta)?;
+            item.from = Some(worker.into());
+            item.run = Some(run.into());
+        }
+        let mut message = item.view();
+        message["message_id"] = json!(item.id);
+        if same {
+            message["meta_partial"] = true.into();
+        }
+        let size = inspect_wire_cost(&message)?;
+        if messages.len() == limit || bytes + size > INSPECT_WIRE_BYTES {
+            if messages.is_empty() {
+                item.split_lifecycle(INSPECT_FRAGMENT_BYTES)?;
+                let final_worker = item
+                    .meta
+                    .as_object()
+                    .and_then(|map| map.keys().max())
+                    .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
+                let mut fragment = item.view();
+                fragment["message_id"] = json!(item.id);
+                fragment["meta_partial"] = true.into();
+                messages.push(fragment);
+                next = Some((created, key, Some(final_worker.clone())));
+            } else {
+                next = last;
+            }
+            break;
+        }
+        bytes += size;
+        messages.push(message);
+        last = Some((created, key, None));
+    }
+    let next_cursor = next
+        .map(|key| serde_json::to_vec(&key).map(|raw| URL_SAFE_NO_PAD.encode(raw)))
+        .transpose()?;
+    Ok(json!({"ok":true,"messages":messages,"next_cursor":next_cursor}))
 }
 
 pub fn message_block(messages: &[Pending]) -> String {
@@ -733,10 +893,34 @@ pub fn delivered(
 pub fn claim(db: &Connection, thread: &str, run: &str, message: &Pending, at: &str) -> Result<()> {
     // Worker settlement can coalesce new information into an existing lifecycle
     // row while a Run is preparing. Admit only the snapshot actually prompted.
+    if let Some(remainder) = &message.remainder {
+        let (worker, source_run) = lifecycle_source(remainder)?;
+        let changed = db.execute(
+            "UPDATE thread_mailbox SET from_thread_id=?1,from_run_id=?2,meta_json=?3
+            WHERE to_thread_id=?4 AND message_id=?5 AND delivered_at IS NULL AND meta_json=?6",
+            params![
+                worker,
+                source_run,
+                remainder.to_string(),
+                thread,
+                message.id,
+                message.stored_meta
+            ],
+        )?;
+        require(changed == 1, Code::CONFLICT)?;
+        // Keep the remainder on the original FIFO key. The delivered fragment
+        // uses the same recovery path as any other lifecycle claim.
+        db.execute("INSERT INTO thread_mailbox(message_id,to_thread_id,from_thread_id,from_run_id,kind,body,meta_json,
+            created_at,delivered_at,delivered_run_id,recipient_lineage_id)
+            SELECT ?1,to_thread_id,?2,?3,kind,body,?4,created_at,?5,?6,recipient_lineage_id
+            FROM thread_mailbox WHERE message_id=?7",
+            params![new_id("message"), message.from, message.run, message.meta.to_string(), at, run, message.id])?;
+        return Ok(());
+    }
     let changed = db.execute(
         "UPDATE thread_mailbox SET delivered_at=?, delivered_run_id=?
         WHERE to_thread_id=? AND message_id=? AND delivered_at IS NULL AND meta_json=?",
-        params![at, run, thread, message.id, message.meta.to_string()],
+        params![at, run, thread, message.id, message.stored_meta],
     )?;
     require(changed == 1, Code::CONFLICT)
 }
@@ -1024,6 +1208,86 @@ mod tests {
             tools.into_iter().map(|row| row.id).collect::<Vec<_>>(),
             ["tool"]
         );
+    }
+
+    #[test]
+    fn oversized_lifecycle_is_inspectable_and_claims_split_without_losing_outcomes() {
+        let (_dir, mut db) = state();
+        let outcomes: serde_json::Map<_, _> = (0..8000)
+            .map(|n| {
+                (
+                    format!("thread_{n:032x}"),
+                    json!({"run_id":format!("run_{n:032x}"),"status":"failed"}),
+                )
+            })
+            .collect();
+        let raw = serde_json::to_string(&outcomes).unwrap();
+        assert!(raw.len() > INSPECT_WIRE_BYTES);
+        db.execute("INSERT INTO thread_mailbox(message_id,to_thread_id,from_thread_id,from_run_id,kind,body,meta_json,created_at)
+            VALUES('large','coord','thread_first','run_first','lifecycle','Managed worker run settled',?,'0000')", [&raw]).unwrap();
+        let task = insert(&db, "coord", None, "task", "Run after lifecycle").unwrap();
+        let mut cursor = None;
+        let mut inspected = serde_json::Map::new();
+        let mut found_task = false;
+        for _ in 0..32 {
+            let page = inspect_pending(&db, "coord", 1, cursor.as_deref()).unwrap();
+            assert!(inspect_wire_cost(&page).unwrap() <= INSPECT_WIRE_BYTES);
+            let message = &page["messages"][0];
+            if message["message_id"] == "large" {
+                assert_eq!(message["meta_partial"], true);
+                for (worker, outcome) in message["meta"].as_object().unwrap() {
+                    assert!(inspected.insert(worker.clone(), outcome.clone()).is_none());
+                }
+            } else {
+                assert_eq!(message["message_id"], task);
+                found_task = true;
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(found_task && cursor.is_none());
+        assert_eq!(inspected, outcomes);
+        let unchanged: String = db.query_row("SELECT meta_json FROM thread_mailbox WHERE message_id='large' AND delivered_at IS NULL", [], |row| row.get(0)).unwrap();
+        assert_eq!(unchanged, raw);
+
+        let first = pending(&db, "coord").unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].remainder.is_some());
+        assert!(message_block(&first).len() <= BATCH_BYTES);
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO runs(run_id,thread_id,instance_id,writer_epoch,composition_digest,status,started_at,ended_at)
+            VALUES('rejected','coord','daemon',0,'fixture','failed','now','now')", []).unwrap();
+        claim(&tx, "coord", "rejected", &first[0], "now").unwrap();
+        assert_eq!(release_before_dispatch(&tx, Some("rejected")).unwrap(), 1);
+        tx.commit().unwrap();
+
+        let mut delivered = serde_json::Map::new();
+        let mut task_delivered = false;
+        for _ in 0..8 {
+            let batch = pending(&db, "coord").unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            assert!(message_block(&batch).len() <= BATCH_BYTES);
+            let tx = db.transaction().unwrap();
+            for item in &batch {
+                if item.id == task {
+                    assert_eq!(delivered.len(), outcomes.len());
+                    task_delivered = true;
+                } else {
+                    for (worker, outcome) in item.meta.as_object().unwrap() {
+                        assert!(delivered.insert(worker.clone(), outcome.clone()).is_none());
+                    }
+                }
+                claim(&tx, "coord", "dispatched", item, "now").unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert!(pending(&db, "coord").unwrap().is_empty());
+        assert!(task_delivered);
+        assert_eq!(outcomes, delivered);
     }
 
     #[test]

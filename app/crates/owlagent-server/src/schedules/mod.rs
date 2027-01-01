@@ -75,6 +75,20 @@ fn summary(item: Schedule) -> ScheduleSummary {
     }
 }
 
+pub(crate) const OWNER_PAGE_RANGES: [&str; 3] = [
+    "enabled=?1 AND created_at=?2 AND schedule_id>?3",
+    "enabled=?1 AND created_at<?2",
+    "enabled=0",
+];
+
+pub(crate) fn owner_page_sql(range: &str) -> String {
+    let fields = summary_fields();
+    format!(
+        "SELECT {fields},created_at FROM schedules WHERE delete_requested_at IS NULL AND {range}
+        ORDER BY enabled DESC,created_at DESC,schedule_id ASC LIMIT ?4"
+    )
+}
+
 fn owner_page(db: &Connection, query: &ScheduleListQuery) -> Result<SchedulePage> {
     let limit = query.limit.unwrap_or(20);
     require((1..=50).contains(&limit), Code::BAD_REQUEST)?;
@@ -87,33 +101,32 @@ fn owner_page(db: &Connection, query: &ScheduleListQuery) -> Result<SchedulePage
     } else {
         (true, i64::MAX, String::new())
     };
-    let fields = summary_fields();
-    let mut statement = db.prepare_cached(&format!(
-        "SELECT {fields},created_at FROM schedules
-        WHERE delete_requested_at IS NULL AND (enabled<?1 OR (enabled=?1 AND
-          (created_at<?2 OR (created_at=?2 AND schedule_id>?3))))
-        ORDER BY enabled DESC,created_at DESC,schedule_id ASC LIMIT ?4"
-    ))?;
-    let mut rows = statement.query(params![enabled, created, id, limit + 1])?;
     let mut schedules = Vec::new();
     let mut last = None;
     let mut bytes = 256;
-    while let Some(record) = rows.next()? {
-        let item = summary(row(record)?);
-        bytes += serde_json::to_vec(&item)?.len() + 1;
-        if schedules.len() == limit as usize || bytes > PAGE_BYTES {
-            require(last.is_some(), Code::UNPROCESSABLE_ENTITY)?;
-            return Ok(SchedulePage {
-                schedules,
-                next_cursor: last,
-            });
+    // These disjoint ranges follow the mixed-direction index order. Let SQLite
+    // seek each range rather than filtering a scan over earlier pages.
+    for range in &OWNER_PAGE_RANGES[..2 + usize::from(enabled)] {
+        let mut statement = db.prepare_cached(&owner_page_sql(range))?;
+        let remaining = limit as usize + 1 - schedules.len();
+        let mut rows = statement.query(params![enabled, created, id, remaining])?;
+        while let Some(record) = rows.next()? {
+            let item = summary(row(record)?);
+            bytes += serde_json::to_vec(&item)?.len() + 1;
+            if schedules.len() == limit as usize || bytes > PAGE_BYTES {
+                require(last.is_some(), Code::UNPROCESSABLE_ENTITY)?;
+                return Ok(SchedulePage {
+                    schedules,
+                    next_cursor: last,
+                });
+            }
+            last = Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(
+                item.enabled,
+                record.get::<_, i64>(18)?,
+                &item.schedule_id,
+            ))?));
+            schedules.push(item);
         }
-        last = Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(
-            item.enabled,
-            record.get::<_, i64>(18)?,
-            &item.schedule_id,
-        ))?));
-        schedules.push(item);
     }
     Ok(SchedulePage {
         schedules,

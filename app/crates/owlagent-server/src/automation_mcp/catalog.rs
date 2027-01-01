@@ -170,9 +170,10 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         action(
             "manage_mailbox",
-            "Inspect, send or drain a Thread mailbox.",
+            "Inspect, send or drain a Thread mailbox. list_pending is read-only; pass next_cursor from a page as cursor to continue.",
             &["list_pending", "send", "drain"],
-            json!({"thread_id":string,"message":string}),
+            json!({"thread_id":string,"message":string,"cursor":{"type":"string","maxLength":256},
+                "limit":{"type":"integer","minimum":1,"maximum":crate::thread_bus::INSPECT_LIMIT,"default":20}}),
         ),
         tool(
             "post_to_inbox",

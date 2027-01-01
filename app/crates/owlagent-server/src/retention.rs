@@ -149,8 +149,10 @@ fn delete_rows(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
     for id in ids {
         retire_pin(tx, id, None)?;
         retire_turn_cuts(tx, id)?;
+        // A lifecycle row belongs to its recipient and can describe several Workers.
+        // The representative sender does not own or invalidate this aggregate.
         tx.execute(
-            "DELETE FROM thread_mailbox WHERE from_thread_id=? AND delivered_at IS NULL",
+            "DELETE FROM thread_mailbox WHERE from_thread_id=? AND delivered_at IS NULL AND kind!='lifecycle'",
             [id],
         )?;
         tx.execute(
@@ -766,6 +768,38 @@ pub(crate) async fn run(app: Shared) {
             }
         }
     }
+}
+
+#[test]
+fn deleting_a_representative_worker_preserves_the_recipients_lifecycle_outcomes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Connection::open(dir.path().join("state.db"))?;
+    crate::migrations::apply(&mut db)?;
+    let tx = db.transaction()?;
+    for (id, role, owner) in [
+        ("coord", "coordinator", None),
+        ("one", "worker", Some("coord")),
+        ("two", "worker", Some("coord")),
+    ] {
+        tx.execute("INSERT INTO threads(thread_id,lineage_id,kind,role,coordinator_thread_id,created_at,updated_at,activity_at,touched_at)
+            VALUES(?1,?1,'root',?2,?3,'now','now','now','now')", params![id,role,owner])?;
+    }
+    crate::thread_bus::worker_settled(&tx, "one", "first", "failed", "now")?;
+    crate::thread_bus::worker_settled(&tx, "two", "second", "failed", "now")?;
+    tx.execute(
+        "INSERT INTO thread_mailbox(message_id,to_thread_id,from_thread_id,kind,body,created_at)
+        VALUES('outbound','coord','two','task','ordinary authored message','now')",
+        [],
+    )?;
+    delete_rows(&tx, &["two".into()])?;
+    let pending = crate::thread_bus::pending(&tx, "coord")?;
+    assert_eq!(pending.len(), 1);
+    let message: serde_json::Value = serde_json::from_str(&pending[0].text())?;
+    assert_eq!(message["from_thread_id"], "two");
+    assert_eq!(message["meta"]["one"]["run_id"], "first");
+    assert_eq!(message["meta"]["two"]["run_id"], "second");
+    tx.commit()?;
+    Ok(())
 }
 
 #[tokio::test]
