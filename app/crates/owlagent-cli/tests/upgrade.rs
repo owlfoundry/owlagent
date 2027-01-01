@@ -38,6 +38,10 @@ struct Installation {
 
 impl Installation {
     fn new() -> Self {
+        Self::from_binary(Path::new(BIN))
+    }
+
+    fn from_binary(binary: &Path) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let exe = tmp.path().join(if cfg!(windows) {
             "owlagent.exe"
@@ -46,7 +50,7 @@ impl Installation {
         });
         {
             let _copy = EXEC_IO_LOCK.write().unwrap();
-            fs::copy(BIN, &exe).unwrap();
+            fs::copy(binary, &exe).unwrap();
         }
         let install = Install {
             root: tmp.path().join("data"),
@@ -348,12 +352,24 @@ async fn signed_hot_upgrade_preserves_state_and_rolls_back_a_failing_candidate()
 
 #[tokio::test]
 async fn signed_cold_upgrade_runs_migrations_without_a_resident_daemon() {
-    let fixture = Installation::new();
-    let mirror = Mirror::serve("0.0.1", &fs::read(BIN).unwrap(), false).await;
+    // The release job feeds the exact staged executable to this helper, compiled from
+    // the development checkout so 0.0.1 is always an admissible candidate version.
+    let binary = std::env::var_os("OWLAGENT_SMOKE_BINARY");
+    let binary = binary.as_deref().map_or(Path::new(BIN), Path::new);
+    let fixture = Installation::from_binary(binary);
+    let mirror = Mirror::serve("0.0.1", &fs::read(binary).unwrap(), false).await;
     let status = mirror.apply(&fixture.install).await;
     assert_eq!(status.phase, UpdatePhase::Committed, "{status:?}");
     assert!(fixture.install.root.join("state.db").is_file());
     assert!(!fixture.install.root.join("runtime.json").exists());
+    let receipt = fixture
+        .install
+        .root
+        .join("updates")
+        .join(&status.txn_id)
+        .join("oneshot-passed");
+    // Commit requires the successful probation receipt; cleanup then removes it.
+    assert!(!receipt.exists());
     let lock = fs::OpenOptions::new()
         .write(true)
         .open(fixture.install.root.join("daemon.lock"))

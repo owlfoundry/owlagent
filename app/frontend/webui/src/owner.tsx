@@ -62,7 +62,14 @@ import {
 } from "./transport/owner";
 import { csrf, enc, idPath, result } from "./transport/wire";
 import type { Api } from "./transport/wire";
-import { IconButton, locale, Presence, State, useLanguage } from "./ui";
+import {
+  IconButton,
+  locale,
+  Presence,
+  State,
+  statusLabel,
+  useLanguage,
+} from "./ui";
 import {
   Slot,
   activity,
@@ -334,7 +341,7 @@ function Shell() {
       {drawer && (
         <button
           className="veil"
-          aria-label="Close sidebar"
+          aria-label={t("Close sidebar", "关闭侧栏")}
           onClick={() => toggle(false)}
         />
       )}
@@ -534,7 +541,7 @@ function Shell() {
             </Dialog.Title>
             <input
               autoFocus
-              aria-label="Search"
+              aria-label={t("Search", "搜索")}
               value={search}
               onChange={(e) => find(e.target.value)}
               placeholder={t("Find a chat or command", "搜索对话或命令")}
@@ -870,11 +877,11 @@ function ThreadList() {
             </div>
             <span className="mark">
               {run ? (
-                <span className="dot live" title={run.status} />
+                <span className="dot live" title={statusLabel(run.status, t)} />
               ) : (
                 thread.active_worker_count ||
                 (thread.unread ? (
-                  <span className="dot" aria-label="Unread" />
+                  <span className="dot" aria-label={t("Unread", "未读")} />
                 ) : thread.starred ? (
                   <StarIcon weight="fill" />
                 ) : null)
@@ -926,7 +933,10 @@ function ThreadList() {
         <button onClick={() => groupBy(!group)}>
           {group ? t("Projects", "项目") : t("Recent", "最近")}
         </button>
-        <Link aria-label="New project" to="/settings/environments?tab=projects">
+        <Link
+          aria-label={t("New project", "新建项目")}
+          to="/settings/environments?tab=projects"
+        >
           <PlusIcon />
         </Link>
       </h3>
@@ -941,7 +951,10 @@ function ThreadList() {
                   key ||
                   t("Personal", "个人")}
               </button>
-              <Link aria-label="New chat" to={`/?project=${enc(key)}`}>
+              <Link
+                aria-label={t("New chat", "新对话")}
+                to={`/?project=${enc(key)}`}
+              >
                 <PlusIcon />
               </Link>
             </div>

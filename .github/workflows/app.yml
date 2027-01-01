@@ -72,8 +72,10 @@ jobs:
       - run: cargo clippy --manifest-path app/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --manifest-path app/Cargo.toml --workspace --locked
       - if: runner.os == 'Linux'
-        run: python3 app/scripts/test_prepare_app_release.py
-      # Keep fat LTO off Windows PR runners. The upcoming release workflow checks Windows size.
+        run: |
+          python3 app/scripts/test_prepare_app_release.py
+          python3 app/scripts/test_build_app_manifest.py
+      # Keep fat LTO off Windows PR runners. Release Application checks Windows size.
       - name: Verify stripped application size
         if: runner.os == 'Linux'
         run: |

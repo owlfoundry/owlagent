@@ -25,6 +25,7 @@ const statuses: Record<string, [string, string]> = {
   succeeded: ["Succeeded", "成功"],
   failed: ["Failed", "失败"],
   interrupted: ["Interrupted", "已中断"],
+  unknown: ["Unknown", "未知"],
   cancelled: ["Cancelled", "已取消"],
   skipped: ["Skipped", "已跳过"],
   connecting: ["Connecting…", "正在连接…"],

@@ -319,6 +319,7 @@ button.icon svg {
 .workbench,
 .chat {
   flex: 1;
+  min-width: 0;
 }
 .sidebar {
   width: 256px;
@@ -1141,12 +1142,6 @@ iframe {
   .sidebar {
     width: 220px;
   }
-  .shell:has(.dock:not([hidden])) .sidebar {
-    display: none;
-  }
-  .shell:has(.dock:not([hidden])) .reveal {
-    display: inline-flex;
-  }
 }
 @media (pointer: coarse) {
   .sidebar kbd {
@@ -1210,8 +1205,7 @@ iframe {
   .hiddenNav .sidebar {
     display: none;
   }
-  .drawer .sidebar,
-  .drawer:has(.dock:not([hidden])) .sidebar {
+  .drawer .sidebar {
     position: fixed;
     inset: 0 auto 0 0;
     display: flex;
