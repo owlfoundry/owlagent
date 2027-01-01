@@ -45,10 +45,10 @@ owlagent service uninstall
 
 ## 运行时诊断与 SQLite/WAL 治理
 
-打开 WebUI **设置 → 健康与更新**（`/settings/diagnostics`）即可查看守护进程状态与只读运行指标，不修改运行态，也不暴露业务 ID、凭据、路径、消息正文或连接端点。该页面汇总三组所有者接口：
+打开 WebUI **设置 → 健康与更新**（`/settings/diagnostics`）即可在不修改运行态的前提下查看守护进程状态与实时运行指标。该页面汇总三组所有者只读接口：
 
 - **`GET /api/v1/status` 与 `GET /api/v1/config/status`：** 二进制版本、通信协议版本、当前活跃运行数及配置校验诊断信息。
-- **`GET /api/v1/diagnostics/runtime`（`Cache-Control: no-store`）：**
+- **`GET /api/v1/diagnostics/runtime`（`Cache-Control: no-store`）：** 返回运行时指标快照，不包含业务 ID、凭据、路径、消息正文或连接端点：
   - `process` — 各平台均返回守护进程 `pid` 与 `uptime_seconds`；`rss_bytes`、`virtual_bytes`、`swap_bytes`、`os_threads`、`fd_counts` 以及归属于守护进程 inode 的 `tcp_states` 仅在 Linux 上采集（不可用时返回 `null`）。
   - `components` — 订阅、会话与各子系统的实时对象计数。
   - `sqlite` — 主库大小、WAL/SHM 体积与页面统计信息。

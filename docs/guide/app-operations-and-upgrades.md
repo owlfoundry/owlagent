@@ -45,10 +45,10 @@ When exposing `owlagent server` beyond loopback (`--host 0.0.0.0` or a LAN addre
 
 ## Runtime diagnostics and SQLite/WAL governance
 
-Open **Settings → Health & updates** (`/settings/diagnostics`) in the WebUI to inspect daemon health and live runtime counters without mutating state or exposing IDs, paths, credentials, or message text. The page combines three owner-only endpoints:
+Open **Settings → Health & updates** (`/settings/diagnostics`) in the WebUI to inspect daemon health and live runtime counters without mutating state. The page combines three owner-only read endpoints:
 
 - **`GET /api/v1/status` and `GET /api/v1/config/status`:** daemon binary version, wire protocol version, active Runs, and configuration validation diagnostics.
-- **`GET /api/v1/diagnostics/runtime` (`Cache-Control: no-store`):**
+- **`GET /api/v1/diagnostics/runtime` (`Cache-Control: no-store`):** returns a runtime snapshot excluding application IDs, credentials, paths, message text, and socket endpoints:
   - `process` — daemon `pid` and `uptime_seconds` on all platforms; `rss_bytes`, `virtual_bytes`, `swap_bytes`, `os_threads`, `fd_counts`, and daemon-inode `tcp_states` are collected on Linux (reported as `null` where unavailable).
   - `components` — live object counts across subscriptions, sessions, and active subsystems.
   - `sqlite` — database file size, WAL/SHM sizes, and page statistics.
