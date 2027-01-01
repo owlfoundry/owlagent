@@ -45,12 +45,13 @@ When exposing `owlagent server` beyond loopback (`--host 0.0.0.0` or a LAN addre
 
 ## Runtime diagnostics and SQLite/WAL governance
 
-Open **Settings → Health & updates** (`/settings/diagnostics`) in the WebUI or query `GET /api/v1/diagnostics/runtime` (owner-only, `Cache-Control: no-store`) to inspect live runtime health without mutating state or exposing IDs, paths, credentials, or message text:
+Open **Settings → Health & updates** (`/settings/diagnostics`) in the WebUI to inspect daemon health and live runtime counters without mutating state or exposing IDs, paths, credentials, or message text. The page combines three owner-only endpoints:
 
-- **Daemon & config status:** binary version, wire protocol version, active Runs, and any configuration validation diagnostics.
-- **Process metrics:** resident/virtual memory, uptime, file descriptor counts, and (on Linux) TCP socket states for inodes owned by the daemon.
-- **Daemon components:** live object counts across subscriptions, sessions, and active subsystems.
-- **SQLite & WAL:** database file size, WAL/SHM sizes, and page statistics.
+- **`GET /api/v1/status` and `GET /api/v1/config/status`:** daemon binary version, wire protocol version, active Runs, and configuration validation diagnostics.
+- **`GET /api/v1/diagnostics/runtime` (`Cache-Control: no-store`):**
+  - `process` — daemon `pid` and `uptime_seconds` on all platforms; `rss_bytes`, `virtual_bytes`, `swap_bytes`, `os_threads`, `fd_counts`, and daemon-inode `tcp_states` are collected on Linux (reported as `null` where unavailable).
+  - `components` — live object counts across subscriptions, sessions, and active subsystems.
+  - `sqlite` — database file size, WAL/SHM sizes, and page statistics.
 
 Click **Refresh** in the diagnostics view to take a fresh sample without reconnecting.
 
@@ -67,7 +68,7 @@ retention:
   subagent_detail_retention_days: 7  # trims settled async child replay pages while keeping receipts
 ```
 
-Active Runs, Goals, pending approvals, unread Inbox items, nonempty drafts, stars, pins, and active Schedules protect their Thread family from archival or deletion. Hourly maintenance reclaims unreferenced CAS snapshots only after two observations at least one hour apart with an idle lease check, retires unpinned SDK blobs, and reclaims free SQLite pages during idle windows.
+Active Runs, unfinished Schedule occurrences, pending approvals or interactions, unresolved effects, active retained executions, running or waiting Goals, undelivered mailbox items, nonempty unsent drafts, open (unresolved) Inbox items, stars, and pins protect a Thread family from archival or deletion. An enabled Schedule without an unfinished occurrence does not block automatic archival of its target Thread; archiving the target pauses attached Schedules with `paused_reason: target_archived`. Hourly maintenance reclaims unreferenced CAS snapshots only after two observations at least one hour apart with an idle lease check, retires unpinned SDK blobs, and reclaims free SQLite pages during idle windows.
 
 ## Signed atomic upgrades (`owlagent update`)
 
@@ -101,7 +102,7 @@ stateDiagram-v2
     Prepared --> Aborted: up to date or preflight failed
     Prepared --> Stopping: Ed25519 manifest & archive verified
     Stopping --> Swapping: idle daemon stopped, VACUUM INTO snapshot ready
-    Swapping --> Trial: executable replaced atomically
+    Swapping --> Trial: executable swapped (POSIX rename / Windows move-aside)
     Trial --> Committed: probation passed & decision recorded
     Stopping --> RollingBack: failure or interruption
     Swapping --> RollingBack: failure or interruption
@@ -113,7 +114,7 @@ stateDiagram-v2
 ```
 
 - **Isolation & backup:** `owlagent update` launches an isolated copy of the current executable as the sole journal writer, requests an idle instance-fenced shutdown with a planned-restart marker, and snapshots SQLite with `VACUUM INTO` after all database handles close.
-- **Probation:** After atomic binary replacement, the candidate executes either **cold probation** (`--probation-oneshot`: migrations, SQLite checks, and `__codeact-worker --self-test`) or **hot probation** (binding the previous loopback address and passing a one-shot HTTP readiness probe before admitting normal traffic and restoring unexpired browser sessions).
+- **Probation:** After replacing the executable (an atomic same-filesystem `rename` on POSIX; on Windows, moving the installed image aside before moving the candidate into place, with a brief path window and restore on promotion failure), the candidate executes either **cold probation** (`--probation-oneshot`: migrations, SQLite checks, and `__codeact-worker --self-test`) or **hot probation** (binding the previous loopback address and passing a one-shot HTTP readiness probe before admitting normal traffic and restoring unexpired browser sessions).
 - **Automatic rollback:** Any failure before `Committed` revokes trial admission, quarantines candidate database files (verifying zero WAL/SHM/journal sidecars), restores the verified SQLite backup and digest-checked original executable, and returns control to the supervisor.
 
 ## Manage the pinned Envd runtime (`owlagent envd`)

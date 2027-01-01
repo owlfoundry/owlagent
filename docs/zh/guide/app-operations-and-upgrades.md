@@ -45,12 +45,13 @@ owlagent service uninstall
 
 ## 运行时诊断与 SQLite/WAL 治理
 
-打开 WebUI **设置 → 健康与更新**（`/settings/diagnostics`）或调用 `GET /api/v1/diagnostics/runtime`（仅所有者可访问，响应带 `Cache-Control: no-store`），即可采样只读运行指标；返回结果不包含任何业务 ID、凭据、路径、消息正文或连接端点：
+打开 WebUI **设置 → 健康与更新**（`/settings/diagnostics`）即可查看守护进程状态与只读运行指标，不修改运行态，也不暴露业务 ID、凭据、路径、消息正文或连接端点。该页面汇总三组所有者接口：
 
-- **守护进程与配置状态：** 二进制版本、通信协议版本、当前活跃运行数及配置校验诊断信息。
-- **进程指标：** 内存占用、运行时长、文件描述符计数，以及 Linux 下归属于守护进程 inode 的 TCP 连接状态分布。
-- **守护进程组件：** 订阅、会话与各子系统的实时对象计数。
-- **SQLite 与 WAL：** 主库大小、WAL/SHM 体积与页面统计信息。
+- **`GET /api/v1/status` 与 `GET /api/v1/config/status`：** 二进制版本、通信协议版本、当前活跃运行数及配置校验诊断信息。
+- **`GET /api/v1/diagnostics/runtime`（`Cache-Control: no-store`）：**
+  - `process` — 各平台均返回守护进程 `pid` 与 `uptime_seconds`；`rss_bytes`、`virtual_bytes`、`swap_bytes`、`os_threads`、`fd_counts` 以及归属于守护进程 inode 的 `tcp_states` 仅在 Linux 上采集（不可用时返回 `null`）。
+  - `components` — 订阅、会话与各子系统的实时对象计数。
+  - `sqlite` — 主库大小、WAL/SHM 体积与页面统计信息。
 
 点击诊断页的**刷新**按钮即可重新采样，不触发重连或状态变更。
 
@@ -67,7 +68,7 @@ retention:
   subagent_detail_retention_days: 7  # 到期后裁剪已结算异步子任务回放页，保留执行回执
 ```
 
-存在活跃运行、目标、待审批项、未读收件箱、非空草稿、星标、置顶或活跃计划任务时，对应会话家族受保护不会被自动归档或删除。每小时维护任务会在相隔至少 1 小时的两次确认且租约空闲后回收未引用的 CAS 快照，异步释放未固定 SDK Blob，并在空闲窗口回收 SQLite 空闲页。
+存在活跃运行、未结束的计划任务执行、待审批或待响应交互、未决副作用、活跃保留执行、运行或等待中的目标、未投递信箱消息、非空未发草稿、未办结（open/unresolved）收件箱项、星标或置顶时，对应会话家族受保护不会被自动归档或删除。仅启用但无未结束执行的计划任务不会阻止目标会话自动归档；目标会话归档时，关联计划任务会自动暂停并记录 `paused_reason: target_archived`。每小时维护任务会在相隔至少 1 小时的两次确认且租约空闲后回收未引用的 CAS 快照，异步释放未固定 SDK Blob，并在空闲窗口回收 SQLite 空闲页。
 
 ## 签名原子升级（`owlagent update`）
 
@@ -101,7 +102,7 @@ stateDiagram-v2
     Prepared --> Aborted: 已是最新或预检失败
     Prepared --> Stopping: Ed25519 清单与归档验签通过
     Stopping --> Swapping: 空闲守护进程停机，VACUUM INTO 快照就绪
-    Swapping --> Trial: 原子替换可执行文件
+    Swapping --> Trial: 替换可执行文件（POSIX 原子 rename / Windows 移开后移入）
     Trial --> Committed: 试运行通过并提交决策
     Stopping --> RollingBack: 失败或中断
     Swapping --> RollingBack: 失败或中断
@@ -113,7 +114,7 @@ stateDiagram-v2
 ```
 
 - **隔离与快照：** `owlagent update` 拉起旧可执行文件的独立副本作为唯一事务日志写入方，请求带计划重启标记的空闲实例停机；旧进程关闭全部数据库句柄后，通过 SQLite `VACUUM INTO` 生成完整一致性备份。
-- **双模式试运行：** 原子替换二进制后，候选版本执行**冷试运行**（`--probation-oneshot`：数据库迁移、SQLite 完整性校验与 `__codeact-worker --self-test`）或**热试运行**（绑定原回环地址并通过一次性 HTTP 就绪探针后才开放业务流量，并接续未过期的本地浏览器会话）。
+- **双模式试运行：** 替换二进制后（POSIX 为同文件系统单次原子 `rename`；Windows 先将旧可执行文件移至备份路径再移入候选文件，期间存在短暂路径空窗，移入失败时尽力恢复旧文件），候选版本执行**冷试运行**（`--probation-oneshot`：数据库迁移、SQLite 完整性校验与 `__codeact-worker --self-test`）或**热试运行**（绑定原回环地址并通过一次性 HTTP 就绪探针后才开放业务流量，并接续未过期的本地浏览器会话）。
 - **自动回滚：** 在写入 `Committed` 之前的任何失败都会撤销试运行准入、隔离候选数据库文件（确认无 WAL/SHM/回滚日志残留）、恢复经校验的 SQLite 备份与摘要一致的原可执行文件，并将控制权交还给原托管器。
 
 ## 管理固定版本的 Envd 运行时（`owlagent envd`）

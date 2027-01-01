@@ -12,7 +12,7 @@ flowchart TD
     Owner[所有者会话 · API 密钥 / Cookie] --> Docks[6 大 Dock · 工作、文件、Git、终端、浏览器、上下文]
     Owner --> Computer[实时电脑 · /computer]
     Owner --> Apps[独立源 MCP Apps 沙箱]
-    Guest[访客会话 · /guest/share_id/session] --> Sanitized[脱敏会话或项目视图]
+    Guest[访客会话 · /api/v1/guest/share_id/session] --> Sanitized[脱敏会话或项目视图]
     Guest -. 仅限 Prompt 权限 .-> PromptIO[发送消息、即时引导、纯文本草稿、范围内听写]
 ```
 
@@ -94,11 +94,11 @@ dictation:
 
 在**上下文与共享** Dock 或通过 `POST /api/v1/shares` 可为单个会话（自动包含其异步子任务；协调器同时包含其下属 Worker）或整个项目生成分享链接（`lifetime_hours` 可选 `1`、`24`、`168` 或 `null` 永不过期，默认 24 小时）。开启 `--dangerously-skip-permissions` 时分享功能不可用。
 
-访客打开私密链接（`/share/<share_id>#key=<secret>`）后，系统在 `/guest/<share_id>/session` 将密钥兑换为作用域受限的 `HttpOnly; SameSite=Strict` 访客 Cookie。
+访客打开私密链接（`/share/<share_id>#key=<secret>`）后，系统在 `/api/v1/guest/<share_id>/session` 将密钥兑换为作用域受限的 `HttpOnly; SameSite=Strict` 访客 Cookie。
 
 | 功能或控制面                                         | 所有者 | Prompt 访客          | View 访客 |
 | ---------------------------------------------------- | ------ | -------------------- | --------- |
-| 查看脱敏消息、附件元数据与运行状态                   | 支持   | 支持                 | 支持      |
+| 查看脱敏消息、读取并下载附件内容与查看运行状态       | 支持   | 支持                 | 支持      |
 | 发送消息、即时引导、编辑纯文本共享草稿               | 支持   | 支持                 | 禁止      |
 | 语音听写（仅限当前共享范围，不注入宿主术语上下文）   | 支持   | 支持                 | 禁止      |
 | 原始工具入参/出参、凭据、文件记忆、侧边对话          | 支持   | 禁止                 | 禁止      |

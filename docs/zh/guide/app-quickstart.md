@@ -19,7 +19,7 @@ flowchart TD
 
 ## 安装单个可执行文件
 
-引导安装脚本优先从 OwlFoundry R2 镜像（`https://dl.owlfoundry.org/owlagent/`）拉取当前架构的 x86-64 或 ARM64 压缩包，镜像不可用时自动回退到 GitHub Releases。脚本会对照 `SHA256SUMS` 校验归档摘要，在暂存可执行文件上执行 `--version` 与 `__codeact-worker --self-test`，通过后原子替换到目标路径。
+引导安装脚本优先从 OwlFoundry R2 镜像（`https://dl.owlfoundry.org/owlagent/`）拉取当前架构的 x86-64 或 ARM64 压缩包，镜像不可用时自动回退到 GitHub Releases。脚本会对照 `SHA256SUMS` 校验归档摘要，在暂存可执行文件上执行 `--version` 与 `__codeact-worker --self-test`，通过后替换为目标二进制（POSIX 上为单次原子 `rename`；Windows 上先将已有 `owlagent.exe` 移至备份路径再移入新文件，若移入失败则尽力恢复旧文件）。
 
 ::: code-group
 
@@ -51,14 +51,14 @@ OwlAgent 无需预先编写 YAML 即可启动。运行任意本地客户端命�
 # 1. 打开交互式 TUI（自动拉起本地守护进程）
 owlagent
 
-# 2. 打印本地 WebUI 登录地址（包含一次性私密 fragment）
+# 2. 打印本地 WebUI 登录地址（fragment 携带当前守护进程有效的 Owner API 密钥）
 owlagent webui
 
 # 3. 需要前台显式托管时，默认监听 127.0.0.1:7420
 owlagent server
 ```
 
-在浏览器中打开 `owlagent webui` 输出的地址后，前端会立即将 fragment 密钥兑换为有效期 7 天的 `HttpOnly; SameSite=Lax` 会话 Cookie，并从地址栏历史中清除 fragment。访问 WebUI 中的 `/setup` 即可按三步向导完成初始化：
+在浏览器中打开 `owlagent webui` 输出的地址后，前端会用 fragment 核验当前守护进程有效的 Owner API 密钥、签发有效期 7 天的 `HttpOnly; SameSite=Lax` 会话 Cookie，并从地址栏历史中清除 fragment。该 fragment 携带的是有效的长期 Owner API 密钥，核验过程不会将其消费或轮换，请按正式凭据妥善保管，切勿当作一次性链接传播。访问 WebUI 中的 `/setup` 即可按三步向导完成初始化：
 
 1. **账号与密钥** — 登录模型订阅账号，或录入静态 API 密钥引用。
 2. **选择默认项** — 将默认模型、智能体和工作区选项写入 `owlagent.yaml`。
@@ -74,7 +74,7 @@ owlagent server
 
 ## 5 厂商 OAuth 订阅池与加权组
 
-所有凭据保存在私密的 `0600` 权限 `auth/` 目录中（`api_keys.json`、`oauth_accounts.json`、`oauth/<account_id>.json`），与 YAML 配置、SQLite 和运行历史严格隔离。守护进程为每个厂商与账号维护唯一的 SDK `RotationOwner`。
+所有凭据保存在私密 `auth/` 目录（归属 `0700` 数据目录）下的 `0600` 权限文件中（`api_keys.json`、`oauth_accounts.json`、`oauth/<account_id>.json`），与 YAML 配置、SQLite 和运行历史严格隔离。守护进程为每个厂商与账号维护唯一的 SDK `RotationOwner`。
 
 | 厂商               | 隐式前缀          | 登录方式（`--flow`）               | 说明                                                                |
 | ------------------ | ----------------- | ---------------------------------- | ------------------------------------------------------------------- |
@@ -87,8 +87,9 @@ owlagent server
 可在 WebUI（`/settings/accounts`）或 CLI 中管理 API 密钥和订阅账号：
 
 ```bash
-# 录入静态 API 密钥（从终端隐藏输入或 stdin 读取）
-owlagent auth key set openai_main
+# 为隐式 `openai` 厂商录入静态 API 密钥（从终端隐藏输入或 stdin 读取）
+# 若使用自定义密钥名（如 `openai_main`），需在 provider 配置中显式声明 `auth: { key_ref: openai_main }`
+owlagent auth key set openai
 
 # 登录订阅厂商
 owlagent auth login codex
@@ -118,9 +119,9 @@ subscription_groups:
     allow_credits: false
     cooldown_seconds: 60
     accounts:
-      - id: codex_primary
+      - account: codex_primary   # 填写 `owlagent auth list` 中的实际账号 ID
         weight: 3
-      - id: codex_secondary
+      - account: codex_secondary
         weight: 1
 
 models:
@@ -135,7 +136,7 @@ models:
 
 ## 日常工作台：TUI、CLI 与内嵌 WebUI
 
-所有前端通过同一套 `/api/v1` 与 `/realtime/ws` 协议接入本地守护进程，实时同步会话状态、审批弹窗与 CRDT 共享草稿。退出终端不会中断守护进程及其后台运行。
+所有前端通过同一套 `/api/v1` 与 `/api/v1/realtime/ws` 协议接入本地守护进程，实时同步会话状态、审批弹窗与 CRDT 共享草稿。退出终端不会中断守护进程及其后台运行。
 
 ### 交互式 TUI 快捷键
 

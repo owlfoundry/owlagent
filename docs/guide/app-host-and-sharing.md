@@ -12,7 +12,7 @@ flowchart TD
     Owner[Owner Session · API Key / Cookie] --> Docks[6 Dock Panels · Work, Files, Git, Terminal, Browser, Context]
     Owner --> Computer[Live Computer · /computer]
     Owner --> Apps[Separate-Origin MCP Apps Sandbox]
-    Guest[Guest Session · /guest/share_id/session] --> Sanitized[Sanitized Thread or Project View]
+    Guest[Guest Session · /api/v1/guest/share_id/session] --> Sanitized[Sanitized Thread or Project View]
     Guest -. Prompt grant only .-> PromptIO[Send, Steer, Content Draft, Scoped Dictation]
 ```
 
@@ -94,11 +94,11 @@ dictation:
 
 Create time-bounded or open-ended share links for a single Thread (including its asynchronous children and, for a Coordinator, its Workers) or an entire Project from the **Context & shares** Dock panel or `POST /api/v1/shares` (`lifetime_hours`: `1`, `24`, `168`, or `null`; default `24`). Sharing is disabled when `--dangerously-skip-permissions` is active.
 
-The private share link (`/share/<share_id>#key=<secret>`) exchanges the fragment key at `/guest/<share_id>/session` for a scoped `HttpOnly; SameSite=Strict` guest cookie.
+The private share link (`/share/<share_id>#key=<secret>`) exchanges the fragment key at `/api/v1/guest/<share_id>/session` for a scoped `HttpOnly; SameSite=Strict` guest cookie.
 
 | Surface or capability                                         | Owner | Prompt Guest         | View Guest |
 | ------------------------------------------------------------- | ----- | -------------------- | ---------- |
-| Read sanitized messages, attachments, and Run status          | Yes   | Yes                  | Yes        |
+| Read sanitized messages, download attachments, inspect Runs   | Yes   | Yes                  | Yes        |
 | Send prompts, steer, and edit content-only shared draft       | Yes   | Yes                  | No         |
 | Dictation (scoped to shared Thread/Project, no host context)  | Yes   | Yes                  | No         |
 | Raw tool payloads, credentials, File Memory, Side Chat        | Yes   | No                   | No         |

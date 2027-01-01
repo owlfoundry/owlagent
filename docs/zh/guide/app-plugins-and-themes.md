@@ -19,13 +19,10 @@ OwlAgent 保持核心二进制轻量克制，采用所有者专属的 ES2022 前
 
 官方示例插件位于 [`app/examples/plugins/desktop-pet`](https://github.com/owlfoundry/owlagent/tree/main/app/examples/plugins/desktop-pet)，仅包含 4 个原生文件，零构建即可使用：
 
-```text
-app/examples/plugins/desktop-pet/
-├── plugin.toml   # 插件清单：name、version、entry、slots
-├── index.js      # 零构建 ES2022 模块，导出 mount(container, sdk)
-├── style.css     # Shadow 作用域样式，通过 sdk.assetUrl('style.css') 加载
-└── README.md     # 使用说明
-```
+- `plugin.toml` — 插件清单，声明 `name`、`version`、`entry` 与 `slots`
+- `index.js` — 零构建 ES2022 模块，导出 `mount(container, sdk)`
+- `style.css` — Shadow 作用域样式表，通过 `sdk.assetUrl('style.css')` 加载
+- `README.md` — 使用说明
 
 将目录复制到配置目录下并刷新所有者 WebUI：
 
@@ -86,23 +83,23 @@ export function mount(container, sdk) {
 
 ### Plugin SDK v1 接口参考
 
-| 成员                                                          | 说明                                                                          |
-| ------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| `sdkVersion`、`signal`、`slot`、`slotContext`                 | 协议版本（`1`）、生命周期 `AbortSignal`、当前插槽名与只读上下文对象           |
-| `getEnvironment()`、`subscribeEnvironment(fn)`                | 读取并订阅 `{ theme, locale, reducedMotion }` 环境状态                        |
-| `getActivity()`、`subscribeActivity(fn)`                      | 读取并订阅 `{ state, threadId?, notice? }`（`idle`/`busy`/`waiting`/`stale`） |
-| `getSettings()`、`subscribeSettings(fn)`、`updateSettings(v)` | 读取及按版本乐观锁更新存储在 SQLite 中的 Schema 校验插件配置                  |
-| `storage.get/set/remove(key)`                                 | 按 `owl.plugin.<id>.` 前缀隔离的 `localStorage`                               |
-| `assetUrl(file)`                                              | 生成 `/api/v1/plugins/<id>/assets?path=<encoded>` 用于加载样式或静态资源      |
-| `t(en, zh?)`                                                  | 界面语言为 `zh-CN` 时返回中文文案，否则返回英文                               |
-| `actions.navigate(path)`                                      | 客户端跳转到受允许的所有者路由（禁止外部源与 `/share` 路径）                  |
-| `actions.openPluginSettings()`、`actions.toast(msg)`          | 打开 `/settings/plugins?plugin=<id>` 或弹出临时提示条                         |
+| 成员                                                                 | 说明                                                                          |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `sdkVersion`、`signal`、`slot`、`slotContext`                        | 协议版本（`1`）、生命周期 `AbortSignal`、当前插槽名与只读上下文对象           |
+| `getEnvironment()`、`subscribeEnvironment(fn)`                       | 读取并订阅 `{ theme, locale, reducedMotion }` 环境状态                        |
+| `getActivity()`、`subscribeActivity(fn)`                             | 读取并订阅 `{ state, threadId?, notice? }`（`idle`/`busy`/`waiting`/`stale`） |
+| `getSettings()`、`subscribeSettings(fn)`、`updateSettings(v)`        | 读取及按版本乐观锁更新存储在 SQLite 中的 Schema 校验插件配置                  |
+| `storage.get(key)`、`storage.set(key, value)`、`storage.remove(key)` | 按 `owl.plugin.<id>.` 前缀隔离的 `localStorage`                               |
+| `assetUrl(file)`                                                     | 生成 `/api/v1/plugins/<id>/assets?path=<encoded>` 用于加载样式或静态资源      |
+| `t(en, zh?)`                                                         | 界面语言为 `zh-CN` 时返回中文文案，否则返回英文                               |
+| `actions.navigate(path)`                                             | 客户端跳转到受允许的所有者路由（禁止外部源与 `/share` 路径）                  |
+| `actions.openPluginSettings()`、`actions.toast(msg)`                 | 打开 `/settings/plugins?plugin=<id>` 或弹出临时提示条                         |
 
 若插件声明了配置 Schema，所有者可在**设置 → 插件与主题**（`/settings/plugins`）中直接编辑 JSON 配置，守护进程按 Schema 摘要与 SQLite 版本号校验提交。
 
 ## 主题定制
 
-在**设置 → 偏好设置**（`/settings`）中可切换内置浅色（`core:light`）、深色（`core:dark`）或跟随系统。如需自定义外观，可将 CSS 主题放入 `~/.owlagent/themes/` 并在 `webui.theme` 或偏好设置中选中：
+在**设置 → 偏好设置**（`/settings`）中可切换内置浅色（`core:light`）、深色（`core:dark`）或跟随系统。如需自定义外观，直接将样式表放在 `~/.owlagent/themes/<id>.css`（守护进程直接扫描 `themes/*.css`，无需额外清单文件），再在 `webui.theme` 或偏好设置中选中：
 
 - 自定义主题通过覆写 CSS 自定义属性调整色彩、层次与字体排印。
 - 主题样式表禁止加载外部网络资源。

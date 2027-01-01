@@ -19,7 +19,7 @@ flowchart TD
 
 ## Install the single binary
 
-Bootstrap scripts download the native x86-64 or ARM64 archive from the OwlFoundry R2 mirror (`https://dl.owlfoundry.org/owlagent/`) and fall back automatically to GitHub Releases. Each installer checks the archive against `SHA256SUMS`, runs `--version` and `__codeact-worker --self-test` on the staged executable, and promotes it atomically.
+Bootstrap scripts download the native x86-64 or ARM64 archive from the OwlFoundry R2 mirror (`https://dl.owlfoundry.org/owlagent/`) and fall back automatically to GitHub Releases. Each installer checks the archive against `SHA256SUMS`, runs `--version` and `__codeact-worker --self-test` on the staged executable, and promotes it into place (one atomic `rename` on POSIX; on Windows, moving the existing `owlagent.exe` aside before moving the staged file in, restoring the previous binary if promotion fails).
 
 ::: code-group
 
@@ -51,14 +51,14 @@ OwlAgent boots without a pre-existing configuration file. Launching any local cl
 # 1. Start the interactive TUI (auto-spawns the local daemon)
 owlagent
 
-# 2. Or print the local WebUI sign-in URL (includes a one-time private fragment)
+# 2. Or print the local WebUI sign-in URL (contains the live daemon Owner API key in its fragment)
 owlagent webui
 
 # 3. Run a foreground server on 127.0.0.1:7420 when you prefer explicit supervision
 owlagent server
 ```
 
-Opening the URL printed by `owlagent webui` exchanges the fragment key immediately for a seven-day `HttpOnly; SameSite=Lax` browser session cookie and strips the fragment from browser history. Visit `/setup` in the WebUI to complete the three-step onboarding wizard:
+Opening the URL printed by `owlagent webui` verifies the fragment against the daemon's active Owner API key, issues a seven-day `HttpOnly; SameSite=Lax` browser session cookie, and strips the fragment from browser history. Because that fragment carries the live Owner API key without consuming or rotating it, treat the printed URL as a secret credential rather than a single-use link. Visit `/setup` in the WebUI to complete the three-step onboarding wizard:
 
 1. **Accounts & keys** — sign in to a subscription provider or store an API key reference.
 2. **Choose defaults** — write your default model, agent, and workspace settings into `owlagent.yaml`.
@@ -70,11 +70,11 @@ OwlAgent resolves its configuration path from `--config`, then `OWLAGENT_CONFIG`
 
 - Split large declarations into sibling directories (`providers/`, `subscription_groups/`, `agents/`, `mcp/`, `projects/`, `devices/`) where filenames supply IDs, and place global skills under `skills/<name>/SKILL.md`.
 - Add an optional sibling `AGENTS.md` for global instructions.
-- Every edit is validated twice and stored as an immutable generation in `cas/generations/<sha256>.json`. Invalid edits leave the last accepted configuration active and expose diagnostics via `owlagent config validate` and `/settings/diagnostics`.
+- Every edit is read twice around validation to guard against concurrent writes and stored as an immutable generation in `cas/generations/<sha256>.json`. Invalid edits leave the last accepted configuration active and expose diagnostics via `owlagent config validate` and `/settings/diagnostics`.
 
 ## Five-provider OAuth pools and weighted groups
 
-Credentials live in private `0600` files under `auth/` (`api_keys.json`, `oauth_accounts.json`, `oauth/<account_id>.json`), separate from YAML, SQLite, and Run history. The daemon owns one SDK `RotationOwner` per provider and account.
+Credentials live under the private `auth/` directory (inside the `0700` data root) as mode-`0600` files (`api_keys.json`, `oauth_accounts.json`, `oauth/<account_id>.json`), separate from YAML, SQLite, and Run history. The daemon owns one SDK `RotationOwner` per provider and account.
 
 | Provider           | Implicit prefix  | Login flows (`--flow`)             | Notes                                                                    |
 | ------------------ | ---------------- | ---------------------------------- | ------------------------------------------------------------------------ |
@@ -87,8 +87,9 @@ Credentials live in private `0600` files under `auth/` (`api_keys.json`, `oauth_
 Manage API keys and subscription accounts from either the WebUI (`/settings/accounts`) or the CLI:
 
 ```bash
-# Store a static API key (reads from hidden terminal prompt or stdin)
-owlagent auth key set openai_main
+# Store a static API key for the implicit `openai` provider (reads from hidden terminal prompt or stdin)
+# A custom key name such as `openai_main` requires `auth: { key_ref: openai_main }` on a provider entry
+owlagent auth key set openai
 
 # Sign in to subscription providers
 owlagent auth login codex
@@ -118,9 +119,9 @@ subscription_groups:
     allow_credits: false
     cooldown_seconds: 60
     accounts:
-      - id: codex_primary
+      - account: codex_primary   # account ID from `owlagent auth list`
         weight: 3
-      - id: codex_secondary
+      - account: codex_secondary
         weight: 1
 
 models:
@@ -135,7 +136,7 @@ If you use GitHub Copilot CLI on the same machine, the Owner can bind an account
 
 ## Daily workbench: TUI, CLI, and embedded WebUI
 
-Every surface attaches to the same daemon over `/api/v1` and `/realtime/ws`, sharing live Thread state, approvals, and CRDT composer drafts. Leaving the terminal keeps the daemon and any active Runs alive.
+Every surface attaches to the same daemon over `/api/v1` and `/api/v1/realtime/ws`, sharing live Thread state, approvals, and CRDT composer drafts. Leaving the terminal keeps the daemon and any active Runs alive.
 
 ### Interactive TUI shortcuts
 

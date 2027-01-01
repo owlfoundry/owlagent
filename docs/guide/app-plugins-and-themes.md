@@ -19,13 +19,10 @@ Plugins and custom themes live beside `owlagent.yaml` in `plugins/<id>/` and `th
 
 DeskBot is the official reference plugin in [`app/examples/plugins/desktop-pet`](https://github.com/owlfoundry/owlagent/tree/main/app/examples/plugins/desktop-pet). It contains four plain files and requires no compilation:
 
-```text
-app/examples/plugins/desktop-pet/
-├── plugin.toml   # Manifest: name, version, entry, slots
-├── index.js      # Zero-build ES2022 module exporting mount(container, sdk)
-├── style.css     # Shadow-scoped styling loaded via sdk.assetUrl('style.css')
-└── README.md     # Usage notes
-```
+- `plugin.toml` — manifest declaring `name`, `version`, `entry`, and `slots`
+- `index.js` — zero-build ES2022 module exporting `mount(container, sdk)`
+- `style.css` — shadow-scoped stylesheet loaded via `sdk.assetUrl('style.css')`
+- `README.md` — usage notes
 
 Copy the directory into your configuration folder and reload the owner WebUI:
 
@@ -86,23 +83,23 @@ export function mount(container, sdk) {
 
 ### Plugin SDK v1 reference
 
-| Member                                                        | Description                                                                                  |
-| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `sdkVersion`, `signal`, `slot`, `slotContext`                 | Protocol version (`1`), lifecycle `AbortSignal`, active slot name, and frozen context object |
-| `getEnvironment()`, `subscribeEnvironment(fn)`                | Read and subscribe to `{ theme, locale, reducedMotion }`                                     |
-| `getActivity()`, `subscribeActivity(fn)`                      | Read and subscribe to `{ state, threadId?, notice? }` (`idle`, `busy`, `waiting`, `stale`)   |
-| `getSettings()`, `subscribeSettings(fn)`, `updateSettings(v)` | Read and revision-fenced update of schema-validated plugin settings stored in SQLite         |
-| `storage.get/set/remove(key)`                                 | Namespaced `localStorage` under `owl.plugin.<id>.`                                           |
-| `assetUrl(file)`                                              | Builds `/api/v1/plugins/<id>/assets?path=<encoded>` for loading stylesheets or static assets |
-| `t(en, zh?)`                                                  | Helper returning `zh` when the owner UI language is `zh-CN`                                  |
-| `actions.navigate(path)`                                      | Client-side navigation to allowed owner paths (rejects external origins and `/share`)        |
-| `actions.openPluginSettings()`, `actions.toast(msg)`          | Open `/settings/plugins?plugin=<id>` or display a transient workbench toast                  |
+| Member                                                               | Description                                                                                  |
+| -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `sdkVersion`, `signal`, `slot`, `slotContext`                        | Protocol version (`1`), lifecycle `AbortSignal`, active slot name, and frozen context object |
+| `getEnvironment()`, `subscribeEnvironment(fn)`                       | Read and subscribe to `{ theme, locale, reducedMotion }`                                     |
+| `getActivity()`, `subscribeActivity(fn)`                             | Read and subscribe to `{ state, threadId?, notice? }` (`idle`, `busy`, `waiting`, `stale`)   |
+| `getSettings()`, `subscribeSettings(fn)`, `updateSettings(v)`        | Read and revision-fenced update of schema-validated plugin settings stored in SQLite         |
+| `storage.get(key)`, `storage.set(key, value)`, `storage.remove(key)` | Namespaced `localStorage` under `owl.plugin.<id>.`                                           |
+| `assetUrl(file)`                                                     | Builds `/api/v1/plugins/<id>/assets?path=<encoded>` for loading stylesheets or static assets |
+| `t(en, zh?)`                                                         | Helper returning `zh` when the owner UI language is `zh-CN`                                  |
+| `actions.navigate(path)`                                             | Client-side navigation to allowed owner paths (rejects external origins and `/share`)        |
+| `actions.openPluginSettings()`, `actions.toast(msg)`                 | Open `/settings/plugins?plugin=<id>` or display a transient workbench toast                  |
 
 If your plugin includes a settings schema, edit its JSON configuration from **Settings → Plugins & themes** (`/settings/plugins`). The daemon validates updates against the schema digest and revision fence in SQLite.
 
 ## Customize CSS themes
 
-Switch between the built-in `core:light` and `core:dark` themes (or follow system preference) from **Settings → Preferences** (`/settings`). To add a custom theme, place a CSS theme manifest under `~/.owlagent/themes/` and select it in `webui.theme` or the Preferences panel:
+Switch between the built-in `core:light` and `core:dark` themes (or follow system preference) from **Settings → Preferences** (`/settings`). To add a custom theme, drop a CSS stylesheet at `~/.owlagent/themes/<id>.css` (the daemon scans `themes/*.css` directly with no separate manifest) and select it in `webui.theme` or the Preferences panel:
 
 - Custom themes override CSS custom properties to restyle colors, surfaces, and typography.
 - Theme stylesheets cannot load external network resources.

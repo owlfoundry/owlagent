@@ -67,7 +67,7 @@ Each Run captures both settings in its resolved composition:
 
 - In `auto` mode, transferable Host tools hand off to the retained execution runtime after the foreground wait expires, returning a canonical handoff receipt so the turn can proceed or settle cleanly.
 - In `inline` mode, transferable tools stay in the originating request (process-backed Shell retains a finite foreground wait in both modes).
-- Both Native runs and Outbound ACP peers (`owlagent-host`) share the same retained execution controls (`info`, `wait`, `result`, `cancel`) scoped to the Thread lineage. Completion after handoff can wake an idle Thread and renders as activity alongside the conversation.
+- Native runs and Outbound ACP peers in `auto` mode (`owlagent-host` bridge; `inline` ACP runs omit them) expose the four retained execution controls — `tool_execution_info`, `tool_execution_wait`, `tool_execution_result`, and `tool_execution_cancel` — scoped to the Thread lineage. Completion after handoff can wake an idle Thread and renders as activity alongside the conversation.
 
 ## Editable Goals (`/goal`, `goal.md`, `Save & notify`)
 
@@ -95,12 +95,12 @@ owlagent inbox list
 owlagent inbox read-all
 ```
 
-| Capability                | Scope and delivery contract                                                                                                                                                                                             |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Discovery & messaging** | Ordinary roots and Coordinators can list, inspect, and message independent roots across Projects (and projectless); Workers inspect and message only their owning Coordinator                                           |
-| **Durable mailbox**       | Serialized per-Thread FIFO batches up to 16 rows / 512 KiB; queue budget of 128 pending rows or 2 MiB per Thread (`429 mailbox_full`); live Native Runs accept steering while busy ACP and approval waits queue cleanly |
-| **Worker lifecycle**      | Terminal Worker outcomes coalesce into lifecycle notifications; clean settlement triggers automatic drain when `auto_followup` is enabled                                                                               |
-| **Inbox & links**         | Owner Inbox splits `needs_human` and `updates` with `open` / `done` states and unread counts; Thread links record Host `worktree` paths and `url` references (with cached public GitHub/GitLab issue/PR status)         |
+| Capability                | Scope and delivery contract                                                                                                                                                                                                |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Discovery & messaging** | Ordinary roots and Coordinators can list, inspect, and message independent roots across Projects (and projectless); Workers can inspect themselves and their owning Coordinator, and message only their owning Coordinator |
+| **Durable mailbox**       | Serialized per-Thread FIFO batches up to 16 rows / 512 KiB; queue budget of 128 pending rows or 2 MiB per Thread (`429 mailbox_full`); live Native Runs accept steering while busy ACP and approval waits queue cleanly    |
+| **Worker lifecycle**      | Terminal Worker outcomes coalesce into lifecycle notifications; clean settlement triggers automatic drain when `auto_followup` is enabled                                                                                  |
+| **Inbox & links**         | Owner Inbox splits `needs_human` and `updates` with `open` / `done` states and unread counts; Thread links record Host `worktree` paths and `url` references (with cached public GitHub/GitLab issue/PR status)            |
 
 ## Side Chat (`/btw`)
 
@@ -141,7 +141,7 @@ External automation clients and agents can operate the daemon over stateless Str
 
 ### Multi-surface CRDT drafts
 
-TUI and WebUI share one Yjs Sync v1 draft room per scope over `/ws/drafts/{scope_key}` (`thread:{id}`, `new:{project_id}`, or `new:` for Personal):
+TUI and WebUI share one Yjs Sync v1 draft room per scope over `/api/v1/ws/drafts/{scope_key}` (`thread:{id}`, `new:{project_id}`, or `new:` for Personal):
 
 - Uses UTF-16 offsets, up to 256K characters, and up to 8 live inline attachment tokens (10 MiB per attachment).
 - Sending or steering freezes the captured state and deletes only the submitted operations on commit, preserving concurrent edits from another window.
