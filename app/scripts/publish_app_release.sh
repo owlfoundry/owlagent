@@ -33,24 +33,45 @@ immutable() {
 }
 
 archives=("$bundle"/*.tar.gz "$bundle"/*.tar.zst "$bundle"/*.zip)
-assets=("${archives[@]}" "$bundle/SHA256SUMS" "$bundle/release-manifest.sig" "$bundle/release-manifest.json")
+installers=("$bundle/install.sh" "$bundle/install.ps1")
+assets=("${archives[@]}" "${installers[@]}" "$bundle/SHA256SUMS" "$bundle/release-manifest.sig" "$bundle/release-manifest.json")
 
 exists=false
-if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+if gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$work/release" 2> "$work/error"; then
     exists=true
     mkdir "$work/github"
     patterns=()
     for file in "${assets[@]}"; do patterns+=(--pattern "${file##*/}"); done
     gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$work/github" "${patterns[@]}"
     for file in "${assets[@]}"; do cmp "$file" "$work/github/${file##*/}"; done
+else
+    read -r status < "$work/release" || true
+    if [[ ! "$status" =~ ^HTTP/[0-9.]+[[:blank:]]404([[:space:]]|$) ]]; then
+        echo 'Could not determine whether the GitHub Release exists; nothing was published.' >&2
+        exit 1
+    fi
+    # The REST tag endpoint only finds published releases. Check for drafts before
+    # treating the tag as available; a failed query is not evidence of absence.
+    if ! gh api graphql -f owner="${GITHUB_REPOSITORY%%/*}" -f name="${GITHUB_REPOSITORY#*/}" \
+        -f tag="$tag" -f query='query($owner: String!, $name: String!, $tag: String!) {
+          repository(owner: $owner, name: $name) { release(tagName: $tag) { isDraft } }
+        }' > "$work/draft" 2> "$work/error" ||
+        ! jq -e '.errors == null and (.data.repository | type == "object" and has("release") and .release == null)' \
+            "$work/draft" > /dev/null; then
+        echo 'Could not rule out an existing GitHub Release or draft; nothing was published.' >&2
+        exit 1
+    fi
 fi
 
-# Fence every archive before committing any of its bytes. A different build must
+# Fence every archive and installer before committing any of their bytes. A different build must
 # not fill gaps from a previous partial upload with mismatched release assets.
 immutable "$bundle/SHA256SUMS" text/plain
 immutable "$bundle/release-manifest.sig" application/json
 for file in "${archives[@]}"; do
     immutable "$file" application/octet-stream
+done
+for file in "${installers[@]}"; do
+    immutable "$file" text/plain
 done
 immutable "$bundle/release-manifest.json" application/json
 

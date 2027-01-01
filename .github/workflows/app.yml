@@ -73,8 +73,10 @@ jobs:
       - run: cargo test --manifest-path app/Cargo.toml --workspace --locked
       - if: runner.os == 'Linux'
         run: |
+          command -v zstd >/dev/null || sudo apt-get install -y zstd
           python3 app/scripts/test_prepare_app_release.py
           python3 app/scripts/test_build_app_manifest.py
+          python3 app/scripts/test_publish_app_release.py
       # Keep fat LTO off Windows PR runners. Release Application checks Windows size.
       - name: Verify stripped application size
         if: runner.os == 'Linux'

@@ -321,6 +321,10 @@ button.icon svg {
   flex: 1;
   min-width: 0;
 }
+.workbench,
+.guest {
+  container-type: inline-size;
+}
 .sidebar {
   width: 256px;
   flex: none;
@@ -1148,20 +1152,16 @@ iframe {
     display: none;
   }
 }
-@media (max-width: 800px) {
-  .settings-strip {
-    display: flex;
-    flex-direction: row;
-    overflow-x: auto;
-    white-space: nowrap;
-    padding: 6px 12px;
-    border-bottom: 1px solid var(--line);
+@container (max-width: 560px) {
+  .reading {
+    --gutter: 16px;
   }
   .composer .tools {
     flex-wrap: wrap;
     justify-content: flex-end;
   }
-  .tools #model {
+  .composer .tools #model {
+    flex: 0 1 auto;
     max-width: clamp(44px, calc(100% - 260px), 36%);
     padding-inline: 6px;
     gap: 4px;
@@ -1169,11 +1169,8 @@ iframe {
   .tools .send {
     margin-left: auto;
   }
-  .tools:has(.stop) #model {
+  .composer .tools:has(.stop) #model {
     max-width: 44px;
-  }
-  .settings-strip a {
-    color: var(--ink);
   }
   .tools .iterations {
     order: -1;
@@ -1197,7 +1194,19 @@ iframe {
   .options select {
     min-width: 0;
   }
-
+}
+@media (max-width: 800px) {
+  .settings-strip {
+    display: flex;
+    flex-direction: row;
+    overflow-x: auto;
+    white-space: nowrap;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .settings-strip a {
+    color: var(--ink);
+  }
   :root {
     --gutter: 16px;
   }

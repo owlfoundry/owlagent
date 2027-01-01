@@ -133,10 +133,14 @@ fn file(State(files): State<HttpFiles>, uri: &Uri) -> (StatusCode, Bytes) {
 
 impl Mirror {
     async fn serve(version: &str, executable: &[u8], corrupt_mirror: bool) -> Self {
+        Self::serve_archive(version, archive(executable), corrupt_mirror).await
+    }
+
+    async fn serve_archive(version: &str, archive: Vec<u8>, corrupt_mirror: bool) -> Self {
         let tag = format!("app-v{version}");
         let suffix = if cfg!(windows) { "zip" } else { "tar.gz" };
         let name = format!("owlagent-{version}-{}.{suffix}", fixtures::TARGET);
-        let archive = Bytes::from(archive(executable));
+        let archive = Bytes::from(archive);
         let manifest = serde_json::to_vec(&serde_json::json!({
             "schema":1, "product":"owlagent", "tag":tag, "version":version,
             "protocol_version":owlagent_protocol::VERSION, "breaking":false, "min_auto_upgrade_from":"0.0.0-dev",
@@ -352,14 +356,22 @@ async fn signed_hot_upgrade_preserves_state_and_rolls_back_a_failing_candidate()
 
 #[tokio::test]
 async fn signed_cold_upgrade_runs_migrations_without_a_resident_daemon() {
-    // The release job feeds the exact staged executable to this helper, compiled from
-    // the development checkout so 0.0.1 is always an admissible candidate version.
+    // Release jobs serve the published archive bytes, using a development harness
+    // so 0.0.1 is an admissible candidate version without a real release tag.
     let binary = std::env::var_os("OWLAGENT_SMOKE_BINARY");
     let binary = binary.as_deref().map_or(Path::new(BIN), Path::new);
     let fixture = Installation::from_binary(binary);
-    let mirror = Mirror::serve("0.0.1", &fs::read(binary).unwrap(), false).await;
+    let executable = fs::read(binary).unwrap();
+    let mirror = match std::env::var_os("OWLAGENT_SMOKE_ARCHIVE") {
+        Some(path) => Mirror::serve_archive("0.0.1", fs::read(path).unwrap(), false).await,
+        None => Mirror::serve("0.0.1", &executable, false).await,
+    };
     let status = mirror.apply(&fixture.install).await;
     assert_eq!(status.phase, UpdatePhase::Committed, "{status:?}");
+    assert_eq!(
+        sha(&fs::read(&fixture.install.exe).unwrap()),
+        sha(&executable)
+    );
     assert!(fixture.install.root.join("state.db").is_file());
     assert!(!fixture.install.root.join("runtime.json").exists());
     let receipt = fixture

@@ -5,33 +5,43 @@ import argparse
 import gzip
 from pathlib import Path
 import shutil
+from stat import S_IFREG
+from struct import pack
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import zipfile
 
 from build_app_manifest import TARGETS
-from prepare_app_release import release_version
+from prepare_app_release import APP, release_version
+
+LICENSE = APP.parent / "LICENSE"
 
 
 def package(binary: Path, output: Path, tag: str, target: str) -> None:
     output.mkdir(parents=True, exist_ok=True)
     stem = f"owlagent-{release_version(tag)}-{target}"
     if target.endswith("-windows-msvc"):
-        with zipfile.ZipFile(output / f"{stem}.zip", "w") as archive, binary.open("rb") as source:
-            info = zipfile.ZipInfo("owlagent.exe")  # Fixed DOS epoch and no host-dependent path.
-            info.create_system = 0
-            info.compress_type = zipfile.ZIP_DEFLATED
-            with archive.open(info, "w") as entry:
-                shutil.copyfileobj(source, entry)
+        with zipfile.ZipFile(output / f"{stem}.zip", "w") as archive:
+            for path, name, mode in ((binary, "owlagent.exe", 0o755), (LICENSE, "LICENSE", 0o644)):
+                info = zipfile.ZipInfo(name)  # DOS timestamp starts at 1980; record Unix mtime separately.
+                info.create_system = 3
+                info.external_attr = (S_IFREG | mode) << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                # Info-ZIP extended timestamp (mtime only), then Unix UID/GID (one byte each).
+                info.extra = pack("<HHBIHH5B", 0x5455, 5, 1, 0, 0x7875, 5, 1, 1, 0, 1, 0)
+                with path.open("rb") as source, archive.open(info, "w") as entry:
+                    shutil.copyfileobj(source, entry)
         return
     with TemporaryDirectory() as tmp:
         tar_path = Path(tmp) / "owlagent.tar"
-        with tarfile.open(tar_path, "w", format=tarfile.USTAR_FORMAT) as archive, binary.open("rb") as source:
-            info = tarfile.TarInfo("owlagent")
-            info.mode = 0o755
-            info.size = binary.stat().st_size
-            archive.addfile(info, source)
+        with tarfile.open(tar_path, "w", format=tarfile.USTAR_FORMAT) as archive:
+            for path, name, mode in ((binary, "owlagent", 0o755), (LICENSE, "LICENSE", 0o644)):
+                info = tarfile.TarInfo(name)  # mtime and owner IDs default to zero.
+                info.mode = mode
+                info.size = path.stat().st_size
+                with path.open("rb") as source:
+                    archive.addfile(info, source)
         with (output / f"{stem}.tar.gz").open("wb") as compressed, tar_path.open("rb") as source:
             with gzip.GzipFile(filename="", mode="wb", fileobj=compressed, mtime=0, compresslevel=6) as gzip_file:
                 shutil.copyfileobj(source, gzip_file)

@@ -171,16 +171,14 @@ jobs:
           test "$("$python" app/scripts/prepare_app_release.py --tag "$TAG")" = "$VERSION"
           cargo update --workspace --manifest-path app/Cargo.toml
           cargo build --release --locked --manifest-path app/Cargo.toml --target "$TARGET" --bin owlagent
-      - name: Check Linux size, smoke, and package Unix
+      - name: Record size, smoke, and package Unix
         if: runner.os != 'Windows'
         shell: bash
         run: |
           source="app/target/$TARGET/release/owlagent"
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            size=$(stat -c %s "$source")
-            printf 'Stripped %s owlagent: %s bytes\n' "$TARGET" "$size" >> "$GITHUB_STEP_SUMMARY"
-            test "$size" -le 52428800
-          fi
+          size=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$source")
+          printf 'Stripped %s owlagent: %s bytes\n' "$TARGET" "$size" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$RUNNER_OS" == Linux ]]; then test "$size" -le 52428800; fi
           binary="$RUNNER_TEMP/owlagent"
           cp "$source" "$binary"
           test "$("$binary" --version)" = "owlagent $VERSION"
@@ -189,7 +187,8 @@ jobs:
             if [[ "$RUNNER_OS" == macOS ]]; then brew install zstd; else sudo apt-get install -y zstd; fi
           fi
           python3 app/scripts/package_app.py --binary "$binary" --dir archives --tag "$TAG" --target "$TARGET"
-          printf 'OWLAGENT_SMOKE_BINARY=%s\n' "$binary" >> "$GITHUB_ENV"
+          printf 'OWLAGENT_SMOKE_BINARY=%s\nOWLAGENT_SMOKE_ARCHIVE=%s\n' \
+            "$binary" "$PWD/archives/owlagent-$VERSION-$TARGET.tar.gz" >> "$GITHUB_ENV"
       - name: Check Windows size, smoke, and package
         if: runner.os == 'Windows'
         shell: pwsh
@@ -204,12 +203,14 @@ jobs:
           if ((& $binary --version) -ne "owlagent $env:VERSION") { throw 'Incorrect release version.' }
           & $binary __codeact-worker --self-test
           python app/scripts/package_app.py --binary $binary --dir archives --tag $env:TAG --target $env:TARGET
+          $archive = Join-Path $env:GITHUB_WORKSPACE "archives/owlagent-$env:VERSION-$env:TARGET.zip"
           "OWLAGENT_SMOKE_BINARY=$binary" >> $env:GITHUB_ENV
-      - name: Exercise signed cold probation of the staged executable
+          "OWLAGENT_SMOKE_ARCHIVE=$archive" >> $env:GITHUB_ENV
+      - name: Exercise signed cold probation from the packaged archive
         shell: bash
         run: |
           # The fixture simulates an older development install and checks the successful
-          # --probation-oneshot receipt. The candidate is the exact packaged executable.
+          # --probation-oneshot receipt. It serves the archive that will be published.
           git restore -- app/Cargo.toml app/Cargo.lock
           cargo clean --release --manifest-path app/Cargo.toml --target "$TARGET"
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
@@ -263,7 +264,9 @@ jobs:
             key_id=rehearsal
           fi
           unset PRODUCTION_KEY_PEM
+          command -v zstd >/dev/null || sudo apt-get install -y zstd
           python3 app/scripts/test_build_app_manifest.py
+          python3 app/scripts/test_publish_app_release.py
           python3 app/scripts/build_app_manifest.py build --tag "$TAG" --dir bundle \
             --signing-key "$private" --key-id "$key_id" --public-keys "$public"
           python3 app/scripts/build_app_manifest.py verify --tag "$TAG" --dir bundle --public-keys "$public"

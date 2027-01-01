@@ -24,6 +24,7 @@ TARGETS = (
 MANIFEST = "release-manifest.json"
 SIGNATURE = "release-manifest.sig"
 CHECKSUMS = "SHA256SUMS"
+INSTALLERS = ("install.sh", "install.ps1")
 POINTER = "latest"
 MAX_ARCHIVE = 128 * 1024 * 1024  # Native updater limit, also applied to alternate archives.
 ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
@@ -106,6 +107,8 @@ def metadata(directory: Path, tag: str, breaking: bool, min_auto_upgrade_from: s
         if not path.is_file() or not 0 < sizes[name] <= MAX_ARCHIVE:
             raise ValueError(f"invalid archive size or type: {name}")
         checksums[name] = digest(path)
+    for name in INSTALLERS:
+        checksums[name] = digest(directory / name)
     manifest = json_bytes({
         "schema": 1,
         "product": "owlagent",
@@ -132,6 +135,8 @@ def build(directory: Path, tag: str, key_id: str, private_key: Path, keys: dict[
           breaking: bool, min_auto_upgrade_from: str) -> None:
     if keys.get(key_id) != public_key(private_key):
         raise ValueError("signing key does not match the trusted public key for its ID")
+    for name in INSTALLERS:
+        (directory / name).write_bytes((APP / "scripts" / name).read_bytes())
     raw, checksums = metadata(directory, tag, breaking, min_auto_upgrade_from)
     with TemporaryDirectory() as tmp:
         message = Path(tmp) / MANIFEST
@@ -176,7 +181,7 @@ def verify(directory: Path, tag: str, keys: dict[str, str]) -> None:
         raise ValueError("invalid breaking flag")
     expected, checksums = metadata(directory, tag, manifest["breaking"], manifest["min_auto_upgrade_from"])
     if raw != expected or (directory / CHECKSUMS).read_bytes() != checksums:
-        raise ValueError("manifest or SHA256SUMS does not match the release archives")
+        raise ValueError("manifest or SHA256SUMS does not match the release assets")
     pointer = latest(tag, raw)
     if pointer is None and (directory / POINTER).exists():
         raise ValueError("prereleases must not contain a latest pointer")

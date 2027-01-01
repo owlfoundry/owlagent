@@ -427,10 +427,7 @@ function Shell() {
             label={t("Show sidebar", "展开侧栏")}
             onClick={() => {
               if (innerWidth <= 800) toggle(true);
-              else {
-                if (innerWidth <= 1100) panel(0);
-                collapse(false);
-              }
+              else collapse(false);
             }}
           >
             <SidebarSimpleIcon />
