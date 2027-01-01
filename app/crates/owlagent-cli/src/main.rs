@@ -482,7 +482,7 @@ async fn run(args: Cli) -> Result<()> {
             env!("CARGO_PKG_VERSION")
         );
     }
-    dispatch(
+    Box::pin(dispatch(
         args.command,
         local,
         client,
@@ -490,7 +490,7 @@ async fn run(args: Cli) -> Result<()> {
         args.project,
         remote,
         &state,
-    )
+    ))
     .await
 }
 
