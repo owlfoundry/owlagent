@@ -11,7 +11,7 @@ bin_dir=${HOME:?HOME is required}/.local/bin
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --source) source=${2:?expected mirror or github} ;;
-        --version) version=${2:?expected app-vX.Y.Z} ;;
+        --version) version=${2:?expected vX.Y.Z} ;;
         --bin-dir) bin_dir=${2:?expected install directory} ;;
         *) printf '%s\n' "Unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -27,10 +27,13 @@ trap 'rm -rf "$tmp"; if [ -n "${stage:-}" ]; then rm -f "$stage"; fi' EXIT
 trap 'exit 1' HUP INT TERM
 
 valid_tag() {
-    printf '%s\n' "$1" | grep -Eq '^app-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+    case "$1" in v0.0.0-dev|*[!0-9A-Za-z.-]*) return 1 ;; esac
+    number='(0|[1-9][0-9]*)'
+    identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    printf '%s\n' "$1" | LC_ALL=C grep -Eq "^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$"
 }
 if [ -n "$version" ] && ! valid_tag "$version"; then
-    printf '%s\n' 'Expected --version app-vX.Y.Z' >&2; exit 2
+    printf '%s\n' 'Expected --version vX.Y.Z' >&2; exit 2
 fi
 
 curl_fetch() {
@@ -61,8 +64,9 @@ import sys
 versions = []
 for path in pathlib.Path(sys.argv[1]).glob("releases.*"):
     for entry in json.loads(path.read_bytes()):
-        match = re.fullmatch(r"app-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", entry["tag_name"])
-        if match and not (entry["draft"] or entry["prerelease"]):
+        match = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", entry["tag_name"])
+        if (match and not (entry["draft"] or entry["prerelease"])
+                and any(asset["name"] == "SHA256SUMS" for asset in entry.get("assets", []))):
             versions.append((tuple(map(int, match.groups())), entry["tag_name"]))
 if not versions:
     sys.exit("No stable OwlAgent application release found")
@@ -78,8 +82,9 @@ try_origin() {
         if [ -z "$tag" ]; then
             mirror_fetch "$base/latest" -o "$tmp/latest" || return 1
             IFS=' ' read -r tag pointer rest < "$tmp/latest" || return 1
-            case "$tag" in app-v*-*) return 1 ;; esac
+            case "$tag" in v*-*) return 1 ;; esac
             [ -z "$rest" ] && printf '%s\n' "$pointer" | grep -Eq '^[0-9a-f]{64}$' || return 1
+            printf '%s %s\n' "$tag" "$pointer" | cmp -s - "$tmp/latest" || return 1
         fi
         valid_tag "$tag" || return 1
         mirror_fetch "$base/$tag/SHA256SUMS" -o "$tmp/sums" || return 1
@@ -90,13 +95,10 @@ try_origin() {
         curl_fetch --location --max-redirs 4 "$base/$tag/SHA256SUMS" -o "$tmp/sums" || return 1
     fi
     valid_tag "$tag" || return 1
-    archive=owlagent-${tag#app-v}-$target.tar.gz
-    alternate=owlagent-$tag-$target.tar.gz
-    entry=$(awk -v file="$archive" -v other="$alternate" '
-        NF == 2 {name=$2; sub(/^\*/, "", name); if (name==file || name==other) {n++; line=$1 " " name}}
-        END {if (n==1) print line; else exit 1}' "$tmp/sums") || return 1
-    expected=${entry%% *}
-    archive=${entry#* }
+    archive=owlagent-${tag#v}-$target.tar.gz
+    expected=$(awk -v file="$archive" '
+        NF == 2 {name=$2; sub(/^\*/, "", name); if (name==file) {n++; digest=$1}}
+        END {if (n==1) print digest; else exit 1}' "$tmp/sums") || return 1
     printf '%s\n' "$expected" | grep -Eq '^[0-9a-fA-F]{64}$' || return 1
     if [ "$origin" = mirror ]; then
         mirror_fetch "$base/$tag/$archive" -o "$tmp/archive" || return 1

@@ -50,6 +50,13 @@ struct GithubRelease {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -129,29 +136,17 @@ impl Distribution {
         let pinned = selection
             .version
             .as_deref()
-            .map(|tag| parse_tag(tag).map(|v| format!("app-v{v}")))
+            .map(|tag| parse_tag(tag).map(|_| tag))
             .transpose()?;
         match selection.source {
             UpdateSource::Auto => {
                 match self
-                    .origin(
-                        UpdateSource::Mirror,
-                        pinned.as_deref(),
-                        installed,
-                        watermark,
-                        stage,
-                    )
+                    .origin(UpdateSource::Mirror, pinned, installed, watermark, stage)
                     .await
                 {
                     Ok(release) => Ok(release),
                     Err(mirror) => self
-                        .origin(
-                            UpdateSource::Github,
-                            pinned.as_deref(),
-                            installed,
-                            watermark,
-                            stage,
-                        )
+                        .origin(UpdateSource::Github, pinned, installed, watermark, stage)
                         .await
                         .with_context(|| {
                             format!("mirror rejected: {mirror:#}; GitHub fallback failed")
@@ -159,7 +154,7 @@ impl Distribution {
                 }
             }
             source => {
-                self.origin(source, pinned.as_deref(), installed, watermark, stage)
+                self.origin(source, pinned, installed, watermark, stage)
                     .await
             }
         }
@@ -178,6 +173,10 @@ impl Distribution {
             for release in releases {
                 if !release.draft
                     && !release.prerelease
+                    && release
+                        .assets
+                        .iter()
+                        .any(|asset| asset.name == "release-manifest.json")
                     && let Ok(version) = parse_tag(&release.tag_name)
                     && version.pre.is_empty()
                     && best.as_ref().is_none_or(|known| version > *known)
@@ -190,7 +189,7 @@ impl Distribution {
             }
         }
         Ok(format!(
-            "app-v{}",
+            "v{}",
             best.context("no stable OwlAgent application release")?
         ))
     }
@@ -256,8 +255,7 @@ impl Distribution {
             .context("release does not support this platform")?;
         let suffix = if cfg!(windows) { "zip" } else { "tar.gz" };
         ensure!(
-            target.archive_name == format!("owlagent-{}-{TARGET}.{suffix}", manifest.version)
-                || target.archive_name == format!("owlagent-{tag}-{TARGET}.{suffix}"),
+            target.archive_name == format!("owlagent-{}-{TARGET}.{suffix}", manifest.version),
             "unexpected archive name"
         );
         ensure!(
@@ -334,11 +332,11 @@ impl Distribution {
 
 fn parse_tag(tag: &str) -> Result<Version> {
     let version: Version = tag
-        .strip_prefix("app-v")
-        .context("expected app-vX.Y.Z tag")?
+        .strip_prefix("v")
+        .context("expected vX.Y.Z tag")?
         .parse()?;
     ensure!(
-        version.build.is_empty() && format!("app-v{version}") == tag,
+        version.build.is_empty() && tag != "v0.0.0-dev" && format!("v{version}") == tag,
         "invalid app release tag"
     );
     Ok(version)
@@ -503,6 +501,7 @@ mod tests {
         signature::{Ed25519KeyPair, KeyPair as _},
     };
     use serde_json::json;
+    use std::collections::BTreeMap;
 
     #[tokio::test]
     async fn a_newer_verified_floor_invalidates_a_staged_release_before_replacement() {
@@ -541,7 +540,7 @@ mod tests {
         )
         .unwrap();
         let raw = serde_json::to_vec(
-            &json!({"schema":1,"product":"owlagent","tag":"app-v1.2.3","version":"1.2.3",
+            &json!({"schema":1,"product":"owlagent","tag":"v1.2.3","version":"1.2.3",
             "protocol_version":1,"min_auto_upgrade_from":"1.0.0","breaking":false,"targets":[]}),
         )
         .unwrap();
@@ -551,27 +550,62 @@ mod tests {
             .unwrap()
         };
         let sig = signatures("fixture");
-        assert!(dist.verify(&raw, &sig, "app-v1.2.3", None).is_ok());
-        assert!(dist.verify(&raw, &sig, "app-v1.2.4", None).is_err());
+        assert!(dist.verify(&raw, &sig, "v1.2.3", None).is_ok());
+        assert!(dist.verify(&raw, &sig, "v1.2.4", None).is_err());
         assert!(
-            dist.verify(&raw, &sig, "app-v1.2.3", Some(&hex::encode([0; 32])))
+            dist.verify(&raw, &sig, "v1.2.3", Some(&hex::encode([0; 32])))
                 .is_err()
         );
         assert!(
-            dist.verify(&raw, &signatures("unknown"), "app-v1.2.3", None)
+            dist.verify(&raw, &signatures("unknown"), "v1.2.3", None)
                 .is_err()
         );
         let mut changed = raw;
         changed.push(b'\n');
-        assert!(dist.verify(&changed, &sig, "app-v1.2.3", None).is_err());
+        assert!(dist.verify(&changed, &sig, "v1.2.3", None).is_err());
+    }
+
+    #[test]
+    fn release_tags_use_canonical_semver() {
+        assert_eq!(parse_tag("v1.2.3-rc.1").unwrap().to_string(), "1.2.3-rc.1");
         for invalid in [
-            "v1.2.3",
-            "app-v../1.2.3",
-            "app-v1.2.3+metadata",
-            "app-v01.2.3",
+            "1.2.3",
+            "app-v1.2.3",
+            "v../1.2.3",
+            "v1.2.3+metadata",
+            "v01.2.3",
+            "v1.2.3-rc.01",
+            "v0.0.0-dev",
         ] {
             assert!(parse_tag(invalid).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn github_latest_requires_the_manifest_asset_and_orders_stable_versions() {
+        let releases = json!([
+            {"tag_name":"v0.3.0", "draft":false, "prerelease":false, "assets":[]},
+            {"tag_name":"v0.4.0", "draft":false, "prerelease":false,
+                "assets":[{"name":"release-manifest.json"}]},
+            {"tag_name":"v9.0.0", "draft":false, "prerelease":false,
+                "assets":[{"name":"SHA256SUMS"}]},
+            {"tag_name":"v0.5.0-rc.1", "draft":false, "prerelease":false,
+                "assets":[{"name":"release-manifest.json"}]},
+            {"tag_name":"v0.6.0", "draft":true, "prerelease":false,
+                "assets":[{"name":"release-manifest.json"}]},
+            {"tag_name":"v0.2.0", "draft":false, "prerelease":false,
+                "assets":[{"name":"release-manifest.json"}]}
+        ]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || async { axum::Json(releases) }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let distribution = Distribution::new(&url, &url, &url, BTreeMap::new()).unwrap();
+        assert_eq!(distribution.github_latest().await.unwrap(), "v0.4.0");
+        task.abort();
     }
 
     #[cfg(target_os = "linux")]
@@ -627,7 +661,7 @@ mod tests {
             "--dir",
             ".",
             "--tag",
-            "app-v1.2.3",
+            "v1.2.3",
             "--key-id",
             "fixture",
             "--signing-key",

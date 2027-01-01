@@ -1,7 +1,7 @@
 //! Installs the exact upstream Envd build compatible with this application.
 use super::release::{download, github_redirect};
 use anyhow::{Context, Result, ensure};
-use reqwest::{Client, Url, redirect::Policy};
+use reqwest::{Client, Url};
 use std::{
     fs::{self, File},
     io::{self, Read},
@@ -77,10 +77,8 @@ pub(crate) fn path(root: &Path) -> PathBuf {
 }
 
 pub(crate) struct Distribution {
-    mirror: Url,
-    github: Url,
-    mirror_http: Client,
-    github_http: Client,
+    upstream: Url,
+    http: Client,
 }
 
 pub(crate) struct Candidate {
@@ -105,18 +103,15 @@ impl Candidate {
 
 impl Distribution {
     pub(crate) fn production() -> Result<Self> {
-        let client = || {
-            Client::builder()
+        Ok(Self {
+            upstream: format!("https://github.com/converge-ai-labs/agent-foundation/releases/download/release/a13n-envd-v{REQUIRED_ENVD_VERSION}/").parse()?,
+            http: Client::builder()
                 .https_only(true)
                 .no_proxy()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(45))
-        };
-        Ok(Self {
-            mirror: format!("https://dl.owlfoundry.org/owlagent/envd/v{REQUIRED_ENVD_VERSION}/").parse()?,
-            github: format!("https://github.com/converge-ai-labs/agent-foundation/releases/download/release/a13n-envd-v{REQUIRED_ENVD_VERSION}/").parse()?,
-            mirror_http: client().redirect(Policy::none()).build()?,
-            github_http: client().redirect(github_redirect()).build()?,
+                .redirect(github_redirect())
+                .build()?,
         })
     }
 
@@ -140,25 +135,15 @@ impl Distribution {
             .prefix(".install-")
             .tempdir_in(&dir)?;
         let archive = stage.path().join("archive");
-        let mirror = download(
-            &self.mirror_http,
-            self.mirror.join(pin.archive)?,
+        download(
+            &self.http,
+            self.upstream.join(pin.archive)?,
             &archive,
             pin.size,
             pin.sha256,
         )
-        .await;
-        if let Err(error) = mirror {
-            download(
-                &self.github_http,
-                self.github.join(pin.archive)?,
-                &archive,
-                pin.size,
-                pin.sha256,
-            )
-            .await
-            .context(format!("mirror failed: {error:#}"))?;
-        }
+        .await
+        .context("download pinned a13n-envd from Agent Foundation")?;
         let os_path = stage.path().join(EXE);
         let for_unpack = os_path.clone();
         tokio::task::spawn_blocking(move || unpack(File::open(archive)?, &for_unpack)).await??;
@@ -275,7 +260,6 @@ mod tests {
     use super::*;
     use axum::{Router, http::StatusCode, routing::get};
     use sha2::{Digest, Sha256};
-    use std::sync::{Arc, Mutex};
 
     fn archive(script: &[u8]) -> Vec<u8> {
         let compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -287,74 +271,74 @@ mod tests {
         tar.into_inner().unwrap().finish().unwrap()
     }
 
+    #[test]
+    fn production_uses_the_pinned_upstream_release() {
+        let distribution = Distribution::production().unwrap();
+        assert_eq!(
+            distribution
+                .upstream
+                .join(artifact(TARGET).unwrap().archive)
+                .unwrap()
+                .as_str(),
+            format!(
+                "https://github.com/converge-ai-labs/agent-foundation/releases/download/release/a13n-envd-v1.2.2/a13n-envd-1.2.2-{TARGET}.tar.gz"
+            )
+        );
+    }
+
     #[tokio::test]
-    async fn pinned_installer_uses_mirror_first_and_never_promotes_unverified_bytes() {
+    async fn pinned_installer_never_promotes_unverified_bytes() {
         let script = b"#!/bin/sh\nprintf 'a13n-envd 1.2.2\\n'\n";
         let good = archive(script);
         let wrong_version = archive(b"#!/bin/sh\nprintf 'a13n-envd 9.9.9\\n'\n");
         let root = tempfile::tempdir().unwrap();
-        let modes = ["mirror", "fallback", "size", "sha256", "version"];
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        for mode in modes {
-            let urls = calls.clone();
-            let archive = if mode == "version" {
+        let installed = path(root.path());
+        crate::files::private_dir(installed.parent().unwrap()).unwrap();
+        for mode in ["ok", "missing", "size", "sha256", "version"] {
+            fs::write(&installed, b"previous runtime").unwrap();
+            let payload = if mode == "version" {
                 &wrong_version
             } else {
                 &good
             };
-            let pin_sha = hex::encode(Sha256::digest(archive));
+            let sha256 = hex::encode(Sha256::digest(payload));
             let pin = Pin {
                 archive: "asset",
-                size: archive.len() as u64,
-                sha256: &pin_sha,
+                size: payload.len() as u64,
+                sha256: &sha256,
             };
-            let download = archive.clone();
-            let router = Router::new().route(
-                "/{source}/asset",
-                get(
-                    async move |axum::extract::Path(source): axum::extract::Path<String>| {
-                        urls.lock().unwrap().push(source.clone());
-                        let mut payload = download.clone();
-                        match mode {
-                            "fallback" if source == "mirror" => (StatusCode::NOT_FOUND, Vec::new()),
-                            "size" => {
-                                payload.pop();
-                                (StatusCode::OK, payload)
-                            }
-                            "sha256" => {
-                                payload[0] ^= 1;
-                                (StatusCode::OK, payload)
-                            }
-                            _ => (StatusCode::OK, payload),
-                        }
-                    },
-                ),
+            let mut body = payload.clone();
+            let status = match mode {
+                "missing" => StatusCode::NOT_FOUND,
+                "size" => {
+                    body.pop();
+                    StatusCode::OK
+                }
+                "sha256" => {
+                    body[0] ^= 1;
+                    StatusCode::OK
+                }
+                _ => StatusCode::OK,
+            };
+            let app = Router::new().route(
+                "/upstream/asset",
+                get(move || async move { (status, body) }),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let task = tokio::spawn(async move {
-                axum::serve(listener, router).await.unwrap();
-            });
-            let client = Client::builder().no_proxy().build().unwrap();
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let distribution = Distribution {
-                mirror: format!("http://{addr}/mirror/").parse().unwrap(),
-                github: format!("http://{addr}/github/").parse().unwrap(),
-                mirror_http: client.clone(),
-                github_http: client,
+                upstream: format!("http://{addr}/upstream/").parse().unwrap(),
+                http: Client::builder().no_proxy().build().unwrap(),
             };
             let result = distribution.prepare_pinned(root.path(), pin).await;
-            if matches!(mode, "mirror" | "fallback") {
+            assert_eq!(fs::read(&installed).unwrap(), b"previous runtime");
+            if mode == "ok" {
                 result.unwrap().publish().unwrap();
+                assert_eq!(fs::read(&installed).unwrap(), script);
             } else {
                 assert!(result.is_err(), "{mode} must fail");
             }
-            assert_eq!(fs::read(path(root.path())).unwrap(), script);
-            let expected = if matches!(mode, "mirror" | "version") {
-                vec!["mirror"]
-            } else {
-                vec!["mirror", "github"]
-            };
-            assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
             task.abort();
         }
     }

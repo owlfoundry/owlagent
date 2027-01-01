@@ -19,13 +19,13 @@ The CLI selects worker mode before starting Tokio. The server receives a worker 
 
 ## Size and dependency budget
 
-The initial review budget is **50 MiB per stripped executable**, including at most **5 MiB of embedded UI assets**. Measure each target before publication and review any increase beyond its budget. These are engineering limits, not measured sizes. Release builds use size optimization (`z`), fat LTO, one codegen unit, symbol stripping and unwinding. Enable SDK features only as their callers ship. OpenAPI generation is opt-in; the executable embeds the checked-in snapshot instead of linking its generator. HTTPS uses rustls with ring; do not add another TLS backend.
+The initial review budget is **50 MiB per stripped executable**, including at most **5 MiB of embedded UI assets**. Release CI enforces the 50 MiB executable limit on Linux and Windows and records macOS executable sizes for review. These are engineering limits, not measured sizes. Release builds use size optimization (`z`), fat LTO, one codegen unit, symbol stripping and unwinding. Enable SDK features only as their callers ship. OpenAPI generation is opt-in; the executable embeds the checked-in snapshot instead of linking its generator. HTTPS uses rustls with ring; do not add another TLS backend.
 
 Build the WebUI once per release. Precompress text assets with Brotli or gzip; serve negotiated encodings with `Vary: Accept-Encoding` and provide identity responses by decoding as needed. Keep source maps, uncompressed duplicates, development dependencies and the Node runtime out of the binary. Backend-only builds require no frontend toolchain.
 
 ## Distribution contract
 
-`vX.Y.Z` remains the SDK release namespace. Application releases use `app-vX.Y.Z` with optional SemVer prerelease identifiers. In a disposable release checkout, `app/scripts/prepare_app_release.py` checks the development sentinel and substitutes only the nested workspace version. Refresh application lock entries separately before building with `--locked`. Prereleases never replace the stable latest release.
+Starting at `v0.4.0`, one `vX.Y.Z` tag publishes the SDK and application from the same commit. Tags may include SemVer prerelease identifiers. Release jobs inject the shared release version into their respective workspaces and refresh each workspace lockfile before building with `--locked`. Prereleases never replace the stable latest release.
 
 Publish `owlagent-{version}-{target}.tar.gz` on Unix and `.zip` on Windows, containing the executable and license. Targets:
 

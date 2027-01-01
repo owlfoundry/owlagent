@@ -78,7 +78,7 @@ immutable "$bundle/release-manifest.json" application/json
 if [[ "$exists" == false ]]; then
     flags=()
     if [[ "$prerelease" == true ]]; then flags+=(--prerelease); fi
-    gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+    gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
         --title "OwlAgent $tag" --notes-file "$notes" "${flags[@]}" "${assets[@]}"
 fi
 
@@ -94,8 +94,12 @@ if [[ "$prerelease" == true ]]; then exit 0; fi
 for attempt in 1 2 3; do
     if match=$(aws_r2 get-object --key owlagent/latest "$work/latest" --query ETag --output text 2> "$work/error"); then
         read -r current digest extra < "$work/latest"
-        if [[ ! "$current" =~ ^app-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ||
+        if [[ ! "$current" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ||
             ! "$digest" =~ ^[0-9a-f]{64}$ || -n "$extra" ]]; then
+            echo 'Invalid existing stable pointer.' >&2
+            exit 1
+        fi
+        if ! cmp -s "$work/latest" <(printf '%s %s\n' "$current" "$digest"); then
             echo 'Invalid existing stable pointer.' >&2
             exit 1
         fi

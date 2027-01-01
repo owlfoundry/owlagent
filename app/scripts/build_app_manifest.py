@@ -87,7 +87,7 @@ def digest(path: Path) -> str:
 
 def metadata(directory: Path, tag: str, breaking: bool, min_auto_upgrade_from: str) -> tuple[bytes, bytes]:
     version = release_version(tag)
-    release_version(f"app-v{min_auto_upgrade_from}")
+    release_version(f"v{min_auto_upgrade_from}")
     primary = {}
     expected = set()
     for target in TARGETS:

@@ -137,7 +137,7 @@ impl Mirror {
     }
 
     async fn serve_archive(version: &str, archive: Vec<u8>, corrupt_mirror: bool) -> Self {
-        let tag = format!("app-v{version}");
+        let tag = format!("v{version}");
         let suffix = if cfg!(windows) { "zip" } else { "tar.gz" };
         let name = format!("owlagent-{version}-{}.{suffix}", fixtures::TARGET);
         let archive = Bytes::from(archive);
@@ -155,11 +155,24 @@ impl Mirror {
         ]}))
         .unwrap();
         let mut responses = HashMap::new();
+        if !version.contains('-') {
+            responses.insert(
+                "/mirror/latest".into(),
+                Bytes::from(format!("{tag} {}\n", sha(&manifest))),
+            );
+        }
         responses.insert(
-            "/mirror/latest".into(),
-            Bytes::from(format!("{tag} {}\n", sha(&manifest))),
+            "/github/api".into(),
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!([
+                    {"tag_name":"v0.3.0", "draft":false, "prerelease":false, "assets":[]},
+                    {"tag_name":"v9.9.9", "draft":false, "prerelease":false, "assets":[]},
+                    {"tag_name":tag, "draft":false, "prerelease":false,
+                        "assets":[{"name":"release-manifest.json"}]}
+                ]))
+                .unwrap(),
+            ),
         );
-        responses.insert("/github/api".into(), Bytes::from(format!(r#"[{{"tag_name":"v9.9.9","draft":false,"prerelease":false}},{{"tag_name":"{tag}","draft":false,"prerelease":false}}]"#)));
         for origin in ["mirror", "github"] {
             responses.insert(
                 format!("/{origin}/{tag}/release-manifest.json"),
@@ -200,11 +213,15 @@ impl Mirror {
         }
     }
 
-    async fn apply(&self, install: &Install) -> owlagent_protocol::UpdateStatus {
+    async fn apply(
+        &self,
+        install: &Install,
+        tag: Option<String>,
+    ) -> owlagent_protocol::UpdateStatus {
         let _serial = SIGNED_UPGRADE.lock().await;
         let mirror = format!("{}/mirror/", self.url);
         let github = format!("{}/github/", self.url);
-        let apply = fixtures::apply(install.clone(), &mirror, &github, self.pubkey);
+        let apply = fixtures::apply(install.clone(), &mirror, &github, self.pubkey, tag);
         tokio::pin!(apply);
         // The in-process upgrade helper also spawns probation and replacement daemons.
         // Exclude fixture copies during its synchronous polls, not while it awaits I/O.
@@ -308,8 +325,8 @@ async fn signed_hot_upgrade_preserves_state_and_rolls_back_a_failing_candidate()
     )
     .unwrap();
     let bytes = fs::read(BIN).unwrap();
-    let mirror = Mirror::serve("0.0.1", &bytes, true).await;
-    let successful = mirror.apply(&fixture.install).await;
+    let mirror = Mirror::serve("0.4.0", &bytes, true).await;
+    let successful = mirror.apply(&fixture.install, None).await;
     assert_eq!(successful.phase, UpdatePhase::Committed, "{successful:?}");
     let created = fixture.runtime();
     assert_ne!(first.instance_id, created.instance_id);
@@ -328,11 +345,16 @@ async fn signed_hot_upgrade_preserves_state_and_rolls_back_a_failing_candidate()
     assert!(
         requests
             .iter()
-            .any(|path| path.starts_with("/github/") && path.ends_with("/release-manifest.sig"))
+            .any(|path| path == "/github/v0.4.0/release-manifest.sig")
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|path| path.starts_with("/github/v0.3.0/"))
     );
     assert!(!requests.iter().any(|path| path.ends_with("SHA256SUMS")));
-    let failure = Mirror::serve("0.0.2", b"this executable cannot start", false).await;
-    let rolled_back = failure.apply(&fixture.install).await;
+    let failure = Mirror::serve("0.4.1", b"this executable cannot start", false).await;
+    let rolled_back = failure.apply(&fixture.install, None).await;
     assert_eq!(
         rolled_back.phase,
         UpdatePhase::RollbackCommitted,
@@ -356,17 +378,34 @@ async fn signed_hot_upgrade_preserves_state_and_rolls_back_a_failing_candidate()
 
 #[tokio::test]
 async fn signed_cold_upgrade_runs_migrations_without_a_resident_daemon() {
-    // Release jobs serve the published archive bytes, using a development harness
-    // so 0.0.1 is an admissible candidate version without a real release tag.
-    let binary = std::env::var_os("OWLAGENT_SMOKE_BINARY");
-    let binary = binary.as_deref().map_or(Path::new(BIN), Path::new);
-    let fixture = Installation::from_binary(binary);
-    let executable = fs::read(binary).unwrap();
-    let mirror = match std::env::var_os("OWLAGENT_SMOKE_ARCHIVE") {
-        Some(path) => Mirror::serve_archive("0.0.1", fs::read(path).unwrap(), false).await,
-        None => Mirror::serve("0.0.1", &executable, false).await,
-    };
-    let status = mirror.apply(&fixture.install).await;
+    let fixture = Installation::new();
+    // Release jobs serve the actual archive and version as the candidate for the development install.
+    let (mirror, executable, tag) =
+        if let Some(archive) = std::env::var_os("OWLAGENT_SMOKE_ARCHIVE") {
+            let binary = std::env::var_os("OWLAGENT_SMOKE_BINARY").expect("release binary path");
+            let version = checked({
+                let mut command = Command::new(&binary);
+                command.arg("--version");
+                command
+            })
+            .await;
+            let version = std::str::from_utf8(&version)
+                .unwrap()
+                .trim()
+                .strip_prefix("owlagent ")
+                .unwrap();
+            let mirror = Mirror::serve_archive(version, fs::read(archive).unwrap(), false).await;
+            (mirror, fs::read(binary).unwrap(), format!("v{version}"))
+        } else {
+            let executable = fs::read(BIN).unwrap();
+            // Prereleases are installable by pin but never selected by stable discovery.
+            (
+                Mirror::serve("0.4.0-rc.1", &executable, false).await,
+                executable,
+                "v0.4.0-rc.1".into(),
+            )
+        };
+    let status = mirror.apply(&fixture.install, Some(tag)).await;
     assert_eq!(status.phase, UpdatePhase::Committed, "{status:?}");
     assert_eq!(
         sha(&fs::read(&fixture.install.exe).unwrap()),
