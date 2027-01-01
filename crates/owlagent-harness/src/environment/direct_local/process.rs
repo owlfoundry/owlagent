@@ -381,6 +381,11 @@ async fn supervise(mut child: Child, process: Arc<Process>, cancellation: Cancel
     process.change(|state| state.settled = true);
 }
 
+const _: fn(Child, &Process, CancellationToken) = |child, process, cancellation| {
+    fn assert_send(_: impl Send) {}
+    assert_send(supervise_child(child, process, cancellation));
+};
+
 async fn record_exit(process: &Process, status: Option<ExitStatus>) {
     process.exited.cancel();
     process.stdin.lock().await.take();
@@ -419,8 +424,7 @@ mod group {
     use rustix::{
         io::{Errno, Result},
         process::{
-            Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group,
-            test_kill_process_group, waitid,
+            Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
         },
     };
     use std::time::Duration;
@@ -430,6 +434,10 @@ mod group {
     // Linux can report a group containing just its zombie leader as present until reaping it.
     // Keep this grace short; a stream reaching EOF doesn't prove that the group is empty.
     const TERM_GRACE: Duration = Duration::from_millis(250);
+
+    pub(super) struct ObservedRootExit {
+        pub(super) exit: Option<NativeExit>,
+    }
 
     pub(super) async fn supervise_child(
         mut child: Child,
@@ -446,12 +454,13 @@ mod group {
             () = process.stop.cancelled() => Ok(None),
             () = cancellation.cancelled() => Ok(None),
         };
-        if let Ok(Some(status)) = &observed {
+        let root_owned = observed.is_ok();
+        if let Ok(Some(status)) = observed {
             process.exited.cancel();
             process.stdin.lock().await.take();
             publish_observed_exit(process, status);
         }
-        let signaled = observed.is_ok() && stop_group(pgid).await.is_ok();
+        let signaled = root_owned && stop_group(pgid).await.is_ok();
         // Child::wait and Child::try_wait reap; never send a group signal after this point.
         let status = timeout(DRAIN_BUDGET * 3, child.wait())
             .await
@@ -472,19 +481,47 @@ mod group {
         process.change(|state| state.cleanup = cleanup);
     }
 
-    pub(super) fn root_status(pgid: Pid) -> Result<Option<WaitIdStatus>> {
+    pub(super) fn root_status(pgid: Pid) -> Result<Option<ObservedRootExit>> {
         loop {
             match waitid(
                 WaitId::Pid(pgid),
                 WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
             ) {
                 Err(Errno::INTR) => (),
-                result => return result,
+                Ok(Some(status)) => {
+                    // WaitIdStatus is not Send on macOS. Extract the exit before returning.
+                    // On targets without the rustix accessors, only wait() provides exit details.
+                    #[cfg(not(any(
+                        target_os = "emscripten",
+                        target_os = "fuchsia",
+                        target_os = "netbsd"
+                    )))]
+                    let exit = Some(NativeExit {
+                        success: status.exit_status() == Some(0),
+                        code: status.exit_status(),
+                        signal: status.terminating_signal(),
+                        signal_name: None,
+                        phase: None,
+                        termination_reason: None,
+                    });
+                    #[cfg(any(
+                        target_os = "emscripten",
+                        target_os = "fuchsia",
+                        target_os = "netbsd"
+                    ))]
+                    let exit = {
+                        let _ = status;
+                        None
+                    };
+                    return Ok(Some(ObservedRootExit { exit }));
+                }
+                Ok(None) => return Ok(None),
+                Err(error) => return Err(error),
             }
         }
     }
 
-    async fn observe_root_exit(pgid: Pid) -> Result<WaitIdStatus> {
+    async fn observe_root_exit(pgid: Pid) -> Result<ObservedRootExit> {
         loop {
             if let Some(status) = root_status(pgid)? {
                 return Ok(status);
@@ -493,25 +530,10 @@ mod group {
         }
     }
 
-    fn publish_observed_exit(process: &Process, status: &WaitIdStatus) {
-        // Rustix does not expose the exit code and signal on these targets; use wait() there.
-        #[cfg(not(any(target_os = "emscripten", target_os = "fuchsia", target_os = "netbsd")))]
-        let exit = Some(NativeExit {
-            success: status.exit_status() == Some(0),
-            code: status.exit_status(),
-            signal: status.terminating_signal(),
-            signal_name: None,
-            phase: None,
-            termination_reason: None,
-        });
-        #[cfg(any(target_os = "emscripten", target_os = "fuchsia", target_os = "netbsd"))]
-        let exit = {
-            let _ = status;
-            None
-        };
+    fn publish_observed_exit(process: &Process, status: ObservedRootExit) {
         process.change(|state| {
             state.stdin_open = false;
-            state.exit = exit;
+            state.exit = status.exit;
         });
     }
 
@@ -1075,7 +1097,12 @@ mod tests {
             .unwrap();
         assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
         assert_eq!(
-            group::root_status(pgid).unwrap().unwrap().exit_status(),
+            group::root_status(pgid)
+                .unwrap()
+                .unwrap()
+                .exit
+                .unwrap()
+                .code,
             Some(23)
         );
         assert_eq!(test_kill_process_group(pgid), Ok(()));
