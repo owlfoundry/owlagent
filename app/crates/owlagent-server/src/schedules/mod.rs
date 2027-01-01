@@ -17,12 +17,12 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use owlagent_protocol::{
     CreateThread, Run, Steer, SteerMode, SteeringOutcome, SteeringReceipt,
     automation::{
-        Schedule, ScheduleInput, ScheduleOccurrence, ScheduleRule, ScheduleRunPage,
-        ScheduleRunQuery, ScheduleTarget,
+        Schedule, ScheduleInput, ScheduleListQuery, ScheduleOccurrence, SchedulePage, ScheduleRule,
+        ScheduleRunPage, ScheduleRunQuery, ScheduleSummary, ScheduleTarget,
     },
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use std::time::Duration;
+use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 
 pub(crate) fn timestamp() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
@@ -39,6 +39,100 @@ const FIELDS: &str = "schedule_id,version,name,prompt,target_mode,target_thread_
 const OCC_FIELDS: &str =
     "occurrence_id,schedule_id,scheduled_at,status,outcome,thread_id,run_id,unread";
 const SCHEDULE_LIMIT: u32 = 50;
+
+const PAGE_BYTES: usize = 24 * 1024;
+
+fn summary_fields() -> String {
+    // Optional target overrides are hints here. Keep exceptional IDs in detail
+    // rather than emitting an invalid truncated ID or blocking cursor progress.
+    FIELDS
+        .replace(",prompt,", ",substr(prompt,1,256),")
+        .replace(
+            "target_project_id",
+            "CASE WHEN length(CAST(target_project_id AS BLOB))<=256 THEN target_project_id END",
+        )
+        .replace(
+            "target_agent_id",
+            "CASE WHEN length(CAST(target_agent_id AS BLOB))<=256 THEN target_agent_id END",
+        )
+        .replace(
+            "target_model_id",
+            "CASE WHEN length(CAST(target_model_id AS BLOB))<=256 THEN target_model_id END",
+        )
+}
+
+fn summary(item: Schedule) -> ScheduleSummary {
+    let input = item.schedule;
+    ScheduleSummary {
+        schedule_id: item.schedule_id,
+        version: item.version,
+        name: input.name.trim().to_owned(),
+        enabled: input.enabled,
+        rule: input.rule,
+        target: input.target,
+        next_run_at: item.next_at,
+        prompt_preview: input.prompt[..input.prompt.floor_char_boundary(256)].to_owned(),
+    }
+}
+
+pub(crate) const OWNER_PAGE_RANGES: [&str; 3] = [
+    "enabled=?1 AND created_at=?2 AND schedule_id>?3",
+    "enabled=?1 AND created_at<?2",
+    "enabled=0",
+];
+
+pub(crate) fn owner_page_sql(range: &str) -> String {
+    let fields = summary_fields();
+    format!(
+        "SELECT {fields},created_at FROM schedules WHERE delete_requested_at IS NULL AND {range}
+        ORDER BY enabled DESC,created_at DESC,schedule_id ASC LIMIT ?4"
+    )
+}
+
+fn owner_page(db: &Connection, query: &ScheduleListQuery) -> Result<SchedulePage> {
+    let limit = query.limit.unwrap_or(20);
+    require((1..=50).contains(&limit), Code::BAD_REQUEST)?;
+    let (enabled, created, id) = if let Some(cursor) = &query.cursor {
+        require(cursor.len() <= 160, Code::BAD_REQUEST)?;
+        let raw = URL_SAFE_NO_PAD
+            .decode(cursor)
+            .map_err(|_| fail(Code::BAD_REQUEST))?;
+        serde_json::from_slice::<(bool, i64, String)>(&raw).map_err(|_| fail(Code::BAD_REQUEST))?
+    } else {
+        (true, i64::MAX, String::new())
+    };
+    let mut schedules = Vec::new();
+    let mut last = None;
+    let mut bytes = 256;
+    // These disjoint ranges follow the mixed-direction index order. Let SQLite
+    // seek each range rather than filtering a scan over earlier pages.
+    for range in &OWNER_PAGE_RANGES[..2 + usize::from(enabled)] {
+        let mut statement = db.prepare_cached(&owner_page_sql(range))?;
+        let remaining = limit as usize + 1 - schedules.len();
+        let mut rows = statement.query(params![enabled, created, id, remaining])?;
+        while let Some(record) = rows.next()? {
+            let item = summary(row(record)?);
+            bytes += serde_json::to_vec(&item)?.len() + 1;
+            if schedules.len() == limit as usize || bytes > PAGE_BYTES {
+                require(last.is_some(), Code::UNPROCESSABLE_ENTITY)?;
+                return Ok(SchedulePage {
+                    schedules,
+                    next_cursor: last,
+                });
+            }
+            last = Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(
+                item.enabled,
+                record.get::<_, i64>(18)?,
+                &item.schedule_id,
+            ))?));
+            schedules.push(item);
+        }
+    }
+    Ok(SchedulePage {
+        schedules,
+        next_cursor: None,
+    })
+}
 
 fn decode_error(index: usize, e: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
@@ -312,7 +406,20 @@ pub(crate) fn blocks_family_delete(db: &Connection, ids: &[String]) -> Result<bo
         .query_row([members], |row| row.get(0))?)
 }
 
+#[derive(Default)]
+pub(crate) struct Scheduler {
+    wake: tokio::sync::Notify,
+    dirty: Mutex<BTreeSet<String>>,
+}
+
+impl Scheduler {
+    pub(crate) fn notify_one(&self) {
+        self.wake.notify_one();
+    }
+}
+
 pub(crate) fn changed(app: &Shared, id: &str) {
+    app.scheduler.dirty.lock().unwrap().insert(id.to_owned());
     app.scheduler.notify_one();
     app.hub.invalidate("schedule", id);
 }
@@ -534,7 +641,7 @@ pub(crate) fn restore_approval(db: &Connection, old: &str, successor: &str) -> R
 pub(crate) async fn recover(app: &Shared) -> Result<()> {
     let instance = app.status.instance_id.clone();
     app.db.write(move |db| reconcile(db, &instance)).await?;
-    retain(app).await
+    retain_all(app, retention_limit(app)).await
 }
 
 fn reconcile(db: &rusqlite::Transaction<'_>, instance: &str) -> Result<()> {
@@ -568,22 +675,70 @@ fn reconcile(db: &rusqlite::Transaction<'_>, instance: &str) -> Result<()> {
     Ok(())
 }
 
-async fn retain(app: &Shared) -> Result<()> {
-    let limit = app
-        .config
+fn retention_limit(app: &Shared) -> u16 {
+    app.config
         .borrow()
         .resolved
         .root
         .webui
         .schedules
-        .retention_limit;
-    app.db.write(move |db| {
-        db.execute("DELETE FROM schedules WHERE delete_requested_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=schedules.schedule_id AND ended_at IS NULL)",[])?;
-        db.execute("DELETE FROM schedule_runs WHERE occurrence_id IN (SELECT occurrence_id FROM
-            (SELECT occurrence_id,row_number() OVER(PARTITION BY schedule_id ORDER BY created_at DESC,occurrence_id DESC) n
-             FROM schedule_runs WHERE ended_at IS NOT NULL) WHERE n>?1)", [limit.max(200)])?;
-        Ok(())
-    }).await
+        .retention_limit
+        .max(200)
+}
+
+pub(crate) const PRUNE_SETTLED: &str = "DELETE FROM schedule_runs WHERE occurrence_id IN (
+    SELECT occurrence_id FROM schedule_runs WHERE schedule_id=?1 AND ended_at IS NOT NULL
+    ORDER BY created_at DESC,occurrence_id DESC LIMIT 64 OFFSET ?2)";
+
+async fn retain_schedule(app: &Shared, id: String, limit: u16) -> Result<()> {
+    while !app.stop.is_cancelled() {
+        let schedule = id.clone();
+        let pruned = app.db.write(move |db| {
+            db.execute("DELETE FROM schedules WHERE schedule_id=?1 AND delete_requested_at IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=?1 AND ended_at IS NULL)", [&schedule])?;
+            Ok(db.execute(PRUNE_SETTLED, params![schedule, limit])?)
+        }).await?;
+        if pruned < 64 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn retain_all(app: &Shared, limit: u16) -> Result<()> {
+    let mut after = String::new();
+    while !app.stop.is_cancelled() {
+        let schedules = app
+            .db
+            .read(move |db| {
+                Ok(db
+                    .prepare_cached(
+                        "SELECT schedule_id FROM schedules WHERE schedule_id>?1
+                ORDER BY schedule_id LIMIT 64",
+                    )?
+                    .query_map([after], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
+        let Some(last) = schedules.last() else { break };
+        after = last.clone();
+        for id in schedules {
+            retain_schedule(app, id, limit).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn retain_changed(app: &Shared, limit: u16) -> Result<()> {
+    let mut dirty = std::mem::take(&mut *app.scheduler.dirty.lock().unwrap());
+    while let Some(id) = dirty.pop_first() {
+        if let Err(error) = retain_schedule(app, id.clone(), limit).await {
+            dirty.insert(id);
+            app.scheduler.dirty.lock().unwrap().append(&mut dirty);
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn outside_generated_cap(db: &Connection, id: &str, limit: u16) -> Result<bool> {
@@ -665,7 +820,11 @@ async fn tick(app: &Shared) -> Result<Option<i64>> {
         Ok((claims,wake))
     }).await?;
     for claim in due {
-        app.hub.invalidate("schedule", &claim.schedule.schedule_id);
+        if claim.dispatch {
+            app.hub.invalidate("schedule", &claim.schedule.schedule_id);
+        } else {
+            changed(app, &claim.schedule.schedule_id);
+        }
         let state = app.clone();
         app.tasks.spawn(async move {
             if let Err(e) = dispatch(&state, claim).await {
@@ -673,13 +832,21 @@ async fn tick(app: &Shared) -> Result<Option<i64>> {
             }
         });
     }
-    retain(app).await?;
+    retain_changed(app, retention_limit(app)).await?;
     Ok(wake)
 }
 
 pub(crate) async fn drive(app: Shared) {
     let mut config = app.config.clone();
+    let mut limit = retention_limit(&app);
     while !app.stop.is_cancelled() {
+        let current = retention_limit(&app);
+        if current != limit {
+            match retain_all(&app, current).await {
+                Ok(()) => limit = current,
+                Err(e) => eprintln!("owlagent: schedule retention: {e}"),
+            }
+        }
         let wake = match tick(&app).await {
             Ok(wake) => wake,
             Err(e) => {
@@ -699,7 +866,7 @@ pub(crate) async fn drive(app: Shared) {
         };
         tokio::select! {
             ()=app.stop.cancelled()=>break,
-            ()=app.scheduler.notified()=>{},
+            ()=app.scheduler.wake.notified()=>{},
             ()=timer=>{},
             change=config.changed()=>{ if change.is_err() { break; } }
         }

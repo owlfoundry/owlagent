@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import type { PointerEvent, KeyboardEvent, WheelEvent } from "react";
 import { api, useData } from "../transport/owner";
 import { enc, socket, Store } from "../transport/wire";
-import { State, useLanguage } from "../ui";
+import { State, useLanguage, statusLabel } from "../ui";
 type View = {
   image?: string;
   epoch?: number;
@@ -33,7 +33,7 @@ class BrowserViewerClient extends Store<View> {
       ws.onclose = () => {
         if (ws !== this.ws) return;
         URL.revokeObjectURL(image);
-        this.set({ status: "Disconnected · reconnecting…" });
+        this.set({ status: "reconnecting" });
         retry = window.setTimeout(open, delay);
         delay = Math.min(delay * 2, 15000);
       };
@@ -54,7 +54,7 @@ class BrowserViewerClient extends Store<View> {
           this.set({
             ...state,
             epoch: f.epoch,
-            status: f.epoch != null ? "In control · 5 min lease" : "Viewing",
+            status: f.epoch != null ? "in_control" : "viewing",
           });
         if (f.type === "state")
           this.set({ ...state, tabs: f.tabs, target: f.target });
@@ -124,7 +124,7 @@ export default function BrowserViewer() {
   return (
     <State query={inventory}>
       <select
-        aria-label="Browser"
+        aria-label={t("Browser", "浏览器")}
         value={id}
         onChange={(e) => set(e.target.value)}
       >
@@ -136,7 +136,7 @@ export default function BrowserViewer() {
       {id && (
         <>
           <div className="row">
-            <small>{view.status}</small>
+            <small>{statusLabel(view.status, t)}</small>
             {view.epoch == null ? (
               <button onClick={() => client.send({ type: "takeover" })}>
                 {t("Take control", "接管")}
@@ -144,7 +144,7 @@ export default function BrowserViewer() {
             ) : (
               <>
                 <input
-                  placeholder="Handback note"
+                  placeholder={t("Handback note", "交还说明")}
                   value={note}
                   onChange={(e) => type(e.target.value)}
                 />
@@ -160,7 +160,7 @@ export default function BrowserViewer() {
           </div>
           {view.tabs && (
             <select
-              aria-label="Tab"
+              aria-label={t("Tab", "标签页")}
               value={view.target}
               disabled={view.epoch == null}
               onChange={(e) =>
@@ -179,7 +179,7 @@ export default function BrowserViewer() {
               src={view.image}
               draggable={false}
               tabIndex={0}
-              alt="Live browser"
+              alt={t("Live browser", "实时浏览器")}
               onPointerDown={(e) => {
                 e.currentTarget.focus();
                 e.currentTarget.setPointerCapture(e.pointerId);

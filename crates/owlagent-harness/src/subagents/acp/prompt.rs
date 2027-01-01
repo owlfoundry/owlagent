@@ -17,6 +17,14 @@ use super::{
     reply, request, response, transport::QUEUE, valid_id,
 };
 
+fn prompt_frame(id: u64, session: &str, content: &[Value]) -> Value {
+    request(
+        id,
+        "session/prompt",
+        json!({"sessionId":session,"prompt":content}),
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -225,6 +233,30 @@ struct Turn<'a> {
 }
 
 impl Client {
+    /// Check local prompt capabilities and framing without allocating a request ID
+    /// or contacting the peer.
+    ///
+    /// # Errors
+    /// Returns `Unknown` for a retired peer, `Setup` without an association,
+    /// `Unsupported` for invalid or unnegotiated content, or `Protocol` when
+    /// the next request cannot fit the transport frame.
+    pub fn check_prompt(&self, content: &[Value]) -> Result<(), AcpError> {
+        if self.retired {
+            return Err(AcpError::Unknown);
+        }
+        let association = self.association.as_ref().ok_or(AcpError::Setup)?;
+        if !self.valid_content(content) {
+            return Err(AcpError::Unsupported);
+        }
+        let id = self.next.checked_add(1).ok_or(AcpError::Protocol)?;
+        let frame = prompt_frame(id, &association.session_id, content);
+        let bytes = serde_json::to_vec(&frame).map_err(|_| AcpError::Protocol)?;
+        if bytes.len() > self.transport.max_frame {
+            return Err(AcpError::Protocol);
+        }
+        Ok(())
+    }
+
     /// Drive one prompt, concurrently polling callbacks and draining ordered wire frames.
     ///
     /// # Errors
@@ -311,10 +343,10 @@ impl Client {
         let scope = guard.scope;
         self.quarantine_idle().await?;
         self.transport
-            .write(request(
+            .write(prompt_frame(
                 scope.prompt_request,
-                "session/prompt",
-                json!({"sessionId":scope.session_id,"prompt":prompt.content}),
+                &scope.session_id,
+                &prompt.content,
             ))
             .await?;
         let mut turn = Turn {

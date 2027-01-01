@@ -3,7 +3,8 @@ use crate::automation::{
     BotInputReceipt, BotMessagePage, BotNote, BotSend, BotStatus, BotText, DictationChunkRequest,
     DictationChunkResponse, DictationFinalizeRequest, DictationRequest, DictationResponse,
     PushConfiguration, PushSubscriptionId, PushSubscriptionInput, Schedule, ScheduleInput,
-    ScheduleOccurrence, SchedulePreview, ScheduleRunPage, ScheduleRunQuery, ScheduleUpdate,
+    ScheduleListQuery, ScheduleOccurrence, SchedulePage, SchedulePreview, ScheduleRunPage,
+    ScheduleRunQuery, ScheduleUpdate,
 };
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -15,7 +16,7 @@ pub(crate) fn mcp() {}
 pub(crate) fn mcp_v1() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(get, path = "/api/v1/schedules", responses((status = 200, body = [Schedule]), (status = 403)))]
+#[utoipa::path(get, path = "/api/v1/schedules", params(ScheduleListQuery), responses((status = 200, body = SchedulePage), (status = 400), (status = 403)))]
 pub(crate) fn schedules() {}
 
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

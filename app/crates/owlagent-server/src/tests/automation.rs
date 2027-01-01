@@ -20,7 +20,7 @@ pub(super) async fn tool(server: &Server, name: &str, arguments: Value) -> Value
     output
 }
 
-async fn call_tool(server: &Server, name: &str, arguments: Value) -> Value {
+pub(super) async fn call_tool(server: &Server, name: &str, arguments: Value) -> Value {
     let rpc = data(rpc(
         server,
         "tools/call",
@@ -278,7 +278,7 @@ async fn management_catalog_routes_owner_services_and_archive_pauses_a_schedule(
     .await;
     let schedule_id = schedule["data"]["schedule_id"].as_str().unwrap();
     assert_eq!(
-        tool(&server, "list_schedules", json!({})).await["data"]
+        tool(&server, "list_schedules", json!({})).await["data"]["schedules"]
             .as_array()
             .unwrap()
             .len(),
@@ -1956,6 +1956,166 @@ async fn acp_schedule_pages_and_get_keep_a_full_large_prompt_reachable() {
         )
         .unwrap();
     drop(store);
+    drop(app);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn owner_schedule_pages_keep_old_enabled_and_bound_large_mcp_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("owlagent.yaml"), json!({
+        "pricing":{"auto_refresh":false},
+        "providers":{"fixture":{"kind":"openai_compatible","base_url":"http://127.0.0.1:9","allow_loopback":true}}
+    }).to_string()).unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let create = |name: &str, enabled, prompt: &str| {
+        server.post(
+            "schedules",
+            &json!({"name":name,"enabled":enabled,"prompt":prompt,
+            "target":{"mode":"thread","thread_id":thread["thread_id"]},
+            "rule":{"kind":"interval","seconds":3600}}),
+        )
+    };
+    let live = data(create("Old enabled schedule", true, "Check in")).await;
+    let prompt = "d".repeat(64 * 1024);
+    let model = format!("fixture/{}", "m".repeat(25_000));
+    let large = data(server.post("schedules", &json!({"name":"Large disabled schedule","enabled":false,"prompt":prompt,
+        "target":{"mode":"new_thread","model_id":model}, "rule":{"kind":"interval","seconds":3600}}))).await;
+    for n in 1..500 {
+        data(create(
+            &format!("Disabled schedule {n}"),
+            false,
+            if n < 64 { &prompt } else { "Check in" },
+        ))
+        .await;
+    }
+    let store = super::coordination::db(dir.path());
+    store
+        .execute(
+            "UPDATE schedules SET created_at=CASE enabled WHEN 1 THEN 0 ELSE 1+rowid%7 END",
+            [],
+        )
+        .unwrap();
+    let expected = store.prepare("SELECT schedule_id FROM schedules ORDER BY enabled DESC,created_at DESC,schedule_id ASC")
+        .unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    let http = data(server.get("schedules?limit=1")).await;
+    assert_eq!(http["schedules"][0]["schedule_id"], live["schedule_id"]);
+    assert!(http["next_cursor"].is_string());
+
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut pages = 0;
+    loop {
+        let request = cursor.map_or_else(
+            || json!({"limit":50}),
+            |cursor| json!({"limit":50,"cursor":cursor}),
+        );
+        let page = tool(&server, "list_schedules", request).await;
+        assert!(page.to_string().len() < 32 * 1024);
+        pages += 1;
+        for summary in page["data"]["schedules"].as_array().unwrap() {
+            assert!(summary.get("prompt").is_none() && summary.get("schedule").is_none());
+            assert!(summary["prompt_preview"].as_str().unwrap().len() <= 256);
+            seen.push(summary["schedule_id"].as_str().unwrap().to_owned());
+        }
+        let Some(next) = page["data"]["next_cursor"].as_str() else {
+            break;
+        };
+        cursor = Some(next.to_owned());
+    }
+    assert!(pages > 1);
+    assert_eq!(seen.len(), 501);
+    assert_eq!(seen, expected);
+    let detail = tool(
+        &server,
+        "manage_schedule",
+        json!({"action":"get","schedule_id":large["schedule_id"]}),
+    )
+    .await;
+    assert_eq!(detail["data"]["schedule"]["prompt"], prompt);
+    assert_eq!(detail["data"]["schedule"]["target"]["model_id"], model);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn owner_mailbox_inspection_pages_all_pending_rows_without_claiming_any() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = Server::inspected(dir.path()).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let key = id.to_owned();
+    let expected = app
+        .db
+        .write(move |db| {
+            let mut ids = Vec::new();
+            let ordinary = "\u{1}".repeat(8192);
+            let max_escaped = "\u{1}".repeat(16_384 - "message-00 ".len());
+            for n in 0..39 {
+                let suffix = if n == 0 { &max_escaped } else { &ordinary };
+                ids.push(crate::thread_bus::insert(
+                    db,
+                    &key,
+                    None,
+                    "task",
+                    &format!("message-{n:02} {suffix}"),
+                )?);
+            }
+            db.execute(
+                "UPDATE thread_mailbox SET created_at='same instant' WHERE to_thread_id=?",
+                [&key],
+            )?;
+            Ok(ids)
+        })
+        .await
+        .unwrap();
+    let mut cursor: Option<String> = None;
+    let mut seen = Vec::new();
+    for _ in 0..39 {
+        let mut args = json!({"action":"list_pending","thread_id":id,"limit":50});
+        if let Some(cursor) = cursor.take() {
+            args["cursor"] = json!(cursor);
+        }
+        let response = data(rpc(
+            &server,
+            "tools/call",
+            &json!({"name":"manage_mailbox","arguments":args}),
+        ))
+        .await;
+        assert!(response.to_string().len() <= 240 * 1024);
+        let page = &response["result"]["structuredContent"];
+        assert_eq!(page["ok"], true);
+        let messages = page["messages"].as_array().unwrap();
+        for message in messages {
+            assert!(
+                message["body"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("message-{:02} ", seen.len()))
+            );
+            seen.push(message["message_id"].as_str().unwrap().to_owned());
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, expected);
+    assert!(cursor.is_none());
+    let key = id.to_owned();
+    assert_eq!(
+        app.db
+            .read(move |db| Ok(db.query_row(
+                "SELECT count(*) FROM thread_mailbox
+        WHERE to_thread_id=? AND delivered_at IS NULL AND delivered_run_id IS NULL",
+                [&key],
+                |row| row.get::<_, i64>(0)
+            )?))
+            .await
+            .unwrap(),
+        39
+    );
     drop(app);
     server.stop().await;
 }

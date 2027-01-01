@@ -1,4 +1,4 @@
-use super::{FIELDS, changed, find, occurrence_page, put, row, timestamp};
+use super::{changed, find, occurrence_page, put, row, summary_fields, timestamp};
 use crate::{
     http::{ApiError, Shared, fail, require},
     threads,
@@ -223,7 +223,6 @@ pub(crate) async fn execute(
 
 // Raw JSON can nearly double when embedded as an ACP text result. Leave room
 // for that projection and the response envelope under the 60 KiB bridge budget.
-const PAGE_BYTES: usize = 24 * 1024;
 
 fn number(args: &Value, key: &str) -> Result<Option<u64>> {
     args.get(key)
@@ -240,8 +239,9 @@ fn schedule_page(db: &Connection, args: &Value) -> Result<Value> {
         (1..=50).contains(&limit) && cursor.len() <= 80,
         Code::BAD_REQUEST,
     )?;
+    let fields = summary_fields();
     let mut query = db.prepare_cached(&format!(
-        "SELECT {FIELDS} FROM schedules WHERE delete_requested_at IS NULL AND schedule_id>?1
+        "SELECT {fields} FROM schedules WHERE delete_requested_at IS NULL AND schedule_id>?1
          ORDER BY schedule_id LIMIT ?2"
     ))?;
     let mut rows = query.query(params![cursor, limit + 1])?;
@@ -251,19 +251,14 @@ fn schedule_page(db: &Connection, args: &Value) -> Result<Value> {
     // Count brackets, separators, field names and the returned cursor as well as rows.
     let mut bytes = 128;
     while let Some(record) = rows.next()? {
-        let item = row(record)?;
-        let input = item.schedule;
-        let preview = &input.prompt[..input.prompt.floor_char_boundary(256)];
-        let summary = json!({"schedule_id":item.schedule_id,"name":input.name.trim(),"version":item.version,
-            "enabled":input.enabled,"rule":input.rule,"target":input.target,"next_run_at":item.next_at,
-            "prompt_preview":preview});
+        let summary = super::summary(row(record)?);
         bytes += serde_json::to_vec(&summary)?.len() + 1;
-        if summaries.len() as u64 == limit || bytes > PAGE_BYTES {
+        if summaries.len() as u64 == limit || bytes > super::PAGE_BYTES {
             require(last.is_some(), Code::UNPROCESSABLE_ENTITY)?;
             next = last;
             break;
         }
-        last = Some(item.schedule_id);
+        last = Some(summary.schedule_id.clone());
         summaries.push(summary);
     }
     Ok(json!({"schedules":summaries,"next_cursor":next}))

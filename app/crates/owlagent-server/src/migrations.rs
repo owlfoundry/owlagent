@@ -525,7 +525,7 @@ fn automation_hot_queries_use_the_baseline_indexes() -> Result<()> {
             "idx_schedule_runs_timer_slot",
         ),
         (
-            "SELECT occurrence_id FROM schedule_runs WHERE schedule_id='sch_a' ORDER BY created_at DESC,occurrence_id DESC LIMIT 20",
+            "SELECT occurrence_id FROM schedule_runs WHERE schedule_id='sch_a' ORDER BY scheduled_at DESC,occurrence_id DESC LIMIT 20",
             "idx_schedule_runs_recent",
         ),
         (
@@ -547,6 +547,74 @@ fn automation_hot_queries_use_the_baseline_indexes() -> Result<()> {
     ] {
         let plan = details(&db, sql, [])?;
         assert!(plan.contains(index), "{sql}: {plan}");
+    }
+    Ok(())
+}
+
+#[test]
+fn prefreeze_recovery_and_retention_queries_seek_without_sorting() -> Result<()> {
+    use crate::runs::pending;
+    let dir = tempfile::tempdir()?;
+    let mut db = Connection::open(dir.path().join("state.db"))?;
+    apply(&mut db)?;
+    for (sql, count, index) in [
+        (
+            pending::PROJECT_PARTS,
+            3,
+            "idx_thread_pending_prompt_execution",
+        ),
+        (
+            pending::LOAD_PAYLOAD,
+            1,
+            "idx_thread_pending_prompt_execution",
+        ),
+        (
+            pending::FREEZE_PARTS,
+            4,
+            "idx_thread_pending_prompt_execution",
+        ),
+        (
+            pending::SELECT_ACP,
+            3,
+            "idx_thread_pending_prompt_execution",
+        ),
+        (pending::RECONCILE, 1, "idx_thread_pending_prompt_execution"),
+        (
+            crate::memory::SCOPE_HISTORY_SQL,
+            3,
+            "idx_memory_scope_history",
+        ),
+        (
+            crate::schedules::PRUNE_SETTLED,
+            2,
+            "idx_schedule_runs_settled_created",
+        ),
+    ] {
+        let binds = rusqlite::params_from_iter(std::iter::repeat_n(1, count));
+        let plan = details(&db, sql, binds)?;
+        assert!(
+            plan.contains(index) && !plan.contains("SCAN") && !plan.contains("TEMP B-TREE"),
+            "{sql}: {plan}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn owner_schedule_page_ranges_seek_the_order_index_without_sorting() -> Result<()> {
+    use crate::schedules::{OWNER_PAGE_RANGES, owner_page_sql};
+    let dir = tempfile::tempdir()?;
+    let mut db = Connection::open(dir.path().join("state.db"))?;
+    apply(&mut db)?;
+    for range in OWNER_PAGE_RANGES {
+        let sql = owner_page_sql(range);
+        let plan = details(&db, &sql, rusqlite::params![true, 42, "sch_midpage", 5])?;
+        assert!(
+            plan.contains("SEARCH schedules USING INDEX idx_schedules_owner_order")
+                && !plan.contains("SCAN")
+                && !plan.contains("TEMP B-TREE"),
+            "{sql}: {plan}"
+        );
     }
     Ok(())
 }

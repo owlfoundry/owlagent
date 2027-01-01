@@ -16,7 +16,7 @@ import {
   useThread,
 } from "../transport/owner";
 import { enc, idPath, result } from "../transport/wire";
-import { Action, IconButton, State, useLanguage } from "../ui";
+import { Action, IconButton, State, useLanguage, statusLabel } from "../ui";
 import { Slot } from "../plugins/host";
 import type { MouseEvent } from "react";
 const Files = lazy(() => import("./files")),
@@ -97,7 +97,7 @@ export default function Dock({
           {active?.name ||
             (tabs[tab - 1] && t(tabs[tab - 1][0], tabs[tab - 1][1]))}
         </h2>
-        <Suspense fallback={<small>Loading…</small>}>
+        <Suspense fallback={<small>{t("Loading…", "正在加载…")}</small>}>
           {[2, 3]
             .filter((item) => tab === item || visited.includes(item))
             .map((item) => (
@@ -141,7 +141,7 @@ function Work({ id }: { id: string }) {
       {Object.values(work.data?.tasks ?? {}).map((task, i) => (
         <details key={i}>
           <summary>
-            {task.subject} · {task.status}
+            {task.subject} · {statusLabel(task.status, t)}
           </summary>
           {task.description}
         </details>
@@ -187,7 +187,7 @@ function Work({ id }: { id: string }) {
                       await refresh("links");
                     }}
                   >
-                    Remove
+                    {t("Remove", "移除")}
                   </Action>
                 </div>
               ))}
@@ -195,7 +195,7 @@ function Work({ id }: { id: string }) {
         ))}
         <div className="row">
           <input
-            placeholder="URL or worktree path"
+            placeholder={t("URL or worktree path", "网址或工作树路径")}
             value={target}
             onChange={(e) => set(e.target.value)}
           />
@@ -269,7 +269,7 @@ function Context({ id }: { id: string }) {
       <h3>{t("Subagents", "子智能体")}</h3>
       {subs.data?.items.map((s) => (
         <p key={s.thread_id}>
-          {s.role_label} · {s.status}
+          {s.role_label} · {statusLabel(s.status, t)}
         </p>
       ))}
       {!subs.data?.items.length && (
@@ -278,7 +278,7 @@ function Context({ id }: { id: string }) {
       <h3>{t("Executions", "执行记录")}</h3>
       {exec.data?.map((s, i) => (
         <details key={i}>
-          <summary>{s.status}</summary>
+          <summary>{statusLabel(s.status, t)}</summary>
           <pre>{JSON.stringify(s.execution, null, 2)}</pre>
         </details>
       ))}
@@ -296,12 +296,12 @@ function Context({ id }: { id: string }) {
                     share("");
                   }}
                 />
-                Entire project
+                {t("Entire project", "整个项目")}
               </label>
             )}
             <div className="row">
               <select
-                aria-label="Permission"
+                aria-label={t("Permission", "权限")}
                 value={permission}
                 onChange={(e) =>
                   set(e.target.value === "view" ? "view" : "prompt")
@@ -333,7 +333,7 @@ function Context({ id }: { id: string }) {
             </div>
             {url && (
               <Action run={() => navigator.clipboard.writeText(url)}>
-                Copy private link
+                {t("Copy private link", "复制私密链接")}
               </Action>
             )}
             {list.data?.map((g) => (
@@ -353,7 +353,9 @@ function Context({ id }: { id: string }) {
                     await refresh("shares");
                   }}
                 >
-                  {g.permission} → {g.permission === "view" ? "prompt" : "view"}
+                  {g.permission === "view"
+                    ? t("View → Prompt", "查看 → 提问")
+                    : t("Prompt → View", "提问 → 查看")}
                 </Action>
                 <Action
                   run={async () => {

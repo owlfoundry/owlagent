@@ -71,7 +71,7 @@ pub struct App {
     pub hub: Arc<crate::realtime::LiveThreadHub>,
     pub(crate) display_cache: Arc<crate::display::PageCache>,
     pub runs: crate::runs::RunSupervisor,
-    pub(crate) scheduler: tokio::sync::Notify,
+    pub(crate) scheduler: crate::schedules::Scheduler,
     pub(crate) bot: tokio::sync::Notify,
     pub(crate) push: crate::push::Sender,
     pub thread_bus: crate::thread_bus::ThreadBus,

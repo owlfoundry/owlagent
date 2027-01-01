@@ -10,8 +10,11 @@ import {
 } from "../transport/owner";
 import { enc, idPath, result } from "../transport/wire";
 import type { Api } from "../transport/wire";
-import { Action, State, useLanguage } from "../ui";
+import { Action, State, useLanguage, statusLabel } from "../ui";
+import { afterScheduleChange } from "./schedule-cursors";
+import type { ScheduleMutation } from "./schedule-cursors";
 export default function Workspace({ page }: { page: string }) {
+  const t = useLanguage();
   return (
     <div className="scroll grow">
       <section className="page">
@@ -26,7 +29,7 @@ export default function Workspace({ page }: { page: string }) {
         ) : page === "usage" ? (
           <Usage />
         ) : (
-          <Link to="/">Open workbench</Link>
+          <Link to="/">{t("Open workbench", "打开工作台")}</Link>
         )}
       </section>
     </div>
@@ -163,11 +166,15 @@ function Drafts() {
                     : `/?project=${enc(d.scope_key.slice(4))}`
               }
             >
-              {d.preview_text || `${d.attachment_count} attachments`}
+              {d.preview_text ||
+                t(
+                  `${d.attachment_count} attachments`,
+                  `${d.attachment_count} 个附件`,
+                )}
             </Link>
             <Action
               run={async () => {
-                if (confirm("Discard draft?")) {
+                if (confirm(t("Discard draft?", "丢弃草稿？"))) {
                   await result(
                     api.DELETE("/api/v1/drafts/{scope_key}", {
                       params: {
@@ -194,9 +201,17 @@ function Drafts() {
   );
 }
 function Schedules() {
-  const list = useData("schedules", () => api.GET("/api/v1/schedules")),
-    t = useLanguage(),
-    [newForm, open] = useState(false);
+  const [cursors, setCursors] = useState<string[]>([]),
+    [newForm, open] = useState(false),
+    cursor = cursors.at(-1),
+    list = useData(`schedules:list:${cursor ?? "first"}`, () =>
+      api.GET("/api/v1/schedules", { params: { query: { cursor } } }),
+    ),
+    t = useLanguage();
+  function changed(mutation: ScheduleMutation) {
+    const pageSize = list.data?.schedules.length ?? 0;
+    setCursors((pages) => afterScheduleChange(pages, mutation, pageSize));
+  }
   return (
     <>
       <div className="row">
@@ -206,27 +221,81 @@ function Schedules() {
           {newForm ? t("Cancel", "取消") : t("New schedule", "新建计划")}
         </button>
       </div>
-      {newForm && <ScheduleForm close={() => open(false)} />}
+      {newForm && (
+        <ScheduleForm
+          created={() => {
+            changed("created");
+            open(false);
+          }}
+        />
+      )}
       <State query={list}>
-        {list.data?.map((s) => (
-          <details className="item" key={s.schedule_id}>
-            <summary>
-              {s.schedule.name} ·{" "}
-              {s.schedule.enabled
-                ? t("Enabled", "已启用")
-                : t("Paused", "已暂停")}
-            </summary>
-            <Occurrence schedule={s} />
-          </details>
+        {list.data?.schedules.map((s) => (
+          <ScheduleRow key={s.schedule_id} schedule={s} changed={changed} />
         ))}
-        {!list.data?.length && !newForm && (
-          <p className="empty">{t("No scheduled runs.", "暂无计划任务。")}</p>
+        {!list.data?.schedules.length && !newForm && (
+          <p className="empty">
+            {t("No schedules on this page.", "本页没有计划任务。")}
+          </p>
         )}
+        <div className="row">
+          <button
+            disabled={!cursor}
+            onClick={() => setCursors((pages) => pages.slice(0, -1))}
+          >
+            {t("Previous page", "上一页")}
+          </button>
+          <button
+            disabled={!list.data?.next_cursor}
+            onClick={() => {
+              const next = list.data?.next_cursor;
+              if (next) setCursors((pages) => [...pages, next]);
+            }}
+          >
+            {t("Next page", "下一页")}
+          </button>
+        </div>
       </State>
     </>
   );
 }
-function ScheduleForm({ close }: { close: () => void }) {
+function ScheduleRow({
+  schedule: summary,
+  changed,
+}: {
+  schedule: Api["ScheduleSummary"];
+  changed: (mutation: ScheduleMutation) => void;
+}) {
+  const [open, setOpen] = useState(false),
+    t = useLanguage(),
+    detail = useData(
+      `schedules:detail:${summary.schedule_id}`,
+      () =>
+        api.GET("/api/v1/schedules/{id}", {
+          params: idPath(summary.schedule_id),
+        }),
+      open,
+    );
+  return (
+    <details
+      className="item"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary>
+        {summary.name} ·{" "}
+        {summary.enabled ? t("Enabled", "已启用") : t("Paused", "已暂停")}
+      </summary>
+      {open && (
+        <State query={detail}>
+          {detail.data && (
+            <Occurrence schedule={detail.data} changed={changed} />
+          )}
+        </State>
+      )}
+    </details>
+  );
+}
+function ScheduleForm({ created }: { created: () => void }) {
   const [name, set] = useState(""),
     [prompt, type] = useState(""),
     [expression, cron] = useState("0 9 * * 1-5"),
@@ -260,7 +329,7 @@ function ScheduleForm({ close }: { close: () => void }) {
         </select>
       </label>
       <label>
-        Cron
+        {t("Cron", "Cron 表达式")}
         <input
           value={expression}
           onChange={(e) => {
@@ -307,8 +376,8 @@ function ScheduleForm({ close }: { close: () => void }) {
                 },
               }),
             );
+            created();
             await refresh("schedules");
-            close();
           }}
         >
           {t("Create", "创建")}
@@ -324,9 +393,21 @@ function ScheduleForm({ close }: { close: () => void }) {
     </div>
   );
 }
-function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
+function Occurrence({
+  schedule: s,
+  changed,
+}: {
+  schedule: Api["Schedule"];
+  changed: (mutation: ScheduleMutation) => void;
+}) {
   const [cursors, setCursors] = useState<string[]>([]);
-  const cursor = cursors.at(-1);
+  const [draft, setDraft] = useState<{
+    name: string;
+    prompt: string;
+    version: number;
+  }>();
+  const cursor = cursors.at(-1),
+    t = useLanguage();
   const params = idPath(s.schedule_id),
     list = useData(`schedules:${s.schedule_id}:${cursor ?? "first"}`, () =>
       api.GET("/api/v1/schedules/{id}/occurrences", {
@@ -335,8 +416,71 @@ function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
     );
   return (
     <>
-      <p>{s.schedule.prompt}</p>
+      {draft ? (
+        <div className="form">
+          <label>
+            {t("Name", "名称")}
+            <input
+              value={draft.name}
+              onChange={(event) =>
+                setDraft({ ...draft, name: event.target.value })
+              }
+            />
+          </label>
+          <label>
+            {t("Prompt", "提示词")}
+            <textarea
+              value={draft.prompt}
+              onChange={(event) =>
+                setDraft({ ...draft, prompt: event.target.value })
+              }
+            />
+          </label>
+          <div className="row">
+            <button onClick={() => setDraft(undefined)}>
+              {t("Cancel", "取消")}
+            </button>
+            <Action
+              disabled={!draft.name.trim() || !draft.prompt.trim()}
+              run={async () => {
+                await result(
+                  api.PUT("/api/v1/schedules/{id}", {
+                    params,
+                    body: {
+                      version: draft.version,
+                      schedule: {
+                        ...s.schedule,
+                        name: draft.name,
+                        prompt: draft.prompt,
+                      },
+                    },
+                  }),
+                );
+                setDraft(undefined);
+                await refresh("schedules");
+              }}
+            >
+              {t("Save", "保存")}
+            </Action>
+          </div>
+        </div>
+      ) : (
+        <p>{s.schedule.prompt}</p>
+      )}
       <div className="row wrap">
+        {!draft && (
+          <button
+            onClick={() =>
+              setDraft({
+                name: s.schedule.name,
+                prompt: s.schedule.prompt,
+                version: s.version,
+              })
+            }
+          >
+            {t("Edit", "编辑")}
+          </button>
+        )}
         <Action
           run={async () => {
             await result(
@@ -348,10 +492,11 @@ function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
                 },
               }),
             );
+            changed("enabled-changed");
             await refresh("schedules");
           }}
         >
-          {s.schedule.enabled ? "Pause" : "Resume"}
+          {s.schedule.enabled ? t("Pause", "暂停") : t("Resume", "恢复")}
         </Action>
         <Action
           run={async () => {
@@ -359,26 +504,29 @@ function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
             await refresh("schedules");
           }}
         >
-          Run now
+          {t("Run now", "立即运行")}
         </Action>
         <Action
           run={async () => {
-            if (confirm("Delete this schedule?")) {
+            if (confirm(t("Delete this schedule?", "删除这个计划任务？"))) {
               await result(api.DELETE("/api/v1/schedules/{id}", { params }));
+              changed("deleted");
               await refresh("schedules");
             }
           }}
         >
-          Delete
+          {t("Delete", "删除")}
         </Action>
       </div>
       {list.data?.items.map((o) => (
         <div key={o.occurrence_id}>
           {new Date(o.scheduled_at * 1000).toLocaleString()} ·{" "}
           {o.thread_id ? (
-            <Link to={`/threads/${o.thread_id}`}>{o.status}</Link>
+            <Link to={`/threads/${o.thread_id}`}>
+              {statusLabel(o.status, t)}
+            </Link>
           ) : (
-            o.status
+            statusLabel(o.status, t)
           )}
         </div>
       ))}
@@ -388,7 +536,7 @@ function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
           disabled={!cursor}
           onClick={() => setCursors((pages) => pages.slice(0, -1))}
         >
-          Newer runs
+          {t("Newer runs", "较新的运行")}
         </button>
         <button
           disabled={!list.data?.next_cursor}
@@ -397,7 +545,7 @@ function Occurrence({ schedule: s }: { schedule: Api["Schedule"] }) {
             if (next) setCursors((pages) => [...pages, next]);
           }}
         >
-          Older runs
+          {t("Older runs", "较早的运行")}
         </button>
       </div>
     </>
@@ -415,7 +563,7 @@ function Memory() {
         {scope ? (
           <>
             <select
-              aria-label="Memory scope"
+              aria-label={t("Memory scope", "记忆范围")}
               value={scope}
               onChange={(e) => select(e.target.value)}
             >
@@ -510,7 +658,7 @@ function MemoryEditor({
       <textarea
         className="code"
         rows={14}
-        aria-label="File memory"
+        aria-label={t("File memory", "文件记忆")}
         value={value}
         onChange={(e) =>
           edit({
@@ -616,7 +764,10 @@ function Usage() {
             <svg
               className="chart"
               role="img"
-              aria-label="Daily input and output tokens"
+              aria-label={t(
+                "Daily input and output tokens",
+                "每日输入和输出令牌",
+              )}
             >
               {[0, 0.5, 1].map((f) => (
                 <g key={f}>
@@ -741,7 +892,7 @@ export function Quotas() {
       <h3>{t("Subscription quotas", "订阅配额")}</h3>
       {data.data?.items.map((item, i) => (
         <div className="item" key={i}>
-          {item.source} · {item.status}
+          {item.source} · {statusLabel(item.status, t)}
           {item.snapshot?.buckets.map((b) => (
             <div className="row" key={b.name}>
               <span
@@ -752,7 +903,7 @@ export function Quotas() {
               />
               {b.name}{" "}
               {b.unlimited
-                ? "Unlimited"
+                ? t("Unlimited", "不限")
                 : b.remaining_fraction != null
                   ? `${Math.round(b.remaining_fraction * 100)}%`
                   : "—"}

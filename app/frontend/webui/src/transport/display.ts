@@ -84,13 +84,21 @@ export function hostToolActivity(item: unknown): string | undefined {
   const value = object(event.value);
   if (value.type === "tool_execution_receipt") {
     const { header, tool_name, execution_id, status } = value;
-    if ([header, tool_name, execution_id, status].every((part) => typeof part === "string"))
+    if (
+      [header, tool_name, execution_id, status].every(
+        (part) => typeof part === "string",
+      )
+    )
       return `${header} · ${tool_name} · execution_id=${execution_id} · ${status}`;
   }
   return typeof value.text === "string" ? value.text : undefined;
 }
 export function groupItems(items: unknown[]) {
-  const groups: ({ message: unknown } | { steps: unknown[] } | { activity: string; key: string })[] = [];
+  const groups: (
+    | { message: unknown }
+    | { steps: unknown[] }
+    | { activity: string; key: string }
+  )[] = [];
   for (const raw of items) {
     const item = object(raw),
       kind = object(item.id).kind;
@@ -132,4 +140,25 @@ export function editedArgs(request: Record<string, unknown>, draft?: string) {
     return undefined;
   const value = JSON.parse(draft);
   return JSON.stringify(value, null, 2) === original ? undefined : value;
+}
+
+export function acpPermission(value: unknown) {
+  const request = object(value);
+  if (request.kind !== "acp_permission") return undefined;
+  const options = (Array.isArray(request.options) ? request.options : [])
+    .map(object)
+    .flatMap(({ id, name }) =>
+      typeof id === "string" && typeof name === "string"
+        ? [
+            {
+              id,
+              name,
+              body: { decision: { answer: id } } satisfies Partial<
+                Api["Approval"]
+              >,
+            },
+          ]
+        : [],
+    );
+  return { title: String(request.title ?? request.target ?? ""), options };
 }

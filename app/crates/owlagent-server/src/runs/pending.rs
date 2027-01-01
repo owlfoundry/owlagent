@@ -10,6 +10,22 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(crate) const PROJECT_PARTS: &str =
+    "UPDATE thread_pending_prompt SET projected_parts=?3 WHERE execution_id=?1
+            AND json_extract(payload_json,'$.source_id')=?2";
+pub(crate) const LOAD_PAYLOAD: &str =
+    "SELECT payload_json FROM thread_pending_prompt WHERE execution_id=?";
+pub(crate) const FREEZE_PARTS: &str =
+    "UPDATE thread_pending_prompt SET continuation_id=?2, frozen_parts=?3,
+        partial=partial OR ?4 WHERE execution_id=?1";
+pub(crate) const SELECT_ACP: &str = "UPDATE thread_pending_prompt SET frozen_parts=?3,
+        partial=partial OR (?3 != json_array_length(payload_json,'$.expected_indices')),
+        continuation_id=(SELECT selected_cut_id FROM threads WHERE threads.thread_id=thread_pending_prompt.thread_id)
+        WHERE execution_id=?1 AND json_extract(payload_json,'$.source_id')=?2";
+pub(crate) const RECONCILE: &str = "DELETE FROM thread_pending_prompt WHERE execution_id=?1 AND projected_parts=frozen_parts
+        AND projected_parts=json_array_length(payload_json,'$.expected_indices')
+        AND continuation_id IS (SELECT selected_cut_id FROM threads WHERE threads.thread_id=thread_pending_prompt.thread_id)";
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Author {
@@ -209,11 +225,7 @@ pub(super) fn retry(
 
 pub(crate) fn projected(db: &Connection, run: &str, input: Option<(&str, usize)>) -> Result<()> {
     if let Some((source, count)) = input {
-        db.execute(
-            "UPDATE thread_pending_prompt SET projected_parts=?3 WHERE execution_id=?1
-            AND json_extract(payload_json,'$.source_id')=?2",
-            params![run, source, count],
-        )?;
+        db.execute(PROJECT_PARTS, params![run, source, count])?;
         reconcile(db, run)?;
     }
     Ok(())
@@ -228,13 +240,7 @@ pub(crate) fn select_native(
     history: &CanonicalHistory,
     deferred: bool,
 ) -> Result<()> {
-    let raw: Option<String> = db
-        .query_row(
-            "SELECT payload_json FROM thread_pending_prompt WHERE execution_id=?",
-            [run],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let raw: Option<String> = db.query_row(LOAD_PAYLOAD, [run], |r| r.get(0)).optional()?;
     let Some(raw) = raw else {
         return Ok(());
     };
@@ -250,8 +256,7 @@ pub(crate) fn select_native(
             _ => None,
         }).unwrap_or(0);
     db.execute(
-        "UPDATE thread_pending_prompt SET continuation_id=?2, frozen_parts=?3,
-        partial=partial OR ?4 WHERE execution_id=?1",
+        FREEZE_PARTS,
         params![
             run,
             cut,
@@ -263,17 +268,12 @@ pub(crate) fn select_native(
 }
 
 pub(crate) fn select_acp(db: &Connection, run: &str, input: &str, count: usize) -> Result<()> {
-    db.execute("UPDATE thread_pending_prompt SET frozen_parts=?3,
-        partial=partial OR (?3 != json_array_length(payload_json,'$.expected_indices')),
-        continuation_id=(SELECT selected_cut_id FROM threads WHERE threads.thread_id=thread_pending_prompt.thread_id)
-        WHERE execution_id=?1 AND json_extract(payload_json,'$.source_id')=?2", params![run, input, count])?;
+    db.execute(SELECT_ACP, params![run, input, count])?;
     reconcile(db, run)
 }
 
 pub(super) fn reconcile(db: &Connection, run: &str) -> Result<()> {
-    db.execute("DELETE FROM thread_pending_prompt WHERE execution_id=?1 AND projected_parts=frozen_parts
-        AND projected_parts=json_array_length(payload_json,'$.expected_indices')
-        AND continuation_id IS (SELECT selected_cut_id FROM threads WHERE threads.thread_id=thread_pending_prompt.thread_id)", [run])?;
+    db.execute(RECONCILE, [run])?;
     Ok(())
 }
 

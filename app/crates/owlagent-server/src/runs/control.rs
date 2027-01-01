@@ -425,7 +425,16 @@ async fn submit(
                 SteerAuthority::Manual(Some(guest)) => {
                     require_guest_steer(tx, &state, guest, &tid, &rid)?;
                 }
-                SteerAuthority::BotSchedule => crate::bot::require_dispatchable(&state, tx)?,
+                SteerAuthority::BotSchedule => {
+                    crate::bot::require_dispatchable(&state, tx)?;
+                    require(
+                        !crate::threads::find(tx, &tid)?
+                            .goal
+                            .as_ref()
+                            .is_some_and(crate::goal::active),
+                        Code::CONFLICT,
+                    )?;
+                }
                 SteerAuthority::Manual(None) => (),
             }
             let previous = tx

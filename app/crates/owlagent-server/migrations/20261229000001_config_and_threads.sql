@@ -91,6 +91,7 @@ CREATE TABLE memory_revisions (
     CHECK ((version IS NULL) = (content IS NULL))
 ) STRICT;
 CREATE INDEX idx_memory_history ON memory_revisions(scope,path,seq DESC);
+CREATE INDEX idx_memory_scope_history ON memory_revisions(scope, seq DESC);
 
 CREATE TABLE memory_mutation_intents (
     scope TEXT NOT NULL PRIMARY KEY,
@@ -226,6 +227,7 @@ CREATE TABLE schedules (
     delete_requested_at INTEGER,
     CHECK ((target_mode='thread') = (target_thread_id IS NOT NULL))
 ) STRICT;
+CREATE INDEX idx_schedules_owner_order ON schedules(enabled DESC,created_at DESC,schedule_id) WHERE delete_requested_at IS NULL;
 CREATE INDEX idx_schedules_due ON schedules(next_at) WHERE enabled=1 AND next_at IS NOT NULL;
 CREATE INDEX idx_schedules_expires ON schedules(expires_at) WHERE enabled=1 AND expires_at IS NOT NULL;
 CREATE INDEX idx_schedules_target ON schedules(target_thread_id);

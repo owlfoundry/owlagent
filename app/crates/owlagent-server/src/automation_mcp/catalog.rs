@@ -170,9 +170,10 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         action(
             "manage_mailbox",
-            "Inspect, send or drain a Thread mailbox.",
+            "Inspect, send or drain a Thread mailbox. list_pending is read-only; pass next_cursor from a page as cursor to continue.",
             &["list_pending", "send", "drain"],
-            json!({"thread_id":string,"message":string}),
+            json!({"thread_id":string,"message":string,"cursor":{"type":"string","maxLength":256},
+                "limit":{"type":"integer","minimum":1,"maximum":crate::thread_bus::INSPECT_LIMIT,"default":20}}),
         ),
         tool(
             "post_to_inbox",
@@ -216,8 +217,9 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         tool(
             "list_schedules",
-            "List schedules and their persisted state.",
-            json!({}),
+            "Page through schedule summaries, enabled first. Read a full definition with manage_schedule get.",
+            json!({"limit":{"type":"integer","minimum":1,"maximum":50,"default":20},
+                "cursor":{"type":"string","description":"The next_cursor from the previous schedule page."}}),
             &[],
             false,
         ),
@@ -523,7 +525,12 @@ async fn operations(mcp: &Mcp, name: &str, a: &Value) -> Result<Value, Code> {
                 _ => return Err(Code::BAD_REQUEST),
             }
         }
-        ("list_schedules", _) => (M::GET, "/schedules".into(), none(), None),
+        ("list_schedules", _) => (
+            M::GET,
+            "/schedules".into(),
+            query(a, &["cursor", "limit"]),
+            None,
+        ),
         ("manage_schedule", v) => {
             let (verb, path, has_body) = match v {
                 "preview" => (M::POST, "/schedules/preview".into(), true),

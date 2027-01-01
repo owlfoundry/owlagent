@@ -470,8 +470,57 @@ fn focus_survives_stale_summary_and_resets_on_gap_or_deletion() {
     .unwrap();
     assert!(app.toast.is_none());
     app.reduce(Action::Index(Index::default())).unwrap();
+    assert_eq!(app.id(), Some("one"));
+    app.reduce(Action::Index(Index {
+        verified_current: Some(("one".into(), None)),
+        ..Index::default()
+    }))
+    .unwrap();
     assert!(app.current.is_none());
 }
+#[test]
+fn retry_requests_fresh_detail_and_summary_refresh_keeps_pending_prompt() {
+    let mut app = sample();
+    let mut detail = app.current.clone().unwrap();
+    detail.title = Some("Generated schedule thread".into());
+    detail.pending_prompt = Some(
+        serde_json::from_value(json!({
+            "execution_id":"exact-execution", "source_id":"authored", "status":"failed",
+            "parts":["Continue"], "mode":"normal", "skill_mentions":[], "can_retry":true
+        }))
+        .unwrap(),
+    );
+    app.reduce(Action::Index(Index {
+        verified_current: Some(("one".into(), Some(Box::new(detail)))),
+        ..Index::default()
+    }))
+    .unwrap();
+    assert_eq!(
+        app.current.as_ref().unwrap().title.as_deref(),
+        Some("Generated schedule thread")
+    );
+    app.reduce(Action::Index(sample().index)).unwrap();
+    assert_eq!(
+        app.current
+            .as_ref()
+            .unwrap()
+            .pending_prompt
+            .as_ref()
+            .unwrap()
+            .execution_id,
+        "exact-execution"
+    );
+    for c in "/retry".chars() {
+        app.reduce(Action::Key(Key::Char(c).into())).unwrap();
+    }
+    let effects = app.reduce(Action::Key(Key::Enter.into())).unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Retry(id) if id == "one"))
+    );
+}
+
 #[test]
 fn immediate_http_results_and_late_context_responses_respect_focus() {
     let mut app = sample();
@@ -1065,4 +1114,73 @@ fn ongoing_goal_command_inspects_and_worktree_does_not_change_draft_mode() {
         ))
         .unwrap();
     assert!(matches!(refresh.as_slice(), [Effect::Refresh]));
+}
+
+#[tokio::test]
+async fn tui_uses_exact_pending_retry_and_checks_missing_sidebar_threads_over_http() {
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    let mut detail = thread("one", "Off-sidebar root", "OwlAgent");
+    detail.retryable_run_id = Some("legacy".into());
+    let mut pending = serde_json::to_value(&detail).unwrap();
+    pending["pending_prompt"] = json!({
+        "execution_id":"exact-execution", "source_id":"authored", "status":"failed",
+        "parts":["Continue"], "mode":"normal", "skill_mentions":[], "can_retry":true
+    });
+    let mut blocked = pending.clone();
+    blocked["thread_id"] = json!("blocked");
+    blocked["pending_prompt"]["can_retry"] = json!(false);
+    detail.thread_id = "fallback".into();
+    let router = Router::new()
+        .route("/api/v1/status", get(|| async { Json(json!({"instance_id":"fixture","protocol_version":owlagent_protocol::VERSION,"binary_version":"fixture","bind_mode":"local","active_runs":0,"auth_required":false})) }))
+        .route("/api/v1/threads", get(|| async { Json(json!([])) }))
+        .route("/api/v1/runs", get(|| async { Json(json!([])) }))
+        .route("/api/v1/selectors", get(|| async { Json(owlagent_protocol::Selectors::default()) }))
+        .route("/api/v1/summary", get(|| async { Json(json!({"counts":owlagent_protocol::SummaryCounts::default()})) }))
+        .route("/api/v1/threads/one", get(|| async { Json(pending) }))
+        .route("/api/v1/threads/blocked", get(|| async { Json(blocked) }))
+        .route("/api/v1/threads/fallback", get(|| async { Json(detail) }))
+        .route("/api/v1/threads/temporary", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+        .route("/api/v1/threads/one/pending-prompt/retry", post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["retry_of"], "exact-execution");
+            Json(run("pending", "preparing"))
+        }))
+        .route("/api/v1/threads/fallback/runs/legacy/retry", post(|| async { Json(run("legacy", "preparing")) }));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", socket.local_addr().unwrap());
+    let task = tokio::spawn(async { axum::serve(socket, router).await.unwrap() });
+    let client = Client::remote(&origin, "fixture".into()).await.unwrap();
+    assert!(
+        matches!(retry_prompt(&client, "one".into()).await.unwrap(), Action::Sent(_,Some(run)) if run.run_id == "run-pending")
+    );
+    assert!(
+        matches!(retry_prompt(&client, "fallback".into()).await.unwrap(), Action::Sent(_,Some(run)) if run.run_id == "run-legacy")
+    );
+    assert!(matches!(
+        retry_prompt(&client, "blocked".into()).await.unwrap(),
+        Action::Toast(_)
+    ));
+    let verified = index(&client, Some("one".into()))
+        .await
+        .unwrap()
+        .verified_current
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(
+        verified.pending_prompt.unwrap().execution_id,
+        "exact-execution"
+    );
+    assert!(matches!(
+        index(&client, Some("removed".into()))
+            .await
+            .unwrap()
+            .verified_current,
+        Some((_, None))
+    ));
+    assert!(index(&client, Some("temporary".into())).await.is_err());
+    task.abort();
 }

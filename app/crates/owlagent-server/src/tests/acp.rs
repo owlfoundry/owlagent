@@ -471,31 +471,52 @@ async fn acp_uses_shared_display_and_approval_and_reopens_the_same_session() {
     server.stop().await;
 }
 
-#[tokio::test]
-async fn cancellation_retires_a_peer_waiting_in_initialize() {
-    use notify::Watcher as _;
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("peer.sh");
-    let log = dir.path().join("initialize.log");
-    fs::write(
-        &script,
-        r#"
+const TEXT_ONLY_PEER: &str = r#"
+log=$1
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$1"
+  printf '%s\n' "$line" >> "$log"
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      [ -f "$log.ready" ] || continue
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"text-peer"}}\n' "$id" ;;
+    *'"method":"session/resume"'*'"sessionId":"text-peer"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *HOLD_MAILBOX_FIXTURE*) while [ ! -f "$log.release" ]; do sleep 0.02; done ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *) exit 9 ;;
+  esac
 done
-"#,
-    )
-    .unwrap();
+"#;
+
+fn configure_text_only_peer(root: &std::path::Path) -> std::path::PathBuf {
+    let script = root.join("peer.sh");
+    let log = root.join("initialize.log");
+    fs::write(&script, TEXT_ONLY_PEER).unwrap();
     fs::write(
-        dir.path().join("owlagent.yaml"),
+        root.join("owlagent.yaml"),
         serde_json::to_vec(&json!({
-            "pricing":{"auto_refresh":false},
-            "defaults":{"agent":"local-peer"},
-            "agents":{"local-peer":{"runtime":"acp","command":"/bin/sh","args":[script,log]}},
+                "pricing":{"auto_refresh":false},
+                "defaults":{"agent":"local-peer"},
+                "agents":{"local-peer":{"runtime":"acp","command":"/bin/sh","args":[script,log]}},
         }))
         .unwrap(),
     )
     .unwrap();
+    log
+}
+
+#[tokio::test]
+async fn cancellation_retires_a_peer_waiting_in_initialize() {
+    use notify::Watcher as _;
+    let dir = tempfile::tempdir().unwrap();
+    let log = configure_text_only_peer(dir.path());
     let (changed, mut updates) = tokio::sync::mpsc::unbounded_channel();
     let marker = log.clone();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
@@ -514,6 +535,8 @@ done
     let thread = data(server.post("threads", &json!({}))).await;
     let id = thread["thread_id"].as_str().unwrap();
     let mut focus = server.focus(id).await;
+    let db = super::coordination::db(dir.path());
+    crate::thread_bus::insert(&db, id, None, "task", "cancelled ACP mailbox").unwrap();
     let run = data(server.post(
         &format!("threads/{id}/runs"),
         &json!({"parts":["No prompt may start"]}),
@@ -539,11 +562,74 @@ done
     );
     segment(&mut focus, "cancelled").await;
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
-    let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
     let associations: u32 = db
         .query_row("SELECT count(*) FROM acp_sessions", [], |r| r.get(0))
         .unwrap();
     assert_eq!(associations, 0);
+    assert_eq!(crate::thread_bus::pending(&db, id).unwrap().len(), 1);
+    drop(db);
+    fs::write(log.with_extension("log.ready"), "").unwrap();
+    data(server.post(
+        &format!("threads/{id}/runs"),
+        &json!({"parts":["Legal followup"]}),
+    ))
+    .await;
+    segment(&mut focus, "completed").await;
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("cancelled ACP mailbox")
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn unsupported_acp_image_does_not_consume_mailbox() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir().unwrap();
+    let log = configure_text_only_peer(dir.path());
+    fs::write(log.with_extension("log.ready"), "").unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC").unwrap();
+    let attachment = data(
+        server
+            .client
+            .post(server.url(&format!("threads/{id}/attachments")))
+            .bearer_auth(&server.file.api_key)
+            .query(&[("filename", "pixel.png"), ("media_type", "image/png")])
+            .body(png),
+    )
+    .await;
+    let db = super::coordination::db(dir.path());
+    crate::thread_bus::insert(&db, id, None, "task", "retained ACP mailbox").unwrap();
+    let mut focus = server.focus(id).await;
+    let route = format!("threads/{id}/runs");
+    let rejected = data(server.post(
+        &route,
+        &json!({"parts":[{"attachment_id":attachment["attachment_id"]}]}),
+    ))
+    .await;
+    segment(&mut focus, "failed").await;
+    let dispatched: bool = db
+        .query_row(
+            "SELECT dispatched FROM runs WHERE run_id=?",
+            [rejected["run_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!dispatched);
+    assert!(!fs::read_to_string(&log).unwrap().contains("session/prompt"));
+    assert_eq!(crate::thread_bus::pending(&db, id).unwrap().len(), 1);
+    data(server.post(&route, &json!({"parts":["Legal followup"]}))).await;
+    segment(&mut focus, "completed").await;
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("retained ACP mailbox")
+    );
+    assert!(crate::thread_bus::pending(&db, id).unwrap().is_empty());
     server.stop().await;
 }
 
@@ -1563,5 +1649,87 @@ done
     let goal = api.thread(id).await.unwrap().goal.unwrap();
     assert_eq!(goal.delivered_revision, Some(1));
     drop(focus);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn busy_acp_skips_mailbox_reads_then_drains_fifo_batches_under_backpressure() {
+    use super::automation::{call_tool, tool};
+    let dir = tempfile::tempdir().unwrap();
+    let log = configure_text_only_peer(dir.path());
+    fs::write(log.with_extension("log.ready"), "").unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let thread = data(server.post("threads", &json!({}))).await;
+    let id = thread["thread_id"].as_str().unwrap();
+    let mut focus = server.focus(id).await;
+    let route = format!("threads/{id}");
+    data(server.post(
+        &format!("{route}/runs"),
+        &json!({"parts":["HOLD_MAILBOX_FIXTURE"]}),
+    ))
+    .await;
+    let db = super::coordination::db(dir.path());
+    let first = crate::thread_bus::insert(&db, id, None, "task", "first in mailbox").unwrap();
+    db.execute(
+        "UPDATE thread_mailbox SET meta_json='invalid json' WHERE message_id=?",
+        [&first],
+    )
+    .unwrap();
+    let busy = data(server.post(&format!("{route}/mailbox/drain"), &json!({}))).await;
+    assert_eq!(busy["mode"], "queued");
+    assert_eq!(
+        server
+            .post(&format!("{route}/runs"), &json!({"parts":["busy"]}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    db.execute(
+        "UPDATE thread_mailbox SET meta_json='{}' WHERE message_id=?",
+        [&first],
+    )
+    .unwrap();
+    let suffix = "\u{1}".repeat(16_372);
+    for n in 0..21 {
+        let sent = tool(
+            &server,
+            "send_thread_message",
+            json!({"thread_id":id,"message":format!("row-{n:02} {suffix}")}),
+        )
+        .await;
+        assert_eq!(sent["mode"], "queued");
+    }
+    let rejected = call_tool(
+        &server,
+        "send_thread_message",
+        json!({"thread_id":id,"message":suffix}),
+    )
+    .await;
+    assert_eq!(rejected["error"]["code"], "mailbox_full");
+    assert_eq!(data(server.get(&route)).await["pending_mailbox_count"], 22);
+    fs::write(log.with_extension("log.release"), "").unwrap();
+    segment(&mut focus, "completed").await;
+    for _ in 0..5 {
+        segment(&mut focus, "completed").await;
+    }
+    assert_eq!(data(server.get(&route)).await["pending_mailbox_count"], 0);
+    let wire = fs::read_to_string(&log).unwrap();
+    let first = wire.find("first in mailbox").unwrap();
+    let last = (0..21).fold(first, |before, n| {
+        let at = wire.find(&format!("row-{n:02}")).unwrap();
+        assert!(at > before);
+        at
+    });
+    assert!(last > first);
+    let groups: i64 = db
+        .query_row(
+            "SELECT count(DISTINCT delivered_run_id) FROM thread_mailbox WHERE to_thread_id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(groups, 5);
     server.stop().await;
 }

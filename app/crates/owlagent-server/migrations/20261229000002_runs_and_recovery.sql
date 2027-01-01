@@ -54,6 +54,8 @@ CREATE TABLE thread_pending_prompt (
     FOREIGN KEY (execution_id, thread_id) REFERENCES runs(run_id, thread_id) ON DELETE CASCADE
 ) STRICT;
 
+CREATE UNIQUE INDEX idx_thread_pending_prompt_execution ON thread_pending_prompt(execution_id);
+
 CREATE INDEX idx_runs_schedule_occ ON runs(schedule_occurrence_id) WHERE schedule_occurrence_id IS NOT NULL;
 CREATE INDEX idx_runs_thread ON runs(thread_id, started_at DESC, run_id DESC);
 CREATE INDEX idx_runs_epoch ON runs(thread_id, writer_epoch DESC);
@@ -351,6 +353,7 @@ CREATE TABLE schedule_runs (
 CREATE UNIQUE INDEX idx_schedule_runs_one_active ON schedule_runs(schedule_id) WHERE ended_at IS NULL;
 CREATE UNIQUE INDEX idx_schedule_runs_timer_slot ON schedule_runs(schedule_id,scheduled_at) WHERE trigger='timer';
 CREATE INDEX idx_schedule_runs_recent ON schedule_runs(schedule_id,scheduled_at DESC,occurrence_id DESC);
+CREATE INDEX idx_schedule_runs_settled_created ON schedule_runs(schedule_id, created_at DESC, occurrence_id DESC) WHERE ended_at IS NOT NULL;
 CREATE INDEX idx_schedule_runs_run ON schedule_runs(run_id) WHERE run_id IS NOT NULL;
 CREATE INDEX idx_schedule_runs_thread ON schedule_runs(thread_id) WHERE thread_id IS NOT NULL;
 

@@ -1,4 +1,5 @@
 import {
+  acpPermission,
   approvalArgs,
   editedArgs,
   groupItems,
@@ -41,7 +42,14 @@ import {
 import { enc, idPath, object, result } from "./transport/wire";
 import type { Api } from "./transport/wire";
 import type { DraftRoomClient } from "./transport/draft";
-import { Action, IconButton, locale, State, useLanguage } from "./ui";
+import {
+  Action,
+  IconButton,
+  locale,
+  State,
+  useLanguage,
+  statusLabel,
+} from "./ui";
 import Editor, { uploadFile } from "./editor";
 import GoalDrawer from "./goal";
 import { useSideConversation } from "./side";
@@ -150,7 +158,9 @@ export default function Chat({
         Number(iterations) < 2 ||
         Number(iterations) > 20)
     )
-      throw Error("Goal requires 2–20 iterations");
+      throw Error(
+        t("Goal requires 2–20 iterations", "目标需要 2 至 20 次迭代"),
+      );
     if (bot) {
       await result(api.POST("/api/v1/bot/messages", { body: captured }));
       await refresh("bot");
@@ -185,7 +195,11 @@ export default function Chat({
             },
           }),
         );
-        notice.set(String(object(receipt).state ?? "Steering submitted"));
+        notice.set(
+          String(
+            object(receipt).state ?? t("Steering submitted", "引导消息已提交"),
+          ),
+        );
       } else {
         const list =
           skills.data ??
@@ -232,7 +246,9 @@ export default function Chat({
   const upload = async (file: File, room: DraftRoomClient) => {
     if (!id) {
       if (room.read().phase !== "Ready")
-        throw Error("Waiting for draft synchronization");
+        throw Error(
+          t("Waiting for draft synchronization", "正在等待草稿同步"),
+        );
       // The promotion frame can beat the POST response. Publish the handoff
       // before starting the request, keyed by this create's proposed ID.
       const target = `thread_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -281,7 +297,7 @@ export default function Chat({
                 <McpAppCard id={id} />
               </State>
             )}
-            {active && <small>{active.status}</small>}
+            {active && <small>{statusLabel(active.status, t)}</small>}
             {focus?.pending_interactions.map((raw) => {
               const request = object(raw);
               return (
@@ -376,7 +392,9 @@ export default function Chat({
                   await refresh("bot");
                 }}
               >
-                {botStatus.data?.paused ? "Resume" : "Pause"}
+                {botStatus.data?.paused
+                  ? t("Resume", "恢复")
+                  : t("Pause", "暂停")}
               </Action>
             ) : (
               <small>{t("Disabled", "已停用")}</small>
@@ -426,7 +444,7 @@ export default function Chat({
                   ? t("Waiting for workers", "等待工作线程")
                   : goal.objective}
               </span>
-              <small>{goal.status.replaceAll("_", " ")}</small>
+              <small>{statusLabel(goal.status, t)}</small>
             </button>
             {goalOpen && (
               <GoalDrawer
@@ -601,8 +619,8 @@ export default function Chat({
                   {room.read().mode === "goal" && (
                     <label className="iterations">
                       <input
-                        aria-label="Max iterations"
-                        title="Max iterations"
+                        aria-label={t("Max iterations", "最大迭代次数")}
+                        title={t("Max iterations", "最大迭代次数")}
                         type="number"
                         min={2}
                         max={20}
@@ -730,6 +748,7 @@ function ModelPicker({
   choose: (next: Api["InitialConfig"]) => void;
   project: string;
 }) {
+  const t = useLanguage();
   const selectors = useSelectors(),
     model = thread?.config?.default_model_id ?? initial.default_model_id ?? "",
     agent = thread?.config?.agent_id ?? initial.agent_id ?? "";
@@ -771,14 +790,14 @@ function ModelPicker({
   return (
     <div className="group options">
       <label>
-        Agent
+        {t("Agent", "智能体")}
         <select
           value={agent}
           onChange={(e) =>
             act(() => patch({ agent_id: e.target.value || null }))()
           }
         >
-          {!id && <option value="">Default</option>}
+          {!id && <option value="">{t("Default", "默认")}</option>}
           {selectors.data?.agents.map((a) => (
             <option key={a.id} value={a.id}>
               {a.name || a.id}
@@ -787,14 +806,14 @@ function ModelPicker({
         </select>
       </label>
       <label>
-        Model
+        {t("Model", "模型")}
         <select
           value={model}
           onChange={(e) =>
             act(() => patch({ default_model_id: e.target.value || null }))()
           }
         >
-          <option value="">Default</option>
+          <option value="">{t("Default", "默认")}</option>
           {selectors.data?.model_presets.map((m) => (
             <option key={m.id} value={m.id}>
               {m.name || m.id}
@@ -827,7 +846,7 @@ function ModelPicker({
                 )();
               }}
             >
-              <option value="default">Default</option>
+              <option value="default">{t("Default", "默认")}</option>
               {c.choices.map((v) => (
                 <option key={v}>{v}</option>
               ))}
@@ -1024,7 +1043,10 @@ function History({ id }: { id: string }) {
                         label={t("Edit and rewind", "编辑并回退")}
                         onClick={act(async () => {
                           const edit = prompt(
-                            "Replace this turn and rewind later messages",
+                            t(
+                              "Replace this turn and rewind later messages",
+                              "替换本轮消息并回退后续消息",
+                            ),
                             text,
                           );
                           if (edit) {
@@ -1192,7 +1214,7 @@ function Interaction({
         <>
           <pre>{JSON.stringify(prompt.schema, null, 2)}</pre>
           <textarea
-            aria-label="Response"
+            aria-label={t("Response", "回复")}
             value={text}
             onChange={(e) => edit(e.target.value)}
           />
@@ -1245,6 +1267,7 @@ function Decisions({ id, focus }: { id: string; focus: Focus }) {
     await refresh("runs");
   };
   const q = object(object(object(requests[0].kind).external_result).arguments);
+  const permission = acpPermission(requests[0]);
   const decide = (decision: "approve" | "deny") =>
     send({
       entries: requests.map((item) => ({
@@ -1269,7 +1292,21 @@ function Decisions({ id, focus }: { id: string; focus: Focus }) {
           </Action>
         ))}
       </div>
-      {typeof q.question === "string" ? (
+      {permission ? (
+        <>
+          <strong>{permission.title}</strong>
+          <div className="row wrap">
+            {permission.options.map(({ id, name, body }) => (
+              <Action key={id} run={() => send(body)}>
+                {name}
+              </Action>
+            ))}
+            <Action run={() => send({ decision: "cancel" })}>
+              {t("Cancel", "取消")}
+            </Action>
+          </div>
+        </>
+      ) : typeof q.question === "string" ? (
         <>
           <p>{q.question}</p>
           {Array.isArray(q.options) &&
@@ -1292,7 +1329,7 @@ function Decisions({ id, focus }: { id: string; focus: Focus }) {
             ))}
           {!!q.allow_free_form && (
             <input
-              aria-label="Answer"
+              aria-label={t("Answer", "回答")}
               value={answer}
               onChange={(e) => type(e.target.value)}
             />
@@ -1320,12 +1357,12 @@ function Decisions({ id, focus }: { id: string; focus: Focus }) {
                 {String(r.target ?? r.tool_name ?? r.request_id)}
               </summary>
               <details>
-                <summary>Request details</summary>
+                <summary>{t("Request details", "请求详情")}</summary>
                 <pre>{JSON.stringify(r.kind ?? r.target, null, 2)}</pre>
               </details>
               <textarea
-                placeholder="Edit arguments (JSON)"
-                aria-label="Edit arguments (JSON)"
+                placeholder={t("Edit arguments (JSON)", "编辑参数（JSON）")}
+                aria-label={t("Edit arguments (JSON)", "编辑参数（JSON）")}
                 disabled={
                   r.override_allowed === false || approvalArgs(r) === undefined
                 }
@@ -1337,7 +1374,7 @@ function Decisions({ id, focus }: { id: string; focus: Focus }) {
             </details>
           ))}
           <input
-            placeholder="Reason for denying"
+            placeholder={t("Reason for denying", "拒绝原因")}
             value={reason}
             onChange={(e) => setReason(e.target.value)}
           />

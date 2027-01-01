@@ -1,3 +1,4 @@
+import { configField, configSourceExists } from "./config-fields";
 import Resources, { structured } from "./resources";
 import { useSyncExternalStore, useEffect, useState } from "react";
 import { Link, NavLink, useSearchParams } from "react-router";
@@ -67,6 +68,7 @@ const zhLabels: Record<string, string> = {
   models: "模型预设",
   providers: "服务商",
   auto_prompt_cache: "提示缓存",
+  "capabilities.record_memory": "Mem0",
   "capabilities.documents": "文档",
   "capabilities.media": "媒体",
   "webui.allowed_origins": "共享来源",
@@ -97,6 +99,55 @@ const zhLabels: Record<string, string> = {
   backend: "后端",
   include_workers: "包含工作线程",
   endpoint: "服务地址",
+  pid: "进程 ID",
+  uptime_seconds: "运行时长（秒）",
+  rss_bytes: "常驻内存（字节）",
+  virtual_bytes: "虚拟内存（字节）",
+  swap_bytes: "交换空间（字节）",
+  os_threads: "系统线程",
+  file: "文件",
+  socket: "套接字",
+  pipe: "管道",
+  anon_inode: "匿名索引节点",
+  other: "其他",
+  realtime_focus_channels: "实时会话频道",
+  realtime_focus_subscribers: "实时会话订阅者",
+  realtime_summary_replay: "实时摘要重放记录",
+  active_runs: "运行中的任务",
+  side_sessions: "旁聊会话",
+  side_acp_peers: "旁聊 ACP 进程",
+  acp_idle_peers: "空闲 ACP 进程",
+  acp_retiring_peers: "正在退出的 ACP 进程",
+  envd_online_devices: "在线 envd 设备",
+  envd_direct_mounts: "envd 直接挂载",
+  browser_slots: "浏览器槽位",
+  pty_active: "活动伪终端",
+  pty_exited: "已退出伪终端",
+  display_cache_pages: "显示缓存页数",
+  display_cache_bytes: "显示缓存（字节）",
+  cas_active_leases: "有效内容存储租约",
+  mcp_cached_servers: "缓存的 MCP 服务器",
+  mcp_pending_interactions: "待处理 MCP 交互",
+  draft_rooms: "草稿房间",
+  presence_participants: "在线参与者",
+  db_bytes: "数据库（字节）",
+  wal_bytes: "预写日志（字节）",
+  shm_bytes: "共享内存（字节）",
+  page_count: "页数",
+  freelist_count: "空闲页数",
+  ESTABLISHED: "已建立",
+  SYN_SENT: "已发送 SYN",
+  SYN_RECV: "已接收 SYN",
+  FIN_WAIT1: "等待关闭确认（第一阶段）",
+  FIN_WAIT2: "等待对端关闭（第二阶段）",
+  TIME_WAIT: "关闭后等待",
+  CLOSE: "已关闭",
+  CLOSE_WAIT: "等待本地关闭",
+  LAST_ACK: "等待最后确认",
+  LISTEN: "监听中",
+  CLOSING: "关闭中",
+  NEW_SYN_RECV: "新收到 SYN",
+  OTHER: "其他",
 };
 function label(field: string) {
   return (
@@ -189,13 +240,15 @@ export default function Settings({ section }: { section: string }) {
               <details>
                 <summary>{t("Shortcuts", "快捷键")}</summary>
                 <p>
-                  ⌘ / Ctrl + K · Commands
-                  <br />⌘ / Ctrl + B · Dock
-                  <br />⌘ / Ctrl + 1–6 · Panels
+                  {t("⌘ / Ctrl + K · Commands", "⌘ / Ctrl + K · 命令")}
                   <br />
-                  Tab · Accept suggestion
+                  {t("⌘ / Ctrl + B · Dock", "⌘ / Ctrl + B · 侧栏")}
                   <br />
-                  Esc · Dismiss
+                  {t("⌘ / Ctrl + 1–6 · Panels", "⌘ / Ctrl + 1–6 · 面板")}
+                  <br />
+                  {t("Tab · Accept suggestion", "Tab · 接受建议")}
+                  <br />
+                  {t("Esc · Dismiss", "Esc · 关闭")}
                 </p>
               </details>
             )}
@@ -250,6 +303,7 @@ function ConfigEditor({
       base: Api["Source"];
       values: Record<string, string>;
     }>(),
+    [authMode, setAuthMode] = useState<"env" | "key_ref">(),
     t = useLanguage();
   const base = draft?.base ?? source.data ?? { content: "", digest: "" },
     key = field ?? "source",
@@ -331,6 +385,12 @@ function ConfigEditor({
     if (field) record = object(parse(value));
   } catch {
     valid = false;
+  }
+  const auth = object(record.auth);
+  const authRef = authMode ?? ("key_ref" in auth ? "key_ref" : "env");
+  function setField(name: string, value: unknown) {
+    const next = configField(record, name, value);
+    edit(next ? stringify(next) : "");
   }
   return (
     <>
@@ -414,12 +474,49 @@ function ConfigEditor({
               {label(k)}
               <input
                 value={String(record[k] ?? "")}
-                onChange={(e) =>
-                  edit(stringify({ ...record, [k]: e.target.value || null }))
-                }
+                onChange={(e) => setField(k, e.target.value)}
               />
             </label>
           ))}
+          {key === "capabilities.record_memory" && (
+            <>
+              <label className="setting">
+                {t("Authentication", "认证方式")}
+                <select
+                  value={authRef}
+                  onChange={(e) => {
+                    const mode =
+                      e.target.value === "key_ref" ? "key_ref" : "env";
+                    setAuthMode(mode);
+                    setField("auth", undefined);
+                  }}
+                >
+                  <option value="env">
+                    {t("Environment variable", "环境变量")}
+                  </option>
+                  <option value="key_ref">
+                    {t("Key reference", "密钥引用")}
+                  </option>
+                </select>
+              </label>
+              <label className="setting">
+                {authRef === "env"
+                  ? t("API key environment variable", "API 密钥环境变量")
+                  : t("Key reference", "密钥引用")}
+                <input
+                  value={String(auth[authRef] ?? "")}
+                  onChange={(e) =>
+                    setField(
+                      "auth",
+                      e.target.value
+                        ? { [authRef]: e.target.value }
+                        : undefined,
+                    )
+                  }
+                />
+              </label>
+            </>
+          )}
         </div>
       )}
       {valid && structured(key) && (
@@ -441,9 +538,9 @@ function ConfigEditor({
           value={value}
           onChange={(e) => edit(e.target.value)}
           spellCheck={false}
-          placeholder="YAML"
+          placeholder={t("YAML", "YAML 配置")}
         />
-        {!valid && <p role="alert">Invalid YAML</p>}
+        {!valid && <p role="alert">{t("Invalid YAML", "YAML 格式无效")}</p>}
       </details>
     </>
   );
@@ -679,7 +776,7 @@ function Push() {
     "Notification" in window;
   async function subscribe() {
     if ((await Notification.requestPermission()) !== "granted")
-      throw Error("Notification permission required");
+      throw Error(t("Notification permission required", "需要通知权限"));
     await navigator.serviceWorker.register("/sw.js");
     const reg = await navigator.serviceWorker.ready;
     const { public_key } = await result(api.GET("/api/v1/push/configuration"));
@@ -690,7 +787,7 @@ function Push() {
         applicationServerKey: public_key,
       }));
     const { keys } = sub.toJSON();
-    if (!keys) throw Error("Subscription keys missing");
+    if (!keys) throw Error(t("Subscription keys missing", "缺少订阅密钥"));
     const browser_id = localStorage.getItem("browserId") || crypto.randomUUID();
     localStorage.setItem("browserId", browser_id);
     const { subscription_id } = await result(
@@ -834,13 +931,13 @@ function Accounts() {
                 await refresh("accounts");
               }}
             >
-              {a.enabled ? "Pause" : "Resume"}
+              {a.enabled ? t("Pause", "暂停") : t("Resume", "恢复")}
             </Action>
           </div>
         ))}
         <div className="row wrap">
           <select
-            aria-label="Provider"
+            aria-label={t("Provider", "服务商")}
             value={provider}
             onChange={(e) => choose(e.target.value)}
           >
@@ -853,7 +950,7 @@ function Accounts() {
           {provider === "google_ai_plan" && (
             <>
               <input
-                placeholder="Client ID"
+                placeholder={t("Client ID", "客户端标识")}
                 value={clientId}
                 onChange={(e) => identify(e.target.value)}
               />
@@ -901,7 +998,8 @@ function Accounts() {
               target="_blank"
               rel="noreferrer"
             >
-              Continue {login.user_code}
+              {t("Continue", "继续")}
+              {login.user_code ? ` ${login.user_code}` : ""}
             </a>
             <Action
               run={async () => {
@@ -914,7 +1012,7 @@ function Accounts() {
                 await refresh("accounts");
               }}
             >
-              Check status
+              {t("Check status", "检查状态")}
             </Action>
           </div>
         )}
@@ -927,7 +1025,7 @@ function Accounts() {
             {k}
             <Action
               run={async () => {
-                if (confirm(`Remove key ${k}?`)) {
+                if (confirm(t(`Remove key ${k}?`, `移除密钥 ${k}？`))) {
                   await result(
                     api.DELETE("/api/v1/auth/keys/{key}", {
                       params: { path: { key: k } },
@@ -937,7 +1035,7 @@ function Accounts() {
                 }
               }}
             >
-              Remove
+              {t("Remove", "移除")}
             </Action>
           </div>
         ))}
@@ -987,8 +1085,8 @@ function Environments() {
       <h3>{t("Local runtime", "本地运行时")}</h3>
       <div className="group">
         <p>
-          {env.data?.running ? "Running" : "Stopped"} ·{" "}
-          {env.data?.installed_version ?? "Not installed"}
+          {env.data?.running ? t("Running", "运行中") : t("Stopped", "已停止")}{" "}
+          · {env.data?.installed_version ?? t("Not installed", "未安装")}
         </p>
         <div className="row wrap">
           <Action
@@ -1003,7 +1101,7 @@ function Environments() {
               await refresh("envd");
             }}
           >
-            {env.data?.running ? "Stop" : "Start"}
+            {env.data?.running ? t("Stop", "停止") : t("Start", "启动")}
           </Action>
           <Action
             run={async () => {
@@ -1011,7 +1109,7 @@ function Environments() {
               await refresh("envd");
             }}
           >
-            Update envd
+            {t("Update envd", "更新 envd")}
           </Action>
           <Action
             run={async () =>
@@ -1024,7 +1122,7 @@ function Environments() {
               )
             }
           >
-            Check sandbox
+            {t("Check sandbox", "检查沙盒")}
           </Action>
         </div>
       </div>
@@ -1059,10 +1157,10 @@ function Environments() {
       ))}
       {devices.data?.devices.map((d) => (
         <div className="setting" key={d.id}>
-          {d.name} · {d.online ? "Online" : "Offline"}
+          {d.name} · {d.online ? t("Online", "在线") : t("Offline", "离线")}
           <Action
             run={async () => {
-              if (confirm("Revoke this device?")) {
+              if (confirm(t("Revoke this device?", "撤销此设备的权限？"))) {
                 await result(
                   api.POST("/api/v1/devices/{id}/revoke", {
                     params: idPath(d.id),
@@ -1072,7 +1170,7 @@ function Environments() {
               }
             }}
           >
-            Revoke
+            {t("Revoke", "撤销权限")}
           </Action>
         </div>
       ))}
@@ -1120,7 +1218,9 @@ function Connections() {
       expired ||
       (login.data && login.data.status !== "pending") ||
       (servers &&
-        !servers.some((s) => s.id === consent.server && s.oauth === "login_required"))
+        !servers.some(
+          (s) => s.id === consent.server && s.oauth === "login_required",
+        ))
     )
       setConsent(undefined);
   }, [consent, login.data, login.error, servers]);
@@ -1177,16 +1277,20 @@ function Connections() {
               const answer = await result(
                 api.POST("/api/v1/mcp/{id}/probe", { params: idPath(s.id) }),
               );
-              notice.set(answer.ok ? "Connected" : "Unavailable");
+              notice.set(
+                answer.ok ? t("Connected", "连接成功") : t("Unavailable", "不可用"),
+              );
             }}
           >
-            Probe
+            {t("Probe", "探测")}
           </Action>
         </div>
       ))}
       <h3>
-        Inbound MCP ·{" "}
-        {status.data?.inbound_mcp_enabled ? "Enabled" : "Disabled"}
+        {t("Inbound MCP ·", "入站 MCP ·")}{" "}
+        {status.data?.inbound_mcp_enabled
+          ? t("Enabled", "已启用")
+          : t("Disabled", "已停用")}
       </h3>
       <code>{location.origin}/api/v1/automation/mcp</code>
       <h3>{t("Content plugins", "内容插件")}</h3>
@@ -1203,13 +1307,13 @@ function Connections() {
               await refresh("content-plugins");
             }}
           >
-            Remove
+            {t("Remove", "移除")}
           </Action>
         </div>
       ))}
       <div className="row">
         <input
-          placeholder="Repository URL"
+          placeholder={t("Repository URL", "仓库网址")}
           value={repo}
           onChange={(e) => type(e.target.value)}
         />
@@ -1224,7 +1328,7 @@ function Connections() {
             await refresh("content-plugins");
           }}
         >
-          Install
+          {t("Install", "安装")}
         </Action>
       </div>
     </>
@@ -1284,7 +1388,7 @@ function Agents() {
             )
           }
         >
-          Preview import
+          {t("Preview import", "预览导入")}
         </Action>
       </div>
       {preview && (
@@ -1301,7 +1405,7 @@ function Agents() {
               set(undefined);
             }}
           >
-            Import
+            {t("Import", "导入")}
           </Action>
         </>
       )}
@@ -1325,6 +1429,7 @@ function Plugins() {
   );
 }
 function PluginSettings({ id }: { id: string }) {
+  const t = useLanguage();
   const params = idPath(id),
     s = useData(`plugin:${id}`, () =>
       api.GET("/api/v1/plugins/{id}/settings", { params }),
@@ -1334,11 +1439,11 @@ function PluginSettings({ id }: { id: string }) {
   return (
     <>
       <details>
-        <summary>Settings schema</summary>
+        <summary>{t("Settings schema", "设置结构")}</summary>
         <pre>{JSON.stringify(s.data?.schema, null, 2)}</pre>
       </details>
       <textarea
-        aria-label="Plugin settings"
+        aria-label={t("Plugin settings", "插件设置")}
         value={draft?.text ?? JSON.stringify(s.data?.settings, null, 2)}
         onChange={(e) =>
           edit({
@@ -1362,7 +1467,7 @@ function PluginSettings({ id }: { id: string }) {
           location.reload();
         }}
       >
-        Save and reload
+        {t("Save and reload", "保存并重新加载")}
       </Action>
     </>
   );
@@ -1379,13 +1484,16 @@ function Diagnostics() {
     <>
       <div className="group">
         <div className="setting">
-          Daemon<small>{status.data?.binary_version}</small>
+          {t("Daemon", "守护进程")}
+          <small>{status.data?.binary_version}</small>
         </div>
         <div className="setting">
-          Active runs<small>{status.data?.active_runs}</small>
+          {t("Active runs", "进行中的运行")}
+          <small>{status.data?.active_runs}</small>
         </div>
         <div className="setting">
-          Protocol<small>{status.data?.protocol_version}</small>
+          {t("Protocol", "协议")}
+          <small>{status.data?.protocol_version}</small>
         </div>
         {config.data?.diagnostics.map((item) => (
           <p key={item}>{item}</p>
@@ -1428,13 +1536,17 @@ function Diagnostics() {
         </State>
       </section>
       <Action run={async () => set(await result(api.GET("/api/v1/update")))}>
-        Check for updates
+        {t("Check for updates", "检查更新")}
       </Action>
       {update &&
         (update.available && !update.check_only ? (
           <Action
             run={async () => {
-              if (confirm("Upgrade and restart the daemon?")) {
+              if (
+                confirm(
+                  t("Upgrade and restart the daemon?", "升级并重启守护进程？"),
+                )
+              ) {
                 const transaction = await result(
                   api.POST("/api/v1/update", {
                     body: {
@@ -1448,7 +1560,7 @@ function Diagnostics() {
               }
             }}
           >
-            Upgrade to {update.version}
+            {t(`Upgrade to ${update.version}`, `升级到 ${update.version}`)}
           </Action>
         ) : (
           <small>{update.version}</small>
@@ -1476,7 +1588,7 @@ function Metrics({
             .filter(([key]) => key !== "fd_counts" && key !== "tcp_states")
             .map(([key, value]) => (
               <div key={key}>
-                <dt>{key.replaceAll("_", " ")}</dt>
+                <dt>{label(key)}</dt>
                 <dd>
                   {value == null
                     ? "—"
@@ -1496,10 +1608,11 @@ function Metrics({
 function Setup() {
   const [step, go] = useState(0),
     t = useLanguage(),
-    selectors = useSelectors();
+    selectors = useSelectors(),
+    files = useData("sources", () => api.GET("/api/v1/config/sources"));
   useEffect(() => {
-    document.title = "Setup · OwlAgent";
-  }, []);
+    document.title = t("Setup · OwlAgent", "初始设置 · OwlAgent");
+  }, [t]);
   return (
     <>
       <p>{step + 1} / 3</p>
@@ -1508,7 +1621,13 @@ function Setup() {
       ) : step === 1 ? (
         <>
           <h2>{t("Choose defaults", "选择默认项")}</h2>
-          <ConfigEditor path="owlagent.yaml" exists={true} field="defaults" />
+          <State query={files}>
+            <ConfigEditor
+              path="owlagent.yaml"
+              exists={configSourceExists(files.data)}
+              field="defaults"
+            />
+          </State>
         </>
       ) : (
         <>

@@ -1,6 +1,6 @@
 use super::{
-    Code, FIELDS, Schedule, ScheduleInput, ScheduleOccurrence, Shared, changed, claim, dispatch,
-    find, next, occurrence, occurrence_page, params, put, row, threads, timestamp,
+    Code, Schedule, ScheduleInput, ScheduleOccurrence, Shared, changed, claim, dispatch, find,
+    next, occurrence, occurrence_page, owner_page, params, put, threads, timestamp,
 };
 use crate::http::ApiResult;
 use axum::{
@@ -9,7 +9,8 @@ use axum::{
     routing::{get, post},
 };
 use owlagent_protocol::automation::{
-    SchedulePreview, ScheduleRunPage, ScheduleRunQuery, ScheduleUpdate,
+    ScheduleListQuery, SchedulePage, SchedulePreview, ScheduleRunPage, ScheduleRunQuery,
+    ScheduleUpdate,
 };
 
 pub(crate) fn routes() -> Router<Shared> {
@@ -23,9 +24,11 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/schedules/{id}/occurrences/{occ}/read", post(mark_read))
 }
 
-pub(super) async fn list(State(app): State<Shared>) -> ApiResult<Json<Vec<Schedule>>> {
-    Ok(Json(app.db.read(|db| Ok(db.prepare(&format!("SELECT {FIELDS} FROM schedules WHERE delete_requested_at IS NULL ORDER BY created_at DESC,schedule_id LIMIT 500"))?
-        .query_map([],row)?.collect::<rusqlite::Result<_>>()?)).await?))
+async fn list(
+    State(app): State<Shared>,
+    Query(query): Query<ScheduleListQuery>,
+) -> ApiResult<Json<SchedulePage>> {
+    Ok(Json(app.db.read(move |db| owner_page(db, &query)).await?))
 }
 
 async fn create(
@@ -80,22 +83,33 @@ async fn run_now(
     State(app): State<Shared>,
     Path(id): Path<String>,
 ) -> ApiResult<(Code, Json<ScheduleOccurrence>)> {
-    let state = app.clone();
-    let claim = app
-        .db
-        .publish(
-            move |db| claim(db, find(db, &id)?, true, timestamp()),
-            move |c| changed(&state, &c.schedule.schedule_id),
-        )
-        .await?;
-    let receipt = claim.occurrence.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
     let state = app.clone();
     app.tasks.spawn(async move {
-        if let Err(e) = dispatch(&state, claim).await {
-            eprintln!("owlagent: schedule dispatch accounting: {e}");
+        let notify = state.clone();
+        let result = state
+            .db
+            .publish(
+                move |db| claim(db, find(db, &id)?, true, timestamp()),
+                move |c| changed(&notify, &c.schedule.schedule_id),
+            )
+            .await;
+        match result {
+            Ok(claim) => {
+                let _ = send.send(Ok(claim.occurrence.clone()));
+                if let Err(e) = dispatch(&state, claim).await {
+                    eprintln!("owlagent: schedule dispatch accounting: {e}");
+                }
+            }
+            Err(e) => {
+                let _ = send.send(Err(e));
+            }
         }
     });
-    Ok((Code::ACCEPTED, Json(receipt)))
+    Ok((
+        Code::ACCEPTED,
+        Json(receive.await.map_err(anyhow::Error::from)??),
+    ))
 }
 
 async fn occurrences(
@@ -138,4 +152,53 @@ async fn mark_read(
             )
             .await?,
     ))
+}
+
+#[tokio::test]
+async fn dropping_run_now_while_the_writer_is_blocked_does_not_drop_dispatch() {
+    use crate::tests::{Server, data};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, app) = Server::inspected(dir.path()).await;
+    let schedule = data(server.post(
+        "schedules",
+        &json!({
+            "name":"Detached", "prompt":"Check status", "enabled":false,
+            "target":{"mode":"new_thread"}, "rule":{"kind":"interval","seconds":3600}
+        }),
+    ))
+    .await;
+    let id = schedule["schedule_id"].as_str().unwrap().to_owned();
+    let (entered, blocked) = tokio::sync::oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    let db = app.db.clone();
+    let writer = tokio::spawn(async move {
+        db.write(move |_| {
+            entered.send(()).unwrap();
+            hold.recv_timeout(std::time::Duration::from_secs(30))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+    blocked.await.unwrap();
+    let mut handler = Box::pin(run_now(State(app.clone()), Path(id.clone())));
+    assert!(futures_util::poll!(&mut handler).is_pending());
+    drop(handler);
+    release.send(()).unwrap();
+    writer.await.unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let id = id.clone();
+            if app.db.read(move |db| {
+                Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM schedule_runs o JOIN threads t
+                    ON t.schedule_occurrence_id=o.occurrence_id WHERE o.schedule_id=? AND o.ended_at IS NOT NULL)",
+                    [id], |r|r.get::<_,bool>(0))?)
+            }).await.unwrap() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("detached claim should create its thread and settle");
+    drop(app);
+    server.stop().await;
 }

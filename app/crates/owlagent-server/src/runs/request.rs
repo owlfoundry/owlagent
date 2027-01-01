@@ -291,6 +291,8 @@ async fn start_with_rewind(
             threads::require_root(db, &key)?;
             if let Some(edit) = &offered_edit {
                 super::history::edit_target(db, &threads::find(db, &key)?, edit)?;
+            } else {
+                threads::idle(db, &key)?;
             }
             Ok(())
         })

@@ -5115,19 +5115,39 @@
           "automation_openapi"
         ],
         "operationId": "schedules",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/Schedule"
-                  }
+                  "$ref": "#/components/schemas/SchedulePage"
                 }
               }
             }
+          },
+          "400": {
+            "description": ""
           },
           "403": {
             "description": ""
@@ -15754,6 +15774,26 @@
           }
         }
       },
+      "SchedulePage": {
+        "type": "object",
+        "required": [
+          "schedules"
+        ],
+        "properties": {
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleSummary"
+            }
+          }
+        }
+      },
       "SchedulePreview": {
         "type": "object",
         "required": [
@@ -15855,6 +15895,50 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "ScheduleSummary": {
+        "type": "object",
+        "required": [
+          "schedule_id",
+          "version",
+          "name",
+          "enabled",
+          "rule",
+          "target",
+          "prompt_preview"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "next_run_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "prompt_preview": {
+            "type": "string"
+          },
+          "rule": {
+            "$ref": "#/components/schemas/ScheduleRule"
+          },
+          "schedule_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ScheduleTarget"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },

@@ -44,7 +44,7 @@ pub mod worker;
 pub use update::*;
 mod usage;
 pub use usage::*;
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 /// Reserve an exact Run ID before sending a state-changing request.
 pub const RUN_RESERVATION_HEADER: &str = "x-owlagent-run-id";
 
